@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::Error;
 use crate::folder;
-use crate::mutate::mutate;
+use crate::generate;
 use crate::runner::{Failure, Runner, Verdict};
 use crate::shrink::shrink;
 use crate::target::Target;
@@ -139,7 +139,7 @@ pub(crate) fn run(exe: &Path, work: PathBuf, options: &Options) -> Result<Report
     {
         let end = options.runs.min(start.saturating_add(BATCH));
         let mut inputs: Vec<Vec<u8>> = (start..end)
-            .map(|run| mutate(&corpus, options.seed.wrapping_add(run)))
+            .map(|run| generate::input(target, &corpus, options.seed.wrapping_add(run)))
             .collect();
         if let Verdict::Failed { index, failure } = runner.run(target, &inputs)? {
             let run = start + u64::try_from(index).expect("a position in a batch fits in 64 bits");

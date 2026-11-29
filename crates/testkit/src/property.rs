@@ -93,7 +93,7 @@ impl Config {
     {
         for case in 0..self.cases {
             let seed = self.seed.wrapping_add(u64::from(case));
-            let mut source = Source::random(seed);
+            let mut source = Source::from_seed(seed);
             let original = generate(&mut source);
             if let Err(message) = evaluate(&property, &original) {
                 let shrinker = Shrinker {
@@ -141,7 +141,8 @@ impl Config {
 /// The source of a generator's random choices, which records each choice so the runner can
 /// replay and shrink the case.
 ///
-/// Only the runner makes a source: [`Config::check`] passes one to the generator for each case.
+/// [`Config::check`] passes one to the generator for each case, and [`Source::from_seed`] makes
+/// one outside a property test, so a fuzzer can build its inputs with the same generators.
 #[derive(Debug)]
 pub struct Source {
     choices: Choices,
@@ -158,7 +159,10 @@ enum Choices {
 }
 
 impl Source {
-    fn random(seed: u64) -> Self {
+    /// Makes a source whose choices are drawn at random from `seed`, as [`Config::check`] makes the
+    /// source of the case whose seed is `seed`. A generator builds the same case from it.
+    #[must_use]
+    pub fn from_seed(seed: u64) -> Self {
         Self {
             choices: Choices::Random(Xoshiro256StarStar::from_seed(seed)),
             record: Vec::new(),

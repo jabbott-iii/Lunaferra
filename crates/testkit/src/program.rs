@@ -1,11 +1,20 @@
-//! A generator of valid programs of every statement and expression, which the parser's tests and
-//! the compact tree's tests share. A module in a folder of its own, so Cargo doesn't build it as a
-//! test of its own.
+//! A generator of valid Lunaferra programs, which the property tests of `lunaferra-syntax` and the
+//! fuzzer share. It writes Lua 5.5's statements and every expression of Lunaferra's grammar, as the
+//! [syntax spec] and the [language spec] give them, under a depth limit of three that each nested
+//! block and each nested expression counts against.
+//!
+//! Every program it writes is valid, which `crates/syntax/tests/parser.rs` checks on 2,000 of them.
+//! It writes each operator's operands simple or in parentheses, so no `not` or conditional
+//! expression lands where the grammar forbids one, and it opens each index with `[ `, because `[[`
+//! always starts a long string.
+//!
+//! [syntax spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/syntax.md
+//! [language spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/language.md
 
-use lunaferra_testkit::Source;
+use crate::Source;
 
 /// Chooses a number below `bound`, as a `usize`.
-pub(crate) fn below(source: &mut Source, bound: usize) -> usize {
+fn below(source: &mut Source, bound: usize) -> usize {
     let bound = u64::try_from(bound).expect("bounds are small");
     usize::try_from(source.below(bound)).expect("choices are below their bound")
 }
@@ -22,12 +31,23 @@ struct Scope {
     vararg: bool,
 }
 
-/// Generates a valid program of Lua 5.5's statements and of every expression.
+/// Generates a valid Lunaferra program of Lua 5.5's statements and of every expression, from the
+/// choices of `source`.
 ///
 /// Each loop goes on, and each optional part is added, only for a choice of 1, so that a choice
-/// of 0, which the runner gives once a shrunk case's choices run out, ends the program. An index
-/// opens with `[ `, because `[[` always starts a long string.
-pub(crate) fn generate_program(source: &mut Source) -> String {
+/// of 0, which the property-test runner gives once a shrunk case's choices run out, ends the
+/// program. A case that fails therefore shrinks toward the empty program.
+///
+/// # Examples
+///
+/// ```
+/// use lunaferra_testkit::{Source, generate_program};
+///
+/// // A seed writes the same program every time.
+/// let program = generate_program(&mut Source::from_seed(7));
+/// assert_eq!(program, generate_program(&mut Source::from_seed(7)));
+/// ```
+pub fn generate_program(source: &mut Source) -> String {
     let mut out = String::new();
     let scope = Scope {
         depth: 3,
@@ -285,7 +305,7 @@ const BINARY: [&str; 25] = [
 /// Generates an expression: a simple one, or, while the depth lasts, an operator and its
 /// operands, a conditional expression, or a constructor. Each operand is simple or in
 /// parentheses, so that no `not` or conditional expression lands where the grammar forbids one;
-/// the precedence property test in `tests/expression.rs` checks how operators group.
+/// the precedence property test in `crates/syntax/tests/expression.rs` checks how operators group.
 fn generate_expr(source: &mut Source, scope: Scope, out: &mut String) {
     let inner = Scope {
         depth: scope.depth.saturating_sub(1),

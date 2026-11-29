@@ -30,6 +30,7 @@ members = [
 # The crates that other members depend on, declared once so that each member refers to them with
 # `workspace = true`.
 [workspace.dependencies]
+lunaferra-syntax = { path = "crates/syntax" }
 lunaferra-testkit = { path = "crates/testkit" }
 
 # No crate sets `version` yet, so Cargo gives each one 0.0.0 and refuses to publish it. The

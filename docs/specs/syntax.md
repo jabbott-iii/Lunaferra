@@ -726,18 +726,22 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
 ## Tests
 
 - Invariants 1 and 2: the `lexer` and `parser` fuzz targets check the round trip and the absence of
-  panics on generated and mutated input. `crates/syntax/tests/hostile_syntax.rs` checks that the
-  time to lex and parse grows in proportion to the size, from 64 KB to 1 MB, for seven kinds of
-  input: ordinary code, a broken line repeated, nesting at the limit, parentheses and blocks far
-  past it, f-strings, and long strings and comments. It also parses a 16 MB source of few tokens,
-  and each construct nested 25,000 levels deep, and checks each tree's round trip. Until the fuzz
-  targets land (M1.9), `crates/syntax/tests/lexer.rs` checks the lexer's half of invariant 1: a property test writes
-  out the tokens and trivia of 5,000 generated sources, lexed both as a string and as a file, and
-  compares them with the source, and other tests do the same for every conformance script and for
-  100,000 nested f-strings. `crates/syntax/tests/tree.rs` checks the tree's half: a property test
-  builds trees of random shape over the tokens of 2,000 generated sources and compares each root's
-  text with its source, and other tests do the same for every conformance script and for a tree
-  nested 100,000 levels deep. `crates/syntax/tests/parser.rs` checks the parser's half on 5,000
+  panics and hangs on generated and mutated input, as
+  [`04-quality.md`](../04-quality.md#lunaferra-fuzz) describes. The lexer target checks that the
+  spans of the tokens and trivia cover the input in order, with no gap and no overlap, lexed both
+  as a string and as a file, and the parser target that the lossless tree gives back the input.
+  `crates/syntax/tests/hostile_syntax.rs` checks that the time to lex and parse grows in proportion
+  to the size, from 64 KB to 1 MB, for seven kinds of input: ordinary code, a broken line repeated,
+  nesting at the limit, parentheses and blocks far past it, f-strings, and long strings and
+  comments. It also parses a 16 MB source of few tokens, and each construct nested 25,000 levels
+  deep, and checks each tree's round trip. `crates/syntax/tests/lexer.rs` also checks the lexer's
+  half of invariant 1: a property test writes out the tokens and trivia of 5,000 generated
+  sources, lexed both as a string and as a file, and compares them with the source, and other
+  tests do the same for every conformance script and for 100,000 nested f-strings.
+  `crates/syntax/tests/tree.rs` checks the tree's half: a property test builds trees of random
+  shape over the tokens of 2,000 generated sources and compares each root's text with its source,
+  and other tests do the same for every conformance script and for a tree nested 100,000 levels
+  deep. `crates/syntax/tests/parser.rs` checks the parser's half on 5,000
   generated sources of statement keywords, operators, names, symbols, and broken tokens, and on
   every conformance script and its twin, and parses a chain of 100,000 fields and one of 100,000
   calls. `crates/syntax/tests/expression.rs` parses a chain of 100,000 `+`, one of 100,000 `<`, and

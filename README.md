@@ -20,18 +20,18 @@ Lua 5.5.1 gives where the syntax is Lua's; the compact tree that the compiler wi
 from the same events for a source with no error, which holds each name and literal as its value
 and the span of each part; the limits on reading a source, 16 MB by default and 197 levels of
 nesting, PUC-Rio Lua 5.5.1's limit for `load`; and the diagnostic type that every tool reports,
-with a stable code for each kind of syntax error. The other
-crates hold only their documentation, except the test tools: the test kit, which has a seeded random generator and a property-test runner; the fuzzer,
-which runs its targets on mutated inputs and saves each input that makes one fail; and `xtask`,
-whose `cargo xtask coverage` measures which lines and regions of code the tests run, whose
-`cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio
-Lua 5.5.1 prints for the Lua 5.5 twin of each conformance script. The fuzzer has only the two
-targets that test it so far. The three conformance scripts, `hello.lua`, `lexer.lua`, and
-`syntax_errors.lua`, have their twins' output recorded, and wait for the conformance runner that
-M2.14 builds. The continuous
-integration (CI) workflow runs every check on each pull request, and each of its jobs must pass
-before a merge. The next task is M1.9 in the [roadmap](docs/roadmap.md), which adds fuzz targets
-for the lexer and the parser.
+with a stable code for each kind of syntax error. The other crates hold only their documentation,
+except the test tools: the test kit, which has a seeded random generator, a property-test runner,
+and a generator of valid Lunaferra programs; the fuzzer, which runs its targets on mutated and
+generated inputs and saves each input that makes one fail; and `xtask`, whose
+`cargo xtask coverage` measures which lines and regions of code the tests run, whose
+`cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
+prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
+lexer and the parser, and two test the fuzzer itself. The three conformance scripts, `hello.lua`,
+`lexer.lua`, and `syntax_errors.lua`, have their twins' output recorded, and wait for the
+conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
+each pull request, and each of its jobs must pass before a merge. The next task is M1.10 in the
+[roadmap](docs/roadmap.md), which adds the `lunaferra parse` command.
 
 ## What is planned
 

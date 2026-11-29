@@ -17,11 +17,7 @@ use lunaferra_syntax::{
     CompactTree, Error, Event, Lexed, Limits, NodeKind, Number, Origin, SourceId, Span,
     SyntaxElement, SyntaxNode, SyntaxToken, SyntaxTree, TokenKind, lex, numeral_value, parse,
 };
-use lunaferra_testkit::Config;
-
-use program::generate_program;
-
-mod program;
+use lunaferra_testkit::{Config, generate_program};
 
 use NodeKind as N;
 

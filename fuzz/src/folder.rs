@@ -278,9 +278,11 @@ mod tests {
     #[test]
     fn fails_when_a_folder_is_named_after_no_target() {
         let folder = folder("saved-unknown");
-        fs::create_dir(folder.join("parser")).unwrap();
+        fs::create_dir(folder.join("no-such-target")).unwrap();
         let error = saved(&folder).unwrap_err();
-        assert!(matches!(error, Error::UnknownFolder { path } if path == folder.join("parser")));
+        assert!(
+            matches!(error, Error::UnknownFolder { path } if path == folder.join("no-such-target"))
+        );
         fs::remove_dir_all(folder).unwrap();
     }
 

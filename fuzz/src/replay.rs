@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn fails_when_the_saved_inputs_cannot_be_read() {
         let folder = folder("saved-unknown");
-        fs::create_dir(folder.join("parser")).unwrap();
+        fs::create_dir(folder.join("no-such-target")).unwrap();
         let error = saved(
             &folder.join("no-such-program"),
             folder.join("work"),

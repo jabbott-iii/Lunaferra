@@ -15,11 +15,7 @@ use lunaferra_syntax::{
     Error, Event, Lexed, Limits, NodeKind, Origin, ParseError, ParseErrorKind, SourceId, Span,
     SyntaxElement, SyntaxNode, SyntaxToken, SyntaxTree, TokenKind, lex, parse, source_errors,
 };
-use lunaferra_testkit::{Config, Source};
-
-use program::{below, generate_program};
-
-mod program;
+use lunaferra_testkit::{Config, Source, generate_program};
 
 use NodeKind as N;
 use TokenKind as T;
@@ -1505,6 +1501,12 @@ const PIECES: [&str; 62] = [
     "~",
     "f\"{x:>{y}}\"",
 ];
+
+/// Chooses a number below `bound`, as a `usize`.
+fn below(source: &mut Source, bound: usize) -> usize {
+    let bound = u64::try_from(bound).expect("bounds are small");
+    usize::try_from(source.below(bound)).expect("choices are below their bound")
+}
 
 /// Generates a source of up to about 30 pieces, with a space or nothing between each two.
 fn generate_pieces(source: &mut Source) -> Vec<u8> {

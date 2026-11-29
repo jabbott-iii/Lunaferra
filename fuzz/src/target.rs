@@ -5,11 +5,15 @@
 //! limit. It must keep no state from one input to the next, because a child process runs many
 //! inputs one after another, and the fuzzer runs a failing input again alone to shrink it.
 //!
-//! The two fixtures fail on purpose, so the fuzzer's own tests can check that it finds, shrinks,
-//! saves, and replays a failure. The targets that check Lunaferra's own code arrive with the code
-//! they check, starting with the lexer and the parser in task M1.9.
+//! The targets that check Lunaferra's own code arrive with the code they check: today the lexer
+//! and the parser, in [`syntax`]. The two fixtures fail on purpose, so the fuzzer's own tests can
+//! check that it finds, shrinks, saves, and replays a failure.
 
 use std::fmt;
+
+use lunaferra_testkit::{Source, generate_program};
+
+use crate::syntax;
 
 /// A function the fuzzer feeds inputs to.
 #[derive(Debug)]
@@ -25,6 +29,10 @@ pub(crate) struct Target {
     pub(crate) replays_as: Kind,
     /// Runs the target on one input.
     pub(crate) run: fn(&[u8]),
+    /// The generator that writes valid programs for a third of the target's runs, and the start
+    /// of another third, as [`generate`](crate::generate) describes, or `None` for a target whose
+    /// every input is mutated from its corpus.
+    pub(crate) generate: Option<fn(&mut Source) -> String>,
 }
 
 /// Targets are equal when their names are, because a name picks out one target.
@@ -63,16 +71,32 @@ impl fmt::Display for Kind {
 /// Every target, in the order the usage text lists them.
 pub(crate) const TARGETS: &[Target] = &[
     Target {
+        name: "lexer",
+        about: "lexes the input both ways and checks that its tokens and trivia give it back",
+        replays_as: Kind::Passed,
+        run: syntax::lexer,
+        generate: Some(generate_program),
+    },
+    Target {
+        name: "parser",
+        about: "parses the input and checks its tree's round trip and its compact tree",
+        replays_as: Kind::Passed,
+        run: syntax::parser,
+        generate: Some(generate_program),
+    },
+    Target {
         name: "fixture-panic",
         about: "panics on an input that starts with FUZZ, to test the fuzzer",
         replays_as: Kind::Panicked,
         run: fixture_panic,
+        generate: None,
     },
     Target {
         name: "fixture-hang",
         about: "loops forever when its input's bytes link back, to test the fuzzer",
         replays_as: Kind::Hung,
         run: fixture_hang,
+        generate: None,
     },
 ];
 
@@ -122,6 +146,11 @@ mod tests {
     }
 
     #[test]
+    fn lists_the_lexer_and_the_parser() {
+        assert_eq!(list(TARGETS), "lexer\nparser\n");
+    }
+
+    #[test]
     fn finds_no_target_for_an_unknown_name() {
         assert!(find("fixture").is_none());
     }
@@ -134,6 +163,7 @@ mod tests {
             about: "",
             replays_as,
             run,
+            generate: None,
         };
         let targets = [
             target("lexer", Kind::Passed),

@@ -76,16 +76,19 @@ Each is tested like any other code.
 
 ### `lunaferra-testkit`
 
-A dev-dependency of the other crates, never published (M0.2):
+A dev-dependency of the other crates and a dependency of the fuzzer, never published (M0.2):
 
 - a seeded generator of random numbers (SplitMix64 to expand the seed, xoshiro256** to generate),
   so every test that uses random input repeats exactly. Its tests check both against the output
   of the reference code that their authors publish at <https://prng.di.unimi.it/>;
 - a property-test runner: it checks a property against a fixed number of generated cases, and on a
   failure, shrinks the case to a smaller one that still fails and reports the seed;
-- a generator of valid Lunaferra programs (M1.9), built from the grammar in
-  [`specs/syntax.md`](specs/syntax.md) and [`specs/language.md`](specs/language.md), which the
-  fuzzer and the property tests share.
+- a generator of valid Lunaferra programs, `generate_program` (M1.9), which writes Lua 5.5's
+  statements and every expression of the grammar in [`specs/syntax.md`](specs/syntax.md) and
+  [`specs/language.md`](specs/language.md), under a depth limit of three that each nested block and
+  each nested expression counts against. The property tests of `lunaferra-syntax` and the fuzzer
+  share it, and the fuzzer makes each `Source` it needs with `Source::from_seed`, which gives the
+  choices of a property test's case with the same seed.
 
 A generator is a function that builds a case from the random choices of a `Source`, which records
 each choice. To shrink a failing case, the runner edits that record: it deletes runs of choices and
@@ -107,13 +110,19 @@ target, such as the parser, a large number of inputs, and reports each one that 
 fail. Lunaferra's fuzzer isn't coverage-guided, because stable Rust offers no way to read coverage
 counters while a program runs. It makes up for that in three ways:
 
-- **Mutation:** each run takes an input from `fuzz/corpus/<target>/` and changes it with one to
+- **Mutation:** a run takes an input from `fuzz/corpus/<target>/` and changes it with one to
   eight edits. An edit flips one bit, inserts one byte, or splices: it keeps the input up to a
   random point and appends the end of a corpus input from another random point. A corpus input
   close to the inputs that reach deep code does the work that coverage guidance would. A target
-  without a corpus starts from the empty input.
-- **Generation:** from M1.9, it will build valid programs from the grammar, which reach deep into
-  the compiler and the VM.
+  without a corpus starts from the empty input. The `parser` target's corpus holds five constructs
+  nested at the parser's limit of 197 levels, so one edit can reach the error for nesting one level
+  too deep, and the `lexer` target's holds a source of each kind of token and trivia (the spaces,
+  line breaks, and comments between tokens).
+- **Generation:** a target with a generator, which the `lexer` and `parser` targets have, makes
+  each run's input in one of three ways, each about as likely: a valid program that
+  `generate_program` writes, such a program changed by one to eight edits, or a mutated corpus
+  input, as above. A valid program reaches what only valid input reaches, such as the compact
+  tree that the compiler reads, and an edited one reaches the parser's recovery from each error.
 - **Differential checks:** from M5.8, it will run each program interpreted and with the JIT forced
   on, and report any difference.
 
@@ -124,6 +133,18 @@ inputs in a child process: its own program, started again with `--child`, so a c
 only the child. The child writes a newline to a file before each input, so the parent knows which
 input was running when the child stopped, and the parent stops a child once one input runs past the
 time limit. Neither process needs a thread.
+
+The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9), and both read
+each input under the default limits of a sandbox:
+
+- `lexer` lexes the input both as a string and as a file, and checks that the spans of its tokens
+  and trivia cover it in order, with no gap and no overlap, so that writing them out gives back
+  the input byte for byte, that the last token is the end of the input, and that each lexical error
+  lies within it.
+- `parser` lexes the input as a string, as `load` reads one, parses it, and checks that the
+  lossless tree, which keeps every byte of the source for the tools, gives back the input byte for
+  byte, that each diagnostic and each edit of its fixes lies within the input, and that the
+  compact tree is built exactly when the input has no error.
 
 At the first input that fails, the fuzzer stops and shrinks the input. It runs each smaller
 candidate in a child process of its own: it deletes runs of bytes and lowers each byte toward 0,
@@ -259,8 +280,7 @@ failed:
 Each job installs the Rust version that `rust-toolchain.toml` pins, with its components, may only
 read the repository's contents, and fails if it runs longer than 30 minutes. Every action is pinned
 to a full commit hash. A target that checks Lunaferra's code joins the Fuzz job once it is in
-`TARGETS` in `fuzz/src/target.rs`, and there is none to fuzz until the lexer and parser targets of
-M1.9.
+`TARGETS` in `fuzz/src/target.rs`; today those are the `lexer` and `parser` targets.
 
 From M3.18 on, a job for each target in [`03-platforms.md`](03-platforms.md#targets) runs
 `cargo xtask test` there, and coverage runs on Linux, Windows, and macOS (ADR-0027: six platforms);

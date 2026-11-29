@@ -1,5 +1,7 @@
 //! Mutation: each run of the fuzzer takes an input from the target's corpus and changes it in one
-//! to [`MAX_EDITS`] random ways.
+//! to [`MAX_EDITS`] random ways. A target with a generator mutates its corpus on only a third of
+//! its runs, as [`generate`](crate::generate) describes, and [`edit`] changes its generated
+//! programs too.
 //!
 //! Run `n` of a campaign from seed `s` draws every random choice from an
 //! [`Xoshiro256StarStar`] seeded with `s + n`, wrapping past `u64::MAX` to 0, so a run's seed
@@ -20,23 +22,33 @@ pub(crate) const MAX_EDITS: u64 = 8;
 /// input.
 pub(crate) fn mutate(corpus: &[Vec<u8>], seed: u64) -> Vec<u8> {
     let mut random = Xoshiro256StarStar::from_seed(seed);
-    let mut input = corpus[index(&mut random, corpus.len())].clone();
+    let input = corpus[index(&mut random, corpus.len())].clone();
+    edit(&mut random, input, corpus)
+}
+
+/// Changes `input` with one to [`MAX_EDITS`] edits drawn from `random`, splicing from `corpus`,
+/// which must hold at least one input.
+pub(crate) fn edit(
+    random: &mut Xoshiro256StarStar,
+    mut input: Vec<u8>,
+    corpus: &[Vec<u8>],
+) -> Vec<u8> {
     for _ in 0..=random.below(MAX_EDITS) {
         match random.below(3) {
             0 => {
                 if !input.is_empty() {
-                    let at = index(&mut random, input.len());
-                    flip(&mut input, at, bit(&mut random));
+                    let at = index(random, input.len());
+                    flip(&mut input, at, bit(random));
                 }
             }
             1 => {
-                let at = index(&mut random, input.len() + 1);
-                insert(&mut input, at, byte(&mut random));
+                let at = index(random, input.len() + 1);
+                insert(&mut input, at, byte(random));
             }
             _ => {
-                let other = &corpus[index(&mut random, corpus.len())];
-                let head = index(&mut random, input.len() + 1);
-                let tail = index(&mut random, other.len() + 1);
+                let other = &corpus[index(random, corpus.len())];
+                let head = index(random, input.len() + 1);
+                let tail = index(random, other.len() + 1);
                 splice(&mut input, head, other, tail);
             }
         }
@@ -61,7 +73,7 @@ fn splice(input: &mut Vec<u8>, head: usize, other: &[u8], tail: usize) {
 }
 
 /// Chooses a position below `length`, which must be above 0.
-fn index(random: &mut Xoshiro256StarStar, length: usize) -> usize {
+pub(crate) fn index(random: &mut Xoshiro256StarStar, length: usize) -> usize {
     let length = u64::try_from(length).expect("a length fits in 64 bits on every target");
     usize::try_from(random.below(length)).expect("a number below a length fits in `usize`")
 }

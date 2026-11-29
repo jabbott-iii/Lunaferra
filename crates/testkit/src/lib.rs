@@ -1,11 +1,11 @@
 //! `lunaferra-testkit` holds the test tools that Lunaferra writes for itself: a seeded random
-//! generator, and a property-test runner that shrinks a failing case. ADR-0002 (Lunaferra uses no
-//! third-party code) rules out test libraries, so these take their place.
+//! generator, a property-test runner that shrinks a failing case, and a generator of valid
+//! Lunaferra programs. ADR-0002 (Lunaferra uses no third-party code) rules out test libraries, so
+//! these take their place.
 //!
-//! The other crates use it only as a dev-dependency, and it is never published, as the [quality
-//! document] describes. It depends on nothing but the standard library. A generator of Lunaferra
-//! programs joins it in task M1.9 of the [roadmap], which adds the fuzz targets for the lexer and
-//! the parser.
+//! The other crates use it only as a dev-dependency, and the fuzzer, `lunaferra-fuzz`, as a
+//! dependency of its own. It is never published, as the [quality document] describes, and it
+//! depends on nothing but the standard library.
 //!
 //! # The parts
 //!
@@ -14,6 +14,9 @@
 //! - Property tests: [`Config`] checks a property against generated cases. A generator builds each
 //!   case from the choices of a [`Source`], a property returns an [`Outcome`], and a failed check
 //!   returns a [`Failure`], or panics with its report.
+//! - Programs: [`generate_program`] writes a valid Lunaferra program from a [`Source`]'s choices,
+//!   for the property tests of the syntax crate and for the fuzzer, which makes each source with
+//!   [`Source::from_seed`].
 //!
 //! # Example
 //!
@@ -61,10 +64,11 @@
 //! seed each case uses, and [`Failure`] reports the seed of the case that failed.
 //!
 //! [quality document]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/04-quality.md#lunaferra-testkit
-//! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
+mod program;
 mod property;
 mod rng;
 
+pub use program::generate_program;
 pub use property::{Config, Failure, Outcome, Source};
 pub use rng::{SplitMix64, Xoshiro256StarStar};

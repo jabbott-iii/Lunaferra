@@ -311,9 +311,9 @@ mod tests {
     fn rejects_what_it_does_not_know() {
         let rejected: &[&[&str]] = &[
             &[],
-            &["parser"],
-            &["parser", "--replay", "input.bin"],
-            &["--child", "parser"],
+            &["no-such-target"],
+            &["no-such-target", "--replay", "input.bin"],
+            &["--child", "no-such-target"],
             &["--child"],
             &["fixture-panic", "--jobs", "4"],
             &["fixture-panic", "--seed"],

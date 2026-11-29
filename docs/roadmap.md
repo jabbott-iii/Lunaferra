@@ -664,7 +664,47 @@ builds on.
     - A 16 MB file parses in time proportional to its size.
   - Verify: `cargo test -p lunaferra-syntax --test hostile_syntax --locked`
 
-- [ ] **M1.9 — fuzz: lexer and parser targets**
+- [x] **M1.9 — fuzz: lexer and parser targets**
+  - Note: Built on 2026-11-28. `generate_program` moved from `crates/syntax/tests/program/mod.rs`
+    to `crates/testkit/src/program.rs`, unchanged apart from its docs, and `Source::from_seed` makes
+    a source outside a property test, with the choices that the property test's case of the same
+    seed gets. A target in `TARGETS` may now name a generator, and the `lexer` and `parser` targets
+    name `generate_program`. Each run of such a target makes its input, from the run's seed, in one
+    of three ways, each about a third of the time, in `fuzz/src/generate.rs`: a generated program,
+    a generated program with one to eight edits, or a mutated corpus input. The fixtures name no
+    generator, and `mutate` draws its choices in the same order as before, so their inputs, and the
+    runs their tests expect, such as run 676 for `fixture-panic`, are unchanged.
+  - Note: The targets are in `fuzz/src/syntax.rs`, and both read each input under
+    `Limits::default()`. `lexer` lexes it as a string and as a file, and checks that the spans of
+    its tokens and trivia cover it in order with no gap and no overlap, that the last token is
+    `Eof` at its end, and that each lexical error lies within it. `parser` lexes it as a string,
+    and checks that the lossless tree gives it back, that each diagnostic and each edit of its fixes
+    lies within it, and that `CompactTree::build` succeeds exactly when it has no diagnostic. No
+    diagnostic has a label yet, so the target checks no label's span. Every check goes through one
+    function, `check`, which panics with its message, so the targets hold no branch that only a bug
+    takes, and coverage stays at 100%. `fuzz/corpus/parser/` holds five constructs nested at the
+    limit, from `crates/syntax/tests/hostile_syntax.rs`: parentheses, `do` blocks, functions,
+    f-strings, and conditionals, each of which gives `C stack overflow` with one level more, and
+    `fuzz/corpus/lexer/tokens.lua` holds each kind of token and trivia.
+  - Note: On 2026-11-28, on this machine (x86-64 Linux, an Intel Core i7-11800H), in Cargo's dev
+    profile, `cargo xtask fuzz lexer --seed 0 --runs 1000000` found no failure in 9 min 43 s,
+    about 0.58 ms a run, and `cargo xtask fuzz parser --seed 0 --runs 1000000` found none in
+    14 min 48 s and again, on the final build, in 20 min 46 s, about 0.89–1.25 ms a run; none of
+    the three saved an input. The second parser campaign ran the same inputs but used 19 min 19 s
+    of processor time to the first's 14 min 33 s, so the difference is the machine's, not the
+    work's. A million runs need no optimized profile, then, which settles the question that M0.4,
+    which built the fuzzer, left open. In CI's 60 s, these rates give about 48,000–67,000 parser
+    runs and 100,000 lexer runs. Before the corpus was added, 10,000 parser runs took 2.7 s, about
+    0.27 ms a run: the corpus's inputs, nested at the limit and spliced into each other, make runs
+    longer.
+  - Note: Six tests changed with the new targets, each to expect the new behavior, and none was
+    loosened. `lists_no_target_while_only_the_fixtures_exist` in `fuzz/tests/fuzzer.rs` is now
+    `lists_the_lexer_and_parser_targets_and_leaves_out_the_fixtures`, and expects `lexer` and
+    `parser`; the usage test there expects the two targets' lines; and four tests that used
+    `parser` as the name of no target now use `no-such-target`: `rejects_what_it_does_not_know` in
+    `fuzz/src/cli.rs`, `fails_when_a_folder_is_named_after_no_target` in `fuzz/src/folder.rs`,
+    `fails_when_the_saved_inputs_cannot_be_read` in `fuzz/src/replay.rs`, and
+    `fails_when_a_folder_of_saved_inputs_is_named_after_no_target` in `fuzz/tests/fuzzer.rs`.
   - Note (from M1.8): `lex` takes `&Limits`, and `Limits::default()` refuses inputs past 16 MB.
     The parser stops at 197 levels of nesting, so no input can overflow its stack, and the targets
     can grow inputs from the deeply nested constructs of `crates/syntax/tests/hostile_syntax.rs`.
@@ -1094,6 +1134,13 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-cli --locked`
 
 - [ ] **M2.16 — fuzz: compiler and interpreter targets**
+  - Note (from M1.9): A target names its generator in `TARGETS` in `fuzz/src/target.rs`, as
+    `generate: Some(generate_program)`, and `fuzz/src/generate.rs` then makes about a third of its
+    inputs valid programs, a third edited programs, and a third mutated corpus inputs. The targets
+    in `fuzz/src/syntax.rs` read each input under `Limits::default()` and fail it through one
+    `check` function, so they hold no branch that only a bug could take, which keeps coverage at
+    100%. `generate_program` writes only valid syntax: it calls and indexes its names `a`, `b`,
+    `nonlocal`, and `c` whatever they hold, so a program it writes may raise an error when it runs.
   - Depends: M1.9, M2.14
   - Do:
     - Add the `compiler` and `interpreter` targets, which run generated programs under memory and
@@ -1623,6 +1670,11 @@ with a message that names the manifest.
   - Note: 2026-11-24, the owner's choice (ADR-0023): compound assignment follows Python's, with
     `**=` for power and `^=` for XOR, and no `++` or `..=`. The superset test this task had is gone,
     and the precedence test of M1.5 takes its place.
+  - Note (from M1.9): `generate_program` in `crates/testkit/src/program.rs` writes the programs
+    that the `lexer` and `parser` fuzz targets start from, and
+    `accepts_every_generated_program_of_every_statement_and_expression` in
+    `crates/syntax/tests/parser.rs` checks that each one parses, so writing compound assignments
+    there lets the fuzz targets and that test reach them.
   - Depends: M1.9
   - Do:
     - Lex and parse the tokens and statement of

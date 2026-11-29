@@ -1,15 +1,18 @@
-//! `lunaferra-fuzz` is Lunaferra's fuzzer: it feeds its targets, such as the parser and the VM,
-//! inputs mutated from a fixed seed, and saves every input that makes one panic, crash, or hang, as
-//! the [quality document] describes. ADR-0002 (Lunaferra uses no third-party code) rules out
-//! cargo-fuzz and libFuzzer, so this program takes their place. It uses only the standard library
-//! and the seeded generator of `lunaferra-testkit`.
+//! `lunaferra-fuzz` is Lunaferra's fuzzer: it feeds its targets, such as the lexer and the parser,
+//! inputs mutated or generated from a fixed seed, and saves every input that makes one panic,
+//! crash, or hang, as the [quality document] describes. ADR-0002 (Lunaferra uses no third-party code) rules out
+//! cargo-fuzz and libFuzzer, so this program takes their place. It uses only the standard library,
+//! the seeded generator and the program generator of `lunaferra-testkit`, and the crates its
+//! targets check.
 //!
 //! `cargo xtask fuzz` builds and runs it, passing on its arguments; [`cli::usage`] gives them.
 //!
 //! # How a campaign runs
 //!
 //! 1. [`campaign::run`] reads the target's corpus from `fuzz/corpus/<target>/`, and makes the
-//!    input of each run with [`mutate`](mutate::mutate), from the seed `seed + run`.
+//!    input of each run with [`generate::input`], from the seed `seed + run`: by mutating the
+//!    corpus, and for a target with a generator, such as the parser, also by writing a valid
+//!    program.
 //! 2. [`runner::Runner`] starts this program again as a child process for each batch of inputs.
 //!    The child, in [`child`], runs the target on each input, so a crash or a hang ends only the
 //!    child. The runner stops a child once an input runs past the time limit.
@@ -21,8 +24,8 @@
 //! `cargo test` runs `--replay-saved`, which runs every saved input again, in [`replay`].
 //!
 //! The fuzzer isn't guided by coverage, because stable Rust can't read coverage counters while a
-//! program runs. Each run starts from the target's corpus, so a corpus input close to the inputs
-//! that reach deep code does the work that coverage guidance would.
+//! program runs. A corpus input close to the inputs that reach deep code, and the valid programs a
+//! generator writes, do the work that coverage guidance would.
 //!
 //! # Output
 //!
@@ -41,10 +44,12 @@ mod child;
 mod cli;
 mod error;
 mod folder;
+mod generate;
 mod mutate;
 mod replay;
 mod runner;
 mod shrink;
+mod syntax;
 mod target;
 
 use std::env;
