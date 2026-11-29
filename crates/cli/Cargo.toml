@@ -4,5 +4,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# The binary is `lunaferra`, the command users run. Its docs aren't built, because `cargo doc`
+# would warn that their output collides with the `lunaferra` library's
+# (https://github.com/rust-lang/cargo/issues/6313).
+[[bin]]
+name = "lunaferra"
+path = "src/main.rs"
+doc = false
+
 [lints]
 workspace = true
+
+[dependencies]
+lunaferra-syntax.workspace = true
+
+[dev-dependencies]
+lunaferra-testkit.workspace = true

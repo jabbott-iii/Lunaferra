@@ -751,7 +751,29 @@ builds on.
       is saved.
   - Verify: `cargo xtask fuzz parser --seed 0 --runs 1000000` (expect no new saved input)
 
-- [ ] **M1.10 — cli: `lunaferra parse`**
+- [x] **M1.10 — cli: `lunaferra parse`**
+  - Note: Built on 2026-11-29. The binary is `lunaferra`, with `doc = false` on its `[[bin]]`
+    target, as the note from M0.1 says. `crates/cli/src/main.rs` holds the entry point, `Status`,
+    the exit statuses of [`specs/cli.md`](specs/cli.md#exit-status), and `Report`, a command's
+    status and the text it writes to standard error; `args.rs` holds the argument parser and the
+    help text; `parse.rs` the command; `text.rs` the text format of diagnostics; and `tree.rs` the
+    tree printer.
+  - Note: Conventions chosen, none of which changes a public API or a file format: the tree goes to
+    standard output and the diagnostics and errors to standard error, as `rustc` and `luac` write
+    them; `parse` reads under `Limits::default()`, so a file over 16 MB exits with 2, and reads at
+    most one byte past the limit; `lunaferra` with no arguments is a usage error until M3.19; and
+    output that can't be written, such as to a closed pipe, exits with 2, which the exit-status
+    table of [`specs/cli.md`](specs/cli.md#exit-status) now lists. The test that expected the
+    empty binary to exit with 0 and print nothing now expects the usage error, with status 2.
+  - Note: The text format, in
+    [`specs/diagnostics.md`](specs/diagnostics.md#the-text-format), shows at most 100 bytes of a
+    source line and escapes each control and invisible character, so a hostile file can't make the
+    output long or move the terminal's cursor. It shows no labels, notes, or fixes yet, because no
+    `P` diagnostic has a label or a note.
+  - Note: `cargo test -p lunaferra-cli --locked` runs 46 unit tests and 23 end-to-end tests: 10 of
+    the command line in `tests/cli.rs`, with the property test of 256 argument lists; 7 of `parse`
+    in `tests/parse.rs`, with one that parses every conformance script with status 0; and 6 of
+    hostile files in `tests/hostile_parse.rs`.
   - Note (from M1.8): `lex` takes the `Limits` to read a file under: `Limits::default()` refuses a
     file over 16 MB with `Error::SourceTooLong`, and `Limits::trusted()` reads any file up to
     `MAX_SOURCE_LEN`. A file nested too deep gets `P0028`, `C stack overflow`.
@@ -1115,6 +1137,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `cargo test -p lunaferra --locked`
 
 - [ ] **M2.15 — cli: `lunaferra run`**
+  - Note (from M1.10): `args::parse` in `crates/cli/src/args.rs` reads the command line into a
+    `Command` enum, which the `run` command joins as a new variant. The arguments after its script
+    go to the script, so the rule of `parse` that reads any argument after `--` as the file doesn't
+    fit it. Each command returns a `Report`, its status and its text for standard error, which
+    `main.rs` writes once standard output is flushed.
   - Depends: M2.14
   - Do:
     - Build `lunaferra run <script> [args...]`, with the `arg` table set as PUC-Rio's `lua` sets it.
@@ -1124,6 +1151,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
 
 - [ ] **M2.21 — cli: runtime errors with their source line, a caret, and a hint**
   - Note: added on 2026-11-24 with M2.20 (ADR-0029).
+  - Note (from M1.10): `text::render` in `crates/cli/src/text.rs` writes a `Diagnostic` in the text
+    format, with the source line cut to 100 bytes and its control characters escaped. A runtime
+    error isn't a `Diagnostic`, so it needs the part of `render` after the first line on its own.
   - Depends: M2.15, M2.20
   - Do:
     - Print runtime errors from `lunaferra run` in the text format of
@@ -1431,6 +1461,10 @@ scripts within limits, and gets every standard library it grants.
   - Note: moved here from the backlog on 2026-11-24, when the owner asked for five improvements to
     draft (ADR-0033). The backlog row becomes one for line editing at the prompt.
   - Note: 2026-11-24, the owner accepted ADR-0033 (an interactive prompt in M3).
+  - Note (from M1.10): Until this task, `lunaferra` with no arguments is the usage error
+    `no command given`, with status 2. `rejects_no_arguments` in `crates/cli/src/args.rs` and
+    `prints_a_usage_error_and_the_help_without_a_command` in `crates/cli/tests/cli.rs` expect it, so
+    this task changes both.
   - Depends: M3.14, M2.21
   - Do:
     - Build the prompt of
@@ -2110,6 +2144,10 @@ annotations, LuaCATS comments, and declarations for the standard library.
   - Verify: `cargo test -p lunaferra-json --locked`
 
 - [ ] **M6.10 — cli: `lunaferra check`**
+  - Note (from M1.10): The text format of `crates/cli/src/text.rs` shows no labels, notes, or fixes,
+    because no `P` diagnostic has a label or a note. If the type checker's diagnostics have them,
+    the text format needs them too, in the code and in
+    [`specs/diagnostics.md`](specs/diagnostics.md#the-text-format).
   - Depends: M6.6, M6.9
   - Do:
     - Build `lunaferra check` with text and JSON Lines output, and the diagnostic registry test of

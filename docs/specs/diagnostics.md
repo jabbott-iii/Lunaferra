@@ -119,6 +119,35 @@ are made from the errors.
 | JSON Lines | `--format json` | Scripts: one JSON object per diagnostic, one per line, with stable field names |
 | SARIF 2.1.0 | `--format sarif` | Code scanning: one Static Analysis Results Interchange Format (SARIF) log, which GitHub accepts as an upload |
 
+### The text format
+
+Built in M1.10 as described here, in `crates/cli/src/text.rs`, for `lunaferra parse`. A diagnostic
+takes three lines: its place, severity, code, and message, in the `file:line:column:` shape that
+editors and terminals turn into a link; the source line its span starts on; and a caret under each
+character of the span on that line, or one caret where an empty span is, such as the end of the
+source.
+
+```text
+broken.lua:2:1: error[P0013]: 'then' expected near 'print'
+2 | print(x)
+  | ^^^^^
+```
+
+- Lines and columns count from 1, and columns count bytes, as `LineMap::line_col` does.
+- The source is untrusted, so the text shows at most 100 bytes of the source line, at most 40 of
+  them before the span, and marks each end it cuts with `...`. So a minified file of one long line
+  can't make each of its diagnostics as long as the file.
+- A run of bytes that isn't valid UTF-8 shows as U+FFFD, the replacement character. In the message
+  and in the source line alike, each character a terminal wouldn't show as itself, other than a
+  tab, shows as Rust's `char::escape_debug` writes it, such as `\u{1b}` for escape or `\u{feff}`
+  for the byte order mark. So neither can move the cursor or change the colors, and a line break in
+  a message, which the text of a long string after `near` can hold, stays on its line as `\n`.
+- A tab before the span stays a tab below it, so the carets line up. A character a terminal shows
+  two columns wide, such as `界`, gets one column below it, so carets after one fall a column short:
+  measuring each character's width needs the Unicode width tables, which Lunaferra doesn't hold.
+- It shows no labels, notes, or fixes yet. No `P` diagnostic has a label or a note, and the fix
+  for `~=` or a binary `~` says what the message already says.
+
 Runtime errors from a running script aren't diagnostics. They keep PUC-Rio Lua 5.5.1's wording,
 because scripts match on them. The `lunaferra` command and the debugger still print them in the text
 format: the message, the file, line, and column, the source line with carets under the failing

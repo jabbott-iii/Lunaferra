@@ -17,6 +17,10 @@ version = "0.0.0"
 [[package]]
 name = "lunaferra-cli"
 version = "0.0.0"
+dependencies = [
+ "lunaferra-syntax",
+ "lunaferra-testkit",
+]
 
 [[package]]
 name = "lunaferra-compiler"
