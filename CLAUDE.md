@@ -22,8 +22,9 @@ docs, except `lunaferra-syntax`, which holds source IDs, spans, and line maps (M
 the parser, which reads every statement (M1.4) and every expression, with Python's operators and
 their precedence (M1.5), the parser's recovery after each syntax error, with the diagnostic
 type that every tool reports and a `P` code for each kind of syntax error (M1.6), the compact
-tree for the compiler, built from the same events as the lossless tree (M1.7), and the limits on a
-source's size and nesting depth (M1.8);
+tree for the compiler, built from the same events as the lossless tree (M1.7), the limits on a
+source's size and nesting depth (M1.8), and a budget of 176 bytes of memory for each byte that
+reading a source takes (M1.11);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
@@ -34,8 +35,8 @@ targets (M0.4) and the `lexer` and `parser` targets, which also run generated pr
 `tests/conformance/` holds three scripts, `hello.lua`, `lexer.lua`, and `syntax_errors.lua`, and
 their Lua 5.5 twins with the twins' recorded `.out` files. `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M1.11, which cuts the memory that reading a large source
-takes, once the owner sets its budget.
+merge to `main` (M0.6). The next task is M2.1, which defines the bytecode's instructions and
+prototypes.
 
 ## Read before working
 

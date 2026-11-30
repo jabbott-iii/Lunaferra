@@ -19,7 +19,8 @@ goes on after each syntax error, and gives the first error with the message and 
 Lua 5.5.1 gives where the syntax is Lua's; the compact tree that the compiler will read, built
 from the same events for a source with no error, which holds each name and literal as its value
 and the span of each part; the limits on reading a source, 16 MB by default and 197 levels of
-nesting, PUC-Rio Lua 5.5.1's limit for `load`; and the diagnostic type that every tool reports,
+nesting, PUC-Rio Lua 5.5.1's limit for `load`, and a budget for the memory that reading takes, at
+most 176 bytes for each byte of source; and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
 binary, whose `lunaferra parse` reports each syntax error of a file with its source line and a caret
 under the mistake, and prints the file's lossless syntax tree with `--tree`. The other crates hold
@@ -32,9 +33,9 @@ prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targ
 lexer and the parser, and two test the fuzzer itself. The three conformance scripts, `hello.lua`,
 `lexer.lua`, and `syntax_errors.lua`, have their twins' output recorded, and wait for the
 conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M1.11 in the
-[roadmap](docs/roadmap.md), which cuts the memory that lexing and parsing a large source take, once
-the owner sets a budget for it.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.1 in the
+[roadmap](docs/roadmap.md), which defines the bytecode's instructions and the prototypes that hold
+a compiled function.
 
 ## What is planned
 

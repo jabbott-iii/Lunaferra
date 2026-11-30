@@ -221,10 +221,26 @@ pub struct Token {
     pub kind: TokenKind,
     /// The token's own bytes, without its trivia.
     pub span: Span,
-    /// The range of the token's leading trivia in its `Lexed`.
-    pub(crate) leading: (u32, u32),
-    /// The range of the token's trailing trivia in its `Lexed`.
-    pub(crate) trailing: (u32, u32),
+    /// Where the token's leading trivia starts in its `Lexed`.
+    pub(crate) leading_start: u32,
+    /// Where the token's leading trivia ends and its trailing trivia starts in its `Lexed`. One
+    /// offset serves both, so that a token takes 28 bytes rather than 32 (ADR-0042: reading a
+    /// source takes at most 176 bytes per byte).
+    pub(crate) trivia_split: u32,
+    /// Where the token's trailing trivia ends in its `Lexed`.
+    pub(crate) trailing_end: u32,
+}
+
+impl Token {
+    /// Returns the range of the token's leading trivia in its `Lexed`.
+    pub(crate) const fn leading(&self) -> (u32, u32) {
+        (self.leading_start, self.trivia_split)
+    }
+
+    /// Returns the range of the token's trailing trivia in its `Lexed`.
+    pub(crate) const fn trailing(&self) -> (u32, u32) {
+        (self.trivia_split, self.trailing_end)
+    }
 }
 
 /// One piece of trivia: bytes between tokens that the parser skips but the lossless tree keeps.

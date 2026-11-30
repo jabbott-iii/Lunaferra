@@ -54,6 +54,8 @@ mod statement;
 
 pub use error::{ParseError, ParseErrorKind};
 
+use std::num::NonZeroUsize;
+
 use crate::lexer::string_as_read;
 use crate::source_error::token_of;
 use crate::{Event, LexErrorKind, Lexed, MAX_DEPTH, Near, NodeKind, Span, Token, TokenKind};
@@ -142,6 +144,9 @@ struct Parser<'s> {
     events: Vec<Raw>,
     /// One entry for each node started, in the order started.
     nodes: Vec<Node>,
+    /// The errors reported, in the order reported, which the [`Raw`] events of errors refer to.
+    /// [`Parser::into_events`] moves each into its event.
+    errors: Vec<Option<Box<ParseError>>>,
     /// One entry for each function the parser is inside, the innermost last. The first is the
     /// main chunk's.
     functions: Vec<Function>,
@@ -179,17 +184,70 @@ struct Function {
     loops: u32,
 }
 
-/// One of the parser's own events.
-#[derive(Clone, Debug)]
-enum Raw {
+/// One of the parser's own events, in one word: what it is, a [`RawKind`], in the word's two
+/// lowest bits, and the position it refers to in the rest.
+///
+/// A parse of 16 MB of code writes tens of millions of these, so each takes one word, half of
+/// what an enum of a tag and a position would take. That keeps the peak of a parse within
+/// 176 bytes for each byte of source (ADR-0042: reading a source takes at most 176 bytes per
+/// byte).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Raw(usize);
+
+/// What a [`Raw`] event is, with the position it refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawKind {
     /// Starts the node at this position in [`Parser::nodes`].
     Start(usize),
     /// Adds the token at this position in the tokens.
     Token(usize),
     /// Finishes the node that is open.
     Finish,
-    /// Reports an error.
-    Error(ParseError),
+    /// Reports the error at this position in [`Parser::errors`].
+    Error(usize),
+}
+
+impl Raw {
+    /// The bits that hold what the event is.
+    const TAG: usize = 0b11;
+    /// The tag of [`RawKind::Start`].
+    const START: usize = 0;
+    /// The tag of [`RawKind::Token`].
+    const TOKEN: usize = 1;
+    /// The tag of [`RawKind::Error`].
+    const ERROR: usize = 2;
+    /// [`RawKind::Finish`], whose tag is 3.
+    const FINISH: Self = Self(3);
+
+    // Each position is an index into a list whose entries take at least 4 bytes, and no list
+    // holds more than `isize::MAX` bytes, so a position is below `usize::MAX / 8`, and shifting it
+    // two bits to the left loses nothing.
+
+    /// Returns the event that starts the node at `node` in [`Parser::nodes`].
+    const fn start(node: usize) -> Self {
+        Self(node << 2 | Self::START)
+    }
+
+    /// Returns the event that adds the token at `at` in the tokens.
+    const fn token(at: usize) -> Self {
+        Self(at << 2 | Self::TOKEN)
+    }
+
+    /// Returns the event that reports the error at `at` in [`Parser::errors`].
+    const fn error(at: usize) -> Self {
+        Self(at << 2 | Self::ERROR)
+    }
+
+    /// Returns what the event is, with the position it refers to.
+    const fn kind(self) -> RawKind {
+        let at = self.0 >> 2;
+        match self.0 & Self::TAG {
+            Self::START => RawKind::Start(at),
+            Self::TOKEN => RawKind::Token(at),
+            Self::ERROR => RawKind::Error(at),
+            _ => RawKind::Finish,
+        }
+    }
 }
 
 /// A node the parser has started.
@@ -198,8 +256,9 @@ struct Node {
     /// The node's kind, once it is completed. A node abandoned before then has none, and adds
     /// nothing to the tree: what it held belongs to the node around it.
     kind: Option<NodeKind>,
-    /// The node started later, around this one, if there is one.
-    parent: Option<usize>,
+    /// The node started later, around this one, if there is one. It is never the root, the
+    /// first node started, so its position is never zero, and the node takes 16 bytes, not 24.
+    parent: Option<NonZeroUsize>,
     /// Whether the node was started around a node already completed, which it holds.
     wraps: bool,
     /// Whether [`Parser::into_events`] has written this node's `Start`.
@@ -316,6 +375,7 @@ impl<'s> Parser<'s> {
             in_brackets: false,
             events: Vec::with_capacity(tokens.len().saturating_mul(2)),
             nodes: Vec::with_capacity(tokens.len()),
+            errors: Vec::new(),
             functions: vec![Function {
                 vararg: true,
                 loops: 0,
@@ -345,7 +405,7 @@ impl<'s> Parser<'s> {
             self.error_skipping(ParseErrorKind::Expected(TokenKind::Eof));
         }
         self.complete(block, NodeKind::Block);
-        self.events.push(Raw::Token(self.eof));
+        self.events.push(Raw::token(self.eof));
         self.complete(chunk, NodeKind::Chunk);
     }
 
@@ -406,7 +466,7 @@ impl<'s> Parser<'s> {
     /// The grammar calls it only once the current token has matched a kind other than
     /// [`TokenKind::Eof`], so it never adds the `Eof` token, which only the chunk holds.
     fn bump(&mut self) {
-        self.events.push(Raw::Token(self.pos));
+        self.events.push(Raw::token(self.pos));
         self.pos = self.pos.saturating_add(1);
     }
 
@@ -483,7 +543,7 @@ impl<'s> Parser<'s> {
             wraps: false,
             written: false,
         });
-        self.events.push(Raw::Start(node));
+        self.events.push(Raw::start(node));
         Marker(node)
     }
 
@@ -508,13 +568,13 @@ impl<'s> Parser<'s> {
         };
         // Every marker comes from `start`, which pushed its node.
         let node = &mut self.nodes[marker.0];
-        let empty = matches!(self.events.last(), Some(&Raw::Start(last)) if last == marker.0);
+        let empty = self.events.last() == Some(&Raw::start(marker.0));
         if lacking && empty && !node.wraps {
             self.events.pop();
             return done;
         }
         node.kind = Some(kind);
-        self.events.push(Raw::Finish);
+        self.events.push(Raw::FINISH);
         done
     }
 
@@ -528,8 +588,9 @@ impl<'s> Parser<'s> {
     /// Starts a node before `done`, a node already completed, so that the new node holds it.
     fn precede(&mut self, done: Done) -> Marker {
         let marker = self.start();
-        // `done` comes from `complete`, and `marker` from `start`, so their nodes exist.
-        self.nodes[done.node].parent = Some(marker.0);
+        // `done` comes from `complete`, and `marker` from `start`, so their nodes exist, and the
+        // new node, started after the root, isn't at position zero.
+        self.nodes[done.node].parent = NonZeroUsize::new(marker.0);
         self.nodes[marker.0].wraps = true;
         marker
     }
@@ -570,12 +631,13 @@ impl<'s> Parser<'s> {
         let quiet = self.recovered_at == Some(self.pos) || self.holds_lexical_error(self.pos);
         if !quiet {
             let token = self.token();
-            self.events.push(Raw::Error(ParseError {
+            let line = self.end_line(token);
+            self.push_error(ParseError {
                 kind,
                 span: token.span,
-                line: self.end_line(token),
+                line,
                 near,
-            }));
+            });
         }
         self.recover(skip, !quiet);
         !quiet
@@ -591,12 +653,13 @@ impl<'s> Parser<'s> {
         }
         let token = self.token();
         let near = self.near(token);
-        self.events.push(Raw::Error(ParseError {
+        let line = self.end_line(token);
+        self.push_error(ParseError {
             kind,
             span: token.span,
-            line: self.end_line(token),
+            line,
             near,
-        }));
+        });
     }
 
     /// Reports `kind` at `span`, without `near`, on the line where the last token read ends, as
@@ -607,12 +670,19 @@ impl<'s> Parser<'s> {
             return;
         }
         let last = self.token_at(self.pos.saturating_sub(1));
-        self.events.push(Raw::Error(ParseError {
+        let line = self.end_line(last);
+        self.push_error(ParseError {
             kind,
             span,
-            line: self.end_line(last),
+            line,
             near: None,
-        }));
+        });
+    }
+
+    /// Reports `error` at this point of the events.
+    fn push_error(&mut self, error: ParseError) {
+        self.events.push(Raw::error(self.errors.len()));
+        self.errors.push(Some(Box::new(error)));
     }
 
     /// Returns whether the token at `pos` holds a lexical error, which the lexer has reported.
@@ -680,7 +750,7 @@ impl<'s> Parser<'s> {
         if reported || stop > self.pos {
             let skipped = self.start();
             while self.pos < stop {
-                self.events.push(Raw::Token(self.pos));
+                self.events.push(Raw::token(self.pos));
                 self.pos = self.pos.saturating_add(1);
             }
             self.complete(skipped, NodeKind::Error);
@@ -775,16 +845,21 @@ impl<'s> Parser<'s> {
     fn into_events(self) -> Vec<Event> {
         let Self {
             lexed,
-            events,
+            mut events,
             mut nodes,
+            mut errors,
             ..
         } = self;
+        // The lists grew by doubling. Giving back their spare room before the events are copied
+        // keeps the peak of a parse within ADR-0042's budget.
+        events.shrink_to_fit();
+        nodes.shrink_to_fit();
         let tokens = lexed.tokens();
         let mut out = Vec::with_capacity(events.len());
         let mut kinds = Vec::new();
         for event in events {
-            match event {
-                Raw::Start(first) => {
+            match event.kind() {
+                RawKind::Start(first) => {
                     // The node, then each node started around it, innermost first.
                     let mut next = Some(first);
                     while let Some(node) = next.and_then(|at| nodes.get_mut(at)) {
@@ -793,18 +868,52 @@ impl<'s> Parser<'s> {
                         }
                         node.written = true;
                         kinds.extend(node.kind);
-                        next = node.parent;
+                        next = node.parent.map(NonZeroUsize::get);
                     }
                     out.extend(kinds.drain(..).rev().map(Event::Start));
                 }
-                Raw::Token(at) => {
+                RawKind::Token(at) => {
                     let token = tokens[at];
                     out.push(Event::Token(token.kind, token.span));
                 }
-                Raw::Finish => out.push(Event::Finish),
-                Raw::Error(error) => out.push(Event::Error(error)),
+                RawKind::Finish => out.push(Event::Finish),
+                // Each error has one event, so its entry still holds it.
+                RawKind::Error(at) => {
+                    out.extend(errors.get_mut(at).and_then(Option::take).map(Event::Error));
+                }
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gives_back_each_raw_event_with_its_position() {
+        // No list whose entries take 4 bytes or more reaches `usize::MAX / 8`, and positions near
+        // zero share their bits with the tags.
+        let far = usize::MAX / 8;
+        for at in [0, 1, 2, 3, 4, far] {
+            assert_eq!(Raw::start(at).kind(), RawKind::Start(at));
+            assert_eq!(Raw::token(at).kind(), RawKind::Token(at));
+            assert_eq!(Raw::error(at).kind(), RawKind::Error(at));
+        }
+        assert_eq!(Raw::FINISH.kind(), RawKind::Finish);
+        assert_ne!(Raw::start(1), Raw::token(1));
+        assert_ne!(Raw::token(1), Raw::error(1));
+    }
+
+    // The budget of ADR-0042 rests on these sizes. On a 32-bit target, a word is 4 bytes, so the
+    // types that hold one are smaller.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn keeps_each_event_and_node_as_small_as_the_budget_needs() {
+        assert_eq!(size_of::<Raw>(), 8);
+        assert_eq!(size_of::<Node>(), 16);
+        assert_eq!(size_of::<Event>(), 16);
+        assert_eq!(size_of::<Token>(), 28);
     }
 }

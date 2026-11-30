@@ -67,7 +67,7 @@ impl Lexed {
     /// the previous token's trailing trivia.
     #[must_use]
     pub fn leading(&self, token: &Token) -> &[Trivia] {
-        self.trivia_in(token.leading)
+        self.trivia_in(token.leading())
     }
 
     /// Returns the trivia after `token`, one of this source's tokens, on the same line: the
@@ -77,7 +77,7 @@ impl Lexed {
     /// the spaces there are text.
     #[must_use]
     pub fn trailing(&self, token: &Token) -> &[Trivia] {
-        self.trivia_in(token.trailing)
+        self.trivia_in(token.trailing())
     }
 
     /// Returns the errors, in the order of the source. PUC-Rio Lua reports only the first.
@@ -149,6 +149,11 @@ pub fn lex(source: &[u8], id: SourceId, origin: Origin, limits: &Limits) -> Resu
     };
     lexer.skip_prefix(mark, first_line);
     lexer.run();
+    // The lists grew by doubling, so they may hold almost twice the room they need. Giving it back
+    // keeps the peak of reading a source within its budget (ADR-0042: reading a source takes at
+    // most 176 bytes per byte).
+    lexer.tokens.shrink_to_fit();
+    lexer.trivia.shrink_to_fit();
     Ok(Lexed {
         tokens: lexer.tokens,
         trivia: lexer.trivia,
@@ -905,16 +910,17 @@ impl Lexer<'_> {
     /// its leading trivia. In code, it then reads the token's trailing trivia.
     fn push_token(&mut self, kind: TokenKind, start: usize) {
         let span = self.span(start, self.pos);
-        let leading = (offset(self.leading_start), offset(self.trivia.len()));
+        let leading_start = offset(self.leading_start);
+        let trivia_split = offset(self.trivia.len());
         if matches!(self.nest.last(), None | Some(Frame::Field { .. })) {
             self.scan_trivia(Reach::SameLine);
         }
-        let trailing = (leading.1, offset(self.trivia.len()));
         self.tokens.push(Token {
             kind,
             span,
-            leading,
-            trailing,
+            leading_start,
+            trivia_split,
+            trailing_end: offset(self.trivia.len()),
         });
         self.leading_start = self.trivia.len();
     }

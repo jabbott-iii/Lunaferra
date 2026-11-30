@@ -31,7 +31,7 @@ fn parsed(source: &[u8]) -> (SyntaxTree, Lexed, Vec<ParseError>) {
     let errors = events
         .into_iter()
         .filter_map(|event| match event {
-            Event::Error(error) => Some(error),
+            Event::Error(error) => Some(*error),
             _ => None,
         })
         .collect();

@@ -34,7 +34,7 @@ fn errors(source: &[u8]) -> Vec<ParseError> {
     events
         .into_iter()
         .filter_map(|event| match event {
-            Event::Error(error) => Some(error),
+            Event::Error(error) => Some(*error),
             _ => None,
         })
         .collect()
@@ -178,7 +178,7 @@ fn reports_c_stack_overflow_at_the_first_token_too_deep_to_read() {
     let found: Vec<&ParseError> = events
         .iter()
         .filter_map(|event| match event {
-            Event::Error(error) => Some(error),
+            Event::Error(error) => Some(&**error),
             _ => None,
         })
         .collect();
@@ -341,8 +341,8 @@ fn refuses_a_source_longer_than_max_source_len_under_a_higher_limit() {
 
 #[test]
 fn parses_a_source_of_16_mb_at_the_limit() {
-    // A long comment fills the source, so it has few tokens; a source as long of dense code
-    // takes gigabytes, which M1.11 addresses.
+    // A long comment fills the source, so it has few tokens. The timing test below parses 16 MB
+    // of each kind of denser input.
     const LIMIT: usize = 16 * 1024 * 1024;
     let mut source = b"x = [[a\r\nb]] --[==[".to_vec();
     let close = b"]==]\n";
@@ -379,15 +379,15 @@ fn parse_time(source: &[u8], runs: usize) -> Duration {
 #[test]
 fn parses_inputs_of_each_kind_in_time_proportional_to_their_size() {
     // An input 16 times as large takes about 16 times as long to parse if parsing is linear, and
-    // 256 times as long if it is quadratic. On the x86-64 Linux machine where this was written,
-    // each kind took 18 to 23 times as long, the rest from caches that the larger input outgrows.
-    // The bound of 64 times leaves room for that and for a machine's noise, whatever its speed,
-    // and still catches a quadratic step; the shortest of a few runs of each leaves out a run that
-    // other tests slowed. The large input is parsed on a thread of
-    // its own, and the test fails once that bound has passed, so a quadratic step fails it in
-    // seconds instead of running for hours. A debug build parses about 2 MB a second on the
-    // x86-64 Linux machine where this was written.
-    const SMALL: usize = 64 * 1024;
+    // 256 times as long if it is quadratic. The large input is 16 MB, the default source limit.
+    // On the x86-64 Linux machine where this was written, each kind took 17 to 19 times as long,
+    // the rest from caches that the larger input outgrows. The bound of 64 times leaves room for
+    // that and for a machine's noise, whatever its speed, and still catches a quadratic step; the
+    // shortest of a few runs of each leaves out a run that other tests slowed. The large input is
+    // parsed on a thread of its own, and the test fails once that bound has passed, so a quadratic
+    // step fails it in less than a minute instead of running for days. A debug build parses about
+    // 2.5 MB of dense code a second on that machine, so the test takes about 85 s there.
+    const SMALL: usize = 1024 * 1024;
     const LARGE: usize = 16 * SMALL;
     let nested = format!("x = {}1{}\n", "(".repeat(195), ")".repeat(195));
     let kinds: [(&str, Vec<u8>, Vec<u8>); 7] = [

@@ -182,7 +182,7 @@ pub enum Event {
     Start(NodeKind),
     Token(TokenKind, Span),
     Finish,
-    Error(ParseError),   // a syntax error, with PUC-Rio's message and line
+    Error(Box<ParseError>),   // a syntax error, with PUC-Rio's message and line
 }
 
 pub struct ParseError {
@@ -347,10 +347,9 @@ impl Limits { pub const fn trusted() -> Limits; /* source_len: MAX_SOURCE_LEN */
 
 `lex` refuses a source longer than `limits.source_len` bytes, or than `MAX_SOURCE_LEN` when the
 limit is higher, with `Error::SourceTooLong { len, limit }`, before it reads a byte (the owner's
-choice, 2026-11-26, of a `Limits` argument over a second function). Reading a long source of dense
-code takes memory of its own: 16 MB of `x = f(a, "s") + t.k[1] * 2` makes 10.5 million tokens and
-31.7 million events of 64 bytes each, and a debug build peaks at 4.6 GB parsing it, which M1.11
-reduces.
+choice, 2026-11-26, of a `Limits` argument over a second function). Reading a source also takes
+memory in proportion to its length, which a budget bounds, as
+[the memory of reading a source](#the-memory-of-reading-a-source) describes.
 
 The parser counts levels of nesting where PUC-Rio Lua 5.5.1's `lparser.c` calls `enterlevel`, so
 each construct of Lua's syntax nests as deeply as it does there: one level for each statement,
@@ -379,6 +378,62 @@ way without another error, so the statements of a 198th block, or the elements o
 recovery goes on in, add none. Only a nesting that starts anew after recovery reports again:
 25,000 nested function expressions give one error for each 100, because after each the recovery
 goes on at the main chunk.
+
+#### The memory of reading a source
+
+Reading a source into a compact tree, which is lexing it, parsing it, and building the tree, takes
+at most 176 bytes of heap at its peak for each byte of source, measured on the x86-64 Linux
+development machine (ADR-0042: reading a source takes at most 176 bytes per byte, counted by a
+state's memory limit). So 16 MB, the default source limit, takes at most 2.75 GiB. The peak comes
+at the end of a parse, when the tokens, the parser's own lists, and the events it returns are all
+held, or at the end of building the tree, when the tokens, the events, and the tree are. A state's
+memory limit doesn't count this memory yet. M3.24 adds a budget of bytes to `Limits`, and charges
+each of these lists against it.
+
+Built in M1.11. Each entry of the lists takes, on a 64-bit target:
+
+| Entry | Bytes | What makes it that size |
+| :- | -: | :- |
+| A `Token` | 28 | Its kind, its span, and three offsets into the trivia, the middle one shared by its leading and trailing trivia |
+| A `Trivia` | 16 | Its kind and its span |
+| An `Event` | 16 | An `Event::Error` holds its `ParseError` behind a `Box`, which would take 64 bytes in place |
+| The parser's own event | 8 | One word: the kind of event in its two lowest bits, and the position of its node, token, or error in the rest |
+| The parser's node | 16 | Its kind, two flags, and the node started around it as an `Option<NonZeroUsize>` |
+| The compact tree builder's item | 24 | A table field's name keeps no source id, a method's or vararg table's name waits in the tree's names, and an f-string field keeps each `Option` as a value and a flag |
+
+A list that grows by doubling can hold almost twice the room it needs at the peak. The lexer gives
+back its lists' spare room when it finishes, and the parser gives back that of its own lists
+before it copies its events into the list it returns. The compact tree's builder first counts the
+events, to reserve its statements, expressions, table fields, assignment targets, and items at the
+length they fill, and grows its other lists by a quarter at a time. It keeps a block's statements
+on a stack of 4-byte ids rather than among its items, and drops the expressions that a call
+statement and an assignment's targets no longer need, once they have what they need of them.
+
+Measured on 2026-11-29 by a scratch program that counts every allocation, in a release build on
+the development machine, an Intel Core i7-11800H, for 16 MB of each input. The first seven are the
+kinds that `crates/syntax/tests/hostile_syntax.rs` times, and the rest the densest found. A source
+with an error builds no compact tree, so its peak is its parse's.
+
+| Input, repeated to 16 MB | Before M1.11 | After |
+| :- | -: | -: |
+| Lines of `x = f(a, "s") + t.k[1] * 2` | 353 | 84 |
+| Lines of `x = = 1`, an error in each | 313 | 87 |
+| Lines of 195 parentheses around `1`, nested at the limit | 438 | 92 |
+| `(`, far past the limit | 280 | 60 |
+| `do `, far past the limit | 189 | 44 |
+| Lines of `x = f"a{b}{{c}}"` | 271 | 61 |
+| Lines of `x = [[s]] --[==[c]==]` | 126 | 26 |
+| `f{}` | 869 | 165 |
+| `f(a)` | 880 | 148 |
+| `a=b;` | 880 | 148 |
+| `1,` in one table | 528 | 146 |
+
+Each number is the peak in bytes of heap for each byte of source. Dense code peaks at 1.3 GiB, and
+`f{}` at 2.6 GiB. Most of a peak is in public types: for `f{}`, the tokens, the events, and the
+tree's statements and expressions alone take 163 bytes per byte, so only a change to one of those
+types, such as an `Event` of 2 bytes, would cut it much further. The budget leaves out the lossless
+tree: lexing, parsing, and building it takes 119 bytes per byte for
+dense code and 237 for `f{}`.
 
 ## Lossless tree
 
@@ -731,9 +786,9 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   spans of the tokens and trivia cover the input in order, with no gap and no overlap, lexed both
   as a string and as a file, and the parser target that the lossless tree gives back the input.
   `crates/syntax/tests/hostile_syntax.rs` checks that the time to lex and parse grows in proportion
-  to the size, from 64 KB to 1 MB, for seven kinds of input: ordinary code, a broken line repeated,
-  nesting at the limit, parentheses and blocks far past it, f-strings, and long strings and
-  comments. It also parses a 16 MB source of few tokens, and each construct nested 25,000 levels
+  to the size, from 1 MB to 16 MB, the default source limit, for seven kinds of input: ordinary
+  code, a broken line repeated, nesting at the limit, parentheses and blocks far past it,
+  f-strings, and long strings and comments. It also parses a 16 MB source of few tokens, and each construct nested 25,000 levels
   deep, and checks each tree's round trip. `crates/syntax/tests/lexer.rs` also checks the lexer's
   half of invariant 1: a property test writes out the tokens and trivia of 5,000 generated
   sources, lexed both as a string and as a file, and compares them with the source, and other
@@ -824,3 +879,10 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   `tests/conformance/reference/syntax_errors.out`. `crates/syntax/tests/diagnostic.rs` checks that a
   lexical error comes before a syntax error at the same token, and the code, message, span, and
   fix of the diagnostic of each kind of error.
+- The memory of reading a source: a test can't measure the heap, because a counting allocator
+  needs `unsafe`, so its budget is measured by hand, as
+  [the memory of reading a source](#the-memory-of-reading-a-source) records. Unit tests in
+  `crates/syntax/src/parser.rs` and `crates/syntax/src/compact/build.rs` check, on 64-bit targets,
+  the size of each entry in its table, and check that the parser's own events give back each kind
+  and position. They also check that the builder reserves exactly what a source fills, and that it
+  keeps no expression for a call statement or an assignment's targets that end their list.

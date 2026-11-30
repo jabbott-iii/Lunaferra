@@ -199,11 +199,11 @@ impl SyntaxTree {
 
     /// Appends `token`'s leading trivia, its bytes, and its trailing trivia to `out`.
     fn write_token(&self, token: &Token, out: &mut Vec<u8>) {
-        for trivia in self.trivia_in(token.leading) {
+        for trivia in self.trivia_in(token.leading()) {
             out.extend_from_slice(self.bytes(trivia.span));
         }
         out.extend_from_slice(self.bytes(token.span));
-        for trivia in self.trivia_in(token.trailing) {
+        for trivia in self.trivia_in(token.trailing()) {
             out.extend_from_slice(self.bytes(trivia.span));
         }
     }
@@ -337,13 +337,13 @@ impl<'t> SyntaxToken<'t> {
     /// Returns the trivia before the token, as [`Lexed::leading`] gives it.
     #[must_use]
     pub fn leading(&self) -> &'t [Trivia] {
-        self.tree.trivia_in(self.token.leading)
+        self.tree.trivia_in(self.token.leading())
     }
 
     /// Returns the trivia after the token on its line, as [`Lexed::trailing`] gives it.
     #[must_use]
     pub fn trailing(&self) -> &'t [Trivia] {
-        self.tree.trivia_in(self.token.trailing)
+        self.tree.trivia_in(self.token.trailing())
     }
 }
 

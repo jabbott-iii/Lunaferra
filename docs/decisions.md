@@ -2027,3 +2027,94 @@ it is `Proposed`, and no code may depend on it.
     single-line source of 3 GB, which 64-bit PUC-Rio loads.
 - **Revisit when:** a target's tests overflow a 256 KB stack at the limit, or a script that runs
   on PUC-Rio fails in Lunaferra because of the nesting limit.
+
+## ADR-0042 — Read a source in at most 176 bytes per byte, counted by a state's memory limit
+
+- **Status:** Accepted
+- **Date:** 2026-11-29
+- **Context:**
+  - M1.8 found that reading 16 MB of dense code takes gigabytes, and M1.11 asked how much memory
+    reading a source may take for each of its bytes, and how a state's memory limit counts it. On
+    2026-11-29, a scratch program that counts every allocation measured the peak of lexing,
+    parsing, and building the compact tree for 16 MB of input, in a release build, on the x86-64
+    Linux development machine (an Intel Core i7-11800H). For lines of `x = f(a, "s") + t.k[1] * 2`,
+    the peak was 5.5 GiB, 353 bytes for each byte of source; for expressions nested to the limit,
+    438 bytes per byte; and for statements as short as `f(a)` repeated, 880 bytes per byte, or
+    13.75 GiB.
+  - Most of it was events, which the parser keeps in two lists at the end of a parse, its own and
+    the one `parse` returns. Each event of both lists took 64 bytes, because an `Event::Error` holds
+    a whole `ParseError`, and 16 MB of dense code makes 31.7 million of them. The 10.6 million
+    tokens took 32 bytes each, in lists that grow to twice the length they need.
+  - ADR-0030 (finite limits by default) gives a state 256 MB of memory and 16 MB for one chunk's
+    source by default. The memory limit doesn't count what reading a source takes, so a sandboxed
+    script that calls `load` on 16 MB of dense code makes the host allocate gigabytes.
+  - ADR-0021 (bytes counted alike on all targets) counts a state's bytes by fixed charges for each
+    kind of object and for each element of each buffer, with each buffer sized by Lunaferra's own
+    growth rule, so the count is the same on every target. M2.2 sets those charges, and M3.2
+    enforces the memory limit.
+  - On 2026-11-29 the agent put three budgets to the owner: 160 bytes per byte, from changes to
+    how the parser stores its events, which a prototype measured at 116 bytes per byte for dense
+    code and 143 for nesting at the limit; 112 bytes per byte, which also makes `Event::Start`
+    carry the parser's links so the parser keeps one list; and 16 bytes per byte, which fits 16 MB
+    into the default 256 MB and needs a compiler path with no token or event list. It also put
+    three ways to count the memory: fixed charges as each list grows, a charge of the source's
+    length times the budget before reading, or no count. The owner chose 160 bytes per byte and
+    fixed charges.
+  - The prototype had measured only dense code and nesting. With its changes, statements of one
+    token per byte read at up to 197 bytes per byte, as `a=b;` repeated does, and the owner chose
+    to keep 160 and cut more. After more cuts, among them tokens of 28 bytes and a compact tree's
+    builder that keeps no block's statements among its items, no expression for an assignment's
+    targets, and items of 24 bytes rather than 40, every input measured read within 148 bytes per
+    byte but one: `f{}` repeated, at 165. There, the tokens, the 16-byte events that `parse`
+    returns, and the tree's statements and expressions, all public types, alone take 163 bytes
+    per byte. The owner then set the budget at 176 bytes per byte.
+- **Decision** (the owner chose the first way to count on 2026-11-29, that a task of its own
+  builds the charges, and the budget of 176 bytes per byte after the measurements above):
+  - Reading a source into a compact tree, which is lexing it, parsing it, and building the tree,
+    takes at most 176 bytes of heap at its peak for each byte of source, measured on the x86-64
+    Linux development machine, so 16 MB takes at most 2.75 GiB. M1.11 meets it for every input it
+    measured, and records the measurements in [`specs/syntax.md`](specs/syntax.md#limits).
+  - A state's memory limit counts that memory by fixed charges, as ADR-0021 counts the heap.
+    `lunaferra-syntax` charges a fixed amount for each element of each list it reads a source
+    into, with each list sized by its own growth rule, against a budget of bytes in `Limits`, and
+    refuses a source with an error of its own when a charge would pass the budget. The VM passes
+    the bytes its state has left, and reports the refusal as its memory limit error.
+  - M3.24 builds the budget and the charges, after M2.2 sets the memory spec's charges and growth
+    rule, and before M3.2 enforces the memory limit.
+- **Consequences:**
+  - Good: 16 MB of every source measured reads in at most 2.6 GiB, where it took up to 13.75 GiB,
+    and 16 MB of dense code in 1.3 GiB, 84 bytes per byte.
+  - Good: from M3.24, a sandboxed script can't make the host allocate past its state's memory
+    limit by calling `load`, and the count is the same on every target.
+  - Bad: an `Event::Error` holds a `Box<ParseError>`, so code that matches a `ParseError` inside the
+    event changes. No crate is published yet.
+  - Bad: at 176 bytes per byte, a state with the default 256 MB can load at most about 1.5 MB of
+    the densest code, where PUC-Rio, which compiles as it parses, loads far more. A host that loads
+    large generated sources must raise its memory limit.
+  - Bad: code that exists only to save memory: the parser keeps each of its own events in one
+    word, with the kind of event in two bits of it, and the compact tree's builder counts the
+    events before it builds, keeps a block's statements apart, and splits its items into forms
+    of at most 24 bytes.
+  - Follow-up: M3.24 builds the budget and the charges, M3.2 counts them in the memory limit, and
+    M2.14's `Lua::load` passes the budget with the source limit. The backlog holds an `Event` of
+    2 bytes, which would halve the memory of reading most sources.
+- **Alternatives considered:**
+  - 160 bytes per byte, the owner's first choice: `f{}` repeated reads at 165. Keeping it needs an
+    `Event` of 2 bytes: `parse` would return its errors in a list of their own, and
+    `Event::Token` would name no span, since the events name the tokens in order. That changes
+    `parse`, `source_errors`, `diagnostics`, and about 40 callers, and was estimated at about
+    110 bytes per byte at worst, not measured.
+  - 112 bytes per byte: `Event::Start` would carry the links that the parser now keeps in a list
+    of nodes, so the parser would keep one list of events, and both tree builders would follow the
+    links. It is a larger change to the public `Event` type, estimated at 88–100 bytes per byte
+    for dense code and not prototyped.
+  - 16 bytes per byte, so that 16 MB fits the default memory limit: the compiler's path would keep
+    no list of tokens or events, and would build the compact tree as it reads. It is a redesign of
+    the parser's output, which ADR-0009 (one parser for the compiler and the tools) would have to
+    allow.
+  - A charge of the source's length times the budget before reading: simpler, but every source
+    pays the densest code's cost, so a state with 256 MB couldn't load a 2 MB comment.
+  - No count: the simplest, but a sandboxed script could make the host allocate 2.75 GiB past its
+    memory limit with `load`.
+- **Revisit when:** a source is found that reads past 176 bytes per byte, or a host can't load a
+  source it needs because its memory limit refuses the reading.

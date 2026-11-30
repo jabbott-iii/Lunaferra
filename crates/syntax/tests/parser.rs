@@ -34,7 +34,7 @@ fn parsed(source: &[u8]) -> (SyntaxTree, Lexed, Vec<ParseError>) {
     let errors = events
         .into_iter()
         .filter_map(|event| match event {
-            Event::Error(error) => Some(error),
+            Event::Error(error) => Some(*error),
             _ => None,
         })
         .collect();
@@ -1533,7 +1533,7 @@ fn makes_a_tree_of_every_generated_source_that_gives_it_back() {
             let errors: Vec<&ParseError> = events
                 .iter()
                 .filter_map(|event| match event {
-                    Event::Error(error) => Some(error),
+                    Event::Error(error) => Some(&**error),
                     _ => None,
                 })
                 .collect();
@@ -1593,7 +1593,7 @@ fn builds_no_tree_from_an_error_event_outside_the_root() {
     let (_, _, errors) = parsed(b"x");
     let error = errors.first().expect("an error").clone();
     let events = [
-        Event::Error(error),
+        Event::Error(Box::new(error)),
         Event::Start(N::Chunk),
         Event::Token(eof.kind, eof.span),
         Event::Finish,

@@ -794,13 +794,41 @@ builds on.
       file exits with 2.
   - Verify: `cargo test -p lunaferra-cli --locked`
 
-- [ ] **M1.11 — syntax: the memory of reading a large source**
+- [x] **M1.11 — syntax: the memory of reading a large source**
   - Note: added on 2026-11-26, the owner's choice, when M1.8 measured that lexing and parsing
     16 MB of `x = f(a, "s") + t.k[1] * 2` lines peaks at 4.6 GB in a debug build: 10.5 million
     tokens of 32 bytes, 31.7 million events of 64 bytes each, because an `Event` holds a whole
     `ParseError`, and the lossless tree. Its time grows in proportion to its size, so only its
     memory is at fault. A `load` of 16 MB, the default source limit, can so allocate far more than
     the default memory limit of 256 MB, which doesn't count it.
+  - Note: 2026-11-29, the owner's choices, which ADR-0042 records: reading a source into a compact
+    tree takes at most 176 bytes of heap at its peak for each byte of source, measured on the
+    x86-64 Linux development machine; a state's memory limit counts that memory by fixed charges,
+    as ADR-0021 counts the heap; and M3.24, a task of its own, builds the charges, so this task
+    cuts the memory and records the budget. The owner chose 160 bytes per byte first, then 176
+    once `f{}` repeated still read at 165 after the cuts, rather than change `Event` further.
+  - Note: Built on 2026-11-29. A scratch program that counts every allocation measured 16 MB of
+    each input in a release build on the development machine: each reads into a compact tree
+    within 165 bytes per byte (`f{}` repeated), where it took up to 880 (`f(a)` repeated); dense
+    code takes 84, where it took 353, and nesting at the limit 92, where it took 438.
+    [`specs/syntax.md`](specs/syntax.md#the-memory-of-reading-a-source) lists the measurements.
+  - Note: The cuts: an `Event::Error` holds a `Box<ParseError>`, so an event takes 16 bytes, not 64.
+    The parser keeps each of its own events in one word, with its kind in two bits and its errors
+    in a list beside them, and a node's parent as an `Option<NonZeroUsize>`, so a node takes 16
+    bytes, not 24. The parser gives back both lists' spare room before it copies the events. The
+    lexer gives back its lists' spare room, and a token keeps its trivia in three offsets, 28
+    bytes, not 32. The compact tree's builder counts the events first, to reserve its statements,
+    expressions, fields, targets, and items at the length they fill, and grows its other lists by
+    a quarter, not by doubling. It keeps a block's statements apart from its items, drops the
+    expressions of a call statement and of an assignment's targets, and keeps each item in 24
+    bytes, not 40.
+  - Note: `crates/syntax/tests/hostile_syntax.rs` now times 1 MB and 16 MB of each of its seven
+    kinds, which took 17–19 times as long for 16 times the input, about 85 s in all in a debug
+    build. A test can't measure the heap, because a counting allocator needs `unsafe`, so unit
+    tests check the sizes the budget rests on, on 64-bit targets: 8 bytes for the parser's own
+    event, 16 for its node and for an `Event`, 28 for a `Token`, and 24 for the builder's item. They
+    also check that the builder reserves exactly what it fills. The budget leaves out the lossless
+    tree, with which 16 MB of dense code takes 119 bytes per byte, and `f{}` repeated 237.
   - Depends: M1.8
   - Decide first: how much memory reading a source may take for each of its bytes, and how a
     state's memory limit counts that memory ([`specs/sandbox.md`](specs/sandbox.md#limits)).
@@ -1218,8 +1246,37 @@ scripts within limits, and gets every standard library it grants.
       and `TypeInfo` gives the Lunaferra type of every type `FromLua` and `IntoLua` support.
   - Verify: `cargo test -p lunaferra --locked`
 
+- [ ] **M3.24 — syntax: charge the memory of reading a source to a budget**
+  - Note: added on 2026-11-29, the owner's choice, when M1.11 set the budget for reading a source
+    and the owner chose fixed charges to count it (ADR-0042). It is listed where it is to be done,
+    before M3.2, which counts the charges in the memory limit.
+  - Note (from M1.11): Reading a source fills the lexer's lists of tokens, trivia, errors, and line
+    starts; the parser's own events, nodes, and errors, and the events it returns; and the compact
+    tree's lists, with its builder's items and statements.
+    [`specs/syntax.md`](specs/syntax.md#the-memory-of-reading-a-source) gives the size of each
+    entry. The builder already counts its largest lists from the events before it builds.
+  - Depends: M1.11, M2.2
+  - Do:
+    - Add a budget of bytes to `Limits`, charge a fixed amount for each element of each list that
+      lexing, parsing, and building the compact tree fill, with each list sized by its own growth
+      rule as [`specs/memory.md`](specs/memory.md#memory-accounting) sizes the heap's buffers, and
+      refuse a source with an error of its own when a charge would pass the budget, as ADR-0042
+      decides.
+    - Record the charges in [`specs/syntax.md`](specs/syntax.md#limits).
+  - Accept:
+    - Each charge is no smaller than `size_of` of what it stands for, and reading a fixed source
+      charges exactly the bytes its charges add up to.
+    - A budget one byte below a source's peak charge refuses it, with the new error, and a budget
+      equal to it reads it.
+    - 16 MB of each kind of input that `crates/syntax/tests/hostile_syntax.rs` times reads within a
+      budget of 176 bytes for each byte of source.
+  - Verify: `cargo test -p lunaferra-syntax --locked`
+
 - [ ] **M3.2 — vm: limits**
-  - Depends: M3.1
+  - Note (from M1.11): The memory limit counts the memory of reading a source by the charges M3.24
+    builds: `Lua::load` and `load` pass the bytes the state has left as the budget, and report a
+    refusal as the memory limit's error (ADR-0042).
+  - Depends: M3.1, M3.24
   - Decide first: the owner accepts ADR-0014 (the VM is the sandbox), and decides whether pending
     finalizers and `<close>` variables run with a reserve after a limit stops a script, and under
     what limit the finalizers that run when a state is dropped run.
@@ -2551,6 +2608,7 @@ following the guide, on any of the six platforms.
 | Spreading the freeing of one large structure over several safe points | A benchmark measures a pause over 1 ms from freeing one value |
 | Deferred counting of register references, which changes when `__gc` runs and needs a new record | M5.1 shows count updates above ADR-0018's threshold after M11.2 |
 | Running lua.org's official 5.5.1 test suite, ported to Lunaferra; it isn't part of the platform today | The owner adds it to the platform in a decision record |
+| An `Event` of 2 bytes, with the parser's errors in a list of their own and no span in `Event::Token`, which would halve the memory of reading most sources (ADR-0042) | A source that a host needs reads past 176 bytes per byte, or a host's memory limit refuses a source it needs |
 | A tool that ports Lua 5.5 scripts to Lunaferra's operators, indexes, and ranges, and reports what it can't change safely (ADR-0023) | A user reports porting a Lua library by hand, or a host asks for one |
 | Coverage-guided fuzzing; stable Rust can't read coverage counters while running | A stable rustc option exposes coverage counters in process |
 | Branch coverage instead of regions | rustc stabilizes branch coverage |

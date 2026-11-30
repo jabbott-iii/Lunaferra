@@ -72,9 +72,12 @@ the parser calls itself for each level, and a call stack that overflows would en
 process (ADR-0041: 197 levels of nesting everywhere, and a host's limit on a source's length;
 [`syntax.md`](syntax.md#limits)).
 
-Reading a source takes memory that the memory limit doesn't count yet: about 290 bytes for each
-byte of dense code, so reading a 16 MB chunk of it allocates gigabytes. M1.11 cuts that cost and
-decides how the limit counts it.
+Reading a source takes memory of its own, at most 176 bytes for each byte of source, so reading a
+16 MB chunk takes at most 2.75 GiB (ADR-0042: reading a source takes at most 176 bytes per byte,
+counted by a state's memory limit; [`syntax.md`](syntax.md#the-memory-of-reading-a-source)). The
+memory limit doesn't count it yet. M3.24 makes `lunaferra-syntax` charge it by fixed charges, as
+the heap is counted, against the bytes the state has left, and refuse a source that would pass
+them, and M3.2 reports that refusal as the memory limit's error.
 
 Library functions that can run long count their work against the instruction limit: one unit per
 byte that `string.rep`, `table.concat`, `string.format`, `string.join`, `format`, and f-string

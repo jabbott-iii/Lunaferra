@@ -37,13 +37,9 @@ pub(super) fn build(source: &[u8], lexed: &Lexed, events: &[Event]) -> Result<Co
         return Err(Error::SourceHasErrors);
     }
     let mut builder = Builder::new(source, lexed);
-    for (event, step) in events.iter().enumerate() {
-        match *step {
-            Event::Start(kind) => builder.start(kind, event)?,
-            Event::Token(kind, span) => builder.token(kind, span, event)?,
-            Event::Finish => builder.finish(event)?,
-            Event::Error(_) => return Err(Error::SourceHasErrors),
-        }
+    builder.reserve(events);
+    for (at, event) in events.iter().enumerate() {
+        builder.step(at, event)?;
     }
     builder.into_tree()
 }
@@ -61,8 +57,12 @@ struct Builder<'s> {
     /// The nodes that are open, the innermost last.
     open: Vec<Open>,
     /// The items of every open node, in order: each node's items follow those of the node it is
-    /// inside.
+    /// inside. A block's statements wait in [`Builder::statements`] instead.
     items: Vec<Item>,
+    /// The statements of every open block, in order: each block's statements follow those of
+    /// the block it is inside. They wait here rather than as items, which take six times the
+    /// room, because a chunk can hold millions of them.
+    statements: Vec<StatId>,
     /// How many tokens the events have named.
     named: usize,
 }
@@ -76,8 +76,25 @@ struct Open {
     event: usize,
     /// The position in [`Builder::items`] of the node's first item.
     items: usize,
+    /// The position in [`Builder::statements`] of the node's first statement, if it is a block.
+    statements: usize,
     /// The position in the tokens of the node's first token.
     first: usize,
+}
+
+/// A node that is open, as [`Builder::reserve`] follows the events without building them.
+#[derive(Clone, Copy)]
+struct Counted {
+    /// What the node is.
+    kind: NodeKind,
+    /// How many items every open node held when this one started.
+    items: usize,
+    /// Whether the node is an assignment's list of targets.
+    targets: bool,
+    /// Whether the node is a call's arguments written as a string.
+    string: bool,
+    /// How many targets every open list of targets held when this one started.
+    target_exprs: usize,
 }
 
 /// A child of a node that is open: a token, with its value if it has one, or a finished node, as
@@ -116,29 +133,146 @@ enum Item {
     AttName(Name, Option<Attrib>),
     /// An attribute.
     Attrib(Attrib),
-    /// The name of a function statement.
-    FuncName {
-        path: List<Name>,
-        method: Option<Name>,
-    },
+    /// The name of a function statement: the names of its path, then its method's name, the
+    /// last of `names`, when `method` says it has one. The method's name is kept in the tree's
+    /// names, so that an item takes 24 bytes.
+    FuncName { names: List<Name>, method: bool },
     /// A function's parameters and body.
     Body(FunctionId),
-    /// A function's parameters.
-    Params(List<Name>, Option<Vararg>),
+    /// A function's parameters: their names, then the name of the vararg table, the last of
+    /// `names`, when `vararg` says it has one.
+    Params {
+        names: List<Name>,
+        vararg: VarargParam,
+    },
     /// A named parameter.
     Param(Name),
-    /// A vararg parameter.
-    Vararg(Vararg),
+    /// A vararg parameter, `...` alone.
+    Vararg,
+    /// A vararg parameter with the name of its table, as in `function f(...args)`.
+    NamedVararg(Name),
     /// An `elseif` clause.
     Elseif(Branch),
     /// An `else` clause's block.
     Else(List<StatId>),
-    /// A table field.
-    Field(TableField),
-    /// A field of an f-string.
-    FStringField(FStringField),
+    /// A table field with a key in brackets.
+    IndexField { key: ExprId, value: ExprId },
+    /// A table field with a name for its key: the name's bytes, where its token starts and
+    /// ends, and the value. The token's source is the field's, so that an item takes 24 bytes.
+    NamedField {
+        text: Bytes,
+        start: u32,
+        end: u32,
+        value: ExprId,
+    },
+    /// A table field with no key.
+    PositionalField(ExprId),
+    /// The targets of an assignment.
+    Targets(List<Target>),
+    /// A field of an f-string, as [`FStringField`] holds it, with each `Option` as a value and
+    /// whether it is there, so that an item takes 24 bytes.
+    FStringField {
+        expr: ExprId,
+        expr_text: Bytes,
+        has_text: bool,
+        conversion: Option<Conversion>,
+        spec: List<FStringPart>,
+        has_spec: bool,
+    },
     /// A format spec's parts.
     Spec(List<FStringPart>),
+}
+
+/// What the compact tree makes of a node, as [`Builder::reserve`] counts it.
+#[derive(Clone, Copy)]
+enum Makes {
+    /// A statement.
+    Stat,
+    /// A call statement, which keeps its call's parts and drops the call's expression.
+    CallStat,
+    /// An empty statement, which the tree leaves out.
+    Empty,
+    /// An expression.
+    Expr,
+    /// A call's arguments, which make an expression when they are a string.
+    Args,
+    /// A table field.
+    Field,
+    /// None of these.
+    Other,
+}
+
+/// Returns what the compact tree makes of a node of `kind`.
+const fn makes(kind: NodeKind) -> Makes {
+    match kind {
+        K::AssignStat
+        | K::LabelStat
+        | K::BreakStat
+        | K::GotoStat
+        | K::DoStat
+        | K::WhileStat
+        | K::RepeatStat
+        | K::IfStat
+        | K::NumericForStat
+        | K::GenericForStat
+        | K::FunctionStat
+        | K::LocalFunctionStat
+        | K::GlobalFunctionStat
+        | K::LocalStat
+        | K::GlobalStat
+        | K::NonlocalStat
+        | K::ReturnStat => Makes::Stat,
+        K::CallStat => Makes::CallStat,
+        K::NameExpr
+        | K::ParenExpr
+        | K::FieldExpr
+        | K::IndexExpr
+        | K::CallExpr
+        | K::MethodCallExpr
+        | K::LiteralExpr
+        | K::VarargExpr
+        | K::BinaryExpr
+        | K::UnaryExpr
+        | K::CompareExpr
+        | K::ConditionalExpr
+        | K::FunctionExpr
+        | K::TableExpr
+        | K::ListExpr
+        | K::TupleExpr
+        | K::FStringExpr => Makes::Expr,
+        K::Args => Makes::Args,
+        K::EmptyStat => Makes::Empty,
+        K::IndexField | K::NamedField | K::PositionalField => Makes::Field,
+        K::Chunk
+        | K::Block
+        | K::Error
+        | K::ElseifClause
+        | K::ElseClause
+        | K::FuncName
+        | K::AttNameList
+        | K::AttName
+        | K::Attrib
+        | K::NameList
+        | K::FuncBody
+        | K::ParamList
+        | K::Param
+        | K::VarargParam
+        | K::ExprList
+        | K::FStringField
+        | K::FormatSpec => Makes::Other,
+    }
+}
+
+/// Whether a function's parameters end with a vararg parameter, and whether it names its table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarargParam {
+    /// No vararg parameter.
+    None,
+    /// `...` alone.
+    Unnamed,
+    /// `...` and the name of the vararg table, which the tree's names hold after the
+    /// parameters'.
+    Named,
 }
 
 /// Whether a list may end with a separator after its last element, as a table's fields may.
@@ -187,7 +321,124 @@ impl<'s> Builder<'s> {
             tree,
             open: Vec::new(),
             items: Vec::new(),
+            statements: Vec::new(),
             named: 0,
+        }
+    }
+
+    /// Reserves the lists that a source of many short statements or one wide table fills most at
+    /// the most that `events` fill them to: the statements, the expressions, the table fields,
+    /// the assignment targets, and the items. It follows the events as [`Builder::finish`] makes
+    /// and drops their parts, without building them.
+    ///
+    /// A list that grows by doubling can end with almost twice the room it needs. Reserving
+    /// these once, and growing the rest by a quarter at a time, keeps the peak of reading a
+    /// source within 176 bytes for each byte of source (ADR-0042). A source with a syntax error
+    /// builds no tree, so its events reserve nothing.
+    fn reserve(&mut self, events: &[Event]) {
+        let (mut stats, mut fields, mut targets) = (0_usize, 0_usize, 0_usize);
+        let (mut items, mut most_items) = (0_usize, 0_usize);
+        let (mut exprs, mut most_exprs) = (0_usize, 0_usize);
+        let mut open: Vec<Counted> = Vec::new();
+        // The position in the tree's expressions of each target of every open list of targets.
+        let mut target_exprs: Vec<usize> = Vec::new();
+        for (at, event) in events.iter().enumerate() {
+            match *event {
+                Event::Start(kind) => {
+                    let parent = open.last().copied();
+                    // An assignment's first item is its targets.
+                    let targets = kind == K::ExprList
+                        && parent.is_some_and(|parent| {
+                            parent.kind == K::AssignStat && parent.items == items
+                        });
+                    // Arguments written as a string, as in `f "x"`, make an expression of it.
+                    let string = kind == K::Args
+                        && matches!(events.get(at + 1), Some(Event::Token(T::String, _)));
+                    open.push(Counted {
+                        kind,
+                        items,
+                        targets,
+                        string,
+                        target_exprs: target_exprs.len(),
+                    });
+                }
+                Event::Token(..) => {
+                    items += 1;
+                    most_items = most_items.max(items);
+                }
+                Event::Finish => {
+                    let Some(node) = open.pop() else {
+                        break;
+                    };
+                    let parent = open.last().copied();
+                    let made = match makes(node.kind) {
+                        Makes::Stat => {
+                            stats += 1;
+                            false
+                        }
+                        Makes::CallStat => {
+                            stats += 1;
+                            exprs = exprs.saturating_sub(1);
+                            false
+                        }
+                        Makes::Expr => {
+                            if parent.is_some_and(|parent| parent.targets) {
+                                targets += 1;
+                                target_exprs.push(exprs);
+                            }
+                            true
+                        }
+                        Makes::Args => node.string,
+                        Makes::Field => {
+                            fields += 1;
+                            false
+                        }
+                        Makes::Empty | Makes::Other => false,
+                    };
+                    if made {
+                        exprs += 1;
+                        most_exprs = most_exprs.max(exprs);
+                    }
+                    // A list of targets drops the expressions of the targets that end it.
+                    if node.targets {
+                        while target_exprs.len() > node.target_exprs
+                            && target_exprs.last().is_some_and(|&at| at + 1 == exprs)
+                        {
+                            target_exprs.pop();
+                            exprs -= 1;
+                        }
+                        target_exprs.truncate(node.target_exprs);
+                    }
+                    // A block's statements wait apart from the items.
+                    items = node.items;
+                    let statement = matches!(
+                        makes(node.kind),
+                        Makes::Stat | Makes::CallStat | Makes::Empty
+                    );
+                    if !statement || parent.is_none_or(|parent| parent.kind != K::Block) {
+                        items += 1;
+                        most_items = most_items.max(items);
+                    }
+                }
+                Event::Error(_) => return,
+            }
+        }
+        let tree = &mut self.tree;
+        tree.stats.reserve_exact(stats);
+        tree.stat_lists.reserve_exact(stats);
+        tree.exprs.reserve_exact(most_exprs);
+        tree.fields.reserve_exact(fields);
+        tree.targets.reserve_exact(targets);
+        self.items.reserve_exact(most_items);
+    }
+
+    /// Reads `event`, the event at position `at`.
+    fn step(&mut self, at: usize, event: &Event) -> Result<(), Error> {
+        match *event {
+            Event::Start(kind) => self.start(kind, at),
+            Event::Token(kind, span) => self.token(kind, span, at),
+            Event::Finish => self.finish(at),
+            Event::Error(_) => Err(Error::SourceHasErrors),
         }
     }
 
@@ -206,6 +457,7 @@ impl<'s> Builder<'s> {
             kind,
             event,
             items: self.items.len(),
+            statements: self.statements.len(),
             first: self.named,
         });
         Ok(())
@@ -245,7 +497,7 @@ impl<'s> Builder<'s> {
             // Every other kind of token is a keyword or a symbol, whose kind is all it says.
             _ => I::Token(kind, span),
         };
-        self.items.push(item);
+        push(&mut self.items, item);
         Ok(())
     }
 
@@ -282,13 +534,40 @@ impl<'s> Builder<'s> {
                 end: 0,
             },
         };
+        let malformed = Error::MalformedNode { event: open.event };
         let items = self.items.get(open.items..).unwrap_or(&[]);
-        let item = self
-            .tree
-            .node(self.source, open.kind, items, span)
-            .ok_or(Error::MalformedNode { event: open.event })?;
+        let parent = self.open.last().copied();
+        let item = if open.kind == K::Block {
+            // A block's statements wait apart, so an item in it is one no block may hold.
+            if !items.is_empty() {
+                return Err(malformed);
+            }
+            let statements = self.statements.get(open.statements..).unwrap_or(&[]);
+            let block = self.tree.statements(statements);
+            self.statements.truncate(open.statements);
+            I::Block(block)
+        } else {
+            let item = self
+                .tree
+                .node(self.source, open.kind, items, span)
+                .ok_or(malformed)?;
+            // An assignment's first item is its targets. If a target is no name, field, or
+            // index, the list stays one of expressions, which no assignment takes.
+            let targets = parent
+                .is_some_and(|parent| parent.kind == K::AssignStat && parent.items == open.items);
+            match item {
+                I::Exprs(list) if targets => self.tree.targets(list).map_or(item, I::Targets),
+                _ => item,
+            }
+        };
         self.items.truncate(open.items);
-        self.items.push(item);
+        match (item, parent) {
+            (I::Stat(id), Some(parent)) if parent.kind == K::Block => {
+                push(&mut self.statements, id);
+            }
+            (I::Empty, Some(parent)) if parent.kind == K::Block => {}
+            _ => push(&mut self.items, item),
+        }
         Ok(())
     }
 
@@ -314,17 +593,19 @@ impl CompactTree {
     fn node(&mut self, source: &[u8], kind: NodeKind, items: &[Item], span: Span) -> Option<Item> {
         Some(match (kind, items) {
             (K::Chunk, &[I::Block(block), I::Token(T::Eof, eof)]) => I::Chunk { block, eof },
-            (K::Block, _) => I::Block(self.statements(items)?),
             (K::EmptyStat, [t!(Semicolon)]) => I::Empty,
-            (K::AssignStat, &[I::Exprs(targets), t!(Equal), I::Exprs(values)]) => {
-                let targets = self.targets(targets)?;
+            (K::AssignStat, &[I::Targets(targets), t!(Equal), I::Exprs(values)]) => {
                 self.stat(StatKind::Assign { targets, values }, span)
             }
             (K::CallStat, &[I::Expr(call)]) => {
-                let ExprKind::Call(call) = self[call].kind else {
+                let ExprKind::Call(kind) = self[call].kind else {
                     return None;
                 };
-                self.stat(StatKind::Call(call), span)
+                // The statement keeps the call, so the call's expression goes. It is the last one
+                // added, because the statement's one item is the call, made just before, and
+                // nothing else holds it.
+                self.exprs.truncate(index(call.0));
+                self.stat(StatKind::Call(kind), span)
             }
             (K::LabelStat, &[t!(ColonColon), I::Name(name), t!(ColonColon)]) => {
                 self.stat(StatKind::Label(name), span)
@@ -415,24 +696,30 @@ impl CompactTree {
                 K::FunctionStat,
                 &[
                     t!(Function),
-                    I::FuncName { path, method },
+                    I::FuncName { names, method },
                     I::Body(function),
                 ],
-            ) => self.stat(
-                StatKind::Function {
-                    path,
-                    method,
-                    function,
-                },
-                span,
-            ),
+            ) => {
+                let (path, method) = self.split_last_name(names, method);
+                self.stat(
+                    StatKind::Function {
+                        path,
+                        method,
+                        function,
+                    },
+                    span,
+                )
+            }
             (K::FuncName, _) => {
                 let (path, method) = match *items {
                     [ref path @ .., t!(Colon), I::Name(method)] => (path, Some(method)),
                     _ => (items, None),
                 };
-                let path = self.name_list(path, T::Dot, I::name)?;
-                I::FuncName { path, method }
+                let names = self.name_list(path, T::Dot, I::name)?;
+                I::FuncName {
+                    names: self.append_name(names, method),
+                    method: method.is_some(),
+                }
             }
             (
                 K::LocalFunctionStat,
@@ -482,7 +769,15 @@ impl CompactTree {
                 })
             }
             (K::NameList, _) => I::Names(self.name_list(items, T::Comma, I::name)?),
-            (K::FuncBody, &[I::Params(params, vararg), I::Block(body), t!(End)]) => {
+            (K::FuncBody, &[I::Params { names, vararg }, I::Block(body), t!(End)]) => {
+                let (params, vararg) = match vararg {
+                    VarargParam::None => (names, None),
+                    VarargParam::Unnamed => (names, Some(Vararg::Unnamed)),
+                    VarargParam::Named => {
+                        let (params, name) = self.split_last_name(names, true);
+                        (params, name.map(Vararg::Named))
+                    }
+                };
                 let function = Function {
                     params,
                     vararg,
@@ -490,23 +785,33 @@ impl CompactTree {
                     span,
                 };
                 let id = FunctionId(count(self.functions.len()));
-                self.functions.push(function);
+                push(&mut self.functions, function);
                 I::Body(id)
             }
             (K::ParamList, &[t!(LeftParen), ref inside @ .., t!(RightParen)]) => {
                 let (params, vararg) = match *inside {
-                    [I::Vararg(vararg)] => (&[][..], Some(vararg)),
-                    [ref params @ .., t!(Comma), I::Vararg(vararg)] if !params.is_empty() => {
-                        (params, Some(vararg))
-                    }
+                    [ref vararg @ (I::Vararg | I::NamedVararg(_))] => (&[][..], Some(vararg)),
+                    [
+                        ref params @ ..,
+                        t!(Comma),
+                        ref vararg @ (I::Vararg | I::NamedVararg(_)),
+                    ] if !params.is_empty() => (params, Some(vararg)),
                     _ => (inside, None),
                 };
                 let params = self.names_or_none(params, T::Comma, I::param)?;
-                I::Params(params, vararg)
+                let (vararg, name) = match vararg {
+                    Some(&I::NamedVararg(name)) => (VarargParam::Named, Some(name)),
+                    Some(_) => (VarargParam::Unnamed, None),
+                    None => (VarargParam::None, None),
+                };
+                I::Params {
+                    names: self.append_name(params, name),
+                    vararg,
+                }
             }
             (K::Param, &[I::Name(name)]) => I::Param(name),
-            (K::VarargParam, [t!(DotDotDot)]) => I::Vararg(Vararg::Unnamed),
-            (K::VarargParam, &[t!(DotDotDot), I::Name(name)]) => I::Vararg(Vararg::Named(name)),
+            (K::VarargParam, [t!(DotDotDot)]) => I::Vararg,
+            (K::VarargParam, &[t!(DotDotDot), I::Name(name)]) => I::NamedVararg(name),
             (K::ExprList, _) => I::Exprs(self.exprs(items, Trailing::Refused).filter(non_empty)?),
             (K::NameExpr, &[I::Name(name)]) => self.expr(ExprKind::Name(name.text), span),
             (K::ParenExpr, &[t!(LeftParen), I::Expr(inner), t!(RightParen)]) => {
@@ -597,7 +902,7 @@ impl CompactTree {
                 self.expr(ExprKind::Function(function), span)
             }
             (K::TableExpr, &[t!(LeftBrace), ref inside @ .., t!(RightBrace)]) => {
-                let fields = self.table_fields(inside)?;
+                let fields = self.table_fields(inside, span.source)?;
                 self.expr(ExprKind::Table(fields), span)
             }
             (
@@ -609,11 +914,14 @@ impl CompactTree {
                     t!(Equal),
                     I::Expr(value),
                 ],
-            ) => I::Field(TableField::Index { key, value }),
-            (K::NamedField, &[I::Name(name), t!(Equal), I::Expr(value)]) => {
-                I::Field(TableField::Named { name, value })
-            }
-            (K::PositionalField, &[I::Expr(value)]) => I::Field(TableField::Positional(value)),
+            ) => I::IndexField { key, value },
+            (K::NamedField, &[I::Name(name), t!(Equal), I::Expr(value)]) => I::NamedField {
+                text: name.text,
+                start: name.span.start,
+                end: name.span.end,
+                value,
+            },
+            (K::PositionalField, &[I::Expr(value)]) => I::PositionalField(value),
             (K::ListExpr, &[t!(LeftBracket), ref inside @ .., t!(RightBracket)]) => {
                 let elements = self.exprs(inside, Trailing::Allowed)?;
                 self.expr(ExprKind::List(elements), span)
@@ -637,7 +945,17 @@ impl CompactTree {
                     ref rest @ ..,
                     t!(FStringFieldEnd),
                 ],
-            ) => I::FStringField(self.fstring_field(source, expr, rest)?),
+            ) => {
+                let field = self.fstring_field(source, expr, rest)?;
+                I::FStringField {
+                    expr: field.expr,
+                    expr_text: field.expr_text.unwrap_or(Bytes { start: 0, end: 0 }),
+                    has_text: field.expr_text.is_some(),
+                    conversion: field.conversion,
+                    spec: field.spec.unwrap_or(List::EMPTY),
+                    has_spec: field.spec.is_some(),
+                }
+            }
             (K::FormatSpec, &[t!(FStringSpec), ref inside @ ..]) => {
                 I::Spec(self.fstring_parts(inside)?)
             }
@@ -648,7 +966,7 @@ impl CompactTree {
     /// Adds the statement of `kind` and `span`, and returns it as an item.
     fn stat(&mut self, kind: StatKind, span: Span) -> Item {
         let id = StatId(count(self.stats.len()));
-        self.stats.push(Stat { kind, span });
+        push(&mut self.stats, Stat { kind, span });
         I::Stat(id)
     }
 
@@ -660,7 +978,7 @@ impl CompactTree {
     /// Adds the expression of `kind` and `span`, and returns its id.
     fn add_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
         let id = ExprId(count(self.exprs.len()));
-        self.exprs.push(Expr { kind, span });
+        push(&mut self.exprs, Expr { kind, span });
         id
     }
 
@@ -679,21 +997,22 @@ impl CompactTree {
         }
     }
 
-    /// Returns the list of a block's statements, `items`, leaving out each empty statement.
-    fn statements(&mut self, items: &[Item]) -> Option<List<StatId>> {
+    /// Returns the list of a block's statements.
+    fn statements(&mut self, statements: &[StatId]) -> List<StatId> {
         let start = self.stat_lists.len();
-        for item in items {
-            match *item {
-                I::Stat(id) => self.stat_lists.push(id),
-                I::Empty => {}
-                _ => return None,
-            }
+        for &id in statements {
+            push(&mut self.stat_lists, id);
         }
-        Some(list_from(start, self.stat_lists.len()))
+        list_from(start, self.stat_lists.len())
     }
 
     /// Returns the targets of an assignment, the expressions of `list`, each of which must be a
-    /// name, a field, or an index.
+    /// name, a field, or an index, or `None` if one isn't.
+    ///
+    /// The targets keep what they need of the expressions, so `list`, the last list of
+    /// expressions, goes, and so does each target's own expression that no other one follows.
+    /// An expression that a later target's parts follow, such as `a`'s in `a, t.x = 1, 2`,
+    /// stays, unused.
     fn targets(&mut self, list: List<ExprId>) -> Option<List<Target>> {
         let start = self.targets.len();
         for at in list.range() {
@@ -704,12 +1023,48 @@ impl CompactTree {
                 ExprKind::Index { object, index } => TargetKind::Index { object, index },
                 _ => return None,
             };
-            self.targets.push(Target {
-                kind,
-                span: target.span,
-            });
+            push(
+                &mut self.targets,
+                Target {
+                    kind,
+                    span: target.span,
+                },
+            );
         }
+        let mut targets = list.range().rev();
+        while targets
+            .next()
+            .is_some_and(|at| index(self.expr_lists[at].0).saturating_add(1) == self.exprs.len())
+        {
+            self.exprs.pop();
+        }
+        self.expr_lists.truncate(index(list.start));
         Some(list_from(start, self.targets.len()))
+    }
+
+    /// Returns `names`, the last list of names, with `name` after its last when there is one.
+    fn append_name(&mut self, names: List<Name>, name: Option<Name>) -> List<Name> {
+        match name {
+            Some(name) => {
+                push(&mut self.names, name);
+                list_from(index(names.start), self.names.len())
+            }
+            None => names,
+        }
+    }
+
+    /// Returns `names` without its last and its last apart, when `last` says the last is a name
+    /// apart, as a method's or a vararg table's is, or else `names` and none.
+    fn split_last_name(&self, names: List<Name>, last: bool) -> (List<Name>, Option<Name>) {
+        if !last {
+            return (names, None);
+        }
+        let len = names.len.saturating_sub(1);
+        let name = self
+            .names
+            .get(index(names.start).saturating_add(index(len)))
+            .copied();
+        (List::new(names.start, len), name)
     }
 
     /// Returns the kind of an `if` statement whose first branch is `first`, from `clauses`, the
@@ -720,12 +1075,12 @@ impl CompactTree {
             _ => (clauses, None),
         };
         let start = self.branches.len();
-        self.branches.push(first);
+        push(&mut self.branches, first);
         for item in elseifs {
             let &I::Elseif(branch) = item else {
                 return None;
             };
-            self.branches.push(branch);
+            push(&mut self.branches, branch);
         }
         let branches = list_from(start, self.branches.len());
         Some(StatKind::If {
@@ -748,7 +1103,7 @@ impl CompactTree {
                 return None;
             };
             let attrib = attrib.or(default);
-            self.att_names.push(AttName { name, attrib });
+            push(&mut self.att_names, AttName { name, attrib });
         }
         Some(list_from(start, self.att_names.len())).filter(non_empty)
     }
@@ -774,7 +1129,7 @@ impl CompactTree {
     ) -> Option<List<Name>> {
         let start = self.names.len();
         for item in elements(items, &[separator], Trailing::Refused)? {
-            self.names.push(name(item)?);
+            push(&mut self.names, name(item)?);
         }
         Some(list_from(start, self.names.len()))
     }
@@ -787,7 +1142,7 @@ impl CompactTree {
             let &I::Expr(id) = item else {
                 return None;
             };
-            self.expr_lists.push(id);
+            push(&mut self.expr_lists, id);
         }
         Some(list_from(start, self.expr_lists.len()))
     }
@@ -803,7 +1158,7 @@ impl CompactTree {
             _ => return None,
         };
         let start = self.expr_lists.len();
-        self.expr_lists.push(one);
+        push(&mut self.expr_lists, one);
         Some(list_from(start, self.expr_lists.len()))
     }
 
@@ -835,11 +1190,14 @@ impl CompactTree {
                 start: first.start,
                 end: last.end,
             };
-            self.comparisons.push(Comparison {
-                operator,
-                operator_span,
-                operand,
-            });
+            push(
+                &mut self.comparisons,
+                Comparison {
+                    operator,
+                    operator_span,
+                    operand,
+                },
+            );
             items = rest;
         }
         Some(list_from(start, self.comparisons.len())).filter(non_empty)
@@ -847,13 +1205,28 @@ impl CompactTree {
 
     /// Returns a table's fields, from `items`, the items between its braces: the fields, with a
     /// `,` or `;` after each but the last, and after the last if wanted.
-    fn table_fields(&mut self, items: &[Item]) -> Option<List<TableField>> {
+    /// Each named field's name is in `source`, as the table is.
+    fn table_fields(&mut self, items: &[Item], source: SourceId) -> Option<List<TableField>> {
         let start = self.fields.len();
         for item in elements(items, &[T::Comma, T::Semicolon], Trailing::Allowed)? {
-            let &I::Field(field) = item else {
-                return None;
+            let field = match *item {
+                I::IndexField { key, value } => TableField::Index { key, value },
+                I::NamedField {
+                    text,
+                    start,
+                    end,
+                    value,
+                } => TableField::Named {
+                    name: Name {
+                        text,
+                        span: Span { source, start, end },
+                    },
+                    value,
+                },
+                I::PositionalField(value) => TableField::Positional(value),
+                _ => return None,
             };
-            self.fields.push(field);
+            push(&mut self.fields, field);
         }
         Some(list_from(start, self.fields.len()))
     }
@@ -865,10 +1238,22 @@ impl CompactTree {
         for item in items {
             let part = match *item {
                 I::Text(text) => FStringPart::Text(text),
-                I::FStringField(field) => FStringPart::Field(field),
+                I::FStringField {
+                    expr,
+                    expr_text,
+                    has_text,
+                    conversion,
+                    spec,
+                    has_spec,
+                } => FStringPart::Field(FStringField {
+                    expr,
+                    expr_text: has_text.then_some(expr_text),
+                    conversion,
+                    spec: has_spec.then_some(spec),
+                }),
                 _ => return None,
             };
-            self.parts.push(part);
+            push(&mut self.parts, part);
         }
         Some(list_from(start, self.parts.len()))
     }
@@ -959,6 +1344,16 @@ fn elements<'i>(
         .then(|| items.iter().step_by(2))
 }
 
+/// Appends `item` to `list`. A full list grows by a quarter of its length, where `Vec::push`
+/// would double it, so that it holds at most about a quarter more room than it needs, which
+/// keeps the peak of reading a source within 176 bytes for each byte of source (ADR-0042).
+fn push<T>(list: &mut Vec<T>, item: T) {
+    if list.len() == list.capacity() {
+        list.reserve_exact(list.len() / 4 + 8);
+    }
+    list.push(item);
+}
+
 /// Returns whether `list` has an element.
 fn non_empty<T>(list: &List<T>) -> bool {
     list.len > 0
@@ -1029,4 +1424,195 @@ fn compare_op(kind: TokenKind) -> Option<CompareOp> {
         T::Is => CompareOp::Is,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, Origin, lex, parse};
+
+    /// Builds the compact tree of `source`, which has no error.
+    fn tree(source: &[u8]) -> CompactTree {
+        let lexed = lexed(source);
+        let events = parse(source, &lexed);
+        build(source, &lexed, &events).expect("a valid source")
+    }
+
+    /// Lexes `source`, which is short.
+    fn lexed(source: &[u8]) -> Lexed {
+        lex(source, SourceId::new(0), Origin::String, &Limits::default()).expect("a short source")
+    }
+
+    /// Returns the kinds of the tree's expressions, in the order they were added.
+    fn expr_kinds(tree: &CompactTree) -> Vec<ExprKind> {
+        tree.exprs.iter().map(|expr| expr.kind).collect()
+    }
+
+    #[test]
+    fn keeps_no_expression_for_a_call_statement() {
+        let tree = tree(b"f()");
+        assert_eq!(
+            expr_kinds(&tree),
+            [ExprKind::Name(Bytes { start: 0, end: 1 })]
+        );
+        assert_eq!(tree[tree.block()], [StatId(0)]);
+        assert!(matches!(
+            tree[StatId(0)].kind,
+            StatKind::Call(Call::Function {
+                callee: ExprId(0),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn keeps_no_expression_for_the_targets_of_an_assignment() {
+        let tree = tree(b"a, b = 1, 2");
+        assert_eq!(
+            expr_kinds(&tree),
+            [
+                ExprKind::Number(Number::Integer(1)),
+                ExprKind::Number(Number::Integer(2))
+            ]
+        );
+        // Only the values' list is left.
+        assert_eq!(tree.expr_lists, [ExprId(0), ExprId(1)]);
+        let targets: Vec<TargetKind> = tree.targets.iter().map(|target| target.kind).collect();
+        assert_eq!(
+            targets,
+            [
+                TargetKind::Name(Bytes { start: 0, end: 1 }),
+                TargetKind::Name(Bytes { start: 1, end: 2 })
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_the_expression_of_a_target_that_a_later_targets_parts_follow() {
+        let tree = tree(b"a, t.x = 1, 2");
+        // `t.x` goes, but `a`, which `t` follows, stays, unused.
+        assert_eq!(
+            expr_kinds(&tree),
+            [
+                ExprKind::Name(Bytes { start: 0, end: 1 }),
+                ExprKind::Name(Bytes { start: 1, end: 2 }),
+                ExprKind::Number(Number::Integer(1)),
+                ExprKind::Number(Number::Integer(2))
+            ]
+        );
+        let targets: Vec<TargetKind> = tree.targets.iter().map(|target| target.kind).collect();
+        let x = Name {
+            text: Bytes { start: 2, end: 3 },
+            span: Span {
+                source: SourceId::new(0),
+                start: 5,
+                end: 6,
+            },
+        };
+        assert_eq!(
+            targets,
+            [
+                TargetKind::Name(Bytes { start: 0, end: 1 }),
+                TargetKind::Field {
+                    object: ExprId(1),
+                    field: x
+                }
+            ]
+        );
+        assert_eq!(&tree.bytes, b"atx");
+    }
+
+    /// What building a source showed: the room reserved for items and expressions, the most
+    /// of each that were held at once, and the tree.
+    struct Built {
+        reserved_items: usize,
+        most_items: usize,
+        reserved_exprs: usize,
+        most_exprs: usize,
+        tree: CompactTree,
+    }
+
+    /// Builds the compact tree of `source`, which has no error, event by event, keeping the most
+    /// items and expressions held at once.
+    fn built(source: &[u8]) -> Built {
+        let lexed = lexed(source);
+        let events = parse(source, &lexed);
+        let mut builder = Builder::new(source, &lexed);
+        builder.reserve(&events);
+        let reserved_items = builder.items.capacity();
+        let reserved_exprs = builder.tree.exprs.capacity();
+        let (mut most_items, mut most_exprs) = (0, 0);
+        for (at, event) in events.iter().enumerate() {
+            builder.step(at, event).expect("valid events");
+            most_items = most_items.max(builder.items.len());
+            most_exprs = most_exprs.max(builder.tree.exprs.len());
+        }
+        Built {
+            reserved_items,
+            most_items,
+            reserved_exprs,
+            most_exprs,
+            tree: builder.into_tree().expect("valid events"),
+        }
+    }
+
+    #[test]
+    fn reserves_each_counted_list_at_the_length_it_fills() {
+        let built = built(
+            b"local x = 1\nf()\na, b, t.x = {1, k = 2, [3] = 4}, f 's', 0\n\
+            for i = 0, 9 do x = i; end\nreturn x\n",
+        );
+        assert_eq!(built.reserved_items, built.most_items);
+        assert_eq!(built.reserved_exprs, built.most_exprs);
+        let tree = built.tree;
+        assert_eq!(tree.stats.len(), 6);
+        assert_eq!(tree.stats.capacity(), tree.stats.len());
+        assert_eq!(tree.stat_lists.capacity(), tree.stat_lists.len());
+        assert_eq!(tree.fields.len(), 3);
+        assert_eq!(tree.fields.capacity(), tree.fields.len());
+        assert_eq!(tree.targets.len(), 4);
+        assert_eq!(tree.targets.capacity(), tree.targets.len());
+        assert_eq!(tree.exprs.capacity(), tree.exprs.len());
+    }
+
+    #[test]
+    fn reserves_room_for_the_targets_an_assignment_holds_until_their_list_ends() {
+        let built = built(b"a, b, c = 1");
+        assert_eq!(built.most_exprs, 3);
+        assert_eq!(built.reserved_exprs, 3);
+        assert_eq!(
+            expr_kinds(&built.tree),
+            [ExprKind::Number(Number::Integer(1))]
+        );
+    }
+
+    #[test]
+    fn reserves_nothing_for_events_with_an_error() {
+        let source = b"x = = 1";
+        let lexed = lexed(source);
+        let events = parse(source, &lexed);
+        let mut builder = Builder::new(source, &lexed);
+        builder.reserve(&events);
+        assert_eq!(builder.items.capacity(), 0);
+        assert_eq!(builder.tree.stats.capacity(), 0);
+        assert_eq!(builder.tree.exprs.capacity(), 0);
+    }
+
+    #[test]
+    fn grows_a_full_list_by_a_quarter_of_its_length() {
+        let mut list: Vec<u32> = vec![0; 100];
+        assert_eq!(list.capacity(), 100);
+        push(&mut list, 1);
+        assert_eq!(list.capacity(), 133);
+        let mut empty: Vec<u32> = Vec::new();
+        push(&mut empty, 1);
+        assert_eq!(empty.capacity(), 8);
+    }
+
+    // The budget of ADR-0042 rests on this size, measured where a word is 8 bytes.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn keeps_each_item_within_24_bytes() {
+        assert_eq!(size_of::<Item>(), 24);
+    }
 }

@@ -37,7 +37,11 @@ pub enum Event {
     Finish,
     /// Reports a syntax error found at this point. The parser goes on after it, and puts the
     /// tokens it skips, if any, in a [`NodeKind::Error`] node, which follows this event.
-    Error(ParseError),
+    ///
+    /// The error is kept behind a pointer, so that an event takes 16 bytes rather than the 64 it
+    /// takes with a [`ParseError`] in place: a source of 16 MB can have tens of millions of
+    /// events.
+    Error(Box<ParseError>),
 }
 
 /// What a node of a syntax tree is.
