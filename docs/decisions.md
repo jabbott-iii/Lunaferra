@@ -292,7 +292,7 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0010 — Run Lunaferra's own register bytecode, and verify precompiled chunks
 
-- **Status:** Proposed
+- **Status:** Accepted; the owner accepted it on 2026-11-30
 - **Date:** 2026-11-24
 - **Context:** PUC-Rio Lua compiles source to a register-based bytecode and can save it as a
   precompiled chunk with `string.dump`. Its format changes between releases and fits its own VM.

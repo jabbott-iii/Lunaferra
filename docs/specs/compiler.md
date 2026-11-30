@@ -61,10 +61,13 @@ too.
 A chained comparison such as `a < b < c` evaluates each middle operand once into a register and
 jumps past the rest of the chain at the first comparison that is false. A condition, in an `if`, a
 loop, `and`, `or`, `not`, or a conditional expression, compiles to a test of truth as
-[`language.md`](language.md#truth-adr-0025) defines it. An f-string compiles each field's expression
-in order, then one instruction that formats every field and joins the parts, so a long f-string
-makes one string instead of one per part. A list or tuple literal compiles to one instruction that
-builds the collection from its registers, as a table constructor does. A conditional expression
+[`language.md`](language.md#truth-adr-0025) defines it. An f-string compiles its text and its
+fields' values in order into consecutive registers, formatting a field with a spec or `!r` as it
+goes, then one `JOIN` instruction that writes every part and joins them, so a long f-string makes
+one string instead of one per part ([`bytecode.md`](bytecode.md#f-strings)). A list literal
+compiles as a table constructor does, with one instruction that creates it and one that appends
+each batch of values from registers; a tuple literal builds a list the same way, then turns it
+into a tuple ([`bytecode.md`](bytecode.md#constructors)). A conditional expression
 `x if c else y` compiles to a test of `c` and two branches that each write the same register.
 
 ## Statements

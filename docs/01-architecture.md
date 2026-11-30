@@ -86,14 +86,14 @@ A crate may depend only on crates in lower layers, or on lower crates in its own
   module graph ([`specs/package.md`](specs/package.md#how-a-state-uses-the-graph)).
 - Nothing depends on a front end.
 
-The diagram shows what depends on what. Every part is drawn dashed because none is built yet; a
-part is redrawn solid in the change that builds it.
+The diagram shows what depends on what. A part that is built is drawn solid, and a part still
+planned is drawn dashed; a part is redrawn solid in the change that builds it.
 
 ```mermaid
 flowchart TB
   classDef planned stroke-dasharray: 5 5
 
-  cli["lunaferra-cli<br/>(M1.10)"]:::planned
+  cli["lunaferra-cli<br/>(M1.10)"]
   lsp["lunaferra-lsp<br/>(M9)"]:::planned
   dap["lunaferra-dap<br/>(M10)"]:::planned
   api["lunaferra<br/>(M2.14)"]:::planned
@@ -106,8 +106,8 @@ flowchart TB
   stdlib["lunaferra-stdlib<br/>(M2.13)"]:::planned
   vm["lunaferra-vm<br/>(M2.2)"]:::planned
   compiler["lunaferra-compiler<br/>(M2.5)"]:::planned
-  bytecode["lunaferra-bytecode<br/>(M2.1)"]:::planned
-  syntax["lunaferra-syntax<br/>(M1)"]:::planned
+  bytecode["lunaferra-bytecode<br/>(M2.1)"]
+  syntax["lunaferra-syntax<br/>(M1)"]
   json["lunaferra-json<br/>(M6.9)"]:::planned
   toml["lunaferra-toml<br/>(M14.9)"]:::planned
   pkg["lunaferra-package<br/>(M14.1)"]:::planned

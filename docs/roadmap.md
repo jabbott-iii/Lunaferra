@@ -853,7 +853,21 @@ reports errors in PUC-Rio's words wherever the syntax is Lua's, and the fuzz tar
 **Goal:** `lunaferra run` runs scripts that use the core language and the base library, printing
 what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by reference counting.
 
-- [ ] **M2.1 — bytecode: instructions and prototypes**
+- [x] **M2.1 — bytecode: instructions and prototypes**
+  - Note: 2026-11-30, the owner accepted ADR-0010 (Lunaferra's own register bytecode, with every
+    precompiled chunk verified), and chose to leave the `ARITY` opcode and the class opcodes to
+    M4.7 and M4.5, because ADR-0008 (strict mode) and ADR-0007 (classes) are still proposed. So
+    `Prototype` leaves out `optional_params` and `strict_arity` until M4.7.
+  - Note: Built on 2026-11-30, with 93 opcodes in the bytes 0 to 92, which
+    [`specs/bytecode.md`](specs/bytecode.md#instructions) lists with their forms, operands, and
+    effects. Bytes 93 to 127 are free, and 128 to 255 are kept for the specialized forms of
+    ADR-0031. `Instruction::decode` accepts only the one word that each instruction encodes to,
+    with every unused operand at 0 and each flag 0 or 1. Unlike PUC-Rio Lua 5.5.1's set, it has no
+    `CONCAT`, `MMBIN`, `VARARGPREP`, or `GETVARG`; its `SELF` loads the running closure, and
+    PUC-Rio's `SELF` is `METHOD`; and it adds opcodes for function-wide locals, `in`, `is`, unary
+    `+`, lists and tuples, f-strings, and a named `...`.
+  - Note: `crates/bytecode/tests/spec.rs` reads the spec's opcode tables, and fails when a row's
+    byte, name, form, or operands drift from the code.
   - Depends: M0.1
   - Do:
     - Define the instruction words and `Prototype` of [`specs/bytecode.md`](specs/bytecode.md), and
@@ -919,6 +933,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     shape of each node, not the parser's rules, so the events of a `break` outside a loop without
     their `Error` event would still build; the compiler meets only trees of sources that
     `source_errors` passed.
+  - Note (from M2.1): A function-wide local's register starts with `UNASSIGN`, and a read the
+    compiler can't prove comes after an assignment is followed by `CHECKASSIGNED`, whose `Bx` is
+    the name's index among the constants plus 1, or 0 when that doesn't fit in 16 bits, as in
+    Lua 5.5's `ERRNNIL`. `global x = 1` and `global function x` run `CHECKGLOBAL`, Lua 5.5's
+    `ERRNNIL`, before they assign, which raises `global 'x' already defined` when `x` has a value.
+    The running closure is `SELF`, which the code calls `Instruction::LoadSelf`.
   - Depends: M1.7, M2.1
   - Do:
     - Build name resolution by [`specs/compiler.md`](specs/compiler.md#name-resolution), with
@@ -963,6 +983,13 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     tree nests 100,000 levels deep, so the compiler needs a stack of its own, not recursion, for
     a left operand. Each binary operator and comparison keeps its operator's span, and a call its
     arguments' span, which give the lines PUC-Rio's `luaK_posfix` and `funcargs` use.
+  - Note (from M2.1): A constant in a `B` or `C` operand must be among the first 256, and `LOADK`
+    reaches the first 65,536; past those, `LOADKX` takes its index from an `EXTRA` word. `SETLIST`
+    is always followed by an `EXTRA` word that holds the batch's first position. An f-string
+    compiles to `REPR` and `FORMAT` for its fields with `!r` or a spec, then one `JOIN`; a list
+    literal to `NEWLIST` and `APPEND`, and a tuple literal adds `TUPLE`.
+    [`specs/bytecode.md`](specs/bytecode.md#limits-that-the-operands-set) lists the limits whose
+    errors this task records.
   - Depends: M2.5, M2.19
   - Do:
     - Compile every expression, including chained comparisons that evaluate each middle operand
@@ -981,6 +1008,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `no visible label 'x' for <goto> at line N`, so this task reports them. On PUC-Rio,
     `::x::\n::x::` gives `input:2: label 'x' already defined on line 2`, because its check of the
     first label runs after it has read the second.
+  - Note (from M2.1): `FORLOOP`, `TFORPREP`, and `TFORLOOP` jump at most 65,535 instructions, and
+    `JMP` at most 8,388,608 back, so a longer loop or jump gets PUC-Rio's
+    `control structure too long`. No `TAILCALL` goes in a block with a `<close>` variable.
   - Depends: M2.6
   - Do:
     - Compile every statement, including `goto`, both `for` forms, with the numeric `for`'s
@@ -991,6 +1021,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-compiler --locked`
 
 - [ ] **M2.8 — vm: the interpreter loop, calls, and varargs**
+  - Note (from M2.1): A return closes the frame's upvalues and `<close>` variables with no flag
+    in the instruction, so the VM finds them itself, and it sets up a vararg frame from
+    `is_vararg`, as there is no `VARARGPREP`. A named `...` builds its table with `VARARGPACK`, and
+    `...` reads it with `VARARGTAB`, so this task records the error for a field `n` that isn't a
+    count.
   - Depends: M2.4, M2.7
   - Do:
     - Build the interpreter loop, frames, calls, returns, multiple results, varargs, named vararg
@@ -1063,6 +1098,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
 - [ ] **M2.18 — vm: lists, tuples, and sets**
   - Note: added on 2026-11-24, when the owner chose lists, tuples, and sets beside tables
     (ADR-0025). It is listed where it is to be done, after M2.17.
+  - Note (from M2.1): `TFORLOOP` stops at the first `nil`, but a generic `for` over a list, a
+    tuple, or a set visits `nil` values too, so this task settles how such a loop runs, in
+    `TFORCALL` and `TFORLOOP` or with an opcode of its own from byte 93 on.
   - Depends: M2.10, M2.17
   - Do:
     - Build lists, tuples, and sets as [`specs/vm.md`](specs/vm.md#lists-tuples-and-sets) and
@@ -1464,6 +1502,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.12 — bytecode: precompiled chunks and the verifier**
+  - Note (from M2.1): `Instruction::decode` already refuses a byte that names no opcode, 128 to 255
+    included, and an unused operand that isn't 0. A prototype holds its children, so cloning,
+    comparing, and dropping one recurse once for each level, and the chunk reader must bound how
+    deeply a chunk's prototypes nest.
   - Depends: M2.14
   - Do:
     - Build the chunk format, `string.dump`, binary `load`, and the verifier of
@@ -1827,6 +1869,9 @@ with a message that names the manifest.
   - Verify: `cargo test -p lunaferra-syntax --locked`
 
 - [ ] **M4.5 — vm: classes and instances**
+  - Note (from M2.1): 2026-11-30, the owner's choice: this task adds the opcodes for class
+    construction and field access by slot, from byte 93 on, which M2.1 left out while ADR-0007
+    is proposed.
   - Depends: M4.4
   - Do:
     - Compile and run classes, instances with a fixed layout, inheritance, `super`, and metamethod
@@ -1850,6 +1895,10 @@ with a message that names the manifest.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M4.7 — vm: arity enforcement**
+  - Note (from M2.1): 2026-11-30, the owner's choice: this task adds the `ARITY` opcode, from byte
+    93 on, and the prototype's `optional_params`, which M2.1 left out while ADR-0008 is proposed.
+    The spec's sketch also had a `strict_arity` field, which would say the same thing as an `ARITY`
+    instruction at the start of the code, so this task keeps one of the two.
   - Depends: M4.6
   - Do:
     - Emit and run `ARITY` checks for strict functions, with optional parameters, as
@@ -1897,6 +1946,8 @@ output with the JIT on or forced, and the agreed budgets are checked.
   - Note: added on 2026-11-24, when the owner asked for five improvements to draft (ADR-0031). It
     is listed where it is to be done, after M5.1, whose benchmarks measure it.
   - Note: 2026-11-24, the owner accepted ADR-0031 (instructions specialized in place).
+  - Note (from M2.1): Bytes 128 to 255 are kept for the specialized opcodes, and
+    `Instruction::decode` refuses them, so a loaded chunk can't hold one.
   - Depends: M5.1
   - Do:
     - Build specialized forms of the instructions M5.1's benchmarks spend the most time in, with the
