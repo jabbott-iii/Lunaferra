@@ -90,6 +90,7 @@ Each row is something Lunaferra needs, and how it gets it without a third-party 
 | Catching breaking API changes | Comparing each release's public items by hand | Release checklist (M12.2) |
 | Mutation testing | None yet; the backlog holds a tool of Lunaferra's own | — |
 | Seed for string hashing | Randomness from the standard library's `RandomState` | `lunaferra-vm` (M2.3) |
+| String hashing | SipHash-1-3 of Lunaferra's own, checked against the standard library's SipHash-2-4 and CPython's SipHash-1-3 (ADR-0043) | `lunaferra-vm` (M2.3) |
 | `math.random` | xoshiro256**, the generator PUC-Rio Lua 5.5 uses, so seeded sequences match | `lunaferra-stdlib` (M3.7) |
 | Number printing and `string.format` | Float formatting of Lunaferra's own, matching PUC-Rio's output | `lunaferra-stdlib` (M3.4) |
 | x86-64 and AArch64 machine code | Encoders of Lunaferra's own | `lunaferra-jit` (M5.2, M13.1) |

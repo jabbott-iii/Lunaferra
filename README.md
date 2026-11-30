@@ -28,8 +28,11 @@ defines the instructions that the compiler will emit and the VM will run, each p
 word, and the prototypes that hold a compiled function's code. The VM's crate has its heap: arenas
 that keep objects in slots they reuse, handles that detect a freed slot, a count of the references
 to each object, a loop that frees everything an object alone kept alive without recursion, and a
-count of the heap's bytes by fixed charges, the same on every target. The other crates hold
-only their documentation, except the test tools: the test kit, which has a seeded random
+count of the heap's bytes by fixed charges, the same on every target. It also has the values that
+registers will hold, and strings: immutable byte strings, with one copy kept of each string of 40
+bytes or fewer. Each state hashes its strings under a seed of its own, random unless the host gives
+one, so a script can't choose strings that collide. The other crates hold only their
+documentation, except the test tools: the test kit, which has a seeded random
 generator, a property-test runner, and a generator of valid Lunaferra programs; the fuzzer, which
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and
 `xtask`, whose `cargo xtask coverage` measures which lines and regions of code the tests run, whose
@@ -38,9 +41,8 @@ prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targ
 lexer and the parser, and two test the fuzzer itself. The three conformance scripts, `hello.lua`,
 `lexer.lua`, and `syntax_errors.lua`, have their twins' output recorded, and wait for the
 conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.3 in the
-[roadmap](docs/roadmap.md), which builds the VM's values and its strings, keeping one copy of each
-short string.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.4 in the
+[roadmap](docs/roadmap.md), which builds the VM's tables.
 
 ## What is planned
 

@@ -25,6 +25,33 @@ seeded per state: from the standard library's `RandomState` by default, so a scr
 keys that collide, or from `Options::hash_seed` when a host needs runs to repeat exactly
 ([`lunaferra.md`](lunaferra.md)).
 
+The hash is SipHash-1-3, a keyed hash whose output no one can predict without its key, written in
+`lunaferra-vm` (ADR-0043: strings hash with SipHash-1-3 of Lunaferra's own). A state's 64-bit seed
+expands into SipHash's 128-bit key as the first two outputs of SplitMix64 started from the seed, so
+the same seed gives the same hashes on every target and with every Rust release, and so the same
+`pairs` order (ADR-0020: reference keys hashed by handle, and probe steps bounded).
+
+Built in M2.3 as `lunaferra_vm::Heap`, which holds a state's strings and its seed, and
+`lunaferra_vm::Value`, which holds a number, a boolean, `nil`, or a string's handle until later
+tasks add the other kinds of object:
+
+- `Heap::create_string` returns the live short string with the same bytes, with one more
+  reference, or makes a new string. `Heap::new` takes its seed from `RandomState`, and
+  `Heap::with_seed` takes the caller's.
+- The intern table is a hash set of the live short strings, with open addressing (each entry sits
+  in the table's own array of buckets, not in a list per bucket): an entry goes in the first empty
+  bucket at or after the one its hash's low bits pick, and the table doubles before an entry would
+  fill more than 3/4 of its buckets. A removal moves back the entries after it that a lookup would
+  otherwise miss, so it leaves no marker behind.
+- A short string leaves the intern table when its last reference is dropped, before its arena frees
+  it, so the table holds only live strings, and making a string with the same bytes then makes a
+  new one.
+- `Heap::strings_equal` compares two short strings by handle and two long ones by their bytes, and
+  `Heap::string_hash` hashes a long string the first time it is asked, and keeps the hash.
+
+M2.4 counts each probe step past the first as one work unit against the instruction limit, in the
+intern table as in tables (ADR-0020, ADR-0043).
+
 `s = s + t` and `s += t` on a local append to `s` in place when its count shows that nothing else
 holds it and it is longer than 40 bytes, so it isn't interned (ADR-0032: strings and lists grow in
 place when only one place holds them). The result is the value a copy would give, the append drops
@@ -167,6 +194,9 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
    and off.
 7. An append in place gives the value a copy would, and only when nothing else holds the value.
 8. Working out a hint never changes an error's message or what the script sees.
+9. Two live short strings with the same bytes are one object, and the intern table holds exactly
+   the live short strings.
+10. A seed gives the same string hashes on every target, in every run, and with every Rust release.
 
 ## Tests
 
@@ -181,3 +211,11 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   compares each result with a copy (M4.9).
 - Invariant 8: `tests/conformance/errors.lua` prints each caught message, which stays its recorded
   output with hints on (M2.20).
+- Invariant 9: `crates/vm/tests/strings.rs` runs generated sequences of creating, copying, and
+  releasing strings against a model, and checks that held short strings with the same bytes share
+  one handle; unit tests in `crates/vm/src/string.rs` check the intern table's buckets after each
+  insertion, removal, and growth, and that a string leaves the table with its last reference.
+- Invariant 10: `crates/vm/tests/strings.rs` pins the hashes of five strings under three fixed
+  seeds, and checks that two states with the same seed hash generated strings alike; unit tests in
+  `crates/vm/src/hash.rs` check the same code run as SipHash-2-4 against the standard library's
+  `SipHasher` and the SipHash paper's test vector, and SipHash-1-3 against CPython 3.12's hashes.

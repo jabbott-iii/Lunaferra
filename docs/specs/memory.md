@@ -98,6 +98,10 @@ A `Value` is 16 bytes, the same size as PUC-Rio's. Lunaferra has no light userda
 no C API (ADR-0017). Classes and instances appear as variants of their own once ADR-0007 settles
 how `type` reports them.
 
+Built in M2.3 as `lunaferra_vm::Value`, with `Nil`, `Boolean`, `Integer`, `Float`, and `String`.
+Each later task adds the variant of the object it builds, so the enum is `#[non_exhaustive]` until
+the last one joins. `lunaferra_vm::Heap` implements `Arenas` with `Value` as its counted reference.
+
 ## Object IDs
 
 Lua code never sees a handle or an address. Wherever PUC-Rio would show an object's address,
@@ -124,9 +128,10 @@ Every place that holds a `Value` holds a counted reference:
   ([`lunaferra.md`](lunaferra.md)).
 
 Copying a value into one of these increments its count, and overwriting or dropping one decrements
-it. A count that would pass `u32::MAX` stays at `u32::MAX`, and that object is freed only when the
-state is dropped. The memory limit makes this unreachable in practice, because four billion
-references need at least 64 GB.
+it. The string intern table names its strings without counting them: a short string leaves it when
+its last counted reference goes ([`vm.md`](vm.md#strings)). A count that would pass `u32::MAX`
+stays at `u32::MAX`, and that object is freed only when the state is dropped. The memory limit
+makes this unreachable in practice, because four billion references need at least 64 GB.
 
 ## Freeing
 
@@ -326,7 +331,16 @@ and every buffer.
   the system refuses the allocation, returns `Error::OutOfMemory`, whose message is
   `not enough memory`.
 
-No kind of object has a charge yet. Strings, in M2.3, are the first to record one here.
+Each task that builds a kind of object or a buffer records its charges here:
+
+| What | Charge | Task |
+| :- | :- | :- |
+| A string | 48 bytes for its object, and 1 for each of its bytes | M2.3 |
+| An entry of the string intern table | 32 bytes for each short string the table holds: four thirds of a bucket of 24 bytes, the buckets each entry takes when the table is fullest, at 3/4 | M2.3 |
+
+The intern table's buckets grow by the rule above, before an entry would fill more than 3/4 of
+them, and never shrink. Like an arena's free slots, its empty buckets count nothing beyond the
+entries' charges.
 
 ## `collectgarbage`
 

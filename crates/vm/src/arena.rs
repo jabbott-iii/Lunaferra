@@ -65,6 +65,35 @@ struct Slot<T> {
 /// retired instead of freed: no handle ever names it again, so a stale handle never matches a
 /// reused slot.
 ///
+/// # Example
+///
+/// ```
+/// use lunaferra_vm::{Arena, Error, Meter, Object};
+///
+/// # fn main() -> Result<(), Error> {
+/// struct Point(i32, i32);
+///
+/// impl Object for Point {
+///     const CHARGE: u64 = 24;
+/// }
+///
+/// let mut meter = Meter::new();
+/// let mut points = Arena::new();
+/// let point = points.insert(Point(3, 4), &mut meter)?;
+/// assert_eq!(points.get(point)?.0, 3);
+/// assert_eq!(meter.bytes(), 24);
+///
+/// // A second reference, then both dropped: the point is freed, and its handle goes stale.
+/// points.increment(point)?;
+/// points.decrement(point)?;
+/// points.decrement(point)?;
+/// assert!(points.take_dying(&mut meter).is_some());
+/// assert_eq!(points.get(point).err(), Some(Error::StaleHandle(point)));
+/// assert_eq!(meter.bytes(), 0);
+/// # Ok(())
+/// # }
+/// ```
+///
 /// [`Arenas`]: crate::Arenas
 #[derive(Debug)]
 pub struct Arena<T> {

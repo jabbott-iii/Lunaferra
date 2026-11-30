@@ -624,7 +624,8 @@ it is `Proposed`, and no code may depend on it.
 ## ADR-0020 — Bound the probe steps of table operations, and hash reference keys by handle
 
 - **Status:** Accepted; on 2026-11-24 the owner chose counting over a cap for the bound, which
-  [`specs/vm.md`](specs/vm.md#tables) records
+  [`specs/vm.md`](specs/vm.md#tables) records; ADR-0043 extends the counting to the string intern
+  table
 - **Date:** 2026-11-24
 - **Context:**
   - A table's hash part uses open addressing on the state's hash seed
@@ -2118,3 +2119,75 @@ it is `Proposed`, and no code may depend on it.
     memory limit with `load`.
 - **Revisit when:** a source is found that reads past 176 bytes per byte, or a host can't load a
   source it needs because its memory limit refuses the reading.
+
+## ADR-0043 — Hash strings with SipHash-1-3 of Lunaferra's own, and count intern table probes
+
+- **Status:** Accepted
+- **Date:** 2026-11-30
+- **Context:**
+  - M2.3 builds strings, the intern table that keeps one copy of each string of 40 bytes or fewer,
+    and each state's hash seed. [`specs/vm.md`](specs/vm.md#strings) says the seed is random by
+    default "so a script can't choose keys that collide", and ADR-0020 (reference keys hashed by
+    handle, and probe steps bounded) says a fixed seed gives the same `pairs` order in every run.
+    No document named the hash function.
+  - A random seed keeps a script from choosing keys that collide only if the hash is a keyed
+    pseudorandom function: one whose output no one can predict without its key. Weaker hashes have
+    collisions that hold under every seed: Aumasson, Bernstein, and Boßlet showed them for
+    MurmurHash and CityHash in "Hash-flooding DoS reloaded" (2012). SipHash, by Aumasson and
+    Bernstein, was designed for this job. Rust's `HashMap` and CPython 3.12's string hash use
+    SipHash-1-3, which runs one round for each 8-byte block of input and three to finish.
+  - The hash must give the same bits on every target and with every Rust release, because a fixed
+    seed must give the same `pairs` order everywhere (ADR-0020, and ADR-0021: bytes counted alike
+    on all targets). The standard library's `DefaultHasher` computes SipHash-1-3 in Rust 1.100.0,
+    but its documentation says its algorithm may change between releases. Its `SipHasher` computes
+    SipHash-2-4, the paper's version, and is fixed, but deprecated since Rust 1.13.
+  - `.claude/rules/dependencies.md` treats homemade cryptography as a security hole. SipHash is a
+    keyed pseudorandom function, but here its only job is to keep scripts from choosing colliding
+    keys: a bug in it would weaken that defense, and would expose no secret.
+  - Interning probes a hash table keyed by the same hash. Under a seed a script knows, the script
+    can make many short strings fall on one walk of that table, as ADR-0020 says it can for a Lua
+    table, but ADR-0020 counts probe steps only for tables.
+  - On 2026-11-30 the agent put four hashes to the owner: SipHash-1-3 of Lunaferra's own, whose
+    rounds run as SipHash-2-4 in tests against the standard library's; the same code running
+    SipHash-2-4 in production; the standard library's deprecated `SipHasher`; and PUC-Rio Lua's
+    seeded shift-and-add hash. It also asked whether the intern table's probe steps should count
+    as work units, as a table's do.
+- **Decision** (the owner chose the first hash, and to count intern probes in M2.4, on
+  2026-11-30):
+  - Strings hash with SipHash-1-3, written in `lunaferra-vm`. A state's 64-bit seed expands into
+    SipHash's 128-bit key as the first two outputs of SplitMix64 started from the seed. Tests run
+    the same code as SipHash-2-4 against the standard library's `SipHasher` and the SipHash paper's
+    test vector, check SipHash-1-3 against the hashes CPython 3.12 gives, and pin the hashes of a
+    few strings under fixed seeds, so that any change to them fails.
+  - Each probe step past the first in the intern table counts as one work unit, as a table's does
+    under ADR-0020. M2.4, which builds that count for tables, builds it for the intern table too,
+    and M3.2 enforces the instruction limit on both.
+- **Consequences:**
+  - Good: under a random seed, a script can't tell which strings collide, in the intern table or
+    in a Lua table. Under a fixed seed, every target and every Rust release gives the same hashes,
+    so the same `pairs` order.
+  - Good: the hash uses no deprecated API, and the tests check it against two implementations
+    written by others.
+  - Bad: about 60 lines of hashing code of the project's own, checked by tests against references
+    rather than reviewed by cryptographers. A bug would weaken the defense against crafted
+    collisions.
+  - Bad: the seed has 64 bits, so the key holds 64 bits of randomness, not 128.
+  - Bad: how SipHash-1-3's speed compares with PUC-Rio's hash isn't measured yet.
+  - Follow-up: M2.4 counts the intern table's probe steps with a table's; M3.2 enforces the limit
+    on both and tests it against crafted strings; M3.16 passes a host's seed through; M5.1's
+    benchmark scripts, which time Lunaferra against PUC-Rio, show what the hash costs in scripts
+    that make strings.
+- **Alternatives considered:**
+  - SipHash-2-4 of the project's own: every hash in production checked directly against the
+    standard library's, but 1.5 to 1.8 times the rounds of SipHash-1-3 for a string of 40 bytes
+    or fewer.
+  - The standard library's `SipHasher`: no hashing code of the project's own, but a deprecated API,
+    and SipHash-2-4.
+  - The standard library's `DefaultHasher`: SipHash-1-3 today, but unspecified, so a host built
+    with another Rust release could get another `pairs` order under the same seed.
+  - PUC-Rio Lua's hash, seeded: no pseudorandom function, so a random seed might not keep a script
+    from finding collisions, which would leave only ADR-0020's counting.
+  - Leave the intern table's probes uncounted: under a seed a script knows, making strings could
+    be made to run long.
+- **Revisit when:** M5.1's benchmarks show string hashing among the costs that keep a budget out of
+  reach, or someone publishes a way to find SipHash-1-3 collisions without its key.

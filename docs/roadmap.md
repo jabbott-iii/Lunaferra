@@ -906,11 +906,25 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       allocations counts exactly the bytes its charges add up to.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.3 — vm: values, strings, and interning**
+- [x] **M2.3 — vm: values, strings, and interning**
   - Note (from M2.2): The heap is generic: implement `Arenas` for the state's set of arenas, with
     `Value` as its `Ref`, and take from the arenas in a fixed order in `free_dying`. Record the
     string charge in [`specs/memory.md`](specs/memory.md#charges-and-growth), the first kind's, and
     charge each string's bytes to the `Meter`.
+  - Note: 2026-11-30, the owner chose SipHash-1-3 of Lunaferra's own for the string hash, and to
+    count the intern table's probe steps in M2.4, with a table's (ADR-0043: strings hash with
+    SipHash-1-3, and the intern table's probes count as work units).
+  - Note: Built on 2026-11-30 as `Heap` and `Value` in `lunaferra-vm`, as
+    [`specs/vm.md`](specs/vm.md#strings) describes. `Value` has `Nil`, `Boolean`, `Integer`,
+    `Float`, and `String` only, and is `#[non_exhaustive]` until each later task adds its object's
+    variant. A seed is a `u64`, which SplitMix64 expands into SipHash's key; `Heap::new` takes one
+    from `RandomState`, and on `wasm32-unknown-unknown` that seed is predictable, so M3.16 passes
+    the host's. A short string leaves the intern table when its last reference goes, before its
+    arena frees it. A string counts 48 bytes, 1 for each byte, and 32 for its intern table entry.
+  - Note: SipHash-1-3 matches CPython 3.12's `hash` of `bytes` under `PYTHONHASHSEED=0` and the
+    standard library's `DefaultHasher` in Rust 1.100.0, both keyed with 0, for inputs of 1 to 64
+    bytes; the unit tests keep CPython's values. Raw equality of numbers and of other objects is
+    left to M2.4 and M2.9: `Heap::strings_equal` compares only strings.
   - Depends: M2.2
   - Do:
     - Build `Value`, strings, interning of short strings, and the per-state hash seed, random
@@ -924,6 +938,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note: 2026-11-24, the owner's choice (ADR-0020): probe steps count against the instruction
     limit, not a cap.
   - Note: 2026-11-24, the owner's choice (ADR-0023): the array part holds keys 0 to n − 1.
+  - Note (from M2.3): 2026-11-30, the owner's choice (ADR-0043): count each probe step past the
+    first in the string intern table (`Interned` in `crates/vm/src/string.rs`) as a work unit too,
+    reported the same way as a table's. Add tables as a `Value` variant and an arena in `Heap`,
+    which `free_dying` takes from in a fixed order with the strings' arena. `Heap::string_hash`
+    gives a string key's hash under the state's seed, and `Heap::strings_equal` compares two
+    strings.
   - Depends: M2.3
   - Do:
     - Build tables with an array part for keys 0 to n − 1 and a hash part, a count of entries
