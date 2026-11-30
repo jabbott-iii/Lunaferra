@@ -17,6 +17,15 @@ pub enum Error {
     /// The system refused an allocation, or an arena already holds as many slots as a handle can
     /// name. Its message is PUC-Rio Lua's for a failed allocation.
     OutOfMemory,
+    /// A table was given `nil` as the key of an entry to set. Its message is PUC-Rio Lua 5.5.1's.
+    IndexIsNil,
+    /// A table was given NaN as the key of an entry to set. Its message is PUC-Rio Lua 5.5.1's.
+    IndexIsNan,
+    /// `next` was given a key that the table doesn't hold. Its message is PUC-Rio Lua 5.5.1's.
+    InvalidKeyToNext,
+    /// A table was asked for an array part of more than 2^31 slots, or a hash part of more than
+    /// 2^30 nodes. Its message is PUC-Rio Lua 5.5.1's.
+    TableOverflow,
 }
 
 impl fmt::Display for Error {
@@ -28,6 +37,10 @@ impl fmt::Display for Error {
                 handle.index, handle.generation
             ),
             Self::OutOfMemory => f.write_str("not enough memory"),
+            Self::IndexIsNil => f.write_str("table index is nil"),
+            Self::IndexIsNan => f.write_str("table index is NaN"),
+            Self::InvalidKeyToNext => f.write_str("invalid key to 'next'"),
+            Self::TableOverflow => f.write_str("table overflow"),
         }
     }
 }
@@ -60,6 +73,14 @@ mod tests {
     #[test]
     fn out_of_memory_has_the_message_lua_gives() {
         assert_eq!(Error::OutOfMemory.to_string(), "not enough memory");
+    }
+
+    #[test]
+    fn the_table_errors_have_the_messages_lua_gives() {
+        assert_eq!(Error::IndexIsNil.to_string(), "table index is nil");
+        assert_eq!(Error::IndexIsNan.to_string(), "table index is NaN");
+        assert_eq!(Error::InvalidKeyToNext.to_string(), "invalid key to 'next'");
+        assert_eq!(Error::TableOverflow.to_string(), "table overflow");
     }
 
     #[test]

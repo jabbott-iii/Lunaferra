@@ -1,16 +1,19 @@
-//! The heap of one state: its arenas, the count of their bytes, and the seed its hashes use. The
-//! values that refer into it are its counted references.
+//! The heap of one state: its arenas, the count of their bytes, the count of work units its hash
+//! tables' probes take, and the seed its hashes use. The values that refer into it are its counted
+//! references.
 
 use crate::hash::{self, Key};
 use crate::string::Strings;
-use crate::{Arenas, Error, Handle, Meter, Value};
+use crate::table::{self, Context, KeyChange, Table};
+use crate::work::Work;
+use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 
-/// The heap of one state: the objects its [`Value`]s refer to, the count of their bytes, and the
-/// seed that its string hashes use.
+/// The heap of one state: the objects its [`Value`]s refer to, the count of their bytes, the count
+/// of the work units its hash tables' probes take, and the seed that its hashes use.
 ///
-/// A heap holds strings. The memory spec's other kinds of object join it from M2.4 on, each in an
-/// arena of its own. It implements [`Arenas`] with [`Value`] as its counted reference, so
-/// [`Arenas::release`] drops a value, and frees what only that value kept alive.
+/// A heap holds strings and tables. The memory spec's other kinds of object join it from M2.8 on,
+/// each in an arena of its own. It implements [`Arenas`] with [`Value`] as its counted reference,
+/// so [`Arenas::release`] drops a value, and frees what only that value kept alive.
 ///
 /// # Strings
 ///
@@ -19,12 +22,34 @@ use crate::{Arenas, Error, Handle, Meter, Value};
 /// same object, and compare by handle. Longer strings are compared by their bytes, and hashed the
 /// first time [`Heap::string_hash`] asks.
 ///
+/// # Tables
+///
+/// A table maps keys to values. Its array part holds the values of the integer keys 0 to n − 1,
+/// and its hash part every other key, as the [VM spec] describes. [`Heap::create_table`] makes
+/// one, [`Heap::table_get`] and [`Heap::table_set`] read and write its entries without
+/// metamethods, [`Heap::table_length`] gives `#t`, and [`Heap::table_next`] walks its entries.
+///
+/// Where a table has several borders, `#t` gives the one PUC-Rio Lua 5.5.1 gives for the same table
+/// with every integer key one higher, built by the same operations: the table's sizes, its nodes,
+/// and the hint `#` starts from follow PUC-Rio's.
+///
+/// A table holds a counted reference to each value it holds, and to the key of each entry. Setting
+/// an entry's value to `nil` deletes the entry and drops both.
+///
+/// # Work units
+///
+/// Each probe step past the first in a hash table, a table's hash part or the intern table of
+/// short strings, counts one work unit, which [`Heap::work_units`] reports, so that the instruction
+/// limit can stop a script whose keys were crafted to collide (ADR-0020, ADR-0043).
+///
 /// # The hash seed
 ///
 /// Every string hash depends on the heap's seed, which [`Heap::new`] takes at random, so that a
 /// script can't predict which strings collide in a hash table. [`Heap::with_seed`] fixes it, for
 /// a host that needs runs to repeat exactly: two heaps with the same seed hash every string alike,
-/// on every target.
+/// on every target, and two that do the same things in the same order visit each table's keys in
+/// the same order. A table used as a key hashes by its handle, mixed with the seed, never by an
+/// address.
 ///
 /// # Example
 ///
@@ -47,12 +72,17 @@ use crate::{Arenas, Error, Handle, Meter, Value};
 /// # Ok(())
 /// # }
 /// ```
+///
+/// [VM spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/vm.md#tables
 #[derive(Debug)]
 pub struct Heap {
     strings: Strings,
+    tables: Arena<Table>,
     meter: Meter,
+    work: Work,
     seed: u64,
     key: Key,
+    border: u32,
 }
 
 impl Heap {
@@ -71,9 +101,12 @@ impl Heap {
     pub const fn with_seed(seed: u64) -> Self {
         Self {
             strings: Strings::new(),
+            tables: Arena::new(),
             meter: Meter::new(),
+            work: Work::new(),
             seed,
             key: Key::from_seed(seed),
+            border: hash::border_bits(seed),
         }
     }
 
@@ -90,6 +123,14 @@ impl Heap {
         self.meter.bytes()
     }
 
+    /// Returns the work units the heap has counted since it was made: one for each probe step past
+    /// the first in a table's hash part or in the intern table of short strings. The count stops
+    /// at `u64::MAX`.
+    #[must_use]
+    pub const fn work_units(&self) -> u64 {
+        self.work.units()
+    }
+
     /// Returns a string with `bytes`, as a counted reference that the caller owns.
     ///
     /// For 40 bytes or fewer, it returns the live string with those bytes, if there is one, with
@@ -102,7 +143,7 @@ impl Heap {
     /// already holds `u32::MAX` strings.
     pub fn create_string(&mut self, bytes: &[u8]) -> Result<Value, Error> {
         self.strings
-            .create(bytes, self.key, &mut self.meter)
+            .create(bytes, self.key, &mut self.meter, &mut self.work)
             .map(Value::String)
     }
 
@@ -149,7 +190,174 @@ impl Heap {
         match value {
             Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Float(_) => Ok(()),
             Value::String(handle) => self.strings.increment(handle),
+            Value::Table(handle) => self.tables.increment(handle),
         }
+    }
+
+    /// Returns a new, empty table, as a counted reference that the caller owns, with an array part
+    /// of `array` slots and a hash part with room for `hash` keys, as a table constructor asks for.
+    ///
+    /// A table counts 88 bytes, 16 for each slot of its array part, and 40 for each node of its
+    /// hash part, whose number of nodes is the power of two at or above `hash`, or 0 for 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TableOverflow`] when `array` is more than 2^31 or `hash` more than 2^30,
+    /// and [`Error::OutOfMemory`] when the system refuses an allocation, or the tables' arena
+    /// already holds `u32::MAX` tables.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Arenas, Error, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(3);
+    /// // `{10, nil, 30}`: room for three positional fields, with the keys 0, 1, and 2.
+    /// let table = heap.create_table(3, 0)?;
+    /// if let Value::Table(handle) = table {
+    ///     heap.table_set(handle, Value::Integer(0), Value::Integer(10))?;
+    ///     heap.table_set(handle, Value::Integer(2), Value::Integer(30))?;
+    ///     assert_eq!(heap.table_get(handle, Value::Float(2.0))?, Value::Integer(30));
+    ///     // Both 1 and 3 are borders; PUC-Rio Lua 5.5.1 gives 1 for its twin's table.
+    ///     assert_eq!(heap.table_length(handle)?, 1);
+    ///     assert_eq!(heap.table_entries(handle)?, 2);
+    /// }
+    /// heap.release(table)?;
+    /// assert_eq!(heap.bytes(), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn create_table(&mut self, array: usize, hash: usize) -> Result<Value, Error> {
+        Table::new(array, hash)
+            .and_then(|table| {
+                let charge = table.parts_charge();
+                self.tables
+                    .insert(table, &mut self.meter)
+                    .inspect(|_| self.meter.charge(charge))
+            })
+            .map(Value::Table)
+    }
+
+    /// Returns the value of `key` in the table `table` names, without metamethods, as a counted
+    /// reference that the caller owns; `nil` when the table has none. A float with an integer
+    /// value, such as `2.0`, reads the integer's entry, and `nil` and NaN read `nil`.
+    ///
+    /// A key that names no live object is in no table, so it reads `nil`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `table` names no live table.
+    pub fn table_get(&mut self, table: Handle, key: Value) -> Result<Value, Error> {
+        let (tables, mut cx, _) = self.tables_and_context();
+        let value = tables.get(table).map(|table| table.get(key, &mut cx))?;
+        self.increment(value).map(|()| value)
+    }
+
+    /// Sets the value of `key` in the table `table` names to `value`, without metamethods. The
+    /// table counts its own references to `key` and `value`, so the caller keeps its own.
+    ///
+    /// A float with an integer value, such as `2.0`, is stored as the integer. Setting a value to
+    /// `nil` deletes the entry and drops the table's references to its key and its value. Setting
+    /// a new key may rehash the table, which sizes both parts again as PUC-Rio Lua 5.5.1 would.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IndexIsNil`] when `key` is `nil`, and [`Error::IndexIsNan`] when it is
+    /// NaN, whatever `value` is. Returns [`Error::StaleHandle`] when `table` names no live table,
+    /// or `key` or `value` refers to no live object, and [`Error::OutOfMemory`] when a rehash
+    /// can't allocate. The table is unchanged after an error.
+    pub fn table_set(&mut self, table: Handle, key: Value, value: Value) -> Result<(), Error> {
+        let key = table::key(key)?;
+        // The table's own references, counted first, so that a stale key or value changes nothing.
+        self.increment(key)?;
+        self.increment(value)
+            .or_else(|error| self.release(key).and(Err(error)))?;
+        let (tables, mut cx, meter) = self.tables_and_context();
+        let stored = tables
+            .get_mut(table)
+            .and_then(|table| table.set(key, value, &mut cx, meter));
+        match stored {
+            Ok(stored) => {
+                let old = self.release(stored.old);
+                let key = match stored.key {
+                    KeyChange::Same => self.release(key),
+                    KeyChange::Added => Ok(()),
+                    KeyChange::Dropped(held) => self.release(key).and(self.release(held)),
+                };
+                old.and(key)
+            }
+            Err(error) => self.release(value).and(self.release(key)).and(Err(error)),
+        }
+    }
+
+    /// Returns `#t` for the table `table` names, without metamethods: a border, an n where the key
+    /// n − 1 has a value and n has none, or 0 when 0 has none. When the table has several borders,
+    /// it returns the one PUC-Rio Lua 5.5.1 returns for the same table with every integer key one
+    /// higher.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `table` names no live table.
+    pub fn table_length(&mut self, table: Handle) -> Result<i64, Error> {
+        let (tables, mut cx, _) = self.tables_and_context();
+        tables
+            .get_mut(table)
+            .map(|table| i64::try_from(table.length(&mut cx)).unwrap_or(i64::MAX))
+    }
+
+    /// Returns the entry after `key` in the table `table` names, or its first entry when `key` is
+    /// `nil`, as `next` does, with the key and the value as counted references that the caller
+    /// owns. Returns `None` after the last entry.
+    ///
+    /// The array part comes first, in order, then the hash part. A loop may set the value of the
+    /// key it is on to `nil` and go on from that key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidKeyToNext`] when the table doesn't hold `key`, and
+    /// [`Error::StaleHandle`] when `table` names no live table.
+    pub fn table_next(
+        &mut self,
+        table: Handle,
+        key: Value,
+    ) -> Result<Option<(Value, Value)>, Error> {
+        let (tables, mut cx, _) = self.tables_and_context();
+        match tables
+            .get(table)
+            .and_then(|table| table.next(key, &mut cx))?
+        {
+            Some((key, value)) => self
+                .increment(key)
+                .and(self.increment(value))
+                .map(|()| Some((key, value))),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the number of entries in the table `table` names, the keys whose value isn't `nil`.
+    /// A table with no entries and no metatable is false in a truth test (ADR-0025).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `table` names no live table.
+    pub fn table_entries(&self, table: Handle) -> Result<usize, Error> {
+        self.tables.get(table).map(Table::entries)
+    }
+
+    /// Returns the tables' arena, what a table needs from the rest of the heap, and the meter,
+    /// borrowed apart.
+    fn tables_and_context(&mut self) -> (&mut Arena<Table>, Context<'_>, &mut Meter) {
+        (
+            &mut self.tables,
+            Context {
+                strings: &mut self.strings,
+                key: self.key,
+                border: self.border,
+                work: &mut self.work,
+            },
+            &mut self.meter,
+        )
     }
 }
 
@@ -169,13 +377,32 @@ impl Arenas for Heap {
     fn decrement(&mut self, reference: Value) -> Result<(), Error> {
         match reference {
             Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Float(_) => Ok(()),
-            Value::String(handle) => self.strings.decrement(handle, &mut self.meter),
+            Value::String(handle) => {
+                self.strings
+                    .decrement(handle, &mut self.meter, &mut self.work)
+            }
+            Value::Table(handle) => self.tables.decrement(handle),
         }
     }
 
-    /// Frees one dying object. Strings, the only kind yet, hold no references, so freeing one
-    /// frees nothing else.
+    /// Frees one dying object, taking from the arenas in the order of the memory spec's table of
+    /// them: strings, then tables. A string holds no references. A table drops its references to
+    /// every key and value it holds, so those whose count reaches 0 join their dying lists.
     fn free_dying(&mut self) -> Result<bool, Error> {
-        Ok(self.strings.take_dying(&mut self.meter))
+        if self.strings.take_dying(&mut self.meter) {
+            return Ok(true);
+        }
+        match self.tables.take_dying(&mut self.meter) {
+            Some(table) => {
+                self.meter.refund(table.parts_charge());
+                // Every reference is dropped, even after one fails, so that no count is left high.
+                let mut dropped = Ok(true);
+                for value in table.into_references() {
+                    dropped = dropped.and(self.decrement(value).map(|()| true));
+                }
+                dropped
+            }
+            None => Ok(false),
+        }
     }
 }

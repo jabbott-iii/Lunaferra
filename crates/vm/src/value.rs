@@ -5,14 +5,14 @@ use crate::Handle;
 
 /// A value of Lunaferra's language.
 ///
-/// A number, a boolean, or `nil` is held whole. A string is an object in a [`Heap`], and the value
-/// holds its [`Handle`]. Each place that holds a value that refers to an object holds one counted
-/// reference to it: copying the value into another place calls [`Heap::increment`], and dropping
-/// it calls [`Arenas::release`] (see the [memory spec]).
+/// A number, a boolean, or `nil` is held whole. A string or a table is an object in a [`Heap`],
+/// and the value holds its [`Handle`]. Each place that holds a value that refers to an object holds
+/// one counted reference to it: copying the value into another place calls [`Heap::increment`],
+/// and dropping it calls [`Arenas::release`] (see the [memory spec]).
 ///
-/// The tables, lists, tuples, sets, functions, userdata, and threads of the memory spec join as
-/// variants when the tasks that build their objects land, from M2.4 on, so the enum is
-/// `#[non_exhaustive]` until then. A `Value` takes 16 bytes, as PUC-Rio Lua's does.
+/// The lists, tuples, sets, functions, userdata, and threads of the memory spec join as variants
+/// when the tasks that build their objects land, from M2.8 on, so the enum is `#[non_exhaustive]`
+/// until then. A `Value` takes 16 bytes, as PUC-Rio Lua's does.
 ///
 /// `==` on two `Value`s compares their variants and what they hold, so it isn't the language's
 /// equality: `Integer(1)` and `Float(1.0)` differ, and so do two long strings with the same
@@ -37,6 +37,8 @@ pub enum Value {
     Float(f64),
     /// An immutable byte string in the heap.
     String(Handle),
+    /// A table in the heap.
+    Table(Handle),
 }
 
 #[cfg(test)]

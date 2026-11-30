@@ -7,6 +7,7 @@ use std::mem;
 
 use crate::hash::Key;
 use crate::meter::{self, Meter};
+use crate::work::Work;
 use crate::{Arena, Error, Handle, Object};
 
 /// The longest string the heap interns, in bytes, as the VM spec sets.
@@ -69,27 +70,29 @@ impl Strings {
     /// has gets that one, with one more reference; any other gets a new string.
     ///
     /// A new string charges its object's charge and 1 for each byte, and a new short string 32
-    /// more for its entry in the intern table.
+    /// more for its entry in the intern table. Each probe step past the first in the intern table
+    /// counts one unit of `work`.
     pub(crate) fn create(
         &mut self,
         bytes: &[u8],
         key: Key,
         meter: &mut Meter,
+        work: &mut Work,
     ) -> Result<Handle, Error> {
         if bytes.len() > SHORT_MAX {
             return insert(&mut self.arena, bytes, None, meter);
         }
         let hash = key.hash(bytes);
-        match self.interned.find(&self.arena, hash, bytes) {
+        match self.interned.find(&self.arena, hash, bytes, work) {
             Some(handle) => self.arena.increment(handle).map(|()| handle),
             // The table makes room before the string exists, so that a refused allocation leaves
             // no string without its entry.
             None => self
                 .interned
-                .reserve()
+                .reserve(work)
                 .and_then(|()| insert(&mut self.arena, bytes, Some(hash), meter))
                 .inspect(|&handle| {
-                    self.interned.insert(Entry { hash, handle });
+                    self.interned.insert(Entry { hash, handle }, work);
                     meter.charge(ENTRY_CHARGE);
                 }),
         }
@@ -122,13 +125,19 @@ impl Strings {
     }
 
     /// Drops a reference to the string `handle` names. A short string whose last reference goes
-    /// leaves the intern table, and refunds its entry's charge to `meter`.
-    pub(crate) fn decrement(&mut self, handle: Handle, meter: &mut Meter) -> Result<(), Error> {
+    /// leaves the intern table, and refunds its entry's charge to `meter`; each probe step past the
+    /// first in the intern table counts one unit of `work`.
+    pub(crate) fn decrement(
+        &mut self,
+        handle: Handle,
+        meter: &mut Meter,
+        work: &mut Work,
+    ) -> Result<(), Error> {
         if let Ok(string) = self.arena.get(handle)
             && let Some(hash) = string.interned_hash()
             && self.arena.count(handle) == Ok(1)
         {
-            self.interned.remove(hash, handle);
+            self.interned.remove(hash, handle, work);
             meter.refund(ENTRY_CHARGE);
         }
         self.arena.decrement(handle)
@@ -191,6 +200,10 @@ struct Entry {
 /// to the first empty one. The number of buckets is a power of two that grows by the memory
 /// spec's growth rule before an insertion would fill more than 3/4 of them, so a walk always ends
 /// at an empty bucket. A removal shifts back the entries after it instead of leaving a marker.
+///
+/// Each bucket that a lookup, an insertion, or a removal examines after its first counts one work
+/// unit (ADR-0043: the intern table's probes count as work units), so that strings crafted to
+/// collide under a seed a script knows are stopped by the instruction limit.
 #[derive(Debug, Default)]
 struct Interned {
     buckets: Vec<Option<Entry>>,
@@ -200,8 +213,11 @@ struct Interned {
 impl Interned {
     /// Returns the handle of the string whose hash is `hash` and whose bytes are `bytes`, if the
     /// table holds one.
-    fn find(&self, arena: &Arena<Str>, hash: u64, bytes: &[u8]) -> Option<Handle> {
-        self.probe(hash)
+    fn find(&self, arena: &Arena<Str>, hash: u64, bytes: &[u8], work: &mut Work) -> Option<Handle> {
+        let mut walked = 0;
+        let found = self
+            .probe(hash)
+            .inspect(|_| walked += 1)
             .map(|(_, entry)| entry)
             .find(|entry| {
                 entry.hash == hash
@@ -209,12 +225,16 @@ impl Interned {
                         .get(entry.handle)
                         .is_ok_and(|string| *string.bytes == *bytes)
             })
-            .map(|entry| entry.handle)
+            .map(|entry| entry.handle);
+        // A walk that ends at an empty bucket examined it too, and one that found its string
+        // stopped there.
+        work.add(walked - usize::from(found.is_some()));
+        found
     }
 
     /// Makes room for one more entry, growing the table if the entry would fill more than 3/4 of
     /// its buckets.
-    fn reserve(&mut self) -> Result<(), Error> {
+    fn reserve(&mut self, work: &mut Work) -> Result<(), Error> {
         let capacity = self.buckets.len();
         if self.len < capacity - capacity / 4 {
             return Ok(());
@@ -230,25 +250,28 @@ impl Interned {
                 buckets.resize(grown, None);
                 let old = mem::replace(&mut self.buckets, buckets);
                 for entry in old.into_iter().flatten() {
-                    self.place(entry);
+                    self.place(entry, work);
                 }
             })
     }
 
     /// Adds `entry`, for which [`Interned::reserve`] has made room.
-    fn insert(&mut self, entry: Entry) {
-        self.place(entry);
+    fn insert(&mut self, entry: Entry, work: &mut Work) {
+        self.place(entry, work);
         self.len += 1;
     }
 
     /// Removes the entry for `handle`, whose hash is `hash`, if the table holds one.
-    fn remove(&mut self, hash: u64, handle: Handle) {
+    fn remove(&mut self, hash: u64, handle: Handle, work: &mut Work) {
+        let mut walked = 0;
         let found = self
             .probe(hash)
+            .inspect(|_| walked += 1)
             .find(|(_, entry)| entry.handle == handle)
             .map(|(index, _)| index);
+        work.add(walked - usize::from(found.is_some()));
         if let Some(index) = found {
-            self.shift_back(index);
+            self.shift_back(index, work);
             self.len -= 1;
         }
     }
@@ -265,20 +288,23 @@ impl Interned {
 
     /// Puts `entry` in the first empty bucket at or after its home bucket. The table has one,
     /// because [`Interned::reserve`] keeps a quarter of the buckets empty.
-    fn place(&mut self, entry: Entry) {
+    fn place(&mut self, entry: Entry, work: &mut Work) {
         let mask = self.mask();
         let mut index = home(entry.hash, mask);
         while self.buckets[index].is_some() {
             index = (index + 1) & mask;
+            work.step();
         }
         self.buckets[index] = Some(entry);
     }
 
     /// Empties the bucket at `hole`, and moves back each entry after it whose walk from its home
-    /// bucket passes the hole, so that every walk still reaches its entry.
-    fn shift_back(&mut self, mut hole: usize) {
+    /// bucket passes the hole, so that every walk still reaches its entry. Each bucket it examines
+    /// after the hole counts one unit of `work`, up to the empty bucket that ends the walk.
+    fn shift_back(&mut self, mut hole: usize, work: &mut Work) {
         let mask = self.mask();
         let mut index = (hole + 1) & mask;
+        work.step();
         while let Some(entry) = self.buckets[index] {
             // The walk from the entry's home bucket passes the hole when the entry is at least as
             // far from its home as from the hole.
@@ -289,6 +315,7 @@ impl Interned {
                 hole = index;
             }
             index = (index + 1) & mask;
+            work.step();
         }
         self.buckets[hole] = None;
     }
@@ -325,14 +352,28 @@ mod tests {
         }
     }
 
+    /// Returns a table holding `entries`, added in order, which grows as they need, with the work
+    /// units adding them counted.
+    fn counted_table(entries: &[Entry]) -> (Interned, u64) {
+        let (mut table, mut work) = (Interned::default(), Work::new());
+        for &entry in entries {
+            table.reserve(&mut work).unwrap();
+            table.insert(entry, &mut work);
+        }
+        (table, work.units())
+    }
+
     /// Returns a table holding `entries`, added in order, which grows as they need.
     fn table(entries: &[Entry]) -> Interned {
-        let mut table = Interned::default();
-        for &entry in entries {
-            table.reserve().unwrap();
-            table.insert(entry);
-        }
-        table
+        counted_table(entries).0
+    }
+
+    /// Removes the entry for `handle`, whose hash is `hash`, from `table`, and returns the work
+    /// units the removal counted.
+    fn remove(table: &mut Interned, hash: u64, handle: Handle) -> u64 {
+        let mut work = Work::new();
+        table.remove(hash, handle, &mut work);
+        work.units()
     }
 
     /// Returns the handle numbers in the table's buckets, in order, with `None` for an empty one.
@@ -357,18 +398,22 @@ mod tests {
 
     #[test]
     fn the_table_holds_exactly_the_live_short_strings() {
-        let (mut strings, mut meter) = (Strings::new(), Meter::new());
+        let (mut strings, mut meter, mut work) = (Strings::new(), Meter::new(), Work::new());
         let key = Key::from_seed(1);
-        let short = strings.create(b"short", key, &mut meter).unwrap();
-        let long = strings.create(&[b'l'; 41], key, &mut meter).unwrap();
+        let short = strings
+            .create(b"short", key, &mut meter, &mut work)
+            .unwrap();
+        let long = strings
+            .create(&[b'l'; 41], key, &mut meter, &mut work)
+            .unwrap();
         strings.increment(short).unwrap();
         assert_eq!(interned(&strings), [short]);
 
-        strings.decrement(short, &mut meter).unwrap();
-        strings.decrement(long, &mut meter).unwrap();
+        strings.decrement(short, &mut meter, &mut work).unwrap();
+        strings.decrement(long, &mut meter, &mut work).unwrap();
         assert_eq!(interned(&strings), [short]);
         // The last reference goes: the entry leaves before the arena frees the string.
-        strings.decrement(short, &mut meter).unwrap();
+        strings.decrement(short, &mut meter, &mut work).unwrap();
         assert_eq!(interned(&strings), []);
         assert_eq!(strings.interned.len, 0);
         assert!(strings.take_dying(&mut meter));
@@ -387,15 +432,18 @@ mod tests {
 
     #[test]
     fn the_table_grows_before_it_passes_three_quarters_full() {
-        let mut table = Interned::default();
+        let (mut table, mut work) = (Interned::default(), Work::new());
         let mut capacities = Vec::new();
         for index in 0..7 {
-            table.reserve().unwrap();
-            table.insert(entry(u64::from(index), index));
+            table.reserve(&mut work).unwrap();
+            table.insert(entry(u64::from(index), index), &mut work);
             capacities.push(table.buckets.len());
         }
         assert_eq!(capacities, [4, 4, 4, 8, 8, 8, 16]);
         assert_eq!(table.len, 7);
+        // Each entry has a home bucket of its own, before and after each growth, so no walk goes
+        // past its first bucket.
+        assert_eq!(work.units(), 0);
     }
 
     #[test]
@@ -403,9 +451,10 @@ mod tests {
         // Hashes 3 and 11 share a home bucket among 4 and 8 buckets, and part among 16.
         let mut table = table(&[entry(3, 0), entry(11, 1), entry(4, 2)]);
         assert_eq!(table.buckets.len(), 4);
+        let mut work = Work::new();
         for index in 3..7 {
-            table.reserve().unwrap();
-            table.insert(entry(u64::from(index) + 16, index));
+            table.reserve(&mut work).unwrap();
+            table.insert(entry(u64::from(index) + 16, index), &mut work);
         }
         assert_eq!(table.buckets.len(), 16);
         for (hash, index) in [(3, 0), (11, 1), (4, 2), (19, 3), (20, 4), (21, 5), (22, 6)] {
@@ -419,9 +468,11 @@ mod tests {
 
     #[test]
     fn colliding_entries_take_the_next_empty_buckets_and_wrap_around() {
-        let table = table(&[entry(6, 0), entry(14, 1), entry(7, 2)]);
+        let (table, units) = counted_table(&[entry(6, 0), entry(14, 1), entry(7, 2)]);
         // 4 buckets, mask 3: homes 2, 2, and 3.
         assert_eq!(layout(&table), [Some(2), None, Some(0), Some(1)]);
+        // The second entry walks one bucket past its home, and so does the third.
+        assert_eq!(units, 2);
     }
 
     #[test]
@@ -432,7 +483,8 @@ mod tests {
             layout(&table),
             [None, Some(0), Some(1), Some(2), Some(3), None, None, None]
         );
-        table.remove(1, entry(1, 0).handle);
+        // The entry is at its home, and the shift examines the four buckets after it.
+        assert_eq!(remove(&mut table, 1, entry(1, 0).handle), 4);
         assert_eq!(
             layout(&table),
             [None, Some(1), Some(2), Some(3), None, None, None, None]
@@ -445,7 +497,7 @@ mod tests {
         // Homes 1, 1, and 3: the third entry sits at its home, after the second.
         let mut table = table(&[entry(1, 0), entry(5, 1), entry(3, 2)]);
         assert_eq!(layout(&table), [None, Some(0), Some(1), Some(2)]);
-        table.remove(1, entry(1, 0).handle);
+        assert_eq!(remove(&mut table, 1, entry(1, 0).handle), 3);
         assert_eq!(layout(&table), [None, Some(1), None, Some(2)]);
     }
 
@@ -454,17 +506,53 @@ mod tests {
         // 4 buckets, homes 3, 3, and 3: the second and third wrap around to buckets 0 and 1.
         let mut table = table(&[entry(3, 0), entry(7, 1), entry(11, 2)]);
         assert_eq!(layout(&table), [Some(1), Some(2), None, Some(0)]);
-        table.remove(3, entry(3, 0).handle);
+        assert_eq!(remove(&mut table, 3, entry(3, 0).handle), 3);
         assert_eq!(layout(&table), [Some(2), None, None, Some(1)]);
     }
 
     #[test]
     fn removing_an_entry_the_table_lacks_changes_nothing() {
         let mut table = table(&[entry(1, 0), entry(5, 1)]);
-        table.remove(1, entry(1, 7).handle);
-        table.remove(2, entry(2, 0).handle);
+        // Each walk ends at the empty bucket 3: from bucket 1, two buckets past the first, and
+        // from bucket 2, one.
+        assert_eq!(remove(&mut table, 1, entry(1, 7).handle), 2);
+        assert_eq!(remove(&mut table, 2, entry(2, 0).handle), 1);
         assert_eq!(layout(&table), [None, Some(0), Some(1), None]);
         assert_eq!(table.len, 2);
+    }
+
+    #[test]
+    fn a_lookup_counts_each_bucket_past_its_first() {
+        let (mut strings, mut meter, mut work) = (Strings::new(), Meter::new(), Work::new());
+        let key = Key::from_seed(1);
+        let first = strings
+            .create(b"first", key, &mut meter, &mut work)
+            .unwrap();
+        let hash = strings.hash(first, key).unwrap();
+        let mut work = Work::new();
+        // The string is at its home bucket.
+        assert_eq!(
+            strings
+                .interned
+                .find(&strings.arena, hash, b"first", &mut work),
+            Some(first)
+        );
+        assert_eq!(work.units(), 0);
+        // A string with the same hash and other bytes walks past the first to the empty bucket
+        // after it.
+        assert_eq!(
+            strings
+                .interned
+                .find(&strings.arena, hash, b"other", &mut work),
+            None
+        );
+        assert_eq!(work.units(), 1);
+        // An empty table has no bucket to examine.
+        assert_eq!(
+            Interned::default().find(&strings.arena, hash, b"first", &mut work),
+            None
+        );
+        assert_eq!(work.units(), 1);
     }
 
     #[test]

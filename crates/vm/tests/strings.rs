@@ -444,3 +444,58 @@ fn run_against_the_model(steps: &[Step]) -> Result<(), String> {
 fn strings_match_a_model_of_interning_and_counting() {
     Config::default().assert(steps, |steps| run_against_the_model(steps));
 }
+
+/// Returns `count` short strings whose hashes under `seed` have the low 3 bits 0, so that they
+/// share a home bucket in an intern table of 4 or of 8 buckets.
+fn colliding(seed: u64, count: usize) -> Vec<Vec<u8>> {
+    let mut heap = Heap::with_seed(seed);
+    let mut chosen = Vec::new();
+    for index in 0.. {
+        let bytes = format!("collide {index}").into_bytes();
+        let handle = string(&mut heap, &bytes);
+        if heap.string_hash(handle).expect("a hash") & 7 == 0 {
+            chosen.push(bytes);
+        }
+        if chosen.len() == count {
+            break;
+        }
+    }
+    chosen
+}
+
+#[test]
+fn interning_counts_each_probe_step_past_the_first_for_strings_crafted_to_collide() {
+    let seed = 5;
+    let names = colliding(seed, 4);
+    let mut heap = Heap::with_seed(seed);
+    let mut units = Vec::new();
+    for name in &names {
+        let before = heap.work_units();
+        string(&mut heap, name);
+        units.push(heap.work_units() - before);
+    }
+    // The second string's lookup passes the first and stops at the empty bucket after it, then
+    // takes that bucket: 1 and 1. The third passes two, twice. The fourth passes three, then the
+    // table grows to 8 buckets and puts the first three back, passing 0, 1, and 2, and the fourth
+    // passes three again.
+    assert_eq!(units, [0, 2, 4, 9]);
+    // Interning a string again finds it after the strings before it in the walk.
+    for (name, passed) in names.iter().zip([0, 1, 2, 3]) {
+        let before = heap.work_units();
+        string(&mut heap, name);
+        assert_eq!(heap.work_units() - before, passed);
+    }
+}
+
+#[test]
+fn a_string_leaving_the_intern_table_counts_the_buckets_it_examines() {
+    let seed = 5;
+    let names = colliding(seed, 3);
+    let mut heap = Heap::with_seed(seed);
+    let handles: Vec<Handle> = names.iter().map(|name| string(&mut heap, name)).collect();
+    let before = heap.work_units();
+    // The first string is at its home bucket. The two after it move back one bucket each, and
+    // the walk ends at the empty bucket after them: three buckets past the first.
+    heap.release(Value::String(handles[0])).expect("a release");
+    assert_eq!(heap.work_units() - before, 3);
+}

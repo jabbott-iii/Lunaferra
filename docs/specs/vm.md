@@ -49,8 +49,9 @@ tasks add the other kinds of object:
 - `Heap::strings_equal` compares two short strings by handle and two long ones by their bytes, and
   `Heap::string_hash` hashes a long string the first time it is asked, and keeps the hash.
 
-M2.4 counts each probe step past the first as one work unit against the instruction limit, in the
-intern table as in tables (ADR-0020, ADR-0043).
+Each bucket that a lookup, an insertion, or a removal in the intern table examines after its first
+counts one work unit against the instruction limit, as a table's probe steps do (ADR-0020,
+ADR-0043: the intern table's probes count as work units). `Heap::work_units` reports the count.
 
 `s = s + t` and `s += t` on a local append to `s` in place when its count shows that nothing else
 holds it and it is longer than 40 bytes, so it isn't interned (ADR-0032: strings and lists grow in
@@ -60,9 +61,9 @@ the cached hash, and lists follow the same rule (M4.9).
 ## Tables
 
 A table has an array part for keys 0 to n − 1 and a hash part for the rest (ADR-0023: a language
-of its own, with Python's operators and 0-based indexes). The
-hash part uses open addressing with the seeded hash. Float keys with integer values, such as
-`2.0`, are stored as integers, and `nil` and NaN keys raise PUC-Rio's errors.
+of its own, with Python's operators and 0-based indexes). The hash part keeps each entry in its own
+array of nodes, laid out as PUC-Rio's is ("Keys and nodes" below). Float keys with integer values,
+such as `2.0`, are stored as integers, and `nil` and NaN keys raise PUC-Rio's errors.
 
 - A table, a function, a thread, or a userdata used as a key is hashed from its handle, its slot
   and generation, mixed with the seed, never from an address. Under a fixed seed, `next` then
@@ -81,6 +82,95 @@ hash part uses open addressing with the seeded hash. Float keys with integer val
   loop assigns `nil` to visited fields, as §6.1 of the manual allows.
 - Each table keeps a count of its entries, so a truth test knows in one step whether a table is
   empty (ADR-0025: Python's truth).
+
+Built in M2.4 as `Heap::create_table`, which a constructor's `NEWTABLE` calls with the room it
+asks for, and `Heap::table_get`, `Heap::table_set`, `Heap::table_length`, `Heap::table_next`, and
+`Heap::table_entries`, which work without metamethods, as `rawget`, `rawset`, `rawlen`, and `next`
+do. `Value::Table` holds a table's handle.
+
+### Why a table follows PUC-Rio's layout
+
+When a table has holes, which border `#t` gives depends on how big its array part is and on where
+`#` last stopped, and both change as the table grows. A table can give PUC-Rio's border only if it
+has the twin's array part at every step, so it must rehash at the same insertions and choose the
+same sizes. On 2026-11-30 the owner chose to port the layout of PUC-Rio Lua 5.5.1's `ltable.c`
+rather than use linear probing, as the intern table does, with PUC-Rio's sizes. Linear probing
+would match PUC-Rio's sizes only while no key is deleted, and its lookups slow down as the part
+fills, which a table must do before it grows. The port costs more code, which tests check against
+PUC-Rio's results.
+
+The rules below work in *Lua indices*: an integer key plus one, the key the same entry has in the
+twin's table. The array part holds the Lua indices 1 to its length.
+
+### Keys and nodes
+
+- The hash part is a power of two of nodes, or none. A key goes in its *main position*, the node
+  its hash picks. Keys that share a main position form a chain through the nodes, linked by index,
+  so each entry sits in the table's own array of nodes. A new key whose main position holds a key
+  of another chain takes the node, and that key moves to a free node (Brent's variation). Free
+  nodes are found by a search from the end down, which never goes back up until a rehash.
+- An integer key's main position is PUC-Rio's for its Lua index: the index modulo the number of
+  nodes minus one, made odd. A float's is PUC-Rio's `l_hashfloat` of it, and a boolean's is 0 or 1.
+  A table of numbers and booleans therefore fills the same nodes as its twin's. A string's main
+  position is the low bits of its hash, and a table's the low bits of SipHash-1-3, under the
+  heap's key, of its handle: its slot's index and then its generation, each as four
+  little-endian bytes.
+- Keys compare as Lua's raw equality does: short strings and tables by handle, long strings by
+  their bytes, numbers by value. A float with an integer value is stored as the integer, and so
+  is read as the integer by `table_get`. `table_next` doesn't convert a float, so
+  `next(t, 1.0)` raises `invalid key to 'next'`, as in PUC-Rio.
+- Setting a `nil` or NaN key raises `table index is nil` or `table index is NaN`, whatever the
+  value; reading one gives `nil`.
+- A table holds a counted reference to each value, and to the key of each entry. Setting a value
+  to `nil` deletes the entry and drops both references, but the node keeps the key's handle, so
+  that `next` can go on from it. A deleted key then matches only the same value, as PUC-Rio's dead
+  keys do; setting it again takes the node and its reference back. An insertion whose main
+  position is a deleted entry's node takes the node over.
+
+### Sizes
+
+- `create_table(array, hash)` gives an array part of exactly `array` slots and a hash part of the
+  power of two of nodes at or above `hash`, as `luaH_resize` does for a constructor. An array part
+  of more than 2^31 slots, or a hash part of more than 2^30 nodes, raises `table overflow`. These
+  are PUC-Rio's limits on a 64-bit target, and Lunaferra keeps them on every target, so that the
+  same keys go to the array part everywhere.
+- A new key that finds no free node rehashes the table, as `rehash` does. The array part becomes
+  the largest power of two in which at least a third of the slots would hold a value, and the hash
+  part holds every other key, with a quarter more room when it held a deleted entry. A table with
+  no hash part counts as holding a deleted entry, as PUC-Rio's shared empty node does. The new
+  parts take the entries of the old array part's slots past the new end first, then the old
+  nodes' entries, node by node.
+- After a resize, `#` starts from half the array part's length.
+
+### Borders
+
+`#t` follows `luaH_getn`. When the array part has slots, `#` looks first at the slot of its *hint*,
+where it stopped last time, and at up to four slots on the side where the border must be, then
+searches by halves. When the array part has no slots, or its last slot holds a value, and the hash
+part has a value for the next Lua index, `#` searches the hash part. It jumps ahead by a random
+amount from 1 to the array part's length rounded up to a power of two, then doubles, adding a
+random bit each time, until it finds an index with no value, and searches by halves between the
+two. PUC-Rio takes those random bits from its state's seed, so that a script can't fill just the
+indices the search will probe. Lunaferra takes them from the third output of SplitMix64 started
+from the heap's seed, after the two that make the key, so a script that learns them learns nothing
+of the key. A table with several borders in its hash part can
+therefore give different lengths under different seeds, as on PUC-Rio, and conformance scripts
+avoid such tables.
+
+### Work units
+
+Each probe step past the first counts one work unit, which `Heap::work_units` reports:
+
+- a lookup counts each link it follows along a chain;
+- an insertion counts each node the search for a free node examines, and each link it follows to
+  the node before a key it moves;
+- a rehash counts its insertions;
+- `next` counts the probe steps of finding its key, and each slot or node it examines past the
+  first;
+- `#` counts the probe steps of its lookups in the hash part.
+
+Keys crafted to share a main position build a long chain, so a lookup counts one unit for each
+key ahead of its own in the chain. M3.2 enforces the instruction limit on these units.
 
 ## Lists, tuples, and sets
 
@@ -197,11 +287,19 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 9. Two live short strings with the same bytes are one object, and the intern table holds exactly
    the live short strings.
 10. A seed gives the same string hashes on every target, in every run, and with every Rust release.
+11. Two heaps with the same seed that make the same objects and the same tables visit each table's
+    keys in the same order.
+12. Each probe step past the first, in a table's hash part or in the intern table, counts exactly
+    one work unit, for keys crafted to collide as for any others.
 
 ## Tests
 
 - Invariants 1, 4, and 5: the conformance scripts, which print error messages caught with `pcall`
-  and lengths of tables with holes.
+  and lengths of tables with holes. Until the conformance runner of M2.14,
+  `crates/vm/tests/tables.rs` builds the tables of `tests/conformance/length.lua` through the
+  heap's API and compares each `#` with the twin's recorded output, under four seeds. Unit tests in
+  `crates/vm/src/table.rs` check node layouts, sizes after a rehash, each path of `#`, and the
+  float hash against the values PUC-Rio Lua 5.5.1's code gives.
 - Invariant 2: the `interpreter` fuzz target runs generated programs under instruction and memory
   limits.
 - Invariant 3: `tests/conformance/tail_calls.lua`, and a unit test that measures the frame count.
@@ -219,3 +317,10 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   seeds, and checks that two states with the same seed hash generated strings alike; unit tests in
   `crates/vm/src/hash.rs` check the same code run as SipHash-2-4 against the standard library's
   `SipHasher` and the SipHash paper's test vector, and SipHash-1-3 against CPython 3.12's hashes.
+- Invariant 11: `crates/vm/tests/tables.rs` builds a table with strings, tables, integers, floats,
+  and booleans as keys in two heaps with one seed, and compares the orders `next` gives; another
+  seed gives another order. M2.8 adds functions as keys.
+- Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
+  hashes collide under a known seed and check the exact units each store, lookup, and interning
+  counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and
+  `crates/vm/src/string.rs` check the units of each kind of probe.

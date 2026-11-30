@@ -98,9 +98,10 @@ A `Value` is 16 bytes, the same size as PUC-Rio's. Lunaferra has no light userda
 no C API (ADR-0017). Classes and instances appear as variants of their own once ADR-0007 settles
 how `type` reports them.
 
-Built in M2.3 as `lunaferra_vm::Value`, with `Nil`, `Boolean`, `Integer`, `Float`, and `String`.
-Each later task adds the variant of the object it builds, so the enum is `#[non_exhaustive]` until
-the last one joins. `lunaferra_vm::Heap` implements `Arenas` with `Value` as its counted reference.
+Built in M2.3 as `lunaferra_vm::Value`, with `Nil`, `Boolean`, `Integer`, `Float`, and `String`,
+and M2.4 added `Table`. Each later task adds the variant of the object it builds, so the enum is
+`#[non_exhaustive]` until the last one joins. `lunaferra_vm::Heap` implements `Arenas` with
+`Value` as its counted reference.
 
 ## Object IDs
 
@@ -152,6 +153,10 @@ nodes uses the same stack as freeing one. The loop, `Arenas::release`, takes fro
 fixed order, and from each arena the object that died last, so every run frees the same objects in
 the same order. A dying object keeps its slot and its charge until the loop takes it, but a handle
 to it is already stale.
+
+`lunaferra_vm::Heap` takes from its arenas in the order of the table in "Objects and arenas":
+strings, then tables (M2.4). A freed table decrements each value it held and the key of each entry
+it hadn't deleted; it decrements them all even when one fails, and returns the first error.
 
 ### Finalizers
 
@@ -337,10 +342,16 @@ Each task that builds a kind of object or a buffer records its charges here:
 | :- | :- | :- |
 | A string | 48 bytes for its object, and 1 for each of its bytes | M2.3 |
 | An entry of the string intern table | 32 bytes for each short string the table holds: four thirds of a bucket of 24 bytes, the buckets each entry takes when the table is fullest, at 3/4 | M2.3 |
+| A table | 88 bytes for its object, 16 for each slot of its array part, and 40 for each node of its hash part: two values and a link | M2.4 |
 
 The intern table's buckets grow by the rule above, before an entry would fill more than 3/4 of
 them, and never shrink. Like an arena's free slots, its empty buckets count nothing beyond the
 entries' charges.
+
+A table's parts don't follow the rule above: they take the sizes PUC-Rio Lua 5.5.1 gives them, so
+that `#` gives PUC-Rio's border ([`vm.md`](vm.md#sizes)). A constructor asks for the slots and the
+nodes it needs, and a rehash sizes both parts again, each reserved exactly. A hash part has a power
+of two of nodes, and every node counts, free or not.
 
 ## `collectgarbage`
 

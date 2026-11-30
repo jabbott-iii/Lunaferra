@@ -934,7 +934,7 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - Two states given the same seed hash every string alike.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.4 — vm: tables**
+- [x] **M2.4 — vm: tables**
   - Note: 2026-11-24, the owner's choice (ADR-0020): probe steps count against the instruction
     limit, not a cap.
   - Note: 2026-11-24, the owner's choice (ADR-0023): the array part holds keys 0 to n − 1.
@@ -944,6 +944,33 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     which `free_dying` takes from in a fixed order with the strings' arena. `Heap::string_hash`
     gives a string key's hash under the state's seed, and `Heap::strings_equal` compares two
     strings.
+  - Note: 2026-11-30, the owner's choice: a table's hash part follows PUC-Rio Lua 5.5.1's
+    `ltable.c`, with chains linked through its nodes and Brent's variation, rather than linear
+    probing, so that a table rehashes at the same insertions as its twin's, deletions included.
+    Integers, floats, and booleans take PUC-Rio's main positions, an integer key that of its Lua
+    index, the key plus one; strings and tables take the low bits of their hashes under the seed.
+  - Note: 2026-11-30, the owner's choice: functions don't exist until M2.8, so the check of the
+    second `Accept` line with functions as keys moves to M2.8. This task checks strings and
+    tables, which hash through the same code by handle as functions will.
+  - Note: Built on 2026-11-30 as `Heap::create_table`, `table_get`, `table_set`,
+    `table_length`, `table_next`, `table_entries`, and `work_units`, with `Value::Table`, as
+    [`specs/vm.md`](specs/vm.md#tables) describes. A table counts 88 bytes, 16 for each slot of its
+    array part, and 40 for each node of its hash part. `Error` gains PUC-Rio's `table index is nil`,
+    `table index is NaN`, `invalid key to 'next'`, and `table overflow`. `#` searches the hash part
+    with the third output of SplitMix64 from the seed, where PUC-Rio uses its state's seed. A
+    deleted entry drops its key's reference but keeps the handle, which then matches only itself.
+  - Note: `tests/conformance/length.lua` and its twin cover constructors with holes, a sequence
+    emptied from its end, appends with `a[#a] = v`, borders in the hash part, an array part that a
+    rehash grows past a key or removes, and integer keys deleted before others are added. Its
+    `length.out` was recorded on 2026-11-30 with the PUC-Rio Lua 5.5.1 that M0.5 built, at
+    `~/.local/share/lua/src/lua-5.5.1/src/lua` on the development machine, through
+    `LUNAFERRA_PUC_LUA`, and eight runs of the twin printed the same output.
+    `crates/vm/tests/tables.rs` builds the same tables through the heap's API and compares each
+    `#` with it, under four seeds.
+  - Note: As a check outside the tests, 8,000 tables built by random operations on integer, float,
+    and boolean keys, deletions included, gave the same 158,587 lengths in Lunaferra as in PUC-Rio
+    Lua 5.5.1 built with its seed fixed to the bits Lunaferra takes from seed 1; under seed 2, they
+    differed. The scripts stayed in the session's scratch folder, as CI has no PUC-Rio.
   - Depends: M2.3
   - Do:
     - Build tables with an array part for keys 0 to n − 1 and a hash part, a count of entries
@@ -1026,6 +1053,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     literal to `NEWLIST` and `APPEND`, and a tuple literal adds `TUPLE`.
     [`specs/bytecode.md`](specs/bytecode.md#limits-that-the-operands-set) lists the limits whose
     errors this task records.
+  - Note (from M2.4): For `#` to give PUC-Rio's border, a constructor builds its table as PUC-Rio
+    Lua 5.5.1's does: `NEWTABLE` asks for the number of positional fields and the number of named
+    ones, each named field is set where it appears, and the positional fields are stored by
+    `SETLIST` in batches whose size PUC-Rio's `maxtostore` in `lparser.c` picks from the registers
+    left free: a fifth of them, 10, or 1. A constructor with more than 255 of either passes what
+    `NEWTABLE`'s operands hold, so its table can grow at other points than its twin's.
   - Depends: M2.5, M2.19
   - Do:
     - Compile every expression, including chained comparisons that evaluate each middle operand
@@ -1062,12 +1095,22 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `is_vararg`, as there is no `VARARGPREP`. A named `...` builds its table with `VARARGPACK`, and
     `...` reads it with `VARARGTAB`, so this task records the error for a field `n` that isn't a
     count.
+  - Note (from M2.4): 2026-11-30, the owner's choice: the check of M2.4's second `Accept` line with
+    functions as keys moves here, because functions are built here. `Key::hash_handle` in
+    `crates/vm/src/hash.rs` hashes any handle, so the check adds functions to the keys of
+    `two_heaps_with_the_same_seed_visit_a_tables_keys_in_the_same_order` in
+    `crates/vm/tests/tables.rs`.
+  - Note (from M2.4): `SETLIST` grows a table's array part to exactly the last position it stores
+    when the part is shorter, as PUC-Rio's `luaH_resizearray` does, before it stores the values.
+    The heap has no operation for that yet; `rebuild` in `crates/vm/src/table.rs` does the work.
   - Depends: M2.4, M2.7
   - Do:
     - Build the interpreter loop, frames, calls, returns, multiple results, varargs, named vararg
       tables numbered from 0, and proper tail calls.
   - Accept:
     - 10,000,000 tail calls in a loop use the stack of one.
+    - Two states given the same seed that build the same table with functions as keys visit its
+      keys in the same order (moved from M2.4).
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.9 — vm: operators and number printing**
@@ -1227,6 +1270,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     runner should give each Lunaferra script an empty standard input too.
   - Note (from M1.2): `tests/conformance/lexer.lua` uses only `print` and operators, so it runs on
     the base library of M2.13. Its twin is the same script, as it uses no syntax Lunaferra changes.
+  - Note (from M2.4): `tests/conformance/length.lua` uses only `print`, operators, constructors,
+    and numeric `for` loops. Until the runner runs it, `crates/vm/tests/tables.rs` builds its
+    tables through the heap's API and compares each `#` with `length.out`.
   - Do:
     - Build `Lua::new`, `Lua::load`, and `exec` and `eval` for `nil`, booleans, numbers, and strings, as
       [`specs/lunaferra.md`](specs/lunaferra.md) sketches.
@@ -1355,6 +1401,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra-syntax --locked`
 
 - [ ] **M3.2 — vm: limits**
+  - Note (from M2.4): `Heap::work_units` gives the work units that tables and the intern table
+    have counted since the heap was made, so the limit counts its difference across each call.
+    `Heap::create_table` and a rehash allocate their parts before they charge the meter, as a
+    string does, so the memory limit has to refuse a charge before the allocation.
   - Note (from M1.11): The memory limit counts the memory of reading a source by the charges M3.24
     builds: `Lua::load` and `load` pass the bytes the state has left as the budget, and report a
     refusal as the memory limit's error (ADR-0042).

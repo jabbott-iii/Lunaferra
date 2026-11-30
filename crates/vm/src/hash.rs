@@ -13,6 +13,8 @@
 
 use std::hash::{BuildHasher, RandomState};
 
+use crate::Handle;
+
 /// SipHash's initial state, "somepseudorandomlygeneratedbytes" in ASCII, which the key's two
 /// halves are mixed into.
 const INITIAL: [u64; 4] = [
@@ -44,6 +46,34 @@ impl Key {
     pub(crate) fn hash(self, bytes: &[u8]) -> u64 {
         sip::<1, 3>(self, bytes)
     }
+
+    /// Returns the hash of `handle` under this key: SipHash-1-3 of its slot's index and then its
+    /// generation, each as four little-endian bytes.
+    ///
+    /// A table hashes a table, a function, a thread, or a userdata used as a key this way, so the
+    /// order of its keys depends on the seed and on the slots the objects took, which a run reuses
+    /// in a fixed order, and never on an address (ADR-0020: reference keys hashed by handle).
+    pub(crate) fn hash_handle(self, handle: Handle) -> u64 {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&handle.index.to_le_bytes());
+        bytes[4..].copy_from_slice(&handle.generation.to_le_bytes());
+        self.hash(&bytes)
+    }
+}
+
+/// Returns the 32 random bits with which `#` searches a table's hash part for a border, the way
+/// PUC-Rio Lua 5.5.1 uses its state's seed there: the low 32 bits of the third output of SplitMix64
+/// started from `seed`, after the two that make the key. A script that learns these bits from the
+/// lengths it sees learns nothing of the key.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the search takes 32 bits, as PUC-Rio's seed has"
+)]
+pub(crate) const fn border_bits(seed: u64) -> u32 {
+    let mut state = seed;
+    split_mix(&mut state);
+    split_mix(&mut state);
+    split_mix(&mut state) as u32
 }
 
 /// Returns a seed from the standard library's `RandomState`, which takes random keys from the
@@ -221,6 +251,33 @@ mod tests {
             };
             assert_eq!(Key::from_seed(seed), expected);
         }
+    }
+
+    #[test]
+    fn the_border_bits_are_splitmix64s_third_output() {
+        for seed in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let mut reference = SplitMix64::new(seed);
+            reference.next_u64();
+            reference.next_u64();
+            let third = reference.next_u64().to_le_bytes();
+            let low = u32::from_le_bytes([third[0], third[1], third[2], third[3]]);
+            assert_eq!(border_bits(seed), low);
+        }
+    }
+
+    #[test]
+    fn a_handle_hashes_as_its_index_and_generation_in_little_endian_bytes() {
+        let key = Key::from_seed(9);
+        let handle = Handle {
+            index: 0x0403_0201,
+            generation: 0x0807_0605,
+        };
+        assert_eq!(key.hash_handle(handle), key.hash(&[1, 2, 3, 4, 5, 6, 7, 8]));
+        let next = Handle {
+            generation: 0x0807_0606,
+            ..handle
+        };
+        assert_ne!(key.hash_handle(next), key.hash_handle(handle));
     }
 
     #[test]
