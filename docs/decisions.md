@@ -317,7 +317,7 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0011 — Keep the heap in safe Rust, with generational handles
 
-- **Status:** Proposed
+- **Status:** Accepted; the owner accepted it on 2026-11-30
 - **Date:** 2026-11-24
 - **Context:** A heap built from raw pointers needs `unsafe` code, and a reference-counting bug in
   it can read freed memory. ADR-0018 frees values by count and frees loops with a collector, so a

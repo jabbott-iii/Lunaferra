@@ -91,6 +91,9 @@ version = "0.0.0"
 [[package]]
 name = "lunaferra-vm"
 version = "0.0.0"
+dependencies = [
+ "lunaferra-testkit",
+]
 
 [[package]]
 name = "lunaferra-webtest"

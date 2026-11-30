@@ -1,0 +1,474 @@
+//! Arenas: the growable arrays of slots that hold a heap's objects, one arena for each kind of
+//! object, with the handles that name the objects and the counts of references to them.
+
+use std::mem::size_of;
+use std::num::NonZeroU32;
+
+use crate::Error;
+use crate::meter::{self, Meter};
+
+/// Names an object in an [`Arena`]: the index of its slot, and the generation the slot had when the
+/// object was inserted.
+///
+/// A slot's generation goes up by one each time the slot is freed, so a handle made for an object
+/// that has since been freed no longer matches its slot. The arena returns
+/// [`Error::StaleHandle`] for such a handle, never another object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Handle {
+    pub(crate) index: u32,
+    pub(crate) generation: u32,
+}
+
+/// A kind of object that an [`Arena`] holds.
+pub trait Object {
+    /// The bytes an object of this kind counts in a [`Meter`] from its insertion until it is freed,
+    /// its slot included.
+    ///
+    /// The memory spec sets each kind's charge, no smaller than the slot that holds the object.
+    /// [`Arena::new`] checks that at compile time, so a kind whose charge is too small doesn't
+    /// build.
+    const CHARGE: u64;
+}
+
+/// The most slots an arena holds. Each index fits a handle's 32 bits, and each index plus one fits
+/// a link of the free and dying lists.
+const MAX_SLOTS: usize = u32::MAX as usize;
+
+/// One slot of an arena.
+///
+/// A slot is in one of three states:
+///
+/// - live: `object` holds an object, and `count` is its number of references, 1 or more;
+/// - dying: `object` holds an object whose count reached 0, `count` is 0, and `link` is the next
+///   slot of the arena's dying list;
+/// - free: `object` is `None`, `count` is 0, and `link` is the next slot of the free list, unless
+///   the slot is retired.
+#[derive(Debug)]
+struct Slot<T> {
+    generation: u32,
+    count: u32,
+    link: Option<NonZeroU32>,
+    object: Option<T>,
+}
+
+/// A growable array of slots that holds objects of one kind, each with a count of the references to
+/// it.
+///
+/// [`Arena::insert`] puts an object in a slot with a count of 1 and returns its [`Handle`].
+/// [`Arena::increment`] and [`Arena::decrement`] change the count, and an object whose count
+/// reaches 0 joins the arena's dying list, from which [`Arena::take_dying`] frees it. The
+/// [`Arenas`] trait walks the dying lists of a heap's arenas, so freeing an object frees what only
+/// it referred to, without recursion.
+///
+/// The free list hands out the slot freed last first, so the same sequence of insertions and frees
+/// always gives the same slots and the same handles. A slot whose generation reaches `u32::MAX` is
+/// retired instead of freed: no handle ever names it again, so a stale handle never matches a
+/// reused slot.
+///
+/// [`Arenas`]: crate::Arenas
+#[derive(Debug)]
+pub struct Arena<T> {
+    slots: Vec<Slot<T>>,
+    free: Option<NonZeroU32>,
+    dying: Option<NonZeroU32>,
+    len: usize,
+}
+
+impl<T: Object> Arena<T> {
+    /// Returns an empty arena, which allocates nothing until its first insertion.
+    ///
+    /// It fails to compile for a kind whose [`Object::CHARGE`] is smaller than the slot that holds
+    /// an object of that kind:
+    ///
+    /// ```compile_fail,E0080
+    /// use lunaferra_vm::{Arena, Object};
+    ///
+    /// struct Big([u64; 8]);
+    ///
+    /// impl Object for Big {
+    ///     // Smaller than the slot that holds a `Big`, which holds its 64 bytes and more.
+    ///     const CHARGE: u64 = 64;
+    /// }
+    ///
+    /// let arena: Arena<Big> = Arena::new();
+    /// ```
+    #[must_use]
+    pub const fn new() -> Self {
+        const {
+            assert!(
+                size_of::<Slot<T>>() as u64 <= T::CHARGE,
+                "an object's charge is smaller than its slot"
+            );
+        }
+        Self {
+            slots: Vec::new(),
+            free: None,
+            dying: None,
+            len: 0,
+        }
+    }
+
+    /// Returns the number of objects the arena holds, live or dying.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns whether the arena holds no object.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Puts `object` in a slot with a count of 1, charges [`Object::CHARGE`] to `meter`, and
+    /// returns the object's handle.
+    ///
+    /// The slot freed last is reused first. When no slot is free, the arena grows by the rule of
+    /// the memory spec, reserving exactly the slots it needs, and the reservation's failure is
+    /// returned instead of aborting the process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OutOfMemory`] when the arena can't grow: the system refused the allocation,
+    /// or the arena already holds `u32::MAX` slots. `object` is dropped then, and the references
+    /// it holds aren't released.
+    pub fn insert(&mut self, object: T, meter: &mut Meter) -> Result<Handle, Error> {
+        let placed = match self.free {
+            Some(link) => Ok(self.reuse(link, object)),
+            None => self.push(object),
+        };
+        placed.inspect(|_| {
+            meter.charge(T::CHARGE);
+            self.len += 1;
+        })
+    }
+
+    /// Returns the live object `handle` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub fn get(&self, handle: Handle) -> Result<&T, Error> {
+        live(&self.slots, handle)
+            .and_then(|slot| slot.object.as_ref().ok_or(Error::StaleHandle(handle)))
+    }
+
+    /// Returns the live object `handle` names, to change it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub fn get_mut(&mut self, handle: Handle) -> Result<&mut T, Error> {
+        live_mut(&mut self.slots, handle)
+            .and_then(|slot| slot.object.as_mut().ok_or(Error::StaleHandle(handle)))
+    }
+
+    /// Returns the number of references to the live object `handle` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub fn count(&self, handle: Handle) -> Result<u32, Error> {
+        live(&self.slots, handle).map(|slot| slot.count)
+    }
+
+    /// Adds one to the count of the live object `handle` names.
+    ///
+    /// A count that reaches `u32::MAX` stays there, and its object is freed only with the arena.
+    /// The memory limit keeps a state from getting there, because four billion references take
+    /// at least 64 GB.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub fn increment(&mut self, handle: Handle) -> Result<(), Error> {
+        live_mut(&mut self.slots, handle).map(|slot| slot.count = slot.count.saturating_add(1))
+    }
+
+    /// Takes one from the count of the live object `handle` names. An object whose count reaches 0
+    /// joins the arena's dying list, and stays in its slot until [`Arena::take_dying`] frees it;
+    /// [`Arenas::release`] does both.
+    ///
+    /// A count at `u32::MAX` stays there, as [`Arena::increment`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    ///
+    /// [`Arenas::release`]: crate::Arenas::release
+    pub fn decrement(&mut self, handle: Handle) -> Result<(), Error> {
+        let slot = live_mut(&mut self.slots, handle)?;
+        match slot.count {
+            u32::MAX => {}
+            1 => {
+                slot.count = 0;
+                slot.link = self.dying;
+                self.dying = link_to(handle.index);
+            }
+            count => slot.count = count - 1,
+        }
+        Ok(())
+    }
+
+    /// Frees the object that joined the dying list last, refunds its [`Object::CHARGE`] to `meter`,
+    /// and returns it, so the caller can release the references it held. Returns `None` when no
+    /// object is dying.
+    ///
+    /// The slot's generation goes up by one, so every handle to the object goes stale, and the slot
+    /// joins the free list, unless its generation has reached `u32::MAX`, which retires it.
+    pub fn take_dying(&mut self, meter: &mut Meter) -> Option<T> {
+        let link = self.dying?;
+        let slot = &mut self.slots[index_of(link)];
+        self.dying = slot.link;
+        slot.link = None;
+        if let Some(generation) = slot.generation.checked_add(1) {
+            slot.generation = generation;
+            slot.link = self.free;
+            self.free = Some(link);
+        }
+        meter.refund(T::CHARGE);
+        self.len -= 1;
+        slot.object.take()
+    }
+
+    /// Puts `object` in the free slot `link` names, which the free list's head always does.
+    fn reuse(&mut self, link: NonZeroU32, object: T) -> Handle {
+        let slot = &mut self.slots[index_of(link)];
+        self.free = slot.link;
+        slot.link = None;
+        slot.count = 1;
+        slot.object = Some(object);
+        Handle {
+            index: link.get() - 1,
+            generation: slot.generation,
+        }
+    }
+
+    /// Puts `object` in a new slot at the end of the arena, growing it first when it is full.
+    fn push(&mut self, object: T) -> Result<Handle, Error> {
+        self.reserve().map(|()| {
+            let index = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+            self.slots.push(Slot {
+                generation: 0,
+                count: 1,
+                link: None,
+                object: Some(object),
+            });
+            Handle {
+                index,
+                generation: 0,
+            }
+        })
+    }
+
+    /// Makes room for one more slot, reserving exactly the capacity of the growth rule.
+    fn reserve(&mut self) -> Result<(), Error> {
+        let len = self.slots.len();
+        if len < self.slots.capacity() {
+            return Ok(());
+        }
+        // An arena that holds `MAX_SLOTS` can't grow. Asking for `usize::MAX` more slots fails
+        // without allocating, so that case returns the same error as a refused allocation.
+        let additional = meter::grown(len, MAX_SLOTS).map_or(usize::MAX, |capacity| capacity - len);
+        self.slots
+            .try_reserve_exact(additional)
+            .map_err(Error::from)
+    }
+}
+
+impl<T: Object> Default for Arena<T> {
+    /// Returns an empty arena, as [`Arena::new`] does.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Returns the slot `handle` names, if it holds a live object of the handle's generation.
+fn live<T>(slots: &[Slot<T>], handle: Handle) -> Result<&Slot<T>, Error> {
+    slots
+        .get(slot_index(handle.index))
+        .filter(|slot| slot.generation == handle.generation && slot.count > 0)
+        .ok_or(Error::StaleHandle(handle))
+}
+
+/// Returns the slot `handle` names, to change it, if it holds a live object of the handle's
+/// generation.
+fn live_mut<T>(slots: &mut [Slot<T>], handle: Handle) -> Result<&mut Slot<T>, Error> {
+    slots
+        .get_mut(slot_index(handle.index))
+        .filter(|slot| slot.generation == handle.generation && slot.count > 0)
+        .ok_or(Error::StaleHandle(handle))
+}
+
+/// Returns the position in an arena's slots of the slot with `index`. Every target Lunaferra runs
+/// on has a `usize` of 32 bits or more, so the index always fits; on one without, the position is
+/// past the end, and the handle is stale.
+fn slot_index(index: u32) -> usize {
+    usize::try_from(index).unwrap_or(usize::MAX)
+}
+
+/// Returns the link to the slot with `index`, for the free and dying lists. An index is below
+/// `MAX_SLOTS`, so the index plus one is never 0.
+fn link_to(index: u32) -> Option<NonZeroU32> {
+    NonZeroU32::new(index.wrapping_add(1))
+}
+
+/// Returns the position in an arena's slots of the slot `link` names.
+fn index_of(link: NonZeroU32) -> usize {
+    slot_index(link.get() - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An object that holds a number, to tell objects apart.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Thing(u8);
+
+    impl Object for Thing {
+        const CHARGE: u64 = 16;
+    }
+
+    /// Inserts `Thing(value)` and returns its handle.
+    fn insert(arena: &mut Arena<Thing>, meter: &mut Meter, value: u8) -> Handle {
+        arena.insert(Thing(value), meter).unwrap()
+    }
+
+    /// Drops the only reference to `handle` and frees its object, which it returns.
+    fn free(arena: &mut Arena<Thing>, meter: &mut Meter, handle: Handle) -> Option<Thing> {
+        arena.decrement(handle).unwrap();
+        arena.take_dying(meter)
+    }
+
+    #[test]
+    fn the_charge_covers_the_slot() {
+        assert_eq!(size_of::<Slot<Thing>>(), 16);
+        assert!(size_of::<Slot<Thing>>() as u64 <= Thing::CHARGE);
+    }
+
+    #[test]
+    fn a_default_arena_is_empty() {
+        let arena = Arena::<Thing>::default();
+        assert!(arena.is_empty());
+        assert_eq!(arena.len(), 0);
+        assert_eq!(arena.slots.capacity(), 0);
+    }
+
+    #[test]
+    fn slots_are_handed_out_in_order_with_generation_zero() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handles: Vec<Handle> = (0..5).map(|n| insert(&mut arena, &mut meter, n)).collect();
+        let expected: Vec<Handle> = (0..5)
+            .map(|index| Handle {
+                index,
+                generation: 0,
+            })
+            .collect();
+        assert_eq!(handles, expected);
+    }
+
+    #[test]
+    fn the_arena_grows_by_the_growth_rule() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        insert(&mut arena, &mut meter, 0);
+        assert_eq!(arena.slots.capacity(), 4);
+        for n in 1..5 {
+            insert(&mut arena, &mut meter, n);
+        }
+        assert_eq!(arena.slots.capacity(), 8);
+    }
+
+    #[test]
+    fn freed_slots_are_reused_last_in_first_out() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let [a, b, _, d] = [0, 1, 2, 3].map(|n| insert(&mut arena, &mut meter, n));
+        for handle in [b, d, a] {
+            free(&mut arena, &mut meter, handle);
+        }
+        let reused = [10, 11, 12].map(|n| insert(&mut arena, &mut meter, n));
+        let expected = [0, 3, 1].map(|index| Handle {
+            index,
+            generation: 1,
+        });
+        assert_eq!(reused, expected);
+        assert_eq!(arena.slots.len(), 4);
+    }
+
+    #[test]
+    fn the_object_that_died_last_is_freed_first() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handles = [0, 1, 2].map(|n| insert(&mut arena, &mut meter, n));
+        for handle in handles {
+            arena.decrement(handle).unwrap();
+        }
+        let freed = [(); 4].map(|()| arena.take_dying(&mut meter));
+        assert_eq!(
+            freed,
+            [Some(Thing(2)), Some(Thing(1)), Some(Thing(0)), None]
+        );
+    }
+
+    #[test]
+    fn a_slot_is_retired_once_its_generation_reaches_the_maximum() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let first = insert(&mut arena, &mut meter, 0);
+        free(&mut arena, &mut meter, first);
+        arena.slots[0].generation = u32::MAX - 1;
+
+        let second = insert(&mut arena, &mut meter, 1);
+        assert_eq!(
+            second,
+            Handle {
+                index: 0,
+                generation: u32::MAX - 1
+            }
+        );
+        free(&mut arena, &mut meter, second);
+        let last = insert(&mut arena, &mut meter, 2);
+        assert_eq!(
+            last,
+            Handle {
+                index: 0,
+                generation: u32::MAX
+            }
+        );
+
+        assert_eq!(free(&mut arena, &mut meter, last), Some(Thing(2)));
+        assert_eq!(arena.free, None);
+        assert_eq!(arena.get(last), Err(Error::StaleHandle(last)));
+        let next = insert(&mut arena, &mut meter, 3);
+        assert_eq!(
+            next,
+            Handle {
+                index: 1,
+                generation: 0
+            }
+        );
+        assert_eq!(arena.get(last), Err(Error::StaleHandle(last)));
+        assert_eq!(meter.bytes(), Thing::CHARGE);
+    }
+
+    #[test]
+    fn a_count_at_the_maximum_stays_there() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handle = insert(&mut arena, &mut meter, 0);
+        arena.slots[0].count = u32::MAX - 1;
+        arena.increment(handle).unwrap();
+        arena.increment(handle).unwrap();
+        assert_eq!(arena.count(handle), Ok(u32::MAX));
+        arena.decrement(handle).unwrap();
+        assert_eq!(arena.count(handle), Ok(u32::MAX));
+        assert_eq!(arena.take_dying(&mut meter), None);
+        assert_eq!(arena.get(handle), Ok(&Thing(0)));
+    }
+
+    #[test]
+    fn links_name_the_slot_after_their_index() {
+        assert_eq!(link_to(0).map(index_of), Some(0));
+        assert_eq!(
+            link_to(u32::MAX - 1).map(index_of),
+            Some(slot_index(u32::MAX - 1))
+        );
+    }
+}

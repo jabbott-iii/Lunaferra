@@ -104,7 +104,7 @@ flowchart TB
   analysis["lunaferra-analysis<br/>(M6.1)"]:::planned
   jit["lunaferra-jit<br/>(M5)"]:::planned
   stdlib["lunaferra-stdlib<br/>(M2.13)"]:::planned
-  vm["lunaferra-vm<br/>(M2.2)"]:::planned
+  vm["lunaferra-vm<br/>(M2.2)"]
   compiler["lunaferra-compiler<br/>(M2.5)"]:::planned
   bytecode["lunaferra-bytecode<br/>(M2.1)"]
   syntax["lunaferra-syntax<br/>(M1)"]

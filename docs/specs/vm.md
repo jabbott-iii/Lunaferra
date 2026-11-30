@@ -4,9 +4,9 @@
 loop collector ([`memory.md`](memory.md)), the tables, the interpreter loop, metamethods, error
 handling, coroutines, the limits of [`sandbox.md`](sandbox.md), and the hooks the debugger uses.
 Where the language keeps Lua 5.5's behavior, it matches PUC-Rio Lua 5.5.1's results and error
-messages, and it contains no `unsafe` code (ADR-0011, proposed: the heap is safe Rust with
-generational handles). It doesn't depend on the JIT: it defines a trait
-that a compiled tier implements, and the `lunaferra` crate plugs the JIT in. It lands in M2.2–M2.12.
+messages, and it contains no `unsafe` code (ADR-0011: the heap is safe Rust with generational
+handles). It doesn't depend on the JIT: it defines a trait that a compiled tier implements, and the
+`lunaferra` crate plugs the JIT in. It lands in M2.2–M2.12.
 
 ## Why an interpreter in safe Rust
 

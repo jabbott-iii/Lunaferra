@@ -876,9 +876,21 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - Every opcode encodes and decodes to itself, and the spec lists every opcode with its operands.
   - Verify: `cargo test -p lunaferra-bytecode --locked`
 
-- [ ] **M2.2 — vm: heap of counted slots and generational handles**
+- [x] **M2.2 — vm: heap of counted slots and generational handles**
   - Note: 2026-11-24, the owner's choice (ADR-0021): bytes count by fixed charges set in the memory
     spec, so they are the same on every target.
+  - Note: 2026-11-30, the owner accepted ADR-0011 (the heap is safe Rust, with generational
+    handles).
+  - Note: Built on 2026-11-30 as `Arena`, `Handle`, `Object`, `Arenas`, `Meter`, and `Error` in
+    `lunaferra-vm`. No kind of object exists before M2.3, so the heap is generic over the kind, and
+    its tests use kinds of their own; each kind's task sets its charge. An object whose count
+    reaches 0 joins its arena's dying list, linked through the slots, and `Arenas::release` frees
+    from those lists, so freeing allocates nothing. A slot is retired at generation `u32::MAX`.
+    Buffers grow to twice their capacity, at least 4, reserved exactly with `try_reserve_exact`.
+  - Note: Invariant 1 of the memory spec is checked by counting the objects an arena drops: a test
+    allocator would need `unsafe`, which `lunaferra-vm` forbids. The tests in
+    `crates/vm/tests/heap.rs`, two of them on chains of 10,000,000 links, take 2.5–5 s in a debug
+    build on the x86-64 Linux development machine.
   - Depends: M0.1
   - Do:
     - Build the arenas, slots, handles, counting, and freeing work list of
@@ -895,6 +907,10 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.3 — vm: values, strings, and interning**
+  - Note (from M2.2): The heap is generic: implement `Arenas` for the state's set of arenas, with
+    `Value` as its `Ref`, and take from the arenas in a fixed order in `free_dying`. Record the
+    string charge in [`specs/memory.md`](specs/memory.md#charges-and-growth), the first kind's, and
+    charge each string's bytes to the `Meter`.
   - Depends: M2.2
   - Do:
     - Build `Value`, strings, interning of short strings, and the per-state hash seed, random
@@ -1058,6 +1074,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.10 — vm: metatables, metamethods, finalizers, and weak tables**
+  - Note (from M2.2): An object whose count reaches 0 joins its arena's dying list in
+    `Arena::decrement`, so that is where a marked object goes to the queue of pending finalizers
+    instead.
   - Depends: M2.9
   - Do:
     - Build every metamethod of [`specs/vm.md`](specs/vm.md#metamethods), finalizers at safe points,
@@ -1072,6 +1091,8 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
 - [ ] **M2.17 — vm: the deterministic loop collector**
   - Note: added on 2026-11-24, when the owner chose a deterministic loop collector on top of
     reference counting (ADR-0018). It is listed where it is to be done, after M2.10.
+  - Note (from M2.2): A decrement that leaves a count above 0, which records a candidate, is the
+    last arm of `Arena::decrement`'s `match`, and the slot has no `candidate` flag yet.
   - Depends: M2.10
   - Do:
     - Build candidate recording, trial deletion, the schedule by allocation count, the ephemeron
@@ -1293,6 +1314,9 @@ scripts within limits, and gets every standard library it grants.
     tree's lists, with its builder's items and statements.
     [`specs/syntax.md`](specs/syntax.md#the-memory-of-reading-a-source) gives the size of each
     entry. The builder already counts its largest lists from the events before it builds.
+  - Note (from M2.2): The heap's growth rule is in
+    [`specs/memory.md`](specs/memory.md#charges-and-growth): twice the capacity, at least 4,
+    reserved exactly. `lunaferra-syntax` can't depend on `lunaferra-vm`, so it writes its own.
   - Depends: M1.11, M2.2
   - Do:
     - Add a budget of bytes to `Limits`, charge a fixed amount for each element of each list that

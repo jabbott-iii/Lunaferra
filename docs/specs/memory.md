@@ -5,11 +5,12 @@ counted and freed when its count reaches zero. A deterministic loop collector fr
 only reference loops keep alive, at points the program itself fixes (ADR-0018: reference counting
 plus a loop collector run by allocation count and on request). Values live in per-state arenas and
 are reached through generational handles, so the heap is safe Rust and a counting bug can't read
-freed memory (ADR-0011, proposed). Bytes are counted by fixed charges, so collections fall at the
-same points on every target, and each collection's finalizers run in the call that ran it
-(ADR-0021: instructions are limited per call, a collection's finalizers included, and
-bytes are counted alike on every target). `lunaferra-vm` implements it: the counted heap in M2.2,
-and the loop collector in M2.17. `lunaferra-jit` and `lunaferra-stdlib` follow its rules.
+freed memory (ADR-0011: the heap is safe Rust, with generational handles). Bytes are counted by
+fixed charges, so collections fall at the same points on every target, and each collection's
+finalizers run in the call that ran it (ADR-0021: instructions are limited per call, a collection's
+finalizers included, and bytes are counted alike on every target). `lunaferra-vm` implements it:
+the counted heap in M2.2, and the loop collector in M2.17. `lunaferra-jit` and `lunaferra-stdlib`
+follow its rules.
 
 ## Why reference counting with a loop collector
 
@@ -26,7 +27,8 @@ pause whenever the loop collector runs.
 
 ## Objects and arenas
 
-Each kind of heap object has an arena: a growable array of slots plus a list of free slots.
+Each kind of heap object has an arena: a growable array of slots, with a list of free slots and a
+list of dying ones, whose objects' counts have reached zero and wait to be freed.
 
 | Arena | Holds | Can be in a loop |
 | :- | :- | :- |
@@ -42,16 +44,20 @@ Each kind of heap object has an arena: a growable array of slots plus a list of 
 | Threads | A coroutine's stack and frames | Yes |
 | Classes and instances | A class's methods and field layout, and an instance's fields (ADR-0007) | Yes |
 
+Built in M2.2 as `lunaferra_vm::Arena`, with this slot and handle. The loop collector's
+`candidate` flag joins the slot in M2.17, the mark for finalization in M2.10, and the flag for an
+object ID in M2.13.
+
 ```rust
 struct Slot<T> {
     generation: u32,
-    count: u32,
-    candidate: bool,   // recorded for the loop collector
-    object: Option<T>,
+    count: u32,                 // the references to a live object; 0 when dying or free
+    link: Option<NonZeroU32>,   // the next dying or free slot's index plus one, so it takes 4 bytes
+    object: Option<T>,          // None when free
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Handle {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Handle {
     index: u32,
     generation: u32,
 }
@@ -59,8 +65,15 @@ struct Handle {
 
 A handle names a slot and the generation it expects. Each time a slot is freed, its generation
 goes up by one, so an old handle no longer matches. Reading through a stale handle returns an
-internal error, never another object's data. The free list hands slots out last in, first out, so
-the same sequence of frees and allocations always gives the same slots.
+internal error, `Error::StaleHandle`, never another object's data. A slot whose generation reaches
+`u32::MAX` is retired instead of freed: it never joins the free list again, so no handle, however
+old, matches a reused slot. The free list hands slots out last in, first out, so the same sequence
+of frees and allocations always gives the same slots.
+
+Each kind of object implements the `Object` trait, which gives its charge (see "Memory accounting"
+below). A heap implements the `Arenas` trait for the set of its arenas, which the freeing loop
+walks (see "Freeing" below). An arena holds at most `u32::MAX` slots, so each slot's index fits a
+handle's 32 bits, and the index plus one fits a link.
 
 ## Values
 
@@ -122,11 +135,18 @@ When a count reaches zero:
 1. If the object is marked for finalization, it moves to the queue of pending finalizers, which
    holds one count. An object is marked when `setmetatable` gives it a metatable that has `__gc`
    at that moment, as §2.5.3 of the manual describes.
-2. Otherwise, the slot is cleared, its generation goes up, and it joins the free list. Each value
-   the object held is decremented in turn.
+2. Otherwise, the object joins its arena's dying list. The freeing loop takes it from that list,
+   clears its slot, raises the slot's generation, and puts the slot on the free list. Then it
+   decrements each value the object held, which can add more objects to the dying lists.
 
-Freeing uses an explicit work list, never recursion, so freeing a linked list of a million nodes
-uses the same stack as freeing one.
+M2.2 builds the second step, and M2.10 adds the first.
+
+The dying lists are the freeing loop's work list. They link the dying slots through the slots
+themselves, so freeing uses no recursion and allocates nothing: freeing a linked list of ten million
+nodes uses the same stack as freeing one. The loop, `Arenas::release`, takes from the arenas in a
+fixed order, and from each arena the object that died last, so every run frees the same objects in
+the same order. A dying object keeps its slot and its charge until the loop takes it, but a handle
+to it is already stale.
 
 ### Finalizers
 
@@ -277,14 +297,36 @@ allocator:
   charge a fixed amount for each entry.
 
 The task that builds each kind of object or buffer, such as hash nodes, call frames, and
-instructions, records its charges here. A test checks that each charge is no smaller than
-`size_of` of the type it stands for. The count leaves out the allocator's own overhead and the free
-slots an arena keeps for reuse. After the collection that runs before a memory error:
+instructions, records its charges here. Each charge is no smaller than `size_of` of the type it
+stands for, which `Arena::new` checks at compile time for an object's slot, and a test checks for
+each buffer's element. The count leaves out the allocator's own overhead and the free slots an
+arena keeps for reuse. After the collection that runs before a memory error:
 
 - without a host limit, a failed allocation raises `not enough memory`, which `pcall` can catch, as
   in PUC-Rio Lua;
 - with a host limit, an allocation that would still pass it stops the script with a limit error
   that `pcall` can't catch ([`sandbox.md`](sandbox.md)).
+
+### Charges and growth
+
+Built in M2.2: `lunaferra_vm::Meter` holds the count, and these rules hold for every kind of object
+and every buffer.
+
+- An object's charge is `Object::CHARGE`, a fixed number of bytes for its kind, the same on every
+  target. `Arena::insert` charges it, and the freeing loop refunds it when it takes the object from
+  its dying list, so a dying object counts until then.
+- `Arena::new` checks at compile time that a kind's charge is no smaller than
+  `size_of::<Slot<T>>()`, the slot that holds an object of that kind, on the target being built. A
+  kind whose charge is too small doesn't build.
+- A full buffer grows to twice its capacity, to at least 4 elements, and to no more than its
+  maximum, and reserves exactly that capacity with `try_reserve_exact`. A buffer that a later task
+  builds follows this rule unless that task records another here.
+- An arena's slots grow by the same rule, up to `u32::MAX` slots, and count nothing beyond the
+  charges of the objects in them. An arena that can't grow, because it holds `u32::MAX` slots or
+  the system refuses the allocation, returns `Error::OutOfMemory`, whose message is
+  `not enough memory`.
+
+No kind of object has a charge yet. Strings, in M2.3, are the first to record one here.
 
 ## `collectgarbage`
 
@@ -335,19 +377,25 @@ frees every value left.
 
 ## Tests
 
-- Invariant 1: a test allocator in `lunaferra-vm`'s integration tests counts bytes and checks they
-  return to zero after the state is dropped, for every conformance script.
-- Invariants 2 and 10: tests read the heap's object count before and after creating and dropping
-  values, including 100,000 recursive local functions.
+- Invariant 1: `crates/vm/tests/heap.rs` drops an arena that holds live objects, a dying one, and a
+  loop, and checks that every object in it was dropped; safe Rust then frees the arena's own
+  memory. A test allocator that counted the bytes themselves would need `unsafe`, which
+  `lunaferra-vm` forbids (invariant 11), so no test measures them.
+- Invariants 2 and 10: `crates/vm/tests/heap.rs` checks counts, frees, and counted bytes against a
+  model of reference counting, over generated sequences of insertions, copies, and releases. Tests
+  also read the heap's object count before and after creating and dropping values, including
+  100,000 recursive local functions.
 - Invariant 3: tests build loops of each kind in the arena table, drop them, call
   `collectgarbage()`, and expect the heap back at its size before; `tests/conformance/gc.lua` does
   the same through weak tables, with output recorded from PUC-Rio.
 - Invariant 4: a property test builds random graphs of tables, holds random parts from registers,
   the registry, and the host, collects, and checks that exactly the unreachable objects are gone.
-- Invariant 5: a unit test frees a slot, reuses it, and reads through the old handle, expecting the
-  internal error.
-- Invariant 6: a test builds and drops a linked list 10,000,000 nodes long, and a loop of the same
-  length, which would overflow the test thread's stack if freeing or collecting recursed.
+- Invariant 5: `crates/vm/tests/heap.rs` frees an object, reuses its slot, and reads, changes,
+  counts, and releases through the old handle, expecting the internal error each time. A unit test
+  in `crates/vm/src/arena.rs` retires a slot at the last generation.
+- Invariant 6: `crates/vm/tests/heap.rs` releases a chain of 10,000,000 objects, and drops an arena
+  that holds one, each on a thread with 256 KiB of stack, which freeing would overflow if it
+  recursed. M2.17 adds a loop of the same length, for the collector.
 - Invariant 7: hostile-input tests allocate past limits of 0 bytes, 1 byte, and 1 MB, with and
   without garbage loops the emergency collection can free.
 - Invariant 8: the conformance runner records the collection log of each script twice with a fixed
@@ -358,9 +406,13 @@ frees every value left.
 - Invariant 11: the workspace lint `unsafe_code = "forbid"` applies to `lunaferra-vm`.
 - Invariant 12: a property test creates, names, and frees objects in generated orders, and
   checks that every ID it saw is distinct.
-- Invariant 13: the conformance runner compares each script's collection log with the log stored
-  for it (M2.17), on every target in [`../03-platforms.md`](../03-platforms.md).
-- Invariant 14: a unit test in `lunaferra-vm` compares each charge with `size_of` of its type.
+- Invariant 13: `crates/vm/tests/heap.rs` checks that a fixed sequence of insertions and frees
+  counts exactly the bytes its charges add up to. The conformance runner compares each script's
+  collection log with the log stored for it (M2.17), on every target in
+  [`../03-platforms.md`](../03-platforms.md).
+- Invariant 14: `Arena::new` checks each object's charge against its slot at compile time, and the
+  `compile_fail` example in its docs shows a charge that is too small failing to build. A unit test
+  in `lunaferra-vm` compares each buffer element's charge with `size_of` of its type.
 - Invariant 15: `crates/lunaferra/tests/hostile_sandbox.rs` stops a collection at its instruction
   limit partway through its finalizers, and checks where the rest run
   ([`sandbox.md`](sandbox.md#tests)).
