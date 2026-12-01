@@ -56,7 +56,6 @@ pub use error::{ParseError, ParseErrorKind};
 
 use std::num::NonZeroUsize;
 
-use crate::lexer::string_as_read;
 use crate::source_error::token_of;
 use crate::{Event, LexErrorKind, Lexed, MAX_DEPTH, Near, NodeKind, Span, Token, TokenKind};
 
@@ -690,24 +689,9 @@ impl<'s> Parser<'s> {
         self.lexical.binary_search(&pos).is_ok()
     }
 
-    /// Returns what a message says an error at `token` is near, as PUC-Rio's `txtToken` writes
-    /// it: a string's text as its lexer keeps it, the end of the source, a byte that isn't
-    /// printable as `<\N>`, with `N` in decimal, and any other token's own bytes. An unexpected
-    /// zero byte gives none, because PUC-Rio reads it as the token 0, which its messages leave
-    /// out.
+    /// Returns what a message says an error at `token` is near, as [`Near::of`] writes it.
     fn near(&self, token: Token) -> Option<Near> {
-        let text = self.text(token);
-        match token.kind {
-            TokenKind::Eof => Some(Near::Eof),
-            TokenKind::String => Some(Near::Text(string_as_read(text))),
-            TokenKind::Unknown => match text.first().copied().unwrap_or(0) {
-                0 => None,
-                byte @ b' '..=b'~' => Some(Near::Text(vec![byte])),
-                byte => Some(Near::Text(format!("<\\{byte}>").into_bytes())),
-            },
-            // Every other token, Lunaferra's own among them, is written as its bytes.
-            _ => Some(Near::Text(text.to_vec())),
-        }
+        Near::of(&token, self.source)
     }
 
     // Nesting.

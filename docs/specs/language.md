@@ -393,6 +393,23 @@ the innermost scope out, to:
   in it, and comes before the function's first use of the name. `global *` makes every name that
   the function assigns, and nothing else declares, a global, which restores Lua's rule for code
   being ported (ADR-0026).
+- ADR-0044 (the rules for declarations and self-recursion that name resolution settled) gives the
+  details:
+  - A use is any appearance of the name as a variable in the function's own body: a read, an
+    assignment, a function statement's name, a `local`, a loop's variable, or a parameter. A
+    declaration after one is the compile error `global 'x' declared after its use on line N`, or
+    `nonlocal 'x' ...`. A use inside a nested function doesn't count, so two `global function`s
+    can call each other whichever comes first.
+  - A second declaration of a name in one function must agree with the first: `global` and
+    `nonlocal`, or `global` with and without `<const>`, make the same error, and `global function`
+    counts as `global` without `<const>`. A repeat that agrees is allowed, so `global x = 1` twice
+    still raises `global 'x' already defined` when it runs, as in Lua 5.5.
+  - `nonlocal` looks for its variable from the enclosing function out, and stops at a function that
+    declares the name `global`. Finding none is the compile error
+    `no enclosing variable for nonlocal 'x'`.
+  - Under `global *`, an assignment to a name that nothing else declares follows Lua's rule: it
+    assigns the variable in scope, in its own function or one around it, or else a global, which
+    `global <const> *` makes read-only.
 - `local` keeps Lua's meaning: a local that lasts to the end of its block, with `<const>` or
   `<close>` if wanted. Each pass of a loop gets a new `local`, while a function-wide local is one
   variable for the whole call, so closures made in a loop share it, as in Python.
@@ -746,8 +763,10 @@ return { load = function(text) return rules.check(json.decode(text)) end }
   of a class with a parent, and checks the size again (M4.5).
 - Invariant 7: a property test in `lunaferra` generates f-strings and compares each with the same
   fields formatted by `format` and joined (M3.4).
-- Invariant 8: a property test in `lunaferra-compiler` generates functions that assign names and
-  checks that only names under a `global` declaration compile to global writes (M2.5).
+- Invariant 8: a property test in `crates/compiler/tests/scoping.rs` generates 2,000 programs of
+  nested functions that assign names, declare locals, and declare names `global`, `nonlocal`, or
+  `global *`, and checks that only names under a `global` declaration resolve to global writes,
+  each as a model of the rules above, written apart from the compiler, expects.
 - Invariant 9: `tests/extensions/truth.lua` tests every kind of value in each place that tests
   truth (M2.9).
 - Invariant 10: a property test in `lunaferra-vm` builds equal tuples separately and checks that a

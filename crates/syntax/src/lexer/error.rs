@@ -4,7 +4,8 @@
 
 use std::fmt;
 
-use crate::Span;
+use crate::lexer::{index, string_as_read};
+use crate::{Span, Token, TokenKind};
 
 /// A mistake in the source that keeps the lexer from reading a token, such as a malformed number
 /// or an unfinished string.
@@ -64,9 +65,65 @@ pub enum Near {
 }
 
 impl Near {
+    /// Returns what a message says an error at `token` is near, as PUC-Rio Lua 5.5.1's `txtToken`
+    /// writes it, or `None` for an unexpected zero byte, which PUC-Rio reads as the token 0 that its
+    /// messages leave out.
+    ///
+    /// A string's text is what PUC-Rio's lexer keeps for it: its delimiters around the bytes its
+    /// characters and escapes stand for. The end of the source is [`Near::Eof`], a byte that isn't
+    /// printable is `<\N>`, with `N` in decimal, and any other token is its own bytes. `source`
+    /// must be the source whose tokens hold `token`; with any other, the text means nothing,
+    /// though nothing panics.
+    ///
+    /// The parser writes its syntax errors with this text, and the compiler writes its own errors
+    /// that PUC-Rio writes with `near`, such as `too many upvalues`, the same way.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lunaferra_syntax::{Limits, Near, Origin, SourceId, lex};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let source = br#"f "a\65" x"#;
+    /// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
+    /// let [f, string, x, eof] = lexed.tokens() else {
+    ///     return Err("the source has three tokens and its end".into());
+    /// };
+    /// assert_eq!(Near::of(f, source), Some(Near::Text(b"f".to_vec())));
+    /// // A string is written as PUC-Rio's lexer keeps it, with its escapes read.
+    /// assert_eq!(Near::of(string, source), Some(Near::Text(br#""aA""#.to_vec())));
+    /// assert_eq!(Near::of(x, source), Some(Near::Text(b"x".to_vec())));
+    /// assert_eq!(Near::of(eof, source), Some(Near::Eof));
+    ///
+    /// let mut message = b"unexpected symbol".to_vec();
+    /// if let Some(near) = Near::of(x, source) {
+    ///     near.append_to(&mut message);
+    /// }
+    /// assert_eq!(message, b"unexpected symbol near 'x'");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn of(token: &Token, source: &[u8]) -> Option<Self> {
+        let text = source
+            .get(index(token.span.start)..index(token.span.end))
+            .unwrap_or(&[]);
+        match token.kind {
+            TokenKind::Eof => Some(Self::Eof),
+            TokenKind::String => Some(Self::Text(string_as_read(text))),
+            TokenKind::Unknown => match text.first().copied().unwrap_or(0) {
+                0 => None,
+                byte @ b' '..=b'~' => Some(Self::Text(vec![byte])),
+                byte => Some(Self::Text(format!("<\\{byte}>").into_bytes())),
+            },
+            // Every other token, Lunaferra's own among them, is written as its bytes.
+            _ => Some(Self::Text(text.to_vec())),
+        }
+    }
+
     /// Appends ` near ` and this text to `message`, as PUC-Rio's `lexerror` writes them: the text
     /// in quotes, up to its first zero byte, or `<eof>`.
-    pub(crate) fn append_to(&self, message: &mut Vec<u8>) {
+    pub fn append_to(&self, message: &mut Vec<u8>) {
         message.extend_from_slice(b" near ");
         match self {
             Self::Text(text) => {

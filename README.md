@@ -16,7 +16,7 @@ Lua 5.5.1 gives; the lossless syntax tree, which keeps every byte of the source 
 from the events a parser emits, with typed views that name the parts of each node; the parser,
 which reads every statement and every expression, with Python's operators and their precedence,
 goes on after each syntax error, and gives the first error with the message and line PUC-Rio
-Lua 5.5.1 gives where the syntax is Lua's; the compact tree that the compiler will read, built
+Lua 5.5.1 gives where the syntax is Lua's; the compact tree that the compiler reads, built
 from the same events for a source with no error, which holds each name and literal as its value
 and the span of each part; the limits on reading a source, 16 MB by default and 197 levels of
 nesting, PUC-Rio Lua 5.5.1's limit for `load`, and a budget for the memory that reading takes, at
@@ -34,19 +34,25 @@ bytes or fewer. Each state hashes its strings under a seed of its own, random un
 one, so a script can't choose strings that collide. Its tables keep the values of the keys 0 to
 n − 1 in an array and the other keys in a hash part laid out as PUC-Rio Lua 5.5.1's, so that the
 length operator `#` gives PUC-Rio's answer for a table with holes; each probe of a hash table past
-the first counts as a unit of work, which the instruction limit will count. The other crates hold
-only their
-documentation, except the test tools: the test kit, which has a seeded random
+the first counts as a unit of work, which the instruction limit will count. The compiler's crate
+resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
+a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
+whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
+a local must check that it is assigned. A function that calls itself needs no reference to itself,
+and an assignment to a `<const>` variable gets the error PUC-Rio Lua 5.5.1 gives. The other crates
+hold only their documentation, except the test tools: the test kit, which has a seeded random
 generator, a property-test runner, and a generator of valid Lunaferra programs; the fuzzer, which
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and
 `xtask`, whose `cargo xtask coverage` measures which lines and regions of code the tests run, whose
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
 prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
-lexer and the parser, and two test the fuzzer itself. The four conformance scripts, `hello.lua`,
+lexer and the parser, whose target also resolves the names of each valid input, and two test the
+fuzzer itself. The four conformance scripts, `hello.lua`,
 `lexer.lua`, `syntax_errors.lua`, and `length.lua`, have their twins' output recorded, and wait
 for the conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.5 in the
-[roadmap](docs/roadmap.md), which builds the compiler's name resolution.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.19 in the
+[roadmap](docs/roadmap.md), which builds the floating-point functions that give the same bits on
+every target.
 
 ## What is planned
 

@@ -97,6 +97,10 @@ pub enum Near { Text(Vec<u8>), Eof }
 impl LexError {
     pub fn message(&self) -> Vec<u8>;   // such as `malformed number near '0x'`
 }
+impl Near {
+    pub fn of(token: &Token, source: &[u8]) -> Option<Near>;   // what an error at `token` is near
+    pub fn append_to(&self, message: &mut Vec<u8>);           // ` near '...'` or ` near <eof>`
+}
 
 pub enum Number { Integer(i64), Float(f64) }
 pub fn numeral_value(text: &[u8]) -> Option<Number>;   // as `luaO_str2num` reads a numeral
@@ -742,7 +746,9 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   `<eof>` for the end of the source; a byte that isn't printable ASCII as `<\N>`, with `N` in
   decimal, such as `'<\200>'`; and any other token's own bytes. As in PUC-Rio, the text stops at
   its first zero byte, and an unexpected zero byte, which PUC-Rio reads as the token 0, gives
-  `unexpected symbol` with no `near` at all.
+  `unexpected symbol` with no `near` at all. `Near::of` gives this text for any token, and
+  `Near::append_to` writes it after a message, so the compiler's limit errors, such as
+  `too many upvalues`, quote the token after a name as the parser's errors do (M2.5).
 - `X expected` names a reserved word or a symbol in quotes, such as `'end'`, and the other kinds as
   `luaX_token2str` does, such as `<name>` and `<eof>`. With `(to close Y at line N)`, it names the
   construct a missing `end`, `until`, or `)` closes, when that construct opened on an earlier

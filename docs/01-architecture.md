@@ -105,7 +105,7 @@ flowchart TB
   jit["lunaferra-jit<br/>(M5)"]:::planned
   stdlib["lunaferra-stdlib<br/>(M2.13)"]:::planned
   vm["lunaferra-vm<br/>(M2.2)"]
-  compiler["lunaferra-compiler<br/>(M2.5)"]:::planned
+  compiler["lunaferra-compiler<br/>(M2.5)"]
   bytecode["lunaferra-bytecode<br/>(M2.1)"]
   syntax["lunaferra-syntax<br/>(M1)"]
   json["lunaferra-json<br/>(M6.9)"]:::planned
@@ -134,7 +134,7 @@ flowchart TB
   stdlib -.-> vm
   vm -.-> compiler
   vm -.-> bytecode
-  compiler -.-> syntax
+  compiler --> syntax
   compiler -.-> bytecode
   compiler -.-> math
   vm -.-> math

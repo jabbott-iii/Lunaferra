@@ -986,9 +986,36 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       keys crafted to collide under a known seed as for any other; M3.2 enforces the limit.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.5 — compiler: names, upvalues, globals, and self-recursion**
+- [x] **M2.5 — compiler: names, upvalues, globals, and self-recursion**
   - Note: 2026-11-24, the owner's choice (ADR-0025): names are local to the whole function that
     assigns them, unless `global` or `nonlocal` says otherwise.
+  - Note: 2026-11-30, the owner's choices (ADR-0044: the rules for declarations and self-recursion
+    that name resolution settled): this task ships `resolve`, a public resolution that the code
+    generator of M2.6 and M2.7 reads, rather than a `compile` that emits prototypes for part of
+    the language; Lunaferra's two scoping errors read `no enclosing variable for nonlocal 'x'` and
+    `global 'x' declared after its use on line N`; and `resolve` takes the source and its tokens,
+    for the token PUC-Rio's limit errors quote. On 2026-12-01 the owner accepted the rest of
+    ADR-0044: what counts as a use before a declaration, declarations that disagree, `nonlocal`
+    past a `global`, `global *`, and when a function-wide local's function is self-recursive.
+  - Note: Built on 2026-12-01 as `resolve`, `Resolution`, `Error`, and their types in
+    `lunaferra-compiler`, as [`specs/compiler.md`](specs/compiler.md#name-resolution) describes.
+    `lunaferra-syntax` gains `Near::of`, which the parser's own errors now call, and a public
+    `Near::append_to`. The first `Accept` line's "and so does `function f() ... end`" reads with
+    its first clause, as [`specs/compiler.md`](specs/compiler.md#self-recursion) says: such a
+    function has no upvalue for its own name.
+  - Note: PUC-Rio Lua 5.5.1's `luaK_semerror` names the line where the last token its parser used
+    ends: for `x` on line 2 and `= 2` on line 3, with `x` a `<const>` local, line 2, the name's.
+    Its limit errors name the line of the token after the name, which they are near. The tests
+    hold the messages and lines that the PUC-Rio M0.5 built printed for the same sources on
+    2026-11-30.
+  - Note: The walk and the scan of each function keep stacks of tasks, not recursion. Walking blocks
+    and functions by recursion took 1.8 KB of a debug build's stack for each nested `do` block and
+    7 KB for each nested function expression, over the 256 KB that ADR-0028 gives the compiler at
+    the parser's limit of 197 levels. Each function keeps what each name means in the functions
+    around it, so 100,000 reads of a variable 150 functions out take 1 s, not 9, in a debug build.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 984 lines and 1,070 regions of
+    `lunaferra-compiler`. The `parser` fuzz target now resolves each compact tree twice, and 60 s
+    from seed 0 ran 102,000 inputs with no failure.
   - Note (from M1.7): The compiler reads `CompactTree`: `tree[tree.block()]` gives the chunk's
     statements, and `tree[id]` and `tree[list]` give each part. Its enums are exhaustive, so each
     `match` needs no `_` arm. An assignment's targets are `Target`s, a name, a field, or an index,
@@ -1041,6 +1068,19 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-math --locked`
 
 - [ ] **M2.6 — compiler: expressions, registers, and constant folding**
+  - Note (from M2.5): `resolve` in `crates/compiler/src/resolve.rs` gives each name's `Meaning`
+    by the offset of its token, each function's function-wide locals, and its upvalues in
+    PUC-Rio's order. A function-wide local takes a register for the whole call, from `UNASSIGN`
+    at the start, and a read whose `Place` has `check` is followed by `CHECKASSIGNED`. PUC-Rio's
+    `too many local variables (limit is 200)` counts registers held by locals, so this task
+    records it with the function-wide locals among them. `Binding::Running` loads `SELF`, and a
+    function whose nested closure has an upvalue from `UpvalueSource::Running` loads `SELF` into a
+    register before that closure's `CLOSURE`.
+  - Note (from M2.5): `VariableKind::Constant` marks a `<const>` local whose value is a literal, a
+    name of another such local, or either in parentheses. PUC-Rio's `luaK_exp2const` also takes
+    the constants it folds, such as `-1` and `2 ** 10`, so this task adds them to `is_constant` in
+    `crates/compiler/src/resolve.rs`, which keeps such a local out of the upvalues, as PUC-Rio
+    does.
   - Note (from M1.7): A chain of 100,000 additions or fields, each the left operand of the next, is
     valid, as PUC-Rio's `subexpr` and `suffixedexp` read such chains in a loop, and its compact
     tree nests 100,000 levels deep, so the compiler needs a stack of its own, not recursion, for
@@ -1072,6 +1112,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-compiler --locked`
 
 - [ ] **M2.7 — compiler: statements and control flow**
+  - Note (from M2.5): `Variable::captured` says which locals a closure captures, whose block needs
+    a `CLOSE` when it ends. The resolver checks no label, so this task reports a label defined
+    twice and a `goto` with no visible label.
   - Note (from M1.4): The parser accepts a label defined twice and a `goto` with no visible label,
     which PUC-Rio's parser rejects with `label 'x' already defined on line N` and
     `no visible label 'x' for <goto> at line N`, so this task reports them. On PUC-Rio,

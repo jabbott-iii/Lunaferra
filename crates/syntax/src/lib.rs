@@ -7,8 +7,8 @@
 //! the diagnostic type that every tool reports. The [syntax spec] describes each part, and the
 //! [roadmap] the parts still to come.
 //!
-//! It depends on nothing but the standard library. The compiler will read the compact tree, and
-//! the analysis tools the lossless tree.
+//! It depends on nothing but the standard library. The compiler reads the compact tree, and the
+//! analysis tools will read the lossless tree.
 //!
 //! # The parts
 //!

@@ -28,6 +28,10 @@ dependencies = [
 [[package]]
 name = "lunaferra-compiler"
 version = "0.0.0"
+dependencies = [
+ "lunaferra-syntax",
+ "lunaferra-testkit",
+]
 
 [[package]]
 name = "lunaferra-dap"
@@ -41,6 +45,7 @@ version = "0.0.0"
 name = "lunaferra-fuzz"
 version = "0.0.0"
 dependencies = [
+ "lunaferra-compiler",
  "lunaferra-syntax",
  "lunaferra-testkit",
 ]

@@ -1084,7 +1084,7 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0026 — Settle what f-strings, function-wide locals, collections, and truth leave open
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0044 settles what its declarations and self-recursion leave open
 - **Date:** 2026-11-24
 - **Context:** ADR-0025 records the owner's choices. Writing them into the language spec raised
   questions they don't answer. Python's f-strings use `:` for a format spec, where Lunaferra also
@@ -2191,3 +2191,98 @@ it is `Proposed`, and no code may depend on it.
     be made to run long.
 - **Revisit when:** M5.1's benchmarks show string hashing among the costs that keep a budget out of
   reach, or someone publishes a way to find SipHash-1-3 collisions without its key.
+
+## ADR-0044 — Settle what name resolution leaves open about declarations and self-recursion
+
+- **Status:** Accepted
+- **Date:** 2026-11-30
+- **Context:**
+  - M2.5 builds the compiler's name resolution by ADR-0025 (locals by default, for the whole
+    function) and ADR-0026 (the details of its four features). Building it raised questions that
+    neither record answers.
+  - ADR-0026 says a `global` or `nonlocal` declaration "must come before the function's first use
+    of the name". It doesn't say whether a use inside a nested function counts. Python, whose
+    `global` and `nonlocal` Lunaferra follows, counts only the function's own body.
+  - Lua 5.5 allows a second declaration of a name that says otherwise, such as `global x` and then
+    `global x <const>`, because its declarations last to the end of their block. Lunaferra's reach
+    the whole function, so two that disagree can't both hold. Nor does either record say what a
+    `nonlocal` declaration names when an enclosing function declares the name `global`.
+  - ADR-0026 says `global *` "restores Lua's rule for porting", without saying what an assignment
+    under it does to a name that an enclosing function's variable binds.
+  - ADR-0026 lets a function-wide local assigned a function once compile to `SELF`, the running
+    closure. But a function-wide local is one variable for the whole call, so a definition in a
+    loop, or after a label that a `goto` jumps back to, assigns it again in the same call, and
+    `SELF` would then give a different closure from the one the variable holds.
+  - [`specs/compiler.md`](specs/compiler.md#self-recursion) said a closure nested in a
+    self-recursive function "captures it as an ordinary upvalue of the outer closure". Read as an
+    upvalue of the function for its own name, that would make the loop that `SELF` exists to avoid
+    (ADR-0018: a deterministic loop collector on top of reference counting).
+  - On 2026-11-30 the agent asked the owner three questions, which the owner answered then: what
+    M2.5 ships as the compiler's first public API, since no code generator exists until M2.6; the
+    wording of the two errors Lunaferra's scoping adds; and how the compiler finds the line PUC-Rio
+    names for an assignment to a `<const>` variable, and the token its limit errors quote.
+- **Decision** (the owner chose the first answer to each of the three questions on 2026-11-30, and
+  accepted the rest, the agent's proposal, on 2026-12-01):
+  - The compiler's first public API is `resolve`, which gives a `Resolution`: what each name means,
+    each function's function-wide locals, and each function's upvalues. The code generator of M2.6
+    and M2.7 reads it. `resolve` takes the source and its tokens as well as the compact tree.
+  - Lunaferra's two scoping errors read `no enclosing variable for nonlocal 'x'` and
+    `global 'x' declared after its use on line N` (or `nonlocal ...`), in the style of PUC-Rio's
+    `label 'x' already defined on line N`.
+  - A declaration is an error after any appearance of its name as a variable in the function's own
+    body: a read, an assignment, a function statement's name, a local, a loop's variable, or a
+    parameter. A use inside a nested function doesn't count, so two `global function`s can call
+    each other whichever comes first.
+  - A declaration that disagrees with the function's first declaration of the name is the same
+    error, naming the first one's line: `global` and `nonlocal`, or `global` with and without
+    `<const>`, where `global function` counts as `global` without. One that agrees is allowed, so
+    `global x = 1` twice still raises Lua 5.5's `global 'x' already defined` when it runs.
+  - A `nonlocal` declaration looks for its variable from the enclosing function out, and stops at
+    one that declares the name `global`: that is `no enclosing variable`, as in Python.
+  - Under `global *`, an assignment to a name that nothing else declares follows Lua's rule: it
+    assigns the variable in scope, in its own function or one around it, or else a global, which
+    `global <const> *` makes read-only.
+  - A function-wide local compiles to `SELF` in its function's body only when its one assignment is
+    a function, made in the function that owns the local, where it can run at most once in a call:
+    in no loop, and after no label in a block still open.
+  - A closure nested in a self-recursive function gets that function from an upvalue whose source
+    is the running closure of the function around it, which the code generator loads with `SELF`.
+    No closure holds a reference to itself.
+- **Consequences:**
+  - Good: the rules for declarations are Python's where Python has one, so they read as Python
+    programmers expect, and no rule makes a whole function's meaning depend on the order of two
+    declarations.
+  - Good: a ported chunk under `global *` assigns the locals it assigned in Lua 5.5.
+  - Good: `SELF` never changes what a script computes, and a self-recursive function and the
+    closures inside it make no loop.
+  - Good: the errors Lunaferra shares with Lua 5.5 give PUC-Rio's message and line, which the
+    tokens make possible for the limit errors that quote the next token.
+  - Bad: `global x` then `global x <const>`, which Lua 5.5 accepts, is a compile error.
+  - Bad: a `function f()` in a loop keeps an upvalue for `f`, so its closure refers to itself and
+    the loop collector frees it.
+  - Bad: the compiler's API takes three inputs where the compact tree alone would do for most of
+    the work.
+  - Follow-up: M2.6 and M2.7 build the code generator from the resolution, load `SELF` for the
+    nested closures that capture it, and emit `CHECKASSIGNED` where a read needs it; M2.14 runs
+    `tests/conformance/compile_errors.lua` and the extension scripts of the scoping rules; M7.2's
+    porting rules can point at the declarations these rules refuse.
+- **Alternatives considered:**
+  - For the API, the owner was offered a `compile` function that emitted prototypes only for the
+    statements the tests need, with an error for every other statement until M2.6 and M2.7.
+  - For the wording, Python's: `no binding for nonlocal 'x' found` and
+    `name 'x' is used prior to global declaration`.
+  - For the line, a field in each assignment target of the compact tree with the offset of the
+    token after it, which would add to the 176 bytes of memory that each byte of source may take
+    (ADR-0042), or the target's own line, which differs from PUC-Rio's when a line break comes
+    before the `=`.
+  - Counting uses in nested functions too: closer to the words of ADR-0026, but it would refuse
+    global functions that call each other.
+  - Letting a later declaration win, as Lua 5.5's do: a name would mean one thing in part of a
+    function and another in the rest, which ADR-0026's function-wide declarations rule out.
+  - Making `global *` cover only the names its own function assigns, or turn every name global:
+    the first breaks ported chunks that assign a global in a nested function; the second makes a
+    ported chunk's assignments miss the locals of the functions around them.
+  - An ordinary upvalue for nested closures: simpler, but it makes the loop `SELF` exists to avoid.
+- **Revisit when:** a port of a Lua 5.5 program meets one of the declarations these rules refuse,
+  or M2.14's conformance scripts show a compile error whose message or line differs from
+  PUC-Rio's.

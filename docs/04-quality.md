@@ -143,8 +143,9 @@ each input under the default limits of a sandbox:
   lies within it.
 - `parser` lexes the input as a string, as `load` reads one, parses it, and checks that the
   lossless tree, which keeps every byte of the source for the tools, gives back the input byte for
-  byte, that each diagnostic and each edit of its fixes lies within the input, and that the
-  compact tree is built exactly when the input has no error.
+  byte, that each diagnostic and each edit of its fixes lies within the input, that the
+  compact tree is built exactly when the input has no error, and that the compiler resolves the
+  names of each compact tree it builds the same way twice (M2.5).
 
 At the first input that fails, the fuzzer stops and shrinks the input. It runs each smaller
 candidate in a child process of its own: it deletes runs of bytes and lowers each byte toward 0,

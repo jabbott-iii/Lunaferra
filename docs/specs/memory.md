@@ -200,7 +200,12 @@ find. The same holds for a function-wide local assigned a function once, such as
 by default; ADR-0026). The compiler sees that `fact` is assigned only once, by its own
 definition, so every use of `fact` inside the body is the function that is running. It compiles
 those uses to "the running function" and creates no upvalue, so no loop forms and the closure is
-freed by counting alone. A local function that is assigned anywhere else keeps an ordinary upvalue.
+freed by counting alone. A closure nested inside the body that uses `fact` gets the running function
+from the function around it, so it refers to `fact` without `fact` referring to itself. A local
+function that is assigned anywhere else keeps an ordinary upvalue, and so does a function-wide
+local whose definition may run again in the same call, in a loop or after a label, because each run
+assigns the one variable again (ADR-0044: the rules for declarations and self-recursion that name
+resolution settled).
 
 ## The loop collector
 

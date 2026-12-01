@@ -330,6 +330,9 @@ The compiler stays within these limits, and loads a constant that a `B` or `C` o
 into a register first. Where a source needs more, it raises an error, such as PUC-Rio's
 `control structure too long` for a jump; where PUC-Rio Lua 5.5.1's own limit is lower, such as its
 255 upvalues, Lunaferra keeps PUC-Rio's limit and message. M2.5, M2.6, and M2.7 record each one.
+M2.5 records the upvalues': a function's 256th upvalue is
+`too many upvalues (limit is 255) in function at line N near 'x'`, as
+[`compiler.md`](compiler.md#compile-errors) gives it.
 
 ## Prototypes
 
