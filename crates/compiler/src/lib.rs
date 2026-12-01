@@ -2,9 +2,8 @@
 //! `lunaferra-bytecode`, as the [compiler spec] describes. It resolves names: it finds what each
 //! name in a chunk means under Lunaferra's scoping rules, which the [language spec] gives
 //! (ADR-0025: locals by default, for the whole function). Then it generates each function's
-//! prototype from that resolution: it allocates registers, compiles every expression, and folds
-//! operations on constants. Task M2.7 of the [roadmap] adds the statements that control flow;
-//! until then, [`compile`] refuses them (ADR-0045).
+//! prototype from that resolution: it allocates registers, compiles every expression and
+//! statement, and folds operations on constants.
 //!
 //! It depends on `lunaferra-syntax`, `lunaferra-bytecode`, `lunaferra-math`, which computes float
 //! powers for folding, and the standard library. The `lunaferra` crate, which hosts depend on,
@@ -23,7 +22,7 @@
 //!   function's [`FunctionScope`] lists its function-wide locals and its [`Upvalue`]s, each with
 //!   its [`UpvalueSource`].
 //! - [`Error`] is a compile error, of an [`ErrorKind`], with PUC-Rio Lua 5.5.1's message and line
-//!   where the code is Lua's. [`Declaration`] names the declaration that a
+//!   where the code is Lua's, such as a `goto` with no visible label. [`Declaration`] names the declaration that a
 //!   [`ErrorKind::DeclaredAfterUse`] reports, and [`Limit`] what an [`ErrorKind::TooMany`] has too
 //!   many of.
 //!
@@ -60,7 +59,11 @@
 //!   would raise an error, give a NaN or a zero float, or join strings into more than 40 bytes.
 //! - Every operand is within the reach of its instruction: a source that needs more registers,
 //!   local variables, constants, nested functions, or longer jumps than an instruction reaches is
-//!   an [`ErrorKind::TooMany`] or an [`ErrorKind::ControlStructureTooLong`].
+//!   an [`ErrorKind::TooMany`] or an [`ErrorKind::ControlStructureTooLong`]. A numeric `for`
+//!   loop's body may be at most 65,534 instructions long, and a generic one's 65,533, because the
+//!   `FORLOOP` or `TFORLOOP` at its end jumps back over it with a 16-bit operand.
+//! - Every `goto` and `break` jumps to its label, closing the upvalues and `<close>` variables of
+//!   the blocks it leaves, as PUC-Rio's does.
 //! - Like resolution, code generation keeps a stack of tasks of its own instead of recursing.
 //!
 //! # What resolution guarantees
@@ -154,11 +157,6 @@ pub fn resolve(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Resol
 /// [`resolve`]. The prototype's debug information names no chunk: the caller sets each
 /// prototype's `debug.source`.
 ///
-/// Until task M2.7 of the roadmap, it compiles every expression and the statements that only
-/// evaluate and store values: `local`, `global`, assignments, calls, `return`, `do`, and the
-/// three kinds of function statement. Every other statement, and a `<close>` variable, is an
-/// [`ErrorKind::NotCompiledYet`] (ADR-0045).
-///
 /// # Errors
 ///
 /// Returns the first error that [`resolve`] finds, and otherwise the first that the code
@@ -167,8 +165,14 @@ pub fn resolve(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Resol
 /// - [`ErrorKind::TooMany`] for a function that needs more registers, local variables, returned
 ///   values, results of a call, constants, nested functions, or fields of a table constructor
 ///   than its [`Limit`] allows.
-/// - [`ErrorKind::ControlStructureTooLong`] for a jump past the reach of a `JMP`.
-/// - [`ErrorKind::NotCompiledYet`] for a statement that task M2.7 compiles.
+/// - [`ErrorKind::ControlStructureTooLong`] for a jump past the reach of a `JMP`, or a loop body
+///   longer than its loop's instructions reach.
+/// - [`ErrorKind::LabelAlreadyDefined`] for a label with the name of another that is visible
+///   where it is.
+/// - [`ErrorKind::NoVisibleLabel`] for a `goto` whose label is in no block around it.
+/// - [`ErrorKind::JumpIntoScope`] for a `goto` that jumps into the scope of a local.
+/// - [`ErrorKind::BreakOutsideLoop`] for a `break` that no loop holds, which only a tree built
+///   without the parser's error has.
 ///
 /// [compiler spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/compiler.md
 pub fn compile(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Prototype, Error> {

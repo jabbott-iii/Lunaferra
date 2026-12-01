@@ -1180,7 +1180,40 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       division by zero, and `**` of integers.
   - Verify: `cargo test -p lunaferra-compiler --locked`
 
-- [ ] **M2.7 — compiler: statements and control flow**
+- [x] **M2.7 — compiler: statements and control flow**
+  - Note: Built on 2026-12-01 in `lunaferra-compiler`, as
+    [`specs/compiler.md`](specs/compiler.md#statements) describes: `compile` compiles every
+    statement, and `ErrorKind::NotCompiledYet` gave way to `LabelAlreadyDefined`,
+    `NoVisibleLabel`, `JumpIntoScope`, and `BreakOutsideLoop`. The builder of each function ports
+    PUC-Rio Lua 5.5.1's blocks, labels, and gotos (`enterblock`, `leaveblock`, `solvegotos`, and
+    `closegoto`). For the code Lunaferra shares with Lua 5.5, the instructions are the ones
+    `luac -l` printed on 2026-12-01, apart from the differences the compiler spec lists, and the
+    errors of the 19 label and `goto` sources tested give PUC-Rio's message and line.
+  - Note: The loops keep the register layout of [`specs/bytecode.md`](specs/bytecode.md#loops),
+    PUC-Rio Lua 5.4's, which has one register of state more than Lua 5.5.1's. So the registers from
+    a loop's variable on are one higher than `luac -l` shows, and 64 nested numeric loops are
+    `too many registers`, where PUC-Rio's limit on local variables stops at its 67th loop. One
+    register of each loop's state doesn't count toward the 200 local variables, so that limit gives
+    PUC-Rio's error at the same local. Lua 5.5's layout would remove the difference; it changes
+    what `FORPREP`, `FORLOOP`, `TFORPREP`, `TFORCALL`, and `TFORLOOP` do, which only the owner
+    can decide, best before M2.8 builds them.
+  - Note: Choices the spec left open, made here: a label is found by its name in a map, since the
+    labels visible in a function differ in name, and each block's pending gotos are joined in one
+    pass, so 100,000 labels and 100,000 gotos compile in time in proportion to their number, where
+    PUC-Rio's searches take the square; the dead `CLOSE` after each goto names register 0, so a
+    function with a goto has a frame of at least one register; a `global` declaration is no scope
+    for a goto (ADR-0044); and a `break` outside a loop, which only a tree built without the
+    parser's error has, is `break outside a loop at line N`, PUC-Rio Lua 5.4's message.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 4,179 lines and 4,834 regions
+    of `lunaferra-compiler`. The `parser` fuzz target, which now compiles every statement, ran
+    101,000 inputs in 60 s from seed 0 with no failure, with another check running beside it. On
+    the x86-64 Linux development machine, 100,000 labels and 100,000 gotos compile in about 1 s in
+    a debug build.
+  - Note: Found here: in a debug build, the parser needed 252 KB of stack to reject
+    `x = y if (y if ( ... ) else z) else z` nested past the limit, so adding the statements to the
+    function of `crates/compiler/tests/generate.rs` that nests that shape overflowed its 256 KB
+    thread (ADR-0028). The statements stay in a function of their own, and a change of its own the
+    same day cut the parser's frames, as the note on M1.8 says.
   - Note (from M2.6): `compile` returns `ErrorKind::NotCompiledYet` for `if`, `while`, `repeat`,
     both `for` loops, `goto`, labels, `break`, and `<close>` variables, from `statement` and `local`
     in `crates/compiler/src/generate.rs`; this task compiles them and removes the kind, its
@@ -1230,6 +1263,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note (from M2.4): `SETLIST` grows a table's array part to exactly the last position it stores
     when the part is shorter, as PUC-Rio's `luaH_resizearray` does, before it stores the values.
     The heap has no operation for that yet; `rebuild` in `crates/vm/src/table.rs` does the work.
+  - Note (from M2.7): `FORPREP` and `FORLOOP` keep a numeric loop's state in `R[A]` to `R[A+2]`,
+    as [`specs/bytecode.md`](specs/bytecode.md#loops) now records, and `TFORCALL` may use
+    `R[A+4]` to `R[A+6]` to call the iterator, which the compiler keeps in the frame. Each `goto`
+    and `break` is a `JMP` followed by a `CLOSE` that never runs, or a `CLOSE` and then the `JMP`
+    when the jump leaves a captured local or a `<close>` variable; `TBC` marks a `<close>` variable,
+    and a block's `CLOSE` and each return close it.
   - Depends: M2.4, M2.7
   - Do:
     - Build the interpreter loop, frames, calls, returns, multiple results, varargs, named vararg
@@ -1739,6 +1778,11 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.12 — bytecode: precompiled chunks and the verifier**
+  - Note (from M2.7): Every `goto` and `break` leaves a `CLOSE 0` after its `JMP` that never runs,
+    as PUC-Rio's does, so the verifier must accept code that no path reaches. `check` in
+    `crates/compiler/tests/generate.rs` also checks that each `FORPREP` skips to its `FORLOOP`, each
+    `TFORPREP` jumps to its `TFORCALL` and `TFORLOOP`, and each loop's jump back lands after its
+    `FORPREP` or `TFORPREP`.
   - Note (from M2.6): `check` in `crates/compiler/tests/generate.rs` checks the compiler's
     prototypes against the structural rules the verifier will enforce; the verifier can replace it.
   - Note (from M2.1): `Instruction::decode` already refuses a byte that names no opcode, 128 to 255

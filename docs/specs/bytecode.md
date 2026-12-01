@@ -269,10 +269,19 @@ register, which the next batch starts from ([`compiler.md`](compiler.md#register
 
 - A numeric `for` stops before its end, and a step of 0 raises an error
   ([`language.md`](language.md#indexes-and-ranges-adr-0023)). `FORPREP` computes an integer loop's
-  number of passes before the first, so the variable never overflows. M2.7 records how `R[A]` to
-  `R[A+2]` hold the loop's state between passes.
+  number of passes before the first, so the variable never overflows.
+- The compiler puts a numeric loop's start, stop, and step in `R[A]`, `R[A+1]`, and `R[A+2]`, as
+  the source gives them, and reads `R[A+3]` only as the loop's variable, which nothing writes but
+  `FORPREP` and `FORLOOP` (M2.7). Between passes, `R[A]` to `R[A+2]` hold the loop's state, as
+  PUC-Rio Lua 5.4's `forprep` keeps it: for an integer loop, the value of this pass, the number
+  of passes left after it, and the step; for a float loop, the value of this pass, the stop, and
+  the step. So a body that changes its variable through the debug library doesn't change the
+  passes. M2.8 builds both instructions on this layout.
 - A generic `for` keeps its iterator, state, control value, and closing value in `R[A]` to
-  `R[A+3]`, and its variables from `R[A+4]` on, as PUC-Rio Lua 5.4's does.
+  `R[A+3]`, and its variables from `R[A+4]` on, as PUC-Rio Lua 5.4's does. `TFORCALL` may copy
+  the iterator, the state, and the control value to `R[A+4]` to `R[A+6]` to call the iterator, as
+  PUC-Rio Lua 5.4's does, so the compiler keeps those registers in the frame even for a loop with
+  one variable.
 - A generic `for` over a list, a tuple, or a set visits its values, `nil` included
   ([`language.md`](language.md#lists-tuples-and-sets-adr-0025)), so it can't stop at the first
   `nil` as `TFORLOOP` does. M2.18 settles how such a loop runs, in these instructions or one of its
@@ -337,7 +346,8 @@ M2.5 records the upvalues': a function's 256th upvalue is
 [`compiler.md`](compiler.md#compile-errors) gives it.
 
 M2.6 records the limits of the code an expression and a statement that stores values compile to,
-each as [`compiler.md`](compiler.md#compile-errors) gives its message:
+and M2.7 those of the statements that control flow, each as
+[`compiler.md`](compiler.md#compile-errors) gives its message:
 
 - Registers: PUC-Rio's limit of 255, `too many registers (limit is 255)`, which is the operands'
   reach too.
@@ -348,6 +358,10 @@ each as [`compiler.md`](compiler.md#compile-errors) gives its message:
   than 32 MB reaches.
 - Children: 65,536, `too many functions (limit is 65536)`.
 - Jumps: `control structure too long` past 8,388,607 instructions ahead or 8,388,608 back.
+- Loops: a `FORLOOP` jumps back over the body and itself, and a `TFORLOOP` over the body, the
+  `TFORCALL`, and itself, so a numeric loop's body holds at most 65,534 instructions and a generic
+  loop's 65,533, past which the loop is `control structure too long`. PUC-Rio Lua 5.5.1's 17-bit
+  `Bx` reaches twice as far.
 - A table constructor holds at most 16,777,216 fields,
   `too many items in a constructor (limit is 16777216)`, so each batch of `SETLIST` starts at a
   position its `EXTRA` word holds. `NEWTABLE` asks for at most 255 values of each kind, and

@@ -9,17 +9,18 @@
 //! the steps leave, so a chain of 100,000 additions, or a source nested to the parser's limit,
 //! takes no more of the call stack than one statement does, as in the resolver.
 //!
-//! Until task M2.7 of the roadmap, it compiles every expression and the statements that only
-//! evaluate and store values, and returns [`ErrorKind::NotCompiledYet`] for the others
-//! (ADR-0045: a partial `compile` in M2.6).
+//! Statements that control flow open blocks in the builder of [`function`], which joins each
+//! `goto` and `break` to its label when the label's block ends, as PUC-Rio's `leaveblock` does. A
+//! `for` loop keeps its state in one register more than PUC-Rio Lua 5.5.1's, as the bytecode's
+//! loop instructions lay it out, so its registers differ from PUC-Rio's after the loop's start.
 
 mod expression;
 mod function;
 
 use lunaferra_bytecode::{Constant, Instruction, Prototype, U24, UpvalueDesc};
 use lunaferra_syntax::compact::{
-    Args, AttName, Attrib, BinaryOp, Bytes, Call, Comparison, Conversion, ExprId, ExprKind,
-    FStringField, FStringPart, FunctionId, List, Name, StatId, StatKind, TableField, Target,
+    Args, AttName, Attrib, BinaryOp, Branch, Bytes, Call, Comparison, Conversion, ExprId, ExprKind,
+    FStringField, FStringPart, FunctionId, List, Name, Stat, StatId, StatKind, TableField, Target,
     TargetKind, UnaryOp, Vararg,
 };
 use lunaferra_syntax::{CompactTree, Lexed, Near, Span, TokenKind};
@@ -28,7 +29,7 @@ use crate::error::{Error, ErrorKind, Limit};
 use crate::fold;
 use crate::resolution::{Binding, FunctionScope, Meaning, Resolution, Slot, UpvalueSource, VarId};
 use expression::{Exp, Kind, Multiple, Place, Table};
-use function::{Caps, Fail, Function, Varargs};
+use function::{BlockKind, Caps, Fail, Function, JumpError, Varargs};
 
 /// Compiles the chunk whose source is `source`, whose tokens are `lexed`, whose compact tree is
 /// `tree`, and whose names `resolution` resolved, and returns its main prototype.
@@ -64,6 +65,8 @@ fn generate_with(
         chains: Vec::new(),
         constructors: Vec::new(),
         fstrings: Vec::new(),
+        ifs: Vec::new(),
+        fors: Vec::new(),
         chunk: None,
         after: 0,
     };
@@ -107,8 +110,53 @@ enum Task {
     Stat(StatId),
     /// Frees the registers that a statement used, as PUC-Rio's `statement` does after each one.
     FreeRegisters,
-    /// Closes a `do` block.
-    CloseBlock,
+    /// Closes a block once PUC-Rio's parser has read up to `at`, where the token that ends the
+    /// block starts.
+    CloseBlock { at: u32 },
+    /// Puts the labels of the run of label statements `from` to `to` in `statements`, which is
+    /// `last` in its block if nothing but `;` follows it.
+    Labels {
+        statements: List<StatId>,
+        from: usize,
+        to: usize,
+        last: bool,
+    },
+    /// Tests the condition on top for the branch `at` of the innermost open `if` statement, and
+    /// compiles the branch.
+    IfTest { at: usize },
+    /// Ends the branch `at` of the innermost open `if` statement, whose jumps when its condition
+    /// is false are `exit`: jumps to the end of the statement past the rest, and goes on with the
+    /// next branch.
+    IfBranchEnd { at: usize, exit: Option<usize> },
+    /// Ends the innermost open `if` statement: its jumps to its end land here.
+    IfEnd,
+    /// Tests the condition on top, `condition`, of a `while` loop that starts at `start` and ends
+    /// at `end`, and compiles its `body`.
+    WhileBody {
+        condition: ExprId,
+        body: List<StatId>,
+        end: u32,
+        start: usize,
+    },
+    /// Ends a `while` loop that ends at `end`, starts at `start`, and leaves by `exit`.
+    WhileEnd {
+        end: u32,
+        start: usize,
+        exit: Option<usize>,
+    },
+    /// Tests the condition on top, `condition`, of a `repeat` loop that starts at `start` and
+    /// ends at `end`, and ends the loop.
+    RepeatEnd {
+        condition: ExprId,
+        end: u32,
+        start: usize,
+    },
+    /// Starts the body of the innermost open `for` loop, once its values are in the registers
+    /// of its state.
+    ForBody,
+    /// Ends the innermost open `for` loop, whose `FORPREP` or `TFORPREP` is at `prep`, and which
+    /// `header` describes.
+    ForEnd { prep: usize, header: ForHeader },
     /// Brings the names of a `local` declaration into scope once its values, `values` of them, are
     /// adjusted to its names, as PUC-Rio's `localstat` does.
     Locals {
@@ -273,6 +321,56 @@ struct FString {
     text: Vec<u8>,
 }
 
+/// An open `if` statement: its parts, and its jumps to its end so far.
+#[derive(Clone, Copy, Debug)]
+struct If {
+    branches: List<Branch>,
+    else_body: Option<List<StatId>>,
+    /// Where the statement ends, past its `end`.
+    end: u32,
+    /// The jumps to the end of the statement from the branches before the last.
+    escape: Option<usize>,
+}
+
+/// What kind of `for` loop a [`For`] is, with the parts its body needs.
+#[derive(Clone, Copy, Debug)]
+enum ForKind {
+    /// A numeric loop, with its variable, its stop, and its step, if it has one.
+    Numeric {
+        name: Name,
+        stop: ExprId,
+        step: Option<ExprId>,
+    },
+    /// A generic loop, with its variables and its values.
+    Generic {
+        names: List<Name>,
+        values: List<ExprId>,
+    },
+}
+
+/// An open `for` loop: its parts, and the first register of its state.
+#[derive(Clone, Copy, Debug)]
+struct For {
+    kind: ForKind,
+    body: List<StatId>,
+    span: Span,
+    base: u8,
+}
+
+/// What a `for` loop's body needs from its header.
+#[derive(Clone, Copy, Debug)]
+struct ForHeader {
+    /// Where the `do` starts.
+    at_do: u32,
+    /// The line that the loop's instructions take: the line of the `for` of a numeric loop, and
+    /// the line of the first value of a generic one, as PUC-Rio's `luaK_fixline` gives them.
+    line: u32,
+    /// The first register of the loop's state.
+    base: u8,
+    /// The number of a generic loop's variables, or `None` for a numeric loop.
+    results: Option<u8>,
+}
+
 /// The code generator's state.
 struct Generator<'a> {
     source: &'a [u8],
@@ -295,6 +393,10 @@ struct Generator<'a> {
     chains: Vec<Option<usize>>,
     constructors: Vec<Constructor>,
     fstrings: Vec<FString>,
+    /// The `if` statements being compiled, the innermost last.
+    ifs: Vec<If>,
+    /// The `for` loops being compiled, the innermost last.
+    fors: Vec<For>,
     /// The main chunk's prototype, once it is built.
     chunk: Option<Prototype>,
     /// The offset from which PUC-Rio's parser would have read its next token: the token a
@@ -325,10 +427,42 @@ fn batch(free: u8) -> usize {
     }
 }
 
-/// Returns the error for a statement that the generator doesn't compile yet.
-fn not_yet(construct: &'static str, span: Span, line: u32) -> Stop {
+/// Returns the name of the label that `stat` is, if it is a label statement.
+fn label_name(stat: Stat) -> Option<Name> {
+    match stat.kind {
+        StatKind::Label(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Returns the error that `error` stands for, which PUC-Rio's parser reports on `line`, where it
+/// has read up to the end of the block that holds the label.
+fn jump_error(error: JumpError, line: u32) -> Stop {
+    let (kind, span) = match error {
+        JumpError::IntoScope {
+            label,
+            span,
+            line,
+            local,
+        } => (
+            ErrorKind::JumpIntoScope {
+                label: label.into_vec(),
+                line,
+                name: local.into_vec(),
+            },
+            span,
+        ),
+        JumpError::NoLabel { label, span, line } => (
+            ErrorKind::NoVisibleLabel {
+                name: label.into_vec(),
+                line,
+            },
+            span,
+        ),
+        JumpError::Break { span, line } => (ErrorKind::BreakOutsideLoop { line }, span),
+    };
     Stop::Error(Error {
-        kind: ErrorKind::NotCompiledYet { construct },
+        kind,
         span,
         line,
         near: None,
@@ -339,7 +473,7 @@ impl Generator<'_> {
     /// Compiles the chunk, task by task.
     fn run(&mut self) -> Result<Prototype, Error> {
         self.tasks.push(Task::CloseChunk);
-        self.push_statements(self.tree.block());
+        self.push_statements(self.tree.block(), false);
         let resolution = self.resolution;
         let scope = resolution.chunk();
         if let Err(stop) = self.begin_function(0, scope, Extra::Chunk, 0) {
@@ -367,7 +501,40 @@ impl Generator<'_> {
                 let f = self.f();
                 f.free = f.active;
             }
-            Task::CloseBlock => self.f().close_block(true),
+            Task::CloseBlock { at } => self.close_block(self.line_before(at), at)?,
+            Task::Labels {
+                statements,
+                from,
+                to,
+                last,
+            } => {
+                let tree = self.tree;
+                self.labels(&tree[statements][from..to], last)?;
+            }
+            Task::IfTest { at } => self.if_test(at),
+            Task::IfBranchEnd { at, exit } => self.if_branch_end(at, exit),
+            Task::IfEnd => {
+                let open = self
+                    .ifs
+                    .pop()
+                    .expect("an `if` statement ends after it opens");
+                self.after = open.end;
+                self.f().patch_to_here(open.escape);
+            }
+            Task::WhileBody {
+                condition,
+                body,
+                end,
+                start,
+            } => self.while_body(condition, body, end, start),
+            Task::WhileEnd { end, start, exit } => self.while_end(end, start, exit)?,
+            Task::RepeatEnd {
+                condition,
+                end,
+                start,
+            } => self.repeat_end(condition, end, start)?,
+            Task::ForBody => self.for_body()?,
+            Task::ForEnd { prep, header } => self.for_end(prep, header)?,
             Task::Locals {
                 names,
                 values,
@@ -378,10 +545,15 @@ impl Generator<'_> {
                 let names = &self.tree[names];
                 self.adjust(names.len(), values, &mut last);
                 self.declare(names, after)?;
+                self.check_to_close(names, after);
             }
             Task::ConstantLocal { names, after } => {
                 let names = &self.tree[names];
-                self.declare(&names[..names.len() - 1], after)?;
+                let (constant, rest) = names.split_last().expect("a `local` declares a name");
+                self.declare(rest, after)?;
+                let tree = self.tree;
+                self.f().declare_constant(&tree[constant.name.text]);
+                self.check_to_close(rest, after);
             }
             Task::Target { target, base } => self.target(target, base),
             Task::AssignValues { values, base } => {
@@ -563,7 +735,7 @@ impl Generator<'_> {
                 self.values.push(Exp::new(Kind::Fixed(register)));
             }
             Task::FunctionBody { id, line_defined } => self.open_function(id, line_defined)?,
-            Task::CloseFunction { id } => self.close_function(id),
+            Task::CloseFunction { id } => self.close_function(id)?,
             Task::CloseChunk => {
                 // PUC-Rio's last line is that of the last token before the end of the source.
                 let tokens = self.lexed.tokens();
@@ -575,7 +747,12 @@ impl Generator<'_> {
                 let mut chunk = self.functions.pop().expect("the main chunk is open");
                 chunk.line = line;
                 chunk.emit(Instruction::Return0);
-                chunk.close_block(false);
+                self.after = self.tree.eof().start;
+                let closed = chunk.close_block(false);
+                if let Some(fail) = chunk.failed.take() {
+                    return Err(Stop::Fail(fail));
+                }
+                closed.map_err(|error| jump_error(error, line))?;
                 self.chunk = Some(chunk.finish());
             }
             Task::TableField { fields, at } => self.table_field(fields, at)?,
@@ -715,6 +892,49 @@ impl Generator<'_> {
         self.tree.lines().line_col(offset).0
     }
 
+    /// Returns the line where the last token before `at` ends: the token PUC-Rio's parser used
+    /// last when the token it reads next starts at `at`.
+    fn line_before(&self, at: u32) -> u32 {
+        let tokens = self.lexed.tokens();
+        let next = tokens.partition_point(|token| token.span.start < at);
+        next.checked_sub(1)
+            .map_or(1, |last| self.line(tokens[last].span.end))
+    }
+
+    /// Returns where the first token at or after `offset` starts.
+    fn next_token(&self, offset: u32) -> u32 {
+        let tokens = self.lexed.tokens();
+        let next = tokens.partition_point(|token| token.span.start < offset);
+        tokens.get(next).map_or(offset, |token| token.span.start)
+    }
+
+    /// Returns where the token that ends a block starts, when its last statement ends at
+    /// `offset`: the first token after it that isn't a `;`, an empty statement.
+    fn block_end(&self, offset: u32) -> u32 {
+        let tokens = self.lexed.tokens();
+        let next = tokens.partition_point(|token| token.span.start < offset);
+        tokens[next..]
+            .iter()
+            .find(|token| token.kind != TokenKind::Semicolon)
+            .map_or(offset, |token| token.span.start)
+    }
+
+    /// Returns where the token that starts at `start` ends.
+    fn token_end(&self, start: u32) -> u32 {
+        let tokens = self.lexed.tokens();
+        let at = tokens.partition_point(|token| token.span.start < start);
+        tokens.get(at).map_or(start, |token| token.span.end)
+    }
+
+    /// Returns where the last token of a statement that ends at `end` starts, such as its `end`.
+    fn last_token_start(&self, end: u32) -> u32 {
+        let tokens = self.lexed.tokens();
+        let after = tokens.partition_point(|token| token.span.start < end);
+        after
+            .checked_sub(1)
+            .map_or(end, |last| tokens[last].span.start)
+    }
+
     /// Returns what the name whose token starts where `span` starts means.
     fn meaning(&self, span: Span) -> Meaning {
         self.resolution
@@ -746,12 +966,33 @@ impl Generator<'_> {
     }
 
     /// Pushes the tasks that compile `statements` in order, each followed by the freeing of its
-    /// registers.
-    fn push_statements(&mut self, statements: List<StatId>) {
+    /// registers. A run of labels, with nothing but `;` between them, is one task, as PUC-Rio's
+    /// `labelstat` reads the run before it puts any of its labels; the run is last in its block
+    /// if the block ends after it, unless the block is a `repeat` loop's, as `repeat` says, whose
+    /// condition is in the scope of its locals.
+    fn push_statements(&mut self, statements: List<StatId>, repeat: bool) {
         let tree = self.tree;
-        for &stat in tree[statements].iter().rev() {
-            self.tasks.push(Task::FreeRegisters);
-            self.tasks.push(Task::Stat(stat));
+        let list = &tree[statements];
+        let is_label = |at: usize| label_name(tree[list[at]]).is_some();
+        let mut end = list.len();
+        while end > 0 {
+            if is_label(end - 1) {
+                let mut from = end - 1;
+                while from > 0 && is_label(from - 1) {
+                    from -= 1;
+                }
+                self.tasks.push(Task::Labels {
+                    statements,
+                    from,
+                    to: end,
+                    last: end == list.len() && !repeat,
+                });
+                end = from;
+            } else {
+                end -= 1;
+                self.tasks.push(Task::FreeRegisters);
+                self.tasks.push(Task::Stat(list[end]));
+            }
         }
     }
 
@@ -893,7 +1134,7 @@ impl Generator<'_> {
         let line = self.line(stat.span.start);
         self.after = stat.span.end;
         self.f().line = line;
-        let unsupported = match stat.kind {
+        match stat.kind {
             StatKind::Assign { targets, values } => {
                 let base = self.places.len();
                 self.tasks.push(Task::AssignValues { values, base });
@@ -908,9 +1149,11 @@ impl Generator<'_> {
                 return Ok(());
             }
             StatKind::Do(body) => {
-                self.f().open_block();
-                self.tasks.push(Task::CloseBlock);
-                self.push_statements(body);
+                self.f().open_block(BlockKind::Plain);
+                self.tasks.push(Task::CloseBlock {
+                    at: self.last_token_start(stat.span.end),
+                });
+                self.push_statements(body, false);
                 return Ok(());
             }
             StatKind::Function {
@@ -959,7 +1202,11 @@ impl Generator<'_> {
                 self.global_declaration(names, values);
                 return Ok(());
             }
-            StatKind::GlobalAll { .. } | StatKind::Nonlocal(_) => return Ok(()),
+            // A label emits no code, and `Task::Labels` puts each run of labels, which
+            // `push_statements` never leaves to this.
+            StatKind::GlobalAll { .. } | StatKind::Nonlocal(_) | StatKind::Label(_) => {
+                return Ok(());
+            }
             StatKind::Return(values) => {
                 let list = &tree[values];
                 let first = self.current().active;
@@ -978,16 +1225,468 @@ impl Generator<'_> {
                 }
                 return Ok(());
             }
-            StatKind::If { .. } => "'if' statements",
-            StatKind::While { .. } => "'while' loops",
-            StatKind::Repeat { .. } => "'repeat' loops",
-            StatKind::NumericFor { .. } => "numeric 'for' loops",
-            StatKind::GenericFor { .. } => "generic 'for' loops",
-            StatKind::Goto(_) => "'goto' statements",
-            StatKind::Label(_) => "labels",
-            StatKind::Break => "'break' statements",
+            StatKind::If {
+                branches,
+                else_body,
+            } => {
+                self.ifs.push(If {
+                    branches,
+                    else_body,
+                    end: stat.span.end,
+                    escape: None,
+                });
+                self.tasks.push(Task::IfTest { at: 0 });
+                self.tasks.push(Task::Expr(tree[branches][0].condition));
+            }
+            StatKind::While { condition, body } => {
+                let start = self.f().label();
+                self.tasks.push(Task::WhileBody {
+                    condition,
+                    body,
+                    end: stat.span.end,
+                    start,
+                });
+                self.tasks.push(Task::Expr(condition));
+            }
+            StatKind::Repeat { body, condition } => {
+                let f = self.f();
+                let start = f.label();
+                f.open_block(BlockKind::Loop);
+                f.open_block(BlockKind::Plain);
+                self.tasks.push(Task::RepeatEnd {
+                    condition,
+                    end: stat.span.end,
+                    start,
+                });
+                self.tasks.push(Task::Expr(condition));
+                self.push_statements(body, true);
+            }
+            StatKind::NumericFor {
+                name,
+                start,
+                stop,
+                step,
+                body,
+            } => {
+                self.open_for(ForKind::Numeric { name, stop, step }, body, stat.span);
+                self.tasks.push(Task::ForBody);
+                // PUC-Rio puts each value in its register once it has read the `,` or the `do`
+                // after it.
+                for value in [Some(start), Some(stop), step].into_iter().flatten().rev() {
+                    self.tasks.push(Task::Next {
+                        after: tree[value].span.end,
+                    });
+                    self.tasks.push(Task::Expr(value));
+                }
+            }
+            StatKind::GenericFor {
+                names,
+                values,
+                body,
+            } => {
+                self.open_for(ForKind::Generic { names, values }, body, stat.span);
+                self.push_list(&tree[values], Task::ForBody);
+            }
+            StatKind::Goto(name) => {
+                // PUC-Rio emits the jump once it has read the label's name.
+                let after = self.line(stat.span.end);
+                let f = self.f();
+                f.line = after;
+                f.goto(&tree[name.text], name.span, line);
+            }
+            StatKind::Break => {
+                let f = self.f();
+                f.line = line;
+                f.break_loop(stat.span, line);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compiles a run of label statements, `labels`, which is `last` in its block, as PUC-Rio's
+    /// `labelstat` does: it reads the run and the `;` after it, then puts the labels from the last
+    /// to the first, each after checking that no label of its name is visible.
+    fn labels(&mut self, labels: &[StatId], last: bool) -> Result<(), Stop> {
+        let tree = self.tree;
+        let end = labels.last().map_or(0, |&stat| tree[stat].span.end);
+        let line = self.line_before(self.block_end(end));
+        let named = labels.iter().rev().filter_map(|&stat| {
+            let stat = tree[stat];
+            label_name(stat).map(|name| (stat, name))
+        });
+        for (stat, name) in named {
+            let text = &tree[name.text];
+            if let Some(defined) = self.current().label_line(text) {
+                return Err(Stop::Error(Error {
+                    kind: ErrorKind::LabelAlreadyDefined {
+                        name: text.to_vec(),
+                        line: defined,
+                    },
+                    span: name.span,
+                    line,
+                    near: None,
+                }));
+            }
+            let at = self.line(stat.span.start);
+            self.f().create_label(text, at, last);
+        }
+        Ok(())
+    }
+
+    /// Returns the innermost open `if` statement.
+    fn open_if(&self) -> &If {
+        self.ifs
+            .last()
+            .expect("an `if` statement's branch is in an open `if` statement")
+    }
+
+    /// Tests the condition on top for the branch `at` of the innermost open `if` statement, and
+    /// pushes the tasks that compile the branch, as PUC-Rio's `test_then_block` does.
+    fn if_test(&mut self, at: usize) {
+        let branch = self.tree[self.open_if().branches][at];
+        let condition = self.pop();
+        let exit = self.condition(condition, branch.condition);
+        self.f().open_block(BlockKind::Plain);
+        self.tasks.push(Task::IfBranchEnd { at, exit });
+        self.tasks.push(Task::CloseBlock {
+            at: self.branch_end(branch),
+        });
+        self.push_statements(branch.body, false);
+    }
+
+    /// Ends the branch `at` of the innermost open `if` statement, which jumps by `exit` when its
+    /// condition is false, and pushes the tasks of the next branch or the `else` block. A branch
+    /// before another jumps past the rest to the end of the statement.
+    fn if_branch_end(&mut self, at: usize, exit: Option<usize>) {
+        let tree = self.tree;
+        let &If {
+            branches,
+            else_body,
+            end,
+            mut escape,
+        } = self.open_if();
+        let next = tree[branches].get(at + 1);
+        if next.is_some() || else_body.is_some() {
+            let line = self.line_before(self.branch_end(tree[branches][at]));
+            let f = self.f();
+            f.line = line;
+            let jump = f.jump();
+            f.concat(&mut escape, Some(jump));
+            self.ifs
+                .last_mut()
+                .expect("an `if` statement's branch is in an open `if` statement")
+                .escape = escape;
+        }
+        self.f().patch_to_here(exit);
+        if let Some(next) = next {
+            self.tasks.push(Task::IfTest { at: at + 1 });
+            self.tasks.push(Task::Expr(next.condition));
+        } else {
+            self.tasks.push(Task::IfEnd);
+            if let Some(body) = else_body {
+                self.f().open_block(BlockKind::Plain);
+                self.tasks.push(Task::CloseBlock {
+                    at: self.last_token_start(end),
+                });
+                self.push_statements(body, false);
+            }
+        }
+    }
+
+    /// Returns where the token that ends the body of `branch` starts: the `elseif`, `else`, or
+    /// `end` after it.
+    fn branch_end(&self, branch: Branch) -> u32 {
+        let tree = self.tree;
+        match tree[branch.body].last() {
+            Some(&last) => self.block_end(tree[last].span.end),
+            // The `then` follows the condition, and the token that ends the body follows it.
+            None => {
+                let then = self.next_token(tree[branch.condition].span.end);
+                self.block_end(then + 1)
+            }
+        }
+    }
+
+    /// Tests `condition`, the value of the expression `id`, and returns the jumps taken when it is
+    /// false, as PUC-Rio's `cond` does: `nil` is tested as `false`.
+    fn condition(&mut self, mut condition: Exp, id: ExprId) -> Option<usize> {
+        if condition.kind == Kind::Const(Constant::Nil) {
+            condition.kind = Kind::Const(Constant::Boolean(false));
+        }
+        // PUC-Rio tests it once it has read its last token.
+        let line = self.line(self.tree[id].span.end);
+        let f = self.f();
+        f.line = line;
+        f.go_if_true(&mut condition);
+        condition.f
+    }
+
+    /// Tests the condition on top, the value of `condition`, of a `while` loop that starts at
+    /// `start` and ends at `end`, and pushes the tasks that compile its `body`, as PUC-Rio's
+    /// `whilestat` does.
+    fn while_body(&mut self, condition: ExprId, body: List<StatId>, end: u32, start: usize) {
+        let value = self.pop();
+        let exit = self.condition(value, condition);
+        let f = self.f();
+        f.open_block(BlockKind::Loop);
+        f.open_block(BlockKind::Plain);
+        self.tasks.push(Task::WhileEnd { end, start, exit });
+        self.tasks.push(Task::CloseBlock {
+            at: self.last_token_start(end),
+        });
+        self.push_statements(body, false);
+    }
+
+    /// Ends a `while` loop that ends at `end`, starts at `start`, and leaves by `exit`, as
+    /// PUC-Rio's `whilestat` does: jumps back once it has read the body, before the `end`, and
+    /// leaves the loop's block after the `end`.
+    fn while_end(&mut self, end: u32, start: usize, exit: Option<usize>) -> Result<(), Stop> {
+        let at_end = self.last_token_start(end);
+        let line = self.line_before(at_end);
+        self.after = at_end;
+        let f = self.f();
+        f.line = line;
+        f.jump_to(start);
+        self.checkpoint()?;
+        let closed = self.close_block(self.line(end), end);
+        self.f().patch_to_here(exit);
+        closed
+    }
+
+    /// Tests the condition on top, the value of `condition`, of a `repeat` loop that starts at
+    /// `start` and ends at `end`, and ends the loop, as PUC-Rio's `repeatstat` does. When a
+    /// closure captures a local of the body, a pass that repeats closes it before it jumps back,
+    /// and the end of the body's block closes it on the way out.
+    fn repeat_end(&mut self, condition: ExprId, end: u32, start: usize) -> Result<(), Stop> {
+        let value = self.pop();
+        let mut exit = self.condition(value, condition);
+        let f = self.f();
+        if f.block_captured() {
+            let out = f.jump();
+            f.patch_to_here(exit);
+            let first = f.block_level();
+            f.emit(Instruction::Close { first });
+            exit = Some(f.jump());
+            f.patch_to_here(Some(out));
+        }
+        f.patch_list(exit, start);
+        let line = self.line(end);
+        self.close_block(line, end)?;
+        self.close_block(line, end)
+    }
+
+    /// Opens a `for` loop of `kind` whose span is `span`, with `body`, and the block that its
+    /// `break` statements leave. Its state starts at the next free register.
+    fn open_for(&mut self, kind: ForKind, body: List<StatId>, span: Span) {
+        let f = self.f();
+        f.open_block(BlockKind::Loop);
+        let base = f.free;
+        self.fors.push(For {
+            kind,
+            body,
+            span,
+            base,
+        });
+    }
+
+    /// Starts the body of the innermost open `for` loop, whose values are in the registers of its
+    /// state. A numeric loop does as PUC-Rio's `fornum` does: a step of 1 goes in the register
+    /// after the stop when the loop has none, and the loop's state takes the three registers
+    /// before its variable. A generic loop does as PUC-Rio's `forlist` does: its values are
+    /// adjusted to four, the iterator, its state, the control value, and the closing value, which
+    /// a `<close>` variable holds, before its variables.
+    fn for_body(&mut self) -> Result<(), Stop> {
+        let tree = self.tree;
+        let open = *self
+            .fors
+            .last()
+            .expect("a `for` loop's body is in an open loop");
+        match open.kind {
+            ForKind::Numeric { name, stop, step } => {
+                let last = step.unwrap_or(stop);
+                let at_do = self.next_token(tree[last].span.end);
+                self.after = at_do;
+                if step.is_none() {
+                    let stop_line = self.line(tree[stop].span.end);
+                    let f = self.f();
+                    f.line = stop_line;
+                    f.put_next(&mut Exp::new(Kind::Const(Constant::Integer(1))));
+                }
+                self.for_state(3)?;
+                let header = ForHeader {
+                    at_do,
+                    line: self.line(open.span.start),
+                    base: open.base,
+                    results: None,
+                };
+                self.for_names(&[name], open.body, open.span.end, header)
+            }
+            ForKind::Generic { names, values } => {
+                let given = &tree[values];
+                let (&first, &last_value) = given
+                    .first()
+                    .zip(given.last())
+                    .expect("a generic `for` loop has a value");
+                let at_do = self.next_token(tree[last_value].span.end);
+                self.after = at_do;
+                let mut last = self.pop();
+                self.adjust(4, given.len(), &mut last);
+                self.for_state(4)?;
+                let f = self.f();
+                f.mark_to_be_closed();
+                // `TFORCALL` calls the iterator in the three registers after the loop's state.
+                f.check_stack(3);
+                let names = &tree[names];
+                let header = ForHeader {
+                    at_do,
+                    // The line PUC-Rio has read to once it has read the first token after `in`.
+                    line: self.line(self.token_end(tree[first].span.start)),
+                    base: open.base,
+                    results: Some(u8::try_from(names.len()).unwrap_or(u8::MAX)),
+                };
+                self.for_names(names, open.body, open.span.end, header)
+            }
+        }
+    }
+
+    /// Brings the `count` registers of a `for` loop's state into scope, as PUC-Rio's
+    /// `adjustlocalvars` does for its `(for state)` variables. The loop keeps one register more
+    /// than PUC-Rio Lua 5.5.1's, which doesn't count toward the 200 local variables, so the limit
+    /// stops at the same local.
+    fn for_state(&mut self, count: usize) -> Result<(), Stop> {
+        let f = self.f();
+        for at in 0..count {
+            f.activate(None, b"(for state)", false)?;
+            if at == 0 {
+                f.uncount_last();
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the `body` of a `for` loop that ends at `end`, as PUC-Rio's `forbody` does: emits
+    /// the `FORPREP` or `TFORPREP` that `header` calls for, brings `names` into scope after the
+    /// loop's state, and pushes the tasks that compile the body and end the loop.
+    fn for_names(
+        &mut self,
+        names: &[Name],
+        body: List<StatId>,
+        end: u32,
+        header: ForHeader,
+    ) -> Result<(), Stop> {
+        let tree = self.tree;
+        let resolution = self.resolution;
+        let ForHeader {
+            at_do,
+            base,
+            results,
+            ..
+        } = header;
+        // PUC-Rio emits the `FORPREP` once it has read the `do`, and brings the names into scope
+        // with the token after it read next.
+        let after_do = self.token_end(at_do);
+        let do_line = self.line(after_do);
+        let f = self.f();
+        f.line = do_line;
+        let prep = f.emit(match results {
+            Some(_) => Instruction::TForPrep { base, skip: 0 },
+            None => Instruction::ForPrep { base, skip: 0 },
+        });
+        f.open_block(BlockKind::Plain);
+        self.after = after_do;
+        for name in names {
+            let var = self
+                .declared(*name)
+                .expect("a `for` loop's variable is a variable");
+            self.f()
+                .activate(Some(var), &tree[name.text], resolution[var].captured)?;
+        }
+        let f = self.f();
+        f.reserve(names.len());
+        f.open_block(BlockKind::Plain);
+        self.tasks.push(Task::ForEnd { prep, header });
+        self.tasks.push(Task::CloseBlock {
+            at: self.last_token_start(end),
+        });
+        self.push_statements(body, false);
+        Ok(())
+    }
+
+    /// Ends the innermost open `for` loop, whose `FORPREP` or `TFORPREP` is at `prep`, as
+    /// PUC-Rio's `forbody` and `forstat` do: closes the block of its names, emits the `TFORCALL` of
+    /// a generic loop and the `FORLOOP` or `TFORLOOP`, as `header` calls for, and closes the
+    /// loop's block.
+    fn for_end(&mut self, prep: usize, header: ForHeader) -> Result<(), Stop> {
+        let end = self
+            .fors
+            .pop()
+            .expect("a `for` loop ends after it opens")
+            .span
+            .end;
+        let ForHeader {
+            line,
+            base,
+            results,
+            ..
+        } = header;
+        let at_end = self.last_token_start(end);
+        let closed = self.close_block(self.line_before(at_end), at_end);
+        let f = self.f();
+        let here = f.label();
+        let skip = f.loop_distance(prep, here);
+        match results {
+            Some(results) => {
+                f.set(prep, Instruction::TForPrep { base, skip });
+                f.emit(Instruction::TForCall { base, results });
+                f.fix_line(line);
+            }
+            None => f.set(prep, Instruction::ForPrep { base, skip }),
+        }
+        let back = f.loop_distance(f.pc(), prep + 1);
+        f.emit(match results {
+            Some(_) => Instruction::TForLoop { base, back },
+            None => Instruction::ForLoop { base, back },
+        });
+        f.fix_line(line);
+        // A loop too long is an error near the `end`, which PUC-Rio's parser has read next.
+        self.checkpoint()?;
+        closed.and(self.close_block(self.line(end), end))
+    }
+
+    /// Returns the limit that the code has passed, if it has, so that its error is near the token
+    /// the generator has reached now rather than at the end of the task.
+    fn checkpoint(&mut self) -> Result<(), Stop> {
+        match self.f().failed.take() {
+            Some(fail) => Err(Stop::Fail(fail)),
+            None => Ok(()),
+        }
+    }
+
+    /// Brings a `<close>` variable among `names`, which a `local` declaration on the line where
+    /// `after` is has brought into scope, under the `CLOSE` of its block, as PUC-Rio's
+    /// `checktoclose` does.
+    fn check_to_close(&mut self, names: &[AttName], after: u32) {
+        let Some(name) = names.iter().find(|name| name.attrib == Some(Attrib::Close)) else {
+            return;
         };
-        Err(not_yet(unsupported, stat.span, line))
+        let var = self
+            .declared(name.name)
+            .expect("a `<close>` local is a variable");
+        let line = self.line(after);
+        let f = self.f();
+        let src = f.register(var);
+        f.mark_to_be_closed();
+        f.line = line;
+        f.emit(Instruction::Tbc { src });
+    }
+
+    /// Closes the innermost block, as PUC-Rio's `leaveblock` does once its last token used ends
+    /// on `line` and its next starts at `at`.
+    fn close_block(&mut self, line: u32, at: u32) -> Result<(), Stop> {
+        self.after = at;
+        let f = self.f();
+        f.line = line;
+        f.close_block(true).map_err(|error| jump_error(error, line))
     }
 
     /// Compiles a `local` declaration of `names` with `values`, whose span is `span`, as
@@ -1001,12 +1700,6 @@ impl Generator<'_> {
     ) -> Result<(), Stop> {
         let tree = self.tree;
         let declared = &tree[names];
-        if declared
-            .iter()
-            .any(|name| name.attrib == Some(Attrib::Close))
-        {
-            return Err(not_yet("'<close>' variables", span, self.line(span.start)));
-        }
         let given = &tree[values];
         let (last, _) = declared
             .split_last()
@@ -1242,15 +1935,18 @@ impl Generator<'_> {
     }
 
     /// Returns the values of a `return`, `values` of them with the last on top, from the register
-    /// `first`, as PUC-Rio's `retstat` does: a call alone becomes a tail call. For 255 values or
-    /// more, which `RETURN` can't count, it records [`Limit::Returns`].
+    /// `first`, as PUC-Rio's `retstat` does: a call alone becomes a tail call, unless the
+    /// `return` is in the scope of a `<close>` variable, which must close after the call returns.
+    /// For 255 values or more, which `RETURN` can't count, it records [`Limit::Returns`].
     fn return_values(&mut self, first: u8, values: usize, after: u32) {
         self.after = after;
         let mut last = self.pop();
         let f = self.f();
         let instruction = if let Some(multiple) = last.multiple() {
             f.keep(multiple, 0);
-            if let (Multiple::Call(pc), 1) = (multiple, values) {
+            if let (Multiple::Call(pc), 1) = (multiple, values)
+                && !f.inside_to_be_closed()
+            {
                 f.make_tail_call(pc);
             }
             Instruction::Return { first, values: 0 }
@@ -1537,7 +2233,7 @@ impl Generator<'_> {
             .collect();
         let mut function = Function::new(line_defined, upvalues, names, self.caps);
         function.line = self.line(close);
-        function.open_block();
+        function.open_block(BlockKind::Plain);
         self.functions.push(function);
         // PUC-Rio brings the parameters into scope once it has read the `)` after them.
         self.after = close;
@@ -1600,7 +2296,7 @@ impl Generator<'_> {
             .function(id)
             .expect("the resolution has a scope for each function body");
         self.tasks.push(Task::CloseFunction { id });
-        self.push_statements(function.body);
+        self.push_statements(function.body, false);
         let extra = match function.vararg {
             None => Extra::None,
             Some(Vararg::Unnamed) => Extra::Unnamed,
@@ -1617,13 +2313,22 @@ impl Generator<'_> {
 
     /// Ends the function body `id`, and makes its closure in the next free register of the
     /// function around it, as PUC-Rio's `close_func` and `codeclosure` do.
-    fn close_function(&mut self, id: FunctionId) {
+    ///
+    /// PUC-Rio makes the closure before it joins the body's `goto` statements to their labels, so
+    /// a limit the closure passes comes before an error in the body's jumps.
+    fn close_function(&mut self, id: FunctionId) -> Result<(), Stop> {
         let span = self.tree[id].span;
         let line = self.line(span.end);
         let mut child = self.functions.pop().expect("a function body is open");
         child.line = line;
         child.emit(Instruction::Return0);
-        child.close_block(false);
+        // PUC-Rio joins the body's `goto` statements once it has read the `end`.
+        self.after = span.end;
+        let closed = child.close_block(false);
+        let closed = match child.failed.take() {
+            Some(fail) => Err(Stop::Error(self.error(Stop::Fail(fail)))),
+            None => closed.map_err(|error| jump_error(error, line)),
+        };
         let prototype = child.finish();
         // PUC-Rio adds the prototype once it has read the `(` of the parameters.
         self.after = span.start;
@@ -1637,6 +2342,7 @@ impl Generator<'_> {
         let mut closure = Exp::new(Kind::Reloc(pc));
         f.put_next(&mut closure);
         self.values.push(closure);
+        closed
     }
 
     // Constructors.
@@ -1954,6 +2660,40 @@ mod tests {
         let (kind, message) = message("local a = ...\nreturn a and a + a + a + a", caps);
         assert_eq!(kind, ErrorKind::ControlStructureTooLong);
         assert_eq!(message, "input:2: control structure too long near <eof>");
+    }
+
+    #[test]
+    fn a_goto_past_its_cap_is_too_long_near_the_token_after_its_function() {
+        let caps = Caps {
+            jump: 2,
+            ..Caps::DEFAULT
+        };
+        // The label is last in the chunk, so the jump goes past the three locals to it.
+        let (kind, chunk) = message("goto a\nlocal b = 1\nlocal c = 2\nlocal d = 3\n::a::", caps);
+        assert_eq!(kind, ErrorKind::ControlStructureTooLong);
+        assert_eq!(chunk, "input:5: control structure too long near <eof>");
+        let (_, function) = message(
+            "local f = function()\ngoto a\nlocal b = 1\nlocal c = 2\nlocal d = 3\n::a::\nend\nreturn f",
+            caps,
+        );
+        assert_eq!(
+            function,
+            "input:8: control structure too long near 'return'"
+        );
+    }
+
+    #[test]
+    fn a_jump_back_past_its_cap_is_too_long_near_the_end_of_its_loop() {
+        let caps = Caps {
+            jump: 2,
+            ..Caps::DEFAULT
+        };
+        let (kind, message) = message(
+            "local a = ...\nwhile a do\na = 1\na = 2\na = 3\nend\nreturn a",
+            caps,
+        );
+        assert_eq!(kind, ErrorKind::ControlStructureTooLong);
+        assert_eq!(message, "input:6: control structure too long near 'end'");
     }
 
     #[test]

@@ -44,9 +44,10 @@ a global, or the running function, under Lunaferra's rule that an assignment mak
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
 a local must check that it is assigned. A function that calls itself needs no reference to itself,
 and an assignment to a `<const>` variable gets the error PUC-Rio Lua 5.5.1 gives. The compiler
-also turns every expression, and the statements that store values, into bytecode, with registers
-allocated in PUC-Rio Lua 5.5.1's order and operations on constants worked out at compile time; the
-statements that control flow, such as `if` and loops, come next. The other crates
+also turns every expression and statement into bytecode, `if`, the loops, `goto`, `break`, and
+`<close>` variables included, with registers allocated in PUC-Rio Lua 5.5.1's order and operations
+on constants worked out at compile time, and reports a label defined twice or a `goto` with no
+label it may reach with PUC-Rio Lua 5.5.1's message. The other crates
 hold only their documentation, except the test tools: the test kit, which has a seeded random
 generator, a property-test runner, and a generator of valid Lunaferra programs; the fuzzer, which
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and
@@ -57,8 +58,8 @@ lexer and the parser, whose target also resolves and compiles each valid input, 
 fuzzer itself. The four conformance scripts, `hello.lua`,
 `lexer.lua`, `syntax_errors.lua`, and `length.lua`, have their twins' output recorded, and wait
 for the conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.7 in the
-[roadmap](docs/roadmap.md), which compiles statements and control flow.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.8 in the
+[roadmap](docs/roadmap.md), which builds the interpreter loop, calls, and varargs.
 
 ## What is planned
 

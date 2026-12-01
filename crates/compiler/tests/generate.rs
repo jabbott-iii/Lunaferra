@@ -172,21 +172,29 @@ fn registers(instruction: Instruction) -> Vec<u8> {
             (func..func + args.max(1)).collect()
         }
         I::Return { first, values } => (first..first + values.saturating_sub(1)).collect(),
-        I::ForPrep { base, .. }
-        | I::ForLoop { base, .. }
-        | I::TForPrep { base, .. }
-        | I::TForCall { base, .. }
-        | I::TForLoop { base, .. } => vec![base],
+        // A loop's state is in the four registers from `base`, and a generic loop's variables
+        // after them. `TFORCALL` calls the iterator in the three registers after the state.
+        I::ForPrep { base, .. } | I::ForLoop { base, .. } | I::TForPrep { base, .. } => {
+            (base..=base + 3).collect()
+        }
+        I::TForCall { base, results } => (base..base + 4 + results.max(3)).collect(),
+        I::TForLoop { base, .. } => (base..=base + 4).collect(),
         I::Close { first } => vec![first],
         I::Jmp { .. } | I::Return0 | I::Extra { .. } => Vec::new(),
     }
 }
 
+/// Returns where the jump at `pc` goes when it jumps `offset` instructions from the next.
+fn target(pc: usize, offset: i64) -> usize {
+    let target = i64::try_from(pc).expect("small") + 1 + offset;
+    usize::try_from(target).expect("a jump lands in the code")
+}
+
 /// Checks the facts about a prototype and its children that the verifier of task M3.12 will
 /// check, so that a test fails on code the VM couldn't run: each register within the frame, each
 /// constant, upvalue, and child there, each `EXTRA` word after the instruction that takes it, each
-/// jump within the code and never onto an `EXTRA` word, the code ending with a return, and one
-/// line for each word.
+/// jump within the code and never onto an `EXTRA` word, each loop's instructions jumping to each
+/// other, the code ending with a return, and one line for each word.
 fn check(prototype: &Prototype) {
     let code = decoded(prototype);
     assert_eq!(prototype.debug.lines.len(), code.len());
@@ -221,10 +229,48 @@ fn check(prototype: &Prototype) {
                 assert!(usize::from(child) < prototype.children.len());
             }
             Instruction::Jmp { offset } => {
-                let target = i64::try_from(pc).expect("small") + 1 + i64::from(offset.get());
-                let target = usize::try_from(target).expect("a jump lands in the code");
+                let target = target(pc, i64::from(offset.get()));
                 assert!(target < code.len(), "{pc}");
                 assert!(!matches!(code[target], Instruction::Extra { .. }), "{pc}");
+            }
+            // A `FORPREP` skips past its `FORLOOP`, which jumps back to the instruction after the
+            // `FORPREP`; a `TFORPREP` jumps to its `TFORCALL`, whose `TFORLOOP` jumps back the same
+            // way.
+            Instruction::ForPrep { base, skip } => {
+                let end = target(pc, i64::from(skip));
+                assert_eq!(
+                    code.get(end),
+                    Some(&Instruction::ForLoop {
+                        base,
+                        back: skip + 1
+                    }),
+                    "{pc}"
+                );
+            }
+            Instruction::TForPrep { base, skip } => {
+                let call = target(pc, i64::from(skip));
+                assert!(
+                    matches!(code.get(call), Some(&Instruction::TForCall { base: b, .. }) if b == base),
+                    "{pc}"
+                );
+                assert_eq!(
+                    code.get(call + 1),
+                    Some(&Instruction::TForLoop {
+                        base,
+                        back: skip + 2
+                    }),
+                    "{pc}"
+                );
+            }
+            Instruction::ForLoop { back, .. } | Instruction::TForLoop { back, .. } => {
+                let start = target(pc, -i64::from(back));
+                assert!(
+                    matches!(
+                        code.get(start - 1),
+                        Some(Instruction::ForPrep { .. } | Instruction::TForPrep { .. })
+                    ),
+                    "{pc}"
+                );
             }
             _ => {}
         }
@@ -1871,39 +1917,590 @@ fn a_return_of_one_call_is_a_tail_call() {
     );
 }
 
+// Statements that control flow.
+
 #[test]
-fn each_statement_that_m2_7_compiles_is_an_error_until_then() {
-    let cases = [
-        ("if a then b() end", "'if' statements"),
-        ("while a do end", "'while' loops"),
-        ("repeat until a", "'repeat' loops"),
-        ("for i = 0, 1 do end", "numeric 'for' loops"),
-        ("for k in t do end", "generic 'for' loops"),
-        ("goto x", "'goto' statements"),
-        ("::x::", "labels"),
-        ("x = 1\nlocal y <close> = nil", "'<close>' variables"),
-    ];
-    for (source, construct) in cases {
-        let error = compiled(source).expect_err("the statement isn't compiled yet");
-        assert_eq!(
-            error.kind,
-            ErrorKind::NotCompiledYet { construct },
-            "{source}"
-        );
-        assert_eq!(error.near, None);
-        assert_eq!(
-            message(source),
-            format!(
-                "input:{}: {construct} can't be compiled yet",
-                source.lines().count()
-            )
-        );
-    }
-    // Inside a while loop that breaks, the loop is the first error.
-    assert_eq!(
-        message("x = 1\nwhile true do break end"),
-        "input:2: 'while' loops can't be compiled yet"
+fn an_if_statement_tests_each_condition_and_jumps_past_the_branches_after_it() {
+    let p = prototype(
+        "local a, b = ...\nif a then\n  b = 1\nelseif b then\n  b = 2\nelse\n  b = 3\nend\nreturn b",
     );
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 3",
+            "Test 0 false",
+            "Jmp 2",
+            "LoadI 1 1",
+            "Jmp 5",
+            "Test 1 false",
+            "Jmp 2",
+            "LoadI 1 2",
+            "Jmp 1",
+            "LoadI 1 3",
+            "Return1 1",
+            "Return0"
+        ]
+    );
+    // A test is on the line where its condition ends, and the jump past the rest on the line
+    // where its branch ends.
+    assert_eq!(p.debug.lines, [1, 2, 2, 3, 3, 4, 4, 5, 5, 7, 9, 9]);
+    // The last branch needs no jump past the rest.
+    assert_eq!(
+        code("local a = ...\nif a == 2 then a = 3 end"),
+        [
+            "Vararg 0 2",
+            "EqI 0 2 false",
+            "Jmp 1",
+            "LoadI 0 3",
+            "Return0"
+        ]
+    );
+    // An empty branch still jumps past the rest, on the line of its `then`, and a branch's jump is
+    // on the line of the `;` that ends it.
+    let p = prototype("local a, b = ...\nif a then\nelseif b then\n  a = 1;\n;\nelse\nend");
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 3",
+            "Test 0 false",
+            "Jmp 1",
+            "Jmp 4",
+            "Test 1 false",
+            "Jmp 2",
+            "LoadI 0 1",
+            "Jmp 0",
+            "Return0"
+        ]
+    );
+    assert_eq!(p.debug.lines, [1, 2, 2, 2, 3, 3, 4, 5, 7]);
+}
+
+#[test]
+fn a_condition_of_nil_is_tested_as_false_and_a_true_one_needs_no_test() {
+    // As PUC-Rio's `cond` does, `nil` loads as `false`, and a constant that is true goes on with
+    // no test. A constant that Python's truth makes false, such as 0, is tested.
+    assert_eq!(
+        code("local a\nwhile true do a = 1 end\nwhile nil do a = 2 end\nif 0 then a = 3 end"),
+        [
+            "LoadNil 0 1",
+            "LoadI 0 1",
+            "Jmp -2",
+            "LoadFalse 1",
+            "Test 1 false",
+            "Jmp 2",
+            "LoadI 0 2",
+            "Jmp -5",
+            "LoadI 1 0",
+            "Test 1 false",
+            "Jmp 1",
+            "LoadI 0 3",
+            "Return0"
+        ]
+    );
+}
+
+#[test]
+fn a_while_loop_tests_its_condition_before_each_pass_and_jumps_back() {
+    let p = prototype("local a = ...\nwhile a < 10 do\n  a = a + 1\nend\nreturn a");
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 2",
+            "LtI 0 10 false",
+            "Jmp 2",
+            "AddI 0 0 1",
+            "Jmp -4",
+            "Return1 0",
+            "Return0"
+        ]
+    );
+    // The jump back is on the line where the body ends.
+    assert_eq!(p.debug.lines, [1, 2, 2, 3, 3, 5, 5]);
+}
+
+#[test]
+fn a_repeat_loop_tests_its_condition_in_the_scope_of_its_body() {
+    let p = prototype("local a = ...\nrepeat\n  local b = a\n  a = b - 1\nuntil b == 0\nreturn a");
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 2",
+            "Move 1 0",
+            "SubK 0 1 0",
+            "EqI 1 0 false",
+            "Jmp -4",
+            "Return1 0",
+            "Return0"
+        ]
+    );
+    assert_eq!(p.debug.lines, [1, 3, 4, 5, 5, 6, 6]);
+    // The body's local stays in scope through the condition.
+    assert_eq!(
+        (
+            &*p.debug.locals[1].name,
+            p.debug.locals[1].start,
+            p.debug.locals[1].end
+        ),
+        ("b", 2, 5)
+    );
+}
+
+#[test]
+fn a_repeat_loop_closes_a_captured_local_before_it_repeats_and_when_it_ends() {
+    let p = prototype(
+        "local a\nrepeat\n  local x = a\n  a = function() return x end\nuntil x\nreturn a",
+    );
+    assert_eq!(
+        listing(&p),
+        [
+            "LoadNil 0 1",
+            "Move 1 0",
+            "Closure 2 0",
+            "Move 0 2",
+            "Test 1 false",
+            "Jmp 1",
+            "Jmp 2",
+            "Close 1",
+            "Jmp -8",
+            "Close 1",
+            "Return1 0",
+            "Return0"
+        ]
+    );
+    assert_eq!(p.debug.lines, [1, 3, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6]);
+}
+
+#[test]
+fn a_numeric_for_keeps_its_state_before_its_variable_and_a_step_of_1_by_default() {
+    let p = prototype(
+        "local s = 0\nfor i = 0, 10 do\n  s = s + i\nend\nfor i = 10, 0, -2 do s = s - i end\nreturn s",
+    );
+    assert_eq!(
+        listing(&p),
+        [
+            "LoadI 0 0",
+            "LoadI 1 0",
+            "LoadI 2 10",
+            "LoadI 3 1",
+            "ForPrep 1 1",
+            "Add 0 0 4",
+            "ForLoop 1 2",
+            "LoadI 1 10",
+            "LoadI 2 0",
+            "LoadI 3 -2",
+            "ForPrep 1 1",
+            "Sub 0 0 4",
+            "ForLoop 1 2",
+            "Return1 0",
+            "Return0"
+        ]
+    );
+    // The `FORPREP` is on the line of the `do`, and the `FORLOOP` on the line of the `for`.
+    assert_eq!(p.debug.lines, [1, 2, 2, 2, 2, 3, 2, 5, 5, 5, 5, 5, 5, 6, 6]);
+    let locals: Vec<(&str, u8, u32, u32)> = p
+        .debug
+        .locals
+        .iter()
+        .take(5)
+        .map(|local| (&*local.name, local.register, local.start, local.end))
+        .collect();
+    assert_eq!(
+        locals,
+        [
+            ("s", 0, 1, 15),
+            ("(for state)", 1, 4, 7),
+            ("(for state)", 2, 4, 7),
+            ("(for state)", 3, 4, 7),
+            ("i", 4, 5, 6)
+        ]
+    );
+    assert_eq!(p.max_registers, 5);
+}
+
+#[test]
+fn a_generic_for_adjusts_its_values_to_four_and_closes_its_closing_value_when_it_ends() {
+    let p = prototype("local t = ...\nfor k, v in next, t do\n  t[k] = v\nend");
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 2",
+            "GetTabUp 1 0 0",
+            "Move 2 0",
+            "LoadNil 3 2",
+            "TForPrep 1 1",
+            "SetTable 0 5 6",
+            "TForCall 1 2",
+            "TForLoop 1 3",
+            "Close 1",
+            "Return0"
+        ]
+    );
+    // The `TFORCALL` and the `TFORLOOP` are on the line of the loop's first value.
+    assert_eq!(p.debug.lines, [1, 2, 2, 2, 2, 3, 2, 2, 4, 4]);
+    // `TFORCALL` calls the iterator in the three registers after the variables' first.
+    assert_eq!(p.max_registers, 8);
+    // Values past the fourth are evaluated and dropped.
+    assert_eq!(
+        code("for k in a, b, c, d, e do end"),
+        [
+            "GetTabUp 0 0 0",
+            "GetTabUp 1 0 1",
+            "GetTabUp 2 0 2",
+            "GetTabUp 3 0 3",
+            "GetTabUp 4 0 4",
+            "TForPrep 0 0",
+            "TForCall 0 1",
+            "TForLoop 0 2",
+            "Close 0",
+            "Return0"
+        ]
+    );
+}
+
+#[test]
+fn a_loop_variable_that_a_closure_captures_is_closed_at_the_end_of_each_pass() {
+    let p =
+        prototype("local a = {}\nfor i = 0, 2 do\n  a[i] = function() return i end\nend\nreturn a");
+    assert_eq!(
+        listing(&p),
+        [
+            "NewTable 0 0 0",
+            "LoadI 1 0",
+            "LoadI 2 2",
+            "LoadI 3 1",
+            "ForPrep 1 3",
+            "Closure 5 0",
+            "SetTable 0 4 5",
+            "Close 4",
+            "ForLoop 1 4",
+            "Return1 0",
+            "Return0"
+        ]
+    );
+    assert_eq!(p.children[0].upvalues, [UpvalueDesc::Register(4)]);
+}
+
+#[test]
+fn break_jumps_past_its_innermost_loop() {
+    let p = prototype(
+        "local t = ...\nwhile t do\n  for i = 0, 1 do\n    if i then break end\n  end\n  break\nend",
+    );
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 2",
+            "Test 0 false",
+            "Jmp 12",
+            "LoadI 1 0",
+            "LoadI 2 1",
+            "LoadI 3 1",
+            "ForPrep 1 4",
+            "Test 4 false",
+            "Jmp 2",
+            // Each `break` is a jump followed by a `CLOSE` that never runs, for a `break` that
+            // leaves a local to close.
+            "Jmp 5",
+            "Close 0",
+            "ForLoop 1 5",
+            "Jmp 2",
+            "Close 0",
+            "Jmp -14",
+            "Return0"
+        ]
+    );
+    assert_eq!(
+        p.debug.lines,
+        [1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 3, 6, 6, 6, 7]
+    );
+}
+
+#[test]
+fn break_closes_the_locals_of_the_blocks_it_leaves() {
+    // The `break` leaves the loop's closing value and the captured `v`, so its `CLOSE` comes
+    // before its jump.
+    let p = prototype(
+        "local t = ...\nfor k, v in t do\n  if v then break end\n  t[k] = function() return v end\nend",
+    );
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 2",
+            "Move 1 0",
+            "LoadNil 2 3",
+            "TForPrep 1 7",
+            "Test 6 false",
+            "Jmp 2",
+            "Close 1",
+            "Jmp 6",
+            "Closure 7 0",
+            "SetTable 0 5 7",
+            "Close 5",
+            "TForCall 1 2",
+            "TForLoop 1 9",
+            "Close 1",
+            "Return0"
+        ]
+    );
+    assert_eq!(p.debug.lines, [1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 2, 2, 5, 5]);
+}
+
+#[test]
+fn a_break_that_never_runs_still_leaves_a_frame_with_the_register_its_close_names() {
+    let p = prototype("return function() while true do break end end");
+    let child = &p.children[0];
+    // The jump back goes straight to where the `break` goes.
+    assert_eq!(listing(child), ["Jmp 2", "Close 0", "Jmp 0", "Return0"]);
+    assert_eq!(child.max_registers, 1);
+}
+
+#[test]
+fn goto_jumps_to_a_label_ahead_or_back_and_closes_the_locals_it_leaves() {
+    let p = prototype(
+        "local a = ...\nfor i = 0, 2 do\n  local f = function() return i end\n  if a then goto continue end\n  a = f\n  ::continue::\nend\ndo\n  ::top::\n  local x = a\n  a = function() return x end\n  if a then goto top end\nend\nreturn a",
+    );
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 2",
+            "LoadI 1 0",
+            "LoadI 2 2",
+            "LoadI 3 1",
+            "ForPrep 1 7",
+            "Closure 5 0",
+            "Test 0 false",
+            "Jmp 2",
+            // A jump ahead, to the label at the end of the body, which is out of the scope of `f`.
+            "Jmp 2",
+            "Close 0",
+            "Move 0 5",
+            "Close 4",
+            "ForLoop 1 8",
+            "Move 1 0",
+            "Closure 2 1",
+            "Move 0 2",
+            "Test 0 false",
+            "Jmp 2",
+            // A jump back, which leaves the scope of the captured `x`, so it closes it first.
+            "Close 1",
+            "Jmp -7",
+            "Close 1",
+            "Return1 0",
+            "Return0"
+        ]
+    );
+    assert_eq!(
+        p.debug.lines,
+        [
+            1, 2, 2, 2, 2, 3, 4, 4, 4, 4, 5, 6, 2, 10, 11, 11, 12, 12, 12, 12, 12, 14, 14
+        ]
+    );
+}
+
+#[test]
+fn a_goto_may_jump_past_locals_to_a_label_that_ends_its_block() {
+    // The label is last in its block, with only `;` and other labels after it, so it is out of
+    // the scope of the block's locals, `<const>` and `<close>` ones included.
+    assert_eq!(
+        code("goto skip\nlocal a <const> = 1\nlocal b <close> = ...\n::skip:: ::other:: ;"),
+        ["Jmp 3", "Close 0", "Vararg 0 2", "Tbc 0", "Return0"]
+    );
+    for source in [
+        "do ::a:: end ::a::",
+        "function f() ::a:: end ::a::",
+        "::a:: function f() ::a:: end",
+        "while x do goto continue; local y = 1; ::continue:: end",
+        "do goto l; local a; ::l:: ; ; end",
+        "do goto a; local x = 1; end ::a::",
+    ] {
+        prototype(source);
+    }
+}
+
+#[test]
+fn a_close_variable_is_marked_and_a_return_of_a_call_in_its_scope_is_no_tail_call() {
+    let p = prototype(
+        "local a <close>, b <const> = ..., 1\ndo\n  local c <close> = ...\n  return a(c)\nend",
+    );
+    assert_eq!(
+        listing(&p),
+        [
+            "Vararg 0 2",
+            "Tbc 0",
+            "Vararg 1 2",
+            "Tbc 1",
+            "Move 2 0",
+            "Move 3 1",
+            "Call 2 2 0",
+            "Return 2 0",
+            "Close 1",
+            "Return0"
+        ]
+    );
+    assert_eq!(p.debug.lines, [1, 1, 3, 3, 4, 4, 4, 4, 4, 5]);
+    // Nor is one in a generic `for`, whose closing value is a `<close>` variable.
+    assert_eq!(
+        code("for k in t do return f() end"),
+        [
+            "GetTabUp 0 0 0",
+            "LoadNil 1 3",
+            "TForPrep 0 3",
+            "GetTabUp 5 0 1",
+            "Call 5 1 0",
+            "Return 5 0",
+            "TForCall 0 1",
+            "TForLoop 0 5",
+            "Close 0",
+            "Return0"
+        ]
+    );
+    // A self-recursive function calls itself through `SELF`.
+    let p = prototype("local function g()\n  local c <close> = nil\n  return g()\nend");
+    assert_eq!(
+        listing(&p.children[0]),
+        [
+            "LoadNil 0 1",
+            "Tbc 0",
+            "LoadSelf 1",
+            "Call 1 1 0",
+            "Return 1 0",
+            "Return0"
+        ]
+    );
+}
+
+#[test]
+fn labels_and_gotos_give_puc_rio_s_errors_on_its_lines() {
+    // The messages and lines PUC-Rio Lua 5.5.1's `load` gave for the same sources on 2026-12-01.
+    // A label is checked once its run of labels and `;` is read, and a `goto` once the block that
+    // holds its label ends, or its function does.
+    let cases = [
+        (
+            "::x::\n::x::",
+            "input:2: label 'x' already defined on line 2",
+        ),
+        (
+            "::a:: do ::a:: end",
+            "input:1: label 'a' already defined on line 1",
+        ),
+        (
+            "::l1::\n::l2::\n::l1::",
+            "input:3: label 'l1' already defined on line 3",
+        ),
+        (
+            "::a::\nx=1\n::a::",
+            "input:3: label 'a' already defined on line 1",
+        ),
+        (
+            "::a:: ;\n;\n::b::\n;\n::a::\n;\nx = 1",
+            "input:6: label 'a' already defined on line 5",
+        ),
+        (
+            "do goto a end",
+            "input:1: no visible label 'a' for <goto> at line 1",
+        ),
+        (
+            "local function f()\n goto b\nend",
+            "input:3: no visible label 'b' for <goto> at line 2",
+        ),
+        (
+            "function g()\n  goto x\nend\n::x::",
+            "input:3: no visible label 'x' for <goto> at line 2",
+        ),
+        (
+            "goto a; local x = 1; do ::a:: end",
+            "input:1: no visible label 'a' for <goto> at line 1",
+        ),
+        (
+            "do local x; goto a end do ::a:: end",
+            "input:1: no visible label 'a' for <goto> at line 1",
+        ),
+        (
+            "goto a; local x; ::a:: print(x)",
+            "input:1: <goto a> at line 1 jumps into the scope of 'x'",
+        ),
+        (
+            "goto a\nlocal x <const> = 1\n::a:: print(x)",
+            "input:3: <goto a> at line 1 jumps into the scope of 'x'",
+        ),
+        (
+            "repeat goto c; local y = 1; ::c:: until y",
+            "input:1: <goto c> at line 1 jumps into the scope of 'y'",
+        ),
+        (
+            "goto l; local a; ::l:: ::m:: x = 1",
+            "input:1: <goto l> at line 1 jumps into the scope of 'a'",
+        ),
+        (
+            "do\n goto l\n local a\n ::l::\n x = 1\nend",
+            "input:5: <goto l> at line 2 jumps into the scope of 'a'",
+        ),
+        (
+            "if x then goto l end\nlocal a\n::l::\nprint(a)",
+            "input:4: <goto l> at line 1 jumps into the scope of 'a'",
+        ),
+        (
+            "for i = 1, 2 do\n goto l\n local z\n ::l:: x = z\nend",
+            "input:4: <goto l> at line 2 jumps into the scope of 'z'",
+        ),
+        (
+            "local t = {}\nfor k, v in t do\n goto l\n local z\n ::l:: x = z\n end",
+            "input:5: <goto l> at line 3 jumps into the scope of 'z'",
+        ),
+        (
+            "repeat local a = 1 if a then goto e end local b = 2 ::e:: until a",
+            "input:1: <goto e> at line 1 jumps into the scope of 'b'",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(message(source), expected, "{source}");
+    }
+    let error = compiled("goto a\nlocal x\n::a:: f()").expect_err("the goto enters a scope");
+    assert_eq!(
+        error.kind,
+        ErrorKind::JumpIntoScope {
+            label: b"a".to_vec(),
+            line: 1,
+            name: b"x".to_vec()
+        }
+    );
+    // The error is at the label's name in the `goto`, and is near nothing.
+    assert_eq!((error.span.start, error.span.end), (5, 6));
+    assert_eq!(error.near, None);
+    let error = compiled("::b::\n::b::").expect_err("the label is defined twice");
+    assert_eq!(
+        error.kind,
+        ErrorKind::LabelAlreadyDefined {
+            name: b"b".to_vec(),
+            line: 2
+        }
+    );
+    assert_eq!((error.span.start, error.span.end), (2, 3));
+    let error = compiled("goto c").expect_err("the label is missing");
+    assert_eq!(
+        error.kind,
+        ErrorKind::NoVisibleLabel {
+            name: b"c".to_vec(),
+            line: 1
+        }
+    );
+}
+
+#[test]
+fn every_conformance_script_compiles_to_prototypes_that_pass_the_checks() {
+    // The task's acceptance: each prototype compiled from the conformance scripts passes the
+    // checks that the verifier of M3.12 will make.
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/conformance");
+    let mut scripts: Vec<_> = std::fs::read_dir(folder)
+        .expect("the conformance folder exists")
+        .map(|entry| entry.expect("the folder lists").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "lua"))
+        .collect();
+    scripts.sort();
+    assert!(scripts.len() >= 4, "{scripts:?}");
+    for script in scripts {
+        let source = std::fs::read_to_string(&script).expect("the script reads");
+        prototype(&source);
+    }
 }
 
 // Limits.
@@ -2069,6 +2666,107 @@ fn each_instruction_takes_the_line_puc_rio_gives_it() {
     assert_eq!(prototype("").debug.lines, [1]);
 }
 
+#[test]
+fn a_for_loop_s_state_counts_toward_the_200_local_variables_as_puc_rio_s_does() {
+    // The messages PUC-Rio Lua 5.5.1's `load` gave for the same sources on 2026-12-01. A numeric
+    // loop's state counts as two locals and a generic loop's as three, as in PUC-Rio, though each
+    // takes one register more.
+    let cases = [
+        (
+            197,
+            "for i = 0, 1 do local z end",
+            "input:2: too many local variables (limit is 200) in main function near 'end'",
+        ),
+        (
+            198,
+            "for i = 0, 1 do\nend",
+            "input:3: too many local variables (limit is 200) in main function near 'end'",
+        ),
+        (
+            199,
+            "for i = 0, 1\ndo end",
+            "input:3: too many local variables (limit is 200) in main function near 'do'",
+        ),
+        (
+            197,
+            "for k, v in x do\nend",
+            "input:3: too many local variables (limit is 200) in main function near 'end'",
+        ),
+        (
+            198,
+            "for k in x\ndo end",
+            "input:3: too many local variables (limit is 200) in main function near 'do'",
+        ),
+        (
+            195,
+            "for k, v, w in x do local y end",
+            "input:2: too many local variables (limit is 200) in main function near 'local'",
+        ),
+    ];
+    for (count, rest, expected) in cases {
+        let source = format!("local {}\n{rest}", sequence("a", 1, count));
+        assert_eq!(message(&source), expected, "{rest}");
+    }
+    prototype(&format!(
+        "local {}\nfor k in x do end",
+        sequence("a", 1, 196)
+    ));
+}
+
+#[test]
+fn nested_numeric_for_loops_reach_the_255_registers_before_the_200_local_variables() {
+    // Each numeric loop takes four registers, one more than PUC-Rio Lua 5.5.1's, so 64 nested
+    // loops need register 255, where PUC-Rio's limit on local variables stops 67.
+    let nested = |depth: usize| {
+        format!(
+            "{}f() {}",
+            "for i = 0, 1 do\n".repeat(depth),
+            "end ".repeat(depth)
+        )
+    };
+    // 63 loops take registers 0 to 251, and the call takes 252.
+    let p = prototype(&nested(63));
+    assert_eq!(p.max_registers, 253);
+    let error = compiled(&nested(64)).expect_err("the loops need register 255");
+    assert_eq!(
+        error.kind,
+        ErrorKind::TooMany {
+            limit: Limit::Registers,
+            line_defined: 0
+        }
+    );
+    assert_eq!(
+        message(&nested(64)),
+        "input:65: too many registers (limit is 255) in main function near 'f'"
+    );
+}
+
+#[test]
+fn a_loop_body_longer_than_a_loop_instruction_reaches_is_too_long() {
+    // A `FORLOOP` jumps back over its body and itself, and a `TFORLOOP` over its `TFORCALL` too,
+    // at most 65,535 instructions. Each `x = 1` is one instruction.
+    let numeric =
+        |count: usize| format!("local x\nfor i = 0, 1 do\n{}end", "x = 1\n".repeat(count));
+    let generic = |count: usize| format!("local x\nfor k in x do\n{}end", "x = 1\n".repeat(count));
+    let p = prototype(&numeric(65_534));
+    // `LOADNIL`, the three values, then the `FORPREP`.
+    assert!(matches!(
+        decoded(&p)[4],
+        Instruction::ForPrep {
+            base: 1,
+            skip: 65_534
+        }
+    ));
+    prototype(&generic(65_533));
+    assert_eq!(
+        message(&numeric(65_535)),
+        "input:65538: control structure too long near 'end'"
+    );
+    let error = compiled(&generic(65_534)).expect_err("the loop is too long");
+    assert_eq!(error.kind, ErrorKind::ControlStructureTooLong);
+    assert_eq!(error.line, 65_537);
+}
+
 // Hostile input.
 
 #[test]
@@ -2101,6 +2799,20 @@ fn a_long_chain_of_and_joins_its_jumps_in_time_in_proportion_to_its_length() {
     let p = prototype(&source);
     assert!(start.elapsed() < std::time::Duration::from_secs(30));
     assert_eq!(listing(&p).len(), 200_004);
+}
+
+#[test]
+fn a_hundred_thousand_labels_and_gotos_compile_in_time_in_proportion_to_their_number() {
+    // Searching the visible labels for each label and each `goto`, as PUC-Rio does, would take
+    // ten billion steps for these.
+    let labels: String = (0..100_000).map(|at| format!("::l{at}:: ")).collect();
+    let gotos: String = (0..100_000).map(|at| format!("goto l{at} ")).collect();
+    let start = std::time::Instant::now();
+    let p = prototype(&format!("{labels}{gotos}"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    assert_eq!(p.code.len(), 200_001);
+    // The last `goto` jumps back to the first label.
+    assert_eq!(listing(&p)[199_998], "Jmp -199999");
 }
 
 /// Returns the source that starts with `prefix` and nests `open` and `close` around `middle` as
@@ -2148,6 +2860,31 @@ fn compile_each_construct_at_the_parser_s_limit() {
     }
 }
 
+/// Checks that each statement that controls flow, nested as deep as the parser accepts, compiles,
+/// or, for loops, which need more registers than a function has at that depth, is an error.
+fn compile_each_statement_at_the_parser_s_limit() {
+    for (open, middle, close) in [
+        ("if x then ", "x = y ", "end "),
+        ("if x then else ", "x = y ", "end "),
+        ("while x do ", "x = y ", "end "),
+        ("repeat ", "x = y ", "until x "),
+        ("do goto a ", "x = y ", "end ::a:: "),
+    ] {
+        let (source, depth) = deepest("", open, middle, close, 197);
+        assert_eq!(depth, 195, "{open}");
+        assert!(compiled(&source).is_ok(), "{open}");
+    }
+    for open in ["for i = 0, 1 do ", "for k in x do "] {
+        let (source, depth) = deepest("", open, "f() ", "end ", 197);
+        assert_eq!(depth, 196, "{open}");
+        let error = compiled(&source).expect_err("the loops need too many registers");
+        assert!(
+            matches!(error.kind, ErrorKind::TooMany { .. }),
+            "{open}: {error}"
+        );
+    }
+}
+
 #[test]
 fn nesting_at_the_parser_s_limit_compiles() {
     compile_each_construct_at_the_parser_s_limit();
@@ -2161,6 +2898,22 @@ fn nesting_at_the_parser_s_limit_compiles_on_a_thread_with_a_256_kb_stack() {
     let thread = std::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(compile_each_construct_at_the_parser_s_limit)
+        .expect("a thread starts");
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn statements_nested_at_the_parser_s_limit_compile() {
+    compile_each_statement_at_the_parser_s_limit();
+}
+
+#[test]
+fn statements_nested_at_the_parser_s_limit_compile_on_a_thread_with_a_256_kb_stack() {
+    let thread = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(compile_each_statement_at_the_parser_s_limit)
         .expect("a thread starts");
     if let Err(panic) = thread.join() {
         std::panic::resume_unwind(panic);
@@ -2282,10 +3035,10 @@ fn the_names_before_a_constant_local_take_their_values_in_order() {
 }
 
 #[test]
-fn a_break_in_a_tree_built_without_the_parser_s_error_is_not_compiled_yet() {
+fn a_break_in_a_tree_built_without_the_parser_s_error_is_an_error_at_the_end_of_its_function() {
     // The parser reports a `break` outside a loop, but the events of such a source without their
     // error build a tree, which must compile without a panic.
-    let source = b"x = 1\nbreak";
+    let source = b"x = 1\nbreak\nx = 2";
     let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())
         .expect("the source lexes");
     let events: Vec<Event> = parse(source, &lexed)
@@ -2293,12 +3046,9 @@ fn a_break_in_a_tree_built_without_the_parser_s_error_is_not_compiled_yet() {
         .filter(|event| !matches!(event, Event::Error(_)))
         .collect();
     let tree = CompactTree::build(source, &lexed, &events).expect("the events build a tree");
-    let error = compile(source, &lexed, &tree).expect_err("a `break` isn't compiled yet");
-    assert_eq!(
-        error.kind,
-        ErrorKind::NotCompiledYet {
-            construct: "'break' statements"
-        }
-    );
-    assert_eq!(error.line, 2);
+    let error = compile(source, &lexed, &tree).expect_err("a `break` needs a loop");
+    assert_eq!(error.kind, ErrorKind::BreakOutsideLoop { line: 2 });
+    assert_eq!(error.line, 3);
+    assert_eq!(error.near, None);
+    assert_eq!(error.to_string(), "break outside a loop at line 2");
 }

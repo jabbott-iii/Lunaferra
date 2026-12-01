@@ -43,7 +43,8 @@ upvalue, with PUC-Rio's errors for an assignment to a `<const>` variable and for
 (M2.5); and the code generator, whose `compile` emits each function's prototype with every
 expression and the statements that store values, registers allocated in PUC-Rio's order, constant
 folding, and PUC-Rio's errors for the limits on registers, local variables, returns, and multiple
-results, while the statements that control flow wait for M2.7 (M2.6);
+results (M2.6), and the statements that control flow, `goto`, labels, `break`, and `<close>`
+variables, with PUC-Rio's errors for labels and `goto` statements (M2.7);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
@@ -55,7 +56,8 @@ which `parser` also resolves the names of each valid input (M2.5) and compiles i
 `tests/conformance/` holds four scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, and
 `length.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files. `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.7, which compiles statements and control flow.
+merge to `main` (M0.6). The next task is M2.8, which builds the interpreter loop, calls, and
+varargs.
 
 ## Read before working
 

@@ -138,11 +138,14 @@ nothing, so such a local is checked where it needn't be, never the other way.
 | `too many local variables (limit is 200) in ...` | The same | PUC-Rio's limit, at the 201st register that locals hold at once, function-wide locals and a vararg function's `...` included |
 | `too many returns (limit is 255) in ...` | The same | PUC-Rio's limit, at a `return` of 255 values or more |
 | `too many multiple results (limit is 255) in ...` | The same | PUC-Rio's limit, at a call or `...` asked for 255 values or more |
-| `control structure too long near 'x'` | The same | PUC-Rio's limit, at a jump past 8,388,607 instructions ahead or 8,388,608 back |
+| `control structure too long near 'x'` | The same | PUC-Rio's limit, at a jump past 8,388,607 instructions ahead or 8,388,608 back; Lunaferra's own, in PUC-Rio's words, at a loop body past 65,534 instructions, or 65,533 for a generic `for` |
 | `too many constants (limit is 16777216) in ...` | The same | Lunaferra's own limit, which `LOADKX` sets, in PUC-Rio's words |
 | `too many functions (limit is 65536) in ...` | The same | Lunaferra's own limit, which `CLOSURE` sets, in PUC-Rio's words |
 | `too many items in a constructor (limit is 16777216) in ...` | The same | Lunaferra's own limit, which `SETLIST` sets, in PUC-Rio's words |
-| `'if' statements can't be compiled yet`, or another construct | The statement | Lunaferra's own, until M2.7 compiles the statements that control flow and `<close>` variables (ADR-0045) |
+| `label 'x' already defined on line N` | The last `::` or `;` of the run of labels that holds the label | PUC-Rio, for a label where another of its name is visible |
+| `no visible label 'x' for <goto> at line N` | The `end` of the `goto`'s function, or the chunk's last token | PUC-Rio, for a `goto` whose label is in no block around it |
+| `<goto x> at line N jumps into the scope of 'y'` | The last token of the block that holds the label: the token before its `end`, `else`, or `elseif`, the end of a `repeat` loop's condition, a function's `end`, or the chunk's last token | PUC-Rio, for a `goto` to a label in the scope of a local declared after the `goto` |
+| `break outside a loop at line N` | The same as a `goto` with no visible label | PUC-Rio Lua 5.4's, for a `break` that no loop holds, which only a tree built without the parser's error has |
 
 For PUC-Rio's errors, the line is the one PUC-Rio Lua 5.5.1 names: `luaK_semerror` names the line
 where the last token its parser used ends, which is the name, not the `=` after it; a limit names
@@ -171,11 +174,11 @@ pub fn compile(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Proto
 
 `compile` resolves the chunk's names, then generates each function's prototype. It takes the same
 three inputs as `resolve`, and leaves each prototype's `debug.source` empty for the caller to set,
-because nothing in them names the chunk. Until M2.7, it compiles every expression and the
-statements that only evaluate and store values: `local`, `global`, assignments, calls, `return`,
-`do`, and the three kinds of function statement. Each other statement, and a `<close>` variable,
-is a compile error of a kind of its own, which M2.7 removes (ADR-0045: a partial `compile` in
-M2.6, folding checked by an evaluator in the test, and joins folded up to 40 bytes).
+because nothing in them names the chunk. It compiles every expression and statement: M2.6 built the
+expressions and the statements that only evaluate and store values, and M2.7 the statements that
+control flow and `<close>` variables ([Statements](#statements)), and with them removed the compile
+error that marked those until then (ADR-0045: a partial `compile` in M2.6, folding checked by an
+evaluator in the test, and joins folded up to 40 bytes).
 
 ### How code is generated
 
@@ -197,6 +200,15 @@ registers, apart from these differences:
   the first to its end, is joined by walking both lists at once, so the 100,000 `and`s of
   `a and a and ...` take time in proportion to their number, not to its square. Every jump in a
   list is patched alike, so the order of the list doesn't matter.
+- A `for` loop keeps its state in one register more than PUC-Rio Lua 5.5.1's, as PUC-Rio Lua 5.4's
+  does, because the bytecode's loop instructions take that layout
+  ([`bytecode.md`](bytecode.md#loops)). So every register from a loop's variable on is one higher
+  than PUC-Rio's, and nested loops reach the limit of 255 registers sooner: 63 nested numeric loops
+  take 252 registers, where PUC-Rio's take 189, and 64 need register 255, an error where PUC-Rio's
+  limit on local variables stops at its 67th loop.
+- A label is found by its name in a map of the labels in scope, whose names differ, where PUC-Rio
+  searches them all, so 100,000 labels and 100,000 `goto` statements take time in proportion to
+  their number, not to its square.
 
 The code generator doesn't recurse. It keeps a stack of tasks, each a step of a statement or an
 expression, and a stack of the descriptors the steps leave, as the resolver keeps its stack of
@@ -223,8 +235,9 @@ the end of each statement. A function's registers start with:
 Block locals follow, each in the register after the locals in scope, from the instruction after
 its declaration's code. A `do` block whose locals a closure captures ends with a `CLOSE` of its
 first register, as PUC-Rio's `leaveblock` emits one. A function may use at most 255 registers, and
-its locals may hold at most 200 at once; the running closure's register isn't a local and doesn't
-count toward the 200.
+its locals may hold at most 200 at once. The running closure's register isn't a local and doesn't
+count toward the 200, and neither does the first register of each `for` loop's state, which
+PUC-Rio's loop doesn't have, so the limit stops at the same local as PUC-Rio's.
 
 A table constructor stores its positional values, and a list or a tuple literal appends its values,
 in batches whose size PUC-Rio's `maxtostore` picks from the registers left free: a fifth of them,
@@ -243,9 +256,9 @@ that reads it first, and stays for the next. When the comparison frees a registe
 `MOVE` takes the middle operand down to the lowest free register, so a chain of any length needs
 two registers at most. The chain jumps past the rest at the first comparison that is false.
 
-A condition, in `and`, `or`, `not`, or a conditional expression, compiles to a test of truth as
-[`language.md`](language.md#truth-adr-0025) defines it, and so will a condition in an `if` or a
-loop (M2.7). A conditional expression `x if c else y` tests `c`, then puts `x` or `y` in the same
+A condition, in `and`, `or`, `not`, a conditional expression, an `if`, or a loop, compiles to a
+test of truth as [`language.md`](language.md#truth-adr-0025) defines it. In an `if` or a loop,
+`nil` is tested as `false`, as PUC-Rio's `cond` does, and a constant that is true needs no test. A conditional expression `x if c else y` tests `c`, then puts `x` or `y` in the same
 register. A comparison used as a value jumps over an `LFALSESKIP` to a `LOADTRUE`. `x is c` for a
 constant `c` compiles as `x == c`, to `EQK` or `EQI`, because a constant is never a table, a
 userdata, or a collection, on which the two differ.
@@ -302,7 +315,12 @@ Each instruction takes the line that PUC-Rio's gives the same instruction: the l
 token its parser read ends. An operator's instruction takes its operator's line, a call its `(`'s,
 a unary operator its own, a closure the line of its `end`, and the store of a function statement
 the line of its `function` keyword, as PUC-Rio's `luaK_fixline` gives them. A function's last
-return is on the line of its `end`, and the main chunk's on the line of its last token.
+return is on the line of its `end`, and the main chunk's on the line of its last token. A test
+of an `if` or a loop is on the line where its condition ends; a jump past the rest of an `if`,
+the jump back of a `while`, and a block's `CLOSE` are on the line of the last token before the
+`else`, `elseif`, or `end`; a `FORPREP` or `TFORPREP` is on the line of its `do`; and a
+`FORLOOP` is on the line of its `for`, and a `TFORCALL` and a `TFORLOOP` on the line of their
+loop's first value.
 
 ### Limits
 
@@ -320,9 +338,77 @@ generator reports it once the step that passed it ends, near the token that step
 Each statement in §3.3 of the manual compiles as PUC-Rio's does, including `goto` and labels with
 Lua 5.5's rules on jumping into a local's scope, generic `for` with its closing value, and `<close>`
 variables, which run `__close` on every exit from their block. The numeric `for`, with integer and
-float loops, stops before its end ([`language.md`](language.md#indexes-and-ranges-adr-0023)).
-Compound assignment evaluates the target's parts once
+float loops, stops before its end ([`language.md`](language.md#indexes-and-ranges-adr-0023)); its
+code is the same as for Lua's numeric `for`, and the VM's `FORPREP` counts the passes of the
+half-open range. Compound assignment evaluates the target's parts once
 ([`language.md`](language.md#compound-assignment-adr-0023)).
+
+Built in M2.7 as described here, apart from compound assignment, which M4.2 builds.
+
+### Blocks
+
+Each `do` block, each body of an `if` branch or a loop, and each function's body is a block, as in
+PUC-Rio's `enterblock` and `leaveblock`. A block whose local a closure captures, or which holds a
+`<close>` variable, ends with a `CLOSE` of its first register, unless it is a function's body,
+whose return closes them. A loop has a block of its own around its body, which a `break` leaves:
+a `while` loop's holds its body's block; a `repeat` loop's holds the block of its body and its
+condition, which sees the body's locals; and a `for` loop's holds the registers of its state, the
+block of its variables, and its body's block.
+
+- `if` tests each condition in turn, and a branch whose condition is false jumps to the next. Each
+  branch before another ends with a jump past the rest, and all of them land after the statement.
+- `while` tests its condition before each pass and ends its body with a jump back to the test.
+- `repeat` tests its condition after each pass and jumps back while it is false. When a closure
+  captures a local of the body, a pass that repeats closes it with a `CLOSE` before it jumps back,
+  and the end of the body's block closes it on the way out.
+- A `<close>` variable is marked with `TBC` once its `local` statement has its values, and in its
+  block, and every block inside it, a `return` makes no tail call: `return f()` is a `CALL` and a
+  `RETURN`, because the variable must close after `f` returns.
+
+### `for` loops
+
+A numeric `for` puts its start, its stop, and its step in three registers, a step of 1 when it has
+none, and its variable in the next, as [`bytecode.md`](bytecode.md#loops) lays them out. Its
+`FORPREP` jumps past its `FORLOOP` when the loop makes no pass, and its `FORLOOP` jumps back to the
+body's first instruction while the loop makes another. A generic `for` adjusts its values to four,
+as a `local` statement adjusts its values to its names: the iterator, its state, the control value,
+and the closing value, which is a `<close>` variable, so the loop's block ends with a `CLOSE` of
+the four and its body makes no tail call. Its variables follow. Its `TFORPREP` jumps to its
+`TFORCALL`, which calls the iterator in the three registers from its first variable's, so the frame
+holds them, and its `TFORLOOP` jumps back while the first variable isn't `nil`.
+
+The registers of a loop's state are locals named `(for state)` in the debug information, as in
+PUC-Rio. A loop's instructions jump with a 16-bit operand, so a numeric loop's body may be at most
+65,534 instructions long and a generic loop's 65,533; a longer one is `control structure too long`,
+near its `end`.
+
+### Labels, `goto`, and `break`
+
+A label is visible in its block and the blocks inside it, in its own function, and a label may not
+have the name of another visible where it is. A `goto` jumps to the visible label of its name, and
+may not jump into the scope of a local, unless the label is last in its block, with nothing after
+it but other labels and `;`, where the block's locals are out of scope. A `repeat` loop's
+condition is in its body's scope, so a label there is never last. A `break` is a `goto` to a label
+after its innermost loop. The rules and the errors are PUC-Rio Lua 5.5.1's, with one difference:
+a `global` declaration covers its whole function (ADR-0044: the rules for declarations and
+self-recursion that name resolution settled), so a `goto` past one enters no scope, where
+PUC-Rio's error names the global.
+
+The checks come where PUC-Rio's parser makes them, which sets the line of each error:
+
+- PUC-Rio reads a run of labels, and the `;` after each, before it checks any of them, then
+  checks and puts them from the last to the first. So `::x::` on line 1 and `::x::` on line 2 give
+  `label 'x' already defined on line 2`: the second label is put first, and the error is on line 2,
+  where the run's last token is.
+- A `goto` is joined to its label when the block that holds the label ends, so its error is on the
+  line of the block's last token, as the table of [Compile errors](#compile-errors) gives it. A
+  `goto` whose label no block around it holds is an error when its function ends.
+
+Each `goto` and `break` emits a `JMP` followed by a `CLOSE` that never runs. When the jump leaves
+a block that ends with a `CLOSE`, over that `CLOSE`, or leaves the scope of a local of such a
+block by jumping back, the two trade places, so the `CLOSE` closes the registers from the label's
+first free one up before the `JMP` runs, as PUC-Rio's `closegoto` does. The `CLOSE` that never runs names register 0, so a
+function with a `goto` or a `break` has a frame of at least one register.
 
 ## Type hints
 
@@ -345,10 +431,11 @@ Hints never change what the bytecode does.
 
 - Invariants 1 and 2: the conformance runner verifies and compiles each script twice. Until it
   runs (M2.14), and until M3.12 builds the verifier, `crates/compiler/tests/generate.rs` compiles
-  each of its sources twice, compares the prototypes, and checks each against the verifier's
-  rules: every register within the frame, every constant, upvalue, and child there, every `EXTRA`
-  word after the instruction that takes it, every jump within the code and never onto an `EXTRA`
-  word, a return at the end, and one line for each word. `crates/compiler/tests/resolve.rs`
+  each of its sources, and each script in `tests/conformance/`, twice, compares the prototypes,
+  and checks each against the verifier's rules: every register within the frame, every constant,
+  upvalue, and child there, every `EXTRA` word after the instruction that takes it, every jump
+  within the code and never onto an `EXTRA` word, each loop's instructions jumping to each other,
+  a return at the end, and one line for each word. `crates/compiler/tests/resolve.rs`
   resolves sources twice and compares the resolutions, and the `parser` fuzz target resolves and
   compiles each input with a compact tree twice.
 - Invariant 3: `crates/compiler/tests/resolve.rs` inspects the upvalues of recursive, reassigned,
@@ -365,16 +452,17 @@ Hints never change what the bytecode does.
   the message (M2.14). Until then, `crates/compiler/tests/errors.rs` and
   `crates/compiler/tests/hostile_names.rs` check each message and line against the ones PUC-Rio
   Lua 5.5.1 printed for the same sources on 2026-11-30, and `crates/compiler/tests/generate.rs`
-  checks those of the limits on registers, local variables, returns, and multiple results against
-  the ones it printed on 2026-12-01. Unit tests in `generate.rs` lower the limits on constants,
-  functions, jumps, and the fields of a constructor, which no test source of a few megabytes
-  reaches, and check each error.
+  checks those of the limits on registers, local variables, returns, and multiple results, in
+  loops too, and of labels and `goto` statements, against the ones it printed on 2026-12-01. Unit
+  tests in `generate.rs` lower the limits on constants, functions, jumps, and the fields of a
+  constructor, which no test source of a few megabytes reaches, and check each error.
 - Invariant 6: `crates/compiler/tests/resolve.rs` checks the reads after each kind of statement
   that `if`, loops, labels, `return`, and closures affect.
 - Invariant 7: `crates/compiler/tests/hostile_names.rs` resolves, and
   `crates/compiler/tests/generate.rs` compiles, each construct nested as deep as the parser
-  accepts, on the test's own thread and on one with a 256 KB stack, and `generate.rs` compiles
-  chains of 100,000 operators, fields, calls, `and`s, `or`s, and comparisons.
+  accepts, statements that control flow included, on the test's own thread and on one with a
+  256 KB stack, and `generate.rs` compiles chains of 100,000 operators, fields, calls, `and`s,
+  `or`s, and comparisons, and 100,000 labels and `goto` statements.
 - The scoping property of [`language.md`](language.md#tests) (its invariant 8):
   `crates/compiler/tests/scoping.rs` generates 2,000 programs of nested functions, assignments,
   locals, blocks, and declarations, and checks each assignment against a model of the scoping

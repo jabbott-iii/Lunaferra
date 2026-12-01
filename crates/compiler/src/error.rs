@@ -15,14 +15,16 @@ use lunaferra_syntax::{Near, Span};
 pub struct Error {
     /// What the mistake is.
     pub kind: ErrorKind,
-    /// The name at fault: the variable assigned to, the name in the declaration, or the name
-    /// whose upvalue is one too many.
+    /// The name at fault: the variable assigned to, the name in the declaration, the name whose
+    /// upvalue is one too many, or the label's name in a label or a `goto`; or the token a limit's
+    /// error is near.
     pub span: Span,
     /// The line that the message names, which for an error Lunaferra shares with Lua 5.5 is the
     /// line PUC-Rio Lua 5.5.1 names. For an error found once the names are known, that is the
     /// line where the last token its parser used ends, such as the name of a `<const>` variable
-    /// assigned to; for a limit, the line where the token after it ends, which the message is
-    /// near. Lunaferra's own errors name the line of the declaration at fault.
+    /// assigned to, or the last token of the block where a `goto`'s label is looked for; for a
+    /// limit, the line where the token after it ends, which the message is near. Lunaferra's own
+    /// errors name the line of the declaration at fault.
     pub line: u32,
     /// What the message says the error is near, as PUC-Rio writes its limit errors, or `None` for
     /// an error that PUC-Rio writes without it, as it writes each error that its parser finds
@@ -94,9 +96,23 @@ impl Error {
             ErrorKind::ControlStructureTooLong => {
                 message.extend_from_slice(b"control structure too long");
             }
-            ErrorKind::NotCompiledYet { construct } => {
-                message.extend_from_slice(construct.as_bytes());
-                message.extend_from_slice(b" can't be compiled yet");
+            ErrorKind::LabelAlreadyDefined { name, line } => {
+                let after = format!(" already defined on line {line}");
+                quote(&mut message, b"label ", name, after.as_bytes());
+            }
+            ErrorKind::NoVisibleLabel { name, line } => {
+                let after = format!(" for <goto> at line {line}");
+                quote(&mut message, b"no visible label ", name, after.as_bytes());
+            }
+            ErrorKind::JumpIntoScope { label, line, name } => {
+                message.extend_from_slice(b"<goto ");
+                message.extend_from_slice(label);
+                let at = format!("> at line {line} jumps into the scope of ");
+                quote(&mut message, at.as_bytes(), name, b"");
+            }
+            ErrorKind::BreakOutsideLoop { line } => {
+                message
+                    .extend_from_slice(format!("break outside a loop at line {line}").as_bytes());
             }
         }
         if let Some(near) = &self.near {
@@ -127,10 +143,9 @@ impl std::error::Error for Error {}
 
 /// The kinds of [`Error`], each with the words of its message.
 ///
-/// Five kinds come from PUC-Rio Lua 5.5.1's parser and code generator, `lparser.c` and `lcode.c`,
-/// with the same words. Two report Lunaferra's own scoping rules, which the [language spec] gives,
-/// in words modeled on PUC-Rio's, and one marks the statements that the code generator doesn't
-/// compile yet.
+/// Eight kinds come from PUC-Rio Lua 5.5.1's parser and code generator, `lparser.c` and
+/// `lcode.c`, with the same words. Two report Lunaferra's own scoping rules, which the [language
+/// spec] gives, in words modeled on PUC-Rio's, and one a tree that no source parses to.
 ///
 /// [language spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/language.md#scoping-adr-0025
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,13 +200,40 @@ pub enum ErrorKind {
         line_defined: u32,
     },
     /// `control structure too long`: a jump farther than its instruction's operand reaches, as
-    /// PUC-Rio's `fixjump` reports it.
+    /// PUC-Rio's `fixjump` and `fixforjump` report it.
     ControlStructureTooLong,
-    /// `'if' statements can't be compiled yet`: a statement or an attribute that the code
-    /// generator compiles from task M2.7 of the roadmap on, when this kind goes away.
-    NotCompiledYet {
-        /// What can't be compiled yet, such as `'if' statements`.
-        construct: &'static str,
+    /// `label 'x' already defined on line N`: a label with the name of another that is visible
+    /// where it is, in its own block or one around it in the same function.
+    LabelAlreadyDefined {
+        /// The label's name.
+        name: Vec<u8>,
+        /// The line of the other label's `::`.
+        line: u32,
+    },
+    /// `no visible label 'x' for <goto> at line N`: a `goto` whose label is in no block around
+    /// it in its function.
+    NoVisibleLabel {
+        /// The label's name.
+        name: Vec<u8>,
+        /// The line of the `goto`.
+        line: u32,
+    },
+    /// `<goto x> at line N jumps into the scope of 'y'`: a `goto` to a label in the scope of a
+    /// local declared after the `goto`, which the jump would skip.
+    JumpIntoScope {
+        /// The label's name.
+        label: Vec<u8>,
+        /// The line of the `goto`.
+        line: u32,
+        /// The first local whose scope the jump enters.
+        name: Vec<u8>,
+    },
+    /// `break outside a loop at line N`: a `break` that no loop holds. The parser reports such a
+    /// `break` as a syntax error, so only a tree built without that error has one; the message is
+    /// PUC-Rio Lua 5.4's for the same mistake.
+    BreakOutsideLoop {
+        /// The line of the `break`.
+        line: u32,
     },
 }
 
