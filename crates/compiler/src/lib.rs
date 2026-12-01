@@ -1,17 +1,21 @@
 //! `lunaferra-compiler` turns the compact syntax tree of `lunaferra-syntax` into the bytecode of
-//! `lunaferra-bytecode`, as the [compiler spec] describes. Today it resolves names: it finds what
-//! each name in a chunk means under Lunaferra's scoping rules, which the [language spec] gives
-//! (ADR-0025: locals by default, for the whole function). The code generator, which allocates
-//! registers and emits each function's prototype from that resolution, comes in tasks M2.6 and
-//! M2.7 of the [roadmap].
+//! `lunaferra-bytecode`, as the [compiler spec] describes. It resolves names: it finds what each
+//! name in a chunk means under Lunaferra's scoping rules, which the [language spec] gives
+//! (ADR-0025: locals by default, for the whole function). Then it generates each function's
+//! prototype from that resolution: it allocates registers, compiles every expression, and folds
+//! operations on constants. Task M2.7 of the [roadmap] adds the statements that control flow;
+//! until then, [`compile`] refuses them (ADR-0045).
 //!
-//! It depends on `lunaferra-syntax` and the standard library. The `lunaferra` crate, which hosts
-//! depend on, will call it from `load`.
+//! It depends on `lunaferra-syntax`, `lunaferra-bytecode`, `lunaferra-math`, which computes float
+//! powers for folding, and the standard library. The `lunaferra` crate, which hosts depend on,
+//! will call it from `load`.
 //!
 //! # The parts
 //!
-//! - [`resolve`] resolves the names of a chunk from its source, its tokens, and its compact tree,
-//!   and returns a [`Resolution`].
+//! - [`compile`] compiles a chunk from its source, its tokens, and its compact tree, and returns
+//!   its main [`Prototype`].
+//! - [`resolve`] resolves the names of a chunk from the same three inputs, and returns a
+//!   [`Resolution`].
 //! - A [`Resolution`] gives the [`Meaning`] of each name where it appears: a [`Binding`] of a
 //!   variable, which is a [`Place`] in a register or an upvalue ([`Slot`]), a constant, or the
 //!   running function; or a global, a field of `_ENV`. Indexing it with a [`VarId`] gives a
@@ -20,7 +24,8 @@
 //!   its [`UpvalueSource`].
 //! - [`Error`] is a compile error, of an [`ErrorKind`], with PUC-Rio Lua 5.5.1's message and line
 //!   where the code is Lua's. [`Declaration`] names the declaration that a
-//!   [`ErrorKind::DeclaredAfterUse`] reports.
+//!   [`ErrorKind::DeclaredAfterUse`] reports, and [`Limit`] what an [`ErrorKind::TooMany`] has too
+//!   many of.
 //!
 //! # Example
 //!
@@ -48,6 +53,16 @@
 //! # }
 //! ```
 //!
+//! # What compiling guarantees
+//!
+//! - Compiling the same source twice gives equal prototypes.
+//! - An operation on constants folds only where it gives the value the VM computes: never where it
+//!   would raise an error, give a NaN or a zero float, or join strings into more than 40 bytes.
+//! - Every operand is within the reach of its instruction: a source that needs more registers,
+//!   local variables, constants, nested functions, or longer jumps than an instruction reaches is
+//!   an [`ErrorKind::TooMany`] or an [`ErrorKind::ControlStructureTooLong`].
+//! - Like resolution, code generation keeps a stack of tasks of its own instead of recursing.
+//!
 //! # What resolution guarantees
 //!
 //! - Resolving the same source twice gives equal resolutions.
@@ -66,15 +81,18 @@
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
 mod error;
+mod fold;
+mod generate;
 mod resolution;
 mod resolve;
 
-pub use error::{Declaration, Error, ErrorKind};
+pub use error::{Declaration, Error, ErrorKind, Limit};
 pub use resolution::{
     Binding, FunctionRef, FunctionScope, Meaning, Place, Resolution, Slot, Upvalue, UpvalueSource,
     VarId, Variable, VariableKind,
 };
 
+use lunaferra_bytecode::Prototype;
 use lunaferra_syntax::{CompactTree, Lexed};
 
 /// Resolves every name of a chunk: finds what each one means where it appears, makes each
@@ -100,4 +118,60 @@ use lunaferra_syntax::{CompactTree, Lexed};
 /// - [`ErrorKind::TooManyUpvalues`] for a function that would need more than 255 upvalues.
 pub fn resolve(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Resolution, Error> {
     resolve::resolve(source, lexed, tree)
+}
+
+/// Compiles a chunk into its main prototype: resolves its names, then generates the code of each
+/// function, as the [compiler spec] describes.
+///
+/// # Examples
+///
+/// ```
+/// use lunaferra_bytecode::{Constant, Instruction};
+/// use lunaferra_compiler::compile;
+/// use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let source = b"return 2 ** 10, f(x)";
+/// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
+/// let tree = CompactTree::build(source, &lexed, &parse(source, &lexed))?;
+/// let chunk = compile(source, &lexed, &tree)?;
+///
+/// // `2 ** 10` folds to the integer 1024, and the call keeps every result it gives.
+/// let code = chunk
+///     .code
+///     .iter()
+///     .map(|&word| Instruction::decode(word))
+///     .collect::<Result<Vec<_>, _>>()?;
+/// assert_eq!(code[0], Instruction::LoadI { dst: 0, value: 1024 });
+/// assert_eq!(code[3], Instruction::Call { func: 1, args: 2, results: 0 });
+/// let names = [Constant::String(Box::from(&b"f"[..])), Constant::String(Box::from(&b"x"[..]))];
+/// assert_eq!(chunk.constants, names);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// `source` is the chunk's source, `lexed` its tokens, and `tree` its compact tree, as for
+/// [`resolve`]. The prototype's debug information names no chunk: the caller sets each
+/// prototype's `debug.source`.
+///
+/// Until task M2.7 of the roadmap, it compiles every expression and the statements that only
+/// evaluate and store values: `local`, `global`, assignments, calls, `return`, `do`, and the
+/// three kinds of function statement. Every other statement, and a `<close>` variable, is an
+/// [`ErrorKind::NotCompiledYet`] (ADR-0045).
+///
+/// # Errors
+///
+/// Returns the first error that [`resolve`] finds, and otherwise the first that the code
+/// generator meets, in the order of the source:
+///
+/// - [`ErrorKind::TooMany`] for a function that needs more registers, local variables, returned
+///   values, results of a call, constants, nested functions, or fields of a table constructor
+///   than its [`Limit`] allows.
+/// - [`ErrorKind::ControlStructureTooLong`] for a jump past the reach of a `JMP`.
+/// - [`ErrorKind::NotCompiledYet`] for a statement that task M2.7 compiles.
+///
+/// [compiler spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/compiler.md
+pub fn compile(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Prototype, Error> {
+    let resolution = resolve::resolve(source, lexed, tree)?;
+    generate::generate(source, lexed, tree, &resolution)
 }

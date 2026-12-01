@@ -1,0 +1,1972 @@
+//! The code generator: turns a chunk's compact tree and its [`Resolution`] into prototypes, as
+//! PUC-Rio Lua 5.5.1's parser and `lcode.c` do while they read the source.
+//!
+//! PUC-Rio's parser emits code as it descends the grammar, and leaves each expression's value in a
+//! descriptor until it knows where the value must go. The generator does the same with the tree,
+//! with the descriptors of [`expression`], so it emits the same instructions as PUC-Rio for most
+//! of the code Lunaferra shares with Lua 5.5, in the same registers. It doesn't recurse: it keeps
+//! a stack of tasks, each a step of a statement or an expression, and a stack of the descriptors
+//! the steps leave, so a chain of 100,000 additions, or a source nested to the parser's limit,
+//! takes no more of the call stack than one statement does, as in the resolver.
+//!
+//! Until task M2.7 of the roadmap, it compiles every expression and the statements that only
+//! evaluate and store values, and returns [`ErrorKind::NotCompiledYet`] for the others
+//! (ADR-0045: a partial `compile` in M2.6).
+
+mod expression;
+mod function;
+
+use lunaferra_bytecode::{Constant, Instruction, Prototype, U24, UpvalueDesc};
+use lunaferra_syntax::compact::{
+    Args, AttName, Attrib, BinaryOp, Bytes, Call, Comparison, Conversion, ExprId, ExprKind,
+    FStringField, FStringPart, FunctionId, List, Name, StatId, StatKind, TableField, Target,
+    TargetKind, UnaryOp, Vararg,
+};
+use lunaferra_syntax::{CompactTree, Lexed, Near, Span, TokenKind};
+
+use crate::error::{Error, ErrorKind, Limit};
+use crate::fold;
+use crate::resolution::{Binding, FunctionScope, Meaning, Resolution, Slot, UpvalueSource, VarId};
+use expression::{Exp, Kind, Multiple, Place, Table};
+use function::{Caps, Fail, Function, Varargs};
+
+/// Compiles the chunk whose source is `source`, whose tokens are `lexed`, whose compact tree is
+/// `tree`, and whose names `resolution` resolved, and returns its main prototype.
+pub(crate) fn generate(
+    source: &[u8],
+    lexed: &Lexed,
+    tree: &CompactTree,
+    resolution: &Resolution,
+) -> Result<Prototype, Error> {
+    generate_with(source, lexed, tree, resolution, Caps::DEFAULT)
+}
+
+/// Compiles a chunk as [`generate`] does, within the limits `caps`.
+fn generate_with(
+    source: &[u8],
+    lexed: &Lexed,
+    tree: &CompactTree,
+    resolution: &Resolution,
+    caps: Caps,
+) -> Result<Prototype, Error> {
+    let mut generator = Generator {
+        source,
+        lexed,
+        tree,
+        resolution,
+        caps,
+        functions: Vec::new(),
+        tasks: Vec::new(),
+        values: Vec::new(),
+        places: Vec::new(),
+        tables: Vec::new(),
+        calls: Vec::new(),
+        chains: Vec::new(),
+        constructors: Vec::new(),
+        fstrings: Vec::new(),
+        chunk: None,
+        after: 0,
+    };
+    generator.run()
+}
+
+/// Why the generator stopped.
+#[derive(Debug)]
+enum Stop {
+    /// A limit, which the generator reports near the token its position has reached.
+    Fail(Fail),
+    /// An error that says where it is.
+    Error(Error),
+}
+
+impl From<Fail> for Stop {
+    fn from(fail: Fail) -> Self {
+        Self::Fail(fail)
+    }
+}
+
+/// How a function takes extra arguments, as its source says.
+#[derive(Clone, Copy, Debug)]
+enum Extra {
+    /// It takes none.
+    None,
+    /// The main chunk, which takes them with no register for them.
+    Chunk,
+    /// `...` alone.
+    Unnamed,
+    /// `...` and the name of the table that holds them.
+    Named(Name),
+}
+
+/// A step of the generator, which [`Generator::run`] takes from its stack of tasks. A task that
+/// compiles an expression leaves its descriptor on the stack of values.
+#[derive(Clone, Copy, Debug)]
+enum Task {
+    // Statements.
+    /// Compiles a statement.
+    Stat(StatId),
+    /// Frees the registers that a statement used, as PUC-Rio's `statement` does after each one.
+    FreeRegisters,
+    /// Closes a `do` block.
+    CloseBlock,
+    /// Brings the names of a `local` declaration into scope once its values, `values` of them, are
+    /// adjusted to its names, as PUC-Rio's `localstat` does.
+    Locals {
+        names: List<AttName>,
+        values: usize,
+        after: u32,
+    },
+    /// Brings every name of a `local` declaration but its last into scope, the last being a
+    /// constant that takes no register.
+    ConstantLocal { names: List<AttName>, after: u32 },
+    /// Resolves an assignment's target, after the targets from `base` in the places.
+    Target { target: Target, base: usize },
+    /// Compiles an assignment's values, once its targets, from `base` in the places, are known.
+    AssignValues { values: List<ExprId>, base: usize },
+    /// Stores an assignment's values, `values` of them, into its targets from `base` in the
+    /// places.
+    Assign { base: usize, values: usize },
+    /// Stores a function into the variable its statement names, on `line`.
+    StoreFunction { line: u32 },
+    /// Ends a `local function`: the local's range starts after the closure.
+    LocalFunctionDefined,
+    /// Checks and stores a `global function` named `name`, on `line`.
+    StoreGlobalFunction { name: Name, line: u32 },
+    /// Checks and stores the values, `values` of them, of a `global` declaration into its names,
+    /// on `line`.
+    StoreGlobals {
+        names: List<AttName>,
+        values: usize,
+        line: u32,
+    },
+    /// Returns the values, `values` of them, of a `return`, which start in the register `first`.
+    Return {
+        first: u8,
+        values: usize,
+        after: u32,
+    },
+    /// Throws away a call statement's results.
+    CallStatement,
+    // Expressions.
+    /// Compiles an expression.
+    Expr(ExprId),
+    /// Puts the value on top in the next free register, as an expression list does with each
+    /// value but its last, once PUC-Rio's parser has read up to `after`.
+    Next { after: u32 },
+    /// Leaves the descriptor of an empty list of expressions.
+    Void,
+    /// Settles the expression in parentheses on top into one value.
+    Paren,
+    /// Indexes the value on top with the name `field`, as an assignment's target if `target`
+    /// says so.
+    Field { field: Name, target: bool },
+    /// Prepares the value on top to be indexed by `index`.
+    IndexKey { index: ExprId, target: bool },
+    /// Indexes the table prepared before with the key on top.
+    Index { target: bool },
+    /// Puts the function on top in the register its call starts from.
+    CallBase { args: Args },
+    /// Makes the object on top the method `method` and its first argument.
+    Method { method: Name, args: Args },
+    /// Emits a call, with its last argument on top.
+    CallEnd { args: Args },
+    /// Prepares the left operand on top of a binary operator on `line`.
+    BinaryRight {
+        operator: BinaryOp,
+        line: u32,
+        right: ExprId,
+    },
+    /// Applies a binary operator on `line` to the two operands on top.
+    Binary {
+        operator: BinaryOp,
+        line: u32,
+        after: u32,
+    },
+    /// Applies a unary operator on `line` to the operand on top.
+    Unary { operator: UnaryOp, line: u32 },
+    /// Prepares the left operand on top of the comparison `at` of a chain.
+    CompareRight { rest: List<Comparison>, at: usize },
+    /// Emits the comparison `at` of a chain on the two operands on top.
+    Compare { rest: List<Comparison>, at: usize },
+    /// Tests the condition on top of a conditional expression.
+    ConditionTest {
+        then_value: ExprId,
+        else_value: ExprId,
+    },
+    /// Puts the first value of a conditional expression in its register.
+    ConditionElse {
+        else_value: ExprId,
+        false_list: Option<usize>,
+    },
+    /// Puts the second value of a conditional expression in the first's register.
+    ConditionEnd { register: u8, jump: usize },
+    /// Compiles a function body, which starts on `line_defined` as PUC-Rio counts it.
+    FunctionBody { id: FunctionId, line_defined: u32 },
+    /// Ends a function body, and makes its closure in the function around it.
+    CloseFunction { id: FunctionId },
+    /// Ends the main chunk.
+    CloseChunk,
+    // Constructors.
+    /// Compiles the field `at` of a table constructor.
+    TableField { fields: List<TableField>, at: usize },
+    /// Compiles the element `at` of a list or a tuple.
+    ListItem { items: List<ExprId>, at: usize },
+    /// Keeps the positional value on top until the next field.
+    Positional,
+    /// Prepares the field of a table constructor whose key is on top, then compiles `value`.
+    TableKey { value: ExprId, saved: u8 },
+    /// Stores the value on top into the field prepared before.
+    TableStore { saved: u8 },
+    /// Ends a constructor.
+    ConstructorEnd,
+    // f-strings.
+    /// Compiles an f-string, or a field's format spec, from its parts.
+    FString(List<FStringPart>),
+    /// Compiles the part `at` of an f-string.
+    FStringPart { parts: List<FStringPart>, at: usize },
+    /// Puts the value on top of an f-string's field in its register, and converts it.
+    FStringField { field: FStringField },
+    /// Formats the value in `register` with the spec on top.
+    FStringFormat { register: u8 },
+    /// Joins the parts of an f-string.
+    FStringEnd,
+}
+
+/// What a constructor builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Building {
+    Table,
+    List,
+    Tuple,
+}
+
+/// An open constructor: a table constructor, or a list or a tuple literal.
+#[derive(Debug)]
+struct Constructor {
+    building: Building,
+    /// The position of its `NEWTABLE` or `NEWLIST`, whose sizes are known at its end.
+    pc: usize,
+    /// The register that holds the table or the list.
+    register: u8,
+    /// The positional values stored so far.
+    stored: usize,
+    /// The named fields.
+    named: usize,
+    /// The positional values in registers, waiting to be stored.
+    pending: usize,
+    /// The last positional value, not in a register yet.
+    item: Option<Exp>,
+    /// How many positional values wait in registers before they are stored.
+    batch: usize,
+}
+
+/// An open f-string.
+#[derive(Debug)]
+struct FString {
+    /// The register of its first part.
+    base: u8,
+    /// The parts in registers from `base`.
+    count: usize,
+    /// How many parts may wait in registers before they are joined.
+    batch: usize,
+    /// The text read since the last part that went to a register.
+    text: Vec<u8>,
+}
+
+/// The code generator's state.
+struct Generator<'a> {
+    source: &'a [u8],
+    lexed: &'a Lexed,
+    tree: &'a CompactTree,
+    resolution: &'a Resolution,
+    caps: Caps,
+    /// The functions being built, innermost last.
+    functions: Vec<Function>,
+    tasks: Vec<Task>,
+    /// The descriptors of the expressions compiled and not used yet.
+    values: Vec<Exp>,
+    /// The variables that assignments, function statements, and table fields will store into.
+    places: Vec<Place>,
+    /// The tables being indexed, whose keys are being compiled.
+    tables: Vec<Table>,
+    /// The register each call being compiled starts from.
+    calls: Vec<u8>,
+    /// The jumps taken when a comparison of each chain being compiled is false.
+    chains: Vec<Option<usize>>,
+    constructors: Vec<Constructor>,
+    fstrings: Vec<FString>,
+    /// The main chunk's prototype, once it is built.
+    chunk: Option<Prototype>,
+    /// The offset from which PUC-Rio's parser would have read its next token: the token a
+    /// limit's error is near.
+    after: u32,
+}
+
+/// Returns the variable that `binding` is, if it is one, rather than a constant or the running
+/// closure.
+const fn variable(binding: Binding) -> Option<crate::resolution::Place> {
+    match binding {
+        Binding::Variable(place) => Some(place),
+        Binding::Constant(_) | Binding::Running => None,
+    }
+}
+
+/// Returns the most values a constructor or an f-string keeps in registers before it stores or
+/// joins them, when `free` is the first free register, as PUC-Rio's `maxtostore` does: a fifth of
+/// the registers left, 10, or 1.
+fn batch(free: u8) -> usize {
+    let left = 255 - usize::from(free);
+    if left >= 160 {
+        left / 5
+    } else if left >= 80 {
+        10
+    } else {
+        1
+    }
+}
+
+/// Returns the error for a statement that the generator doesn't compile yet.
+fn not_yet(construct: &'static str, span: Span, line: u32) -> Stop {
+    Stop::Error(Error {
+        kind: ErrorKind::NotCompiledYet { construct },
+        span,
+        line,
+        near: None,
+    })
+}
+
+impl Generator<'_> {
+    /// Compiles the chunk, task by task.
+    fn run(&mut self) -> Result<Prototype, Error> {
+        self.tasks.push(Task::CloseChunk);
+        self.push_statements(self.tree.block());
+        let resolution = self.resolution;
+        let scope = resolution.chunk();
+        if let Err(stop) = self.begin_function(0, scope, Extra::Chunk, 0) {
+            return Err(self.error(stop));
+        }
+        while let Some(task) = self.tasks.pop() {
+            let done = self.task(task);
+            // A limit the code passed during the task comes before any error the task returned
+            // after it.
+            let failed = self.functions.last_mut().and_then(|f| f.failed.take());
+            if let Some(stop) = failed.map(Stop::Fail).or(done.err()) {
+                return Err(self.error(stop));
+            }
+        }
+        Ok(self
+            .chunk
+            .take()
+            .expect("the last task ends the main chunk"))
+    }
+
+    fn task(&mut self, task: Task) -> Result<(), Stop> {
+        match task {
+            Task::Stat(stat) => return self.statement(stat),
+            Task::FreeRegisters => {
+                let f = self.f();
+                f.free = f.active;
+            }
+            Task::CloseBlock => self.f().close_block(true),
+            Task::Locals {
+                names,
+                values,
+                after,
+            } => {
+                let mut last = self.pop();
+                self.after = after;
+                let names = &self.tree[names];
+                self.adjust(names.len(), values, &mut last);
+                self.declare(names, after)?;
+            }
+            Task::ConstantLocal { names, after } => {
+                let names = &self.tree[names];
+                self.declare(&names[..names.len() - 1], after)?;
+            }
+            Task::Target { target, base } => self.target(target, base),
+            Task::AssignValues { values, base } => {
+                let values = &self.tree[values];
+                self.push_list(
+                    values,
+                    Task::Assign {
+                        base,
+                        values: values.len(),
+                    },
+                );
+            }
+            Task::Assign { base, values } => self.assign(base, values),
+            Task::StoreFunction { line } => {
+                let mut closure = self.pop();
+                let place = self.places.pop().expect("a function statement's place");
+                let f = self.f();
+                f.store(place, &mut closure);
+                f.fix_line(line);
+            }
+            Task::LocalFunctionDefined => {
+                self.pop();
+                self.f().start_last_local();
+            }
+            Task::StoreGlobalFunction { name, line } => {
+                let mut closure = self.pop();
+                let place = self.places.pop().expect("a global function's place");
+                self.check_global(name, line);
+                let f = self.f();
+                f.store(place, &mut closure);
+                f.fix_line(line);
+            }
+            Task::StoreGlobals {
+                names,
+                values,
+                line,
+            } => self.store_globals(names, values, line),
+            Task::Return {
+                first,
+                values,
+                after,
+            } => self.return_values(first, values, after),
+            Task::CallStatement => {
+                let call = self
+                    .pop()
+                    .multiple()
+                    .expect("a call statement's value is a call");
+                self.f().keep(call, 1);
+            }
+            Task::Expr(expr) => self.expression(expr),
+            Task::Next { after } => {
+                self.after = after;
+                let mut value = self.pop();
+                self.f().put_next(&mut value);
+            }
+            Task::Void => self.values.push(Exp::new(Kind::Void)),
+            Task::Paren => {
+                let mut value = self.pop();
+                self.f().discharge_vars(&mut value);
+                self.values.push(value);
+            }
+            Task::Field { field, target } => {
+                let mut object = self.pop();
+                let mut key = self.string(field.text);
+                let f = self.f();
+                let table = f.table(&mut object);
+                let place = f.indexed(table, &mut key);
+                self.place(place, target);
+            }
+            Task::IndexKey { index, target } => {
+                let mut object = self.pop();
+                let table = self.f().table(&mut object);
+                self.tables.push(table);
+                self.tasks.push(Task::Index { target });
+                self.tasks.push(Task::Expr(index));
+            }
+            Task::Index { target } => {
+                let mut key = self.pop();
+                let table = self
+                    .tables
+                    .pop()
+                    .expect("an index's table is prepared first");
+                let f = self.f();
+                f.settle(&mut key);
+                let place = f.indexed(table, &mut key);
+                self.place(place, target);
+            }
+            Task::CallBase { args } => {
+                self.after = args.span.start;
+                let mut function = self.pop();
+                let base = self.f().put_next(&mut function);
+                self.calls.push(base);
+                self.push_list(&self.tree[args.values], Task::CallEnd { args });
+            }
+            Task::Method { method, args } => {
+                self.after = args.span.start;
+                let mut object = self.pop();
+                let tree = self.tree;
+                let base = self.f().method(&mut object, &tree[method.text]);
+                self.calls.push(base);
+                self.push_list(&tree[args.values], Task::CallEnd { args });
+            }
+            Task::CallEnd { args } => self.call_end(args),
+            Task::BinaryRight {
+                operator,
+                line,
+                right,
+            } => {
+                let span = self.tree[right].span;
+                self.after = span.start;
+                let mut left = self.pop();
+                let f = self.f();
+                f.line = line;
+                f.infix(operator, &mut left);
+                self.values.push(left);
+                self.tasks.push(Task::Binary {
+                    operator,
+                    line,
+                    after: span.end,
+                });
+                self.tasks.push(Task::Expr(right));
+            }
+            Task::Binary {
+                operator,
+                line,
+                after,
+            } => {
+                self.after = after;
+                let right = self.pop();
+                let mut left = self.pop();
+                self.f().posfix(operator, &mut left, right, line);
+                self.values.push(left);
+            }
+            Task::Unary { operator, line } => {
+                let mut operand = self.pop();
+                self.f().prefix(operator, &mut operand, line);
+                self.values.push(operand);
+            }
+            Task::CompareRight { rest, at } => {
+                let comparison = self.tree[rest][at];
+                self.after = self.tree[comparison.operand].span.start;
+                let mut left = self.pop();
+                self.f().compare_infix(comparison.operator, &mut left);
+                self.values.push(left);
+                self.tasks.push(Task::Compare { rest, at });
+                self.tasks.push(Task::Expr(comparison.operand));
+            }
+            Task::Compare { rest, at } => self.compare(rest, at),
+            Task::ConditionTest {
+                then_value,
+                else_value,
+            } => {
+                let mut condition = self.pop();
+                self.f().go_if_true(&mut condition);
+                self.tasks.push(Task::ConditionElse {
+                    else_value,
+                    false_list: condition.f,
+                });
+                self.tasks.push(Task::Expr(then_value));
+            }
+            Task::ConditionElse {
+                else_value,
+                false_list,
+            } => {
+                let mut value = self.pop();
+                let f = self.f();
+                let register = f.put_next(&mut value);
+                let jump = f.jump();
+                f.free = register;
+                f.patch_to_here(false_list);
+                self.tasks.push(Task::ConditionEnd { register, jump });
+                self.tasks.push(Task::Expr(else_value));
+            }
+            Task::ConditionEnd { register, jump } => {
+                let mut value = self.pop();
+                let f = self.f();
+                f.put_next(&mut value);
+                f.patch_to_here(Some(jump));
+                self.values.push(Exp::new(Kind::Fixed(register)));
+            }
+            Task::FunctionBody { id, line_defined } => self.open_function(id, line_defined)?,
+            Task::CloseFunction { id } => self.close_function(id),
+            Task::CloseChunk => {
+                // PUC-Rio's last line is that of the last token before the end of the source.
+                let tokens = self.lexed.tokens();
+                let line = tokens
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .map_or(1, |token| self.line(token.span.end));
+                let mut chunk = self.functions.pop().expect("the main chunk is open");
+                chunk.line = line;
+                chunk.emit(Instruction::Return0);
+                chunk.close_block(false);
+                self.chunk = Some(chunk.finish());
+            }
+            Task::TableField { fields, at } => self.table_field(fields, at)?,
+            Task::ListItem { items, at } => {
+                self.close_item();
+                let items_list = &self.tree[items];
+                if at + 1 < items_list.len() {
+                    self.tasks.push(Task::ListItem { items, at: at + 1 });
+                }
+                self.tasks.push(Task::Positional);
+                self.tasks.push(Task::Expr(items_list[at]));
+            }
+            Task::Positional => {
+                let item = self.pop();
+                let constructor = self.constructor();
+                constructor.item = Some(item);
+                constructor.pending += 1;
+            }
+            Task::TableKey { value, saved } => {
+                let mut key = self.pop();
+                let register = self.constructor().register;
+                let f = self.f();
+                f.settle(&mut key);
+                let place = f.indexed(Table::Register(register), &mut key);
+                self.places.push(place);
+                self.tasks.push(Task::TableStore { saved });
+                self.tasks.push(Task::Expr(value));
+            }
+            Task::TableStore { saved } => {
+                let mut value = self.pop();
+                let place = self
+                    .places
+                    .pop()
+                    .expect("a table field's place is prepared first");
+                let f = self.f();
+                f.store(place, &mut value);
+                f.free = saved;
+            }
+            Task::ConstructorEnd => self.constructor_end(),
+            Task::FString(parts) => self.fstring(parts),
+            Task::FStringPart { parts, at } => self.fstring_part(parts, at),
+            Task::FStringField { field } => self.fstring_field(field),
+            Task::FStringFormat { register } => {
+                let mut spec = self.pop();
+                let f = self.f();
+                let spec = f.put_next(&mut spec);
+                f.emit(Instruction::Format {
+                    dst: register,
+                    value: register,
+                    spec,
+                });
+                f.free_register(spec);
+            }
+            Task::FStringEnd => {
+                self.flush_text();
+                let fstring = self.fstrings.pop().expect("an f-string is open");
+                let count = u8::try_from(fstring.count).unwrap_or(u8::MAX);
+                let f = self.f();
+                f.emit(Instruction::Join {
+                    first: fstring.base,
+                    count,
+                });
+                f.free = fstring.base + 1;
+                self.values.push(Exp::new(Kind::Fixed(fstring.base)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stores the positional values waiting in registers into the constructor `c`'s table or list:
+/// `count` of them, or every value up to the top for 0, as PUC-Rio's `luaK_setlist` does.
+fn store_pending(f: &mut Function, c: &mut Constructor, count: u8) {
+    match c.building {
+        Building::Table => {
+            f.emit(Instruction::SetList {
+                table: c.register,
+                count,
+            });
+            let first = u32::try_from(c.stored).unwrap_or(u32::MAX);
+            f.emit(Instruction::Extra {
+                value: U24::new(first).unwrap_or(U24::MAX),
+            });
+        }
+        Building::List | Building::Tuple => {
+            f.emit(Instruction::Append {
+                list: c.register,
+                count,
+            });
+        }
+    }
+    f.free = c.register + 1;
+    c.stored += c.pending;
+    c.pending = 0;
+}
+
+impl Generator<'_> {
+    // Helpers.
+
+    /// Returns the function being built.
+    fn f(&mut self) -> &mut Function {
+        self.functions
+            .last_mut()
+            .expect("code is generated in a function")
+    }
+
+    /// Returns the function being built, to read.
+    fn current(&self) -> &Function {
+        self.functions
+            .last()
+            .expect("code is generated in a function")
+    }
+
+    /// Takes the descriptor on top of the stack of values.
+    fn pop(&mut self) -> Exp {
+        self.values
+            .pop()
+            .expect("each task that takes a value follows the one that leaves it")
+    }
+
+    /// Returns the innermost open constructor.
+    fn constructor(&mut self) -> &mut Constructor {
+        self.constructors
+            .last_mut()
+            .expect("a constructor's field is in an open constructor")
+    }
+
+    /// Returns the innermost open f-string.
+    fn fstring_state(&mut self) -> &mut FString {
+        self.fstrings
+            .last_mut()
+            .expect("an f-string's part is in an open f-string")
+    }
+
+    /// Returns the line of `offset`.
+    fn line(&self, offset: u32) -> u32 {
+        self.tree.lines().line_col(offset).0
+    }
+
+    /// Returns what the name whose token starts where `span` starts means.
+    fn meaning(&self, span: Span) -> Meaning {
+        self.resolution
+            .meaning(span.start)
+            .expect("the resolution gives a meaning to each name that the generator reads")
+    }
+
+    /// Returns the variable that the declaration of `name` makes, or `None` for a `<const>`
+    /// local whose value is a constant, which takes no register.
+    fn declared(&self, name: Name) -> Option<VarId> {
+        match self.resolution.meaning(name.span.start) {
+            Some(Meaning::Bound(Binding::Variable(place))) => Some(place.var),
+            _ => None,
+        }
+    }
+
+    /// Returns the descriptor of the string `text`.
+    fn string(&self, text: Bytes) -> Exp {
+        Exp::new(Kind::Const(Constant::String(Box::from(&self.tree[text]))))
+    }
+
+    /// Leaves `place` as an assignment's target, if `target` says so, or as an expression's value.
+    fn place(&mut self, place: Place, target: bool) {
+        if target {
+            self.places.push(place);
+        } else {
+            self.values.push(Exp::new(Kind::Var(place)));
+        }
+    }
+
+    /// Pushes the tasks that compile `statements` in order, each followed by the freeing of its
+    /// registers.
+    fn push_statements(&mut self, statements: List<StatId>) {
+        let tree = self.tree;
+        for &stat in tree[statements].iter().rev() {
+            self.tasks.push(Task::FreeRegisters);
+            self.tasks.push(Task::Stat(stat));
+        }
+    }
+
+    /// Pushes the tasks that compile the list `values`, then `then`: each value but the last goes
+    /// to the next free register, and the last, or a void descriptor for an empty list, stays on
+    /// top, as PUC-Rio's `explist` leaves it.
+    fn push_list(&mut self, values: &[ExprId], then: Task) {
+        self.tasks.push(then);
+        let Some((&last, rest)) = values.split_last() else {
+            self.tasks.push(Task::Void);
+            return;
+        };
+        self.tasks.push(Task::Expr(last));
+        let mut next = self.tree[last].span.start;
+        for &value in rest.iter().rev() {
+            self.tasks.push(Task::Next { after: next });
+            self.tasks.push(Task::Expr(value));
+            next = self.tree[value].span.start;
+        }
+    }
+
+    /// Returns the error that `stop` stands for. A limit's error is near the token from which
+    /// PUC-Rio's parser would have read on, on that token's line.
+    fn error(&self, stop: Stop) -> Error {
+        let fail = match stop {
+            Stop::Error(error) => return error,
+            Stop::Fail(fail) => fail,
+        };
+        let tokens = self.lexed.tokens();
+        let token = tokens.get(tokens.partition_point(|token| token.span.start < self.after));
+        let span = token.map_or(self.tree.eof(), |token| token.span);
+        let kind = match fail {
+            Fail::TooMany(limit) => ErrorKind::TooMany {
+                limit,
+                line_defined: self.functions.last().map_or(0, |f| f.line_defined),
+            },
+            Fail::TooLong => ErrorKind::ControlStructureTooLong,
+        };
+        Error {
+            kind,
+            span,
+            line: self.line(span.end),
+            near: token.and_then(|token| Near::of(token, self.source)),
+        }
+    }
+
+    // Names.
+
+    /// Returns the variable `place` names in the function being built: a local's register, or an
+    /// upvalue.
+    fn slot(&self, place: crate::resolution::Place) -> Place {
+        match place.slot {
+            Slot::Register => Place::Local(self.current().register(place.var)),
+            Slot::Upvalue(index) => Place::Upvalue(index),
+        }
+    }
+
+    /// Returns the descriptor of a read of what `binding` binds: a variable, which a
+    /// `CHECKASSIGNED` follows where it may be unassigned; a constant's value; or the running
+    /// closure.
+    fn read_binding(&mut self, binding: Binding) -> Exp {
+        let resolution = self.resolution;
+        match (variable(binding), binding) {
+            (Some(place), _) => {
+                let mut e = Exp::new(Kind::Var(self.slot(place)));
+                if place.check {
+                    let f = self.f();
+                    let src = f.put_any(&mut e);
+                    let name = f.name_operand(&resolution[place.var].name);
+                    f.emit(Instruction::CheckAssigned { src, name });
+                }
+                e
+            }
+            (None, Binding::Constant(var)) => Exp::new(Kind::Const(
+                resolution
+                    .constant(var)
+                    .cloned()
+                    .expect("a constant local has a value"),
+            )),
+            (None, _) => {
+                let pc = self.f().emit(Instruction::LoadSelf { dst: 0 });
+                Exp::new(Kind::Reloc(pc))
+            }
+        }
+    }
+
+    /// Returns the descriptor of a read of the name `text`, whose token starts where `span` does.
+    fn read_name(&mut self, span: Span, text: Bytes) -> Exp {
+        match self.meaning(span) {
+            Meaning::Bound(binding) => self.read_binding(binding),
+            Meaning::Global { env } => Exp::new(Kind::Var(self.global(env, text))),
+        }
+    }
+
+    /// Returns the global named `text`: the field of `_ENV`, which `env` binds, as PUC-Rio's
+    /// `buildglobal` gives it.
+    fn global(&mut self, env: Binding, text: Bytes) -> Place {
+        let mut env = self.read_binding(env);
+        let mut key = self.string(text);
+        let f = self.f();
+        let table = f.table(&mut env);
+        f.indexed(table, &mut key)
+    }
+
+    /// Returns the variable that a store into the name `text`, whose token starts where `span`
+    /// does, writes: a local, an upvalue, or a global.
+    fn assigned(&mut self, span: Span, text: Bytes) -> Place {
+        match self.meaning(span) {
+            // The resolver refuses a store into a constant, and the running closure is only read.
+            Meaning::Bound(binding) => {
+                variable(binding).map_or(Place::Local(0), |place| self.slot(place))
+            }
+            Meaning::Global { env } => self.global(env, text),
+        }
+    }
+
+    /// Brings the locals that `names` declare into scope, in their registers, once PUC-Rio's
+    /// parser has read up to `after`.
+    fn declare(&mut self, names: &[AttName], after: u32) -> Result<(), Stop> {
+        let resolution = self.resolution;
+        let tree = self.tree;
+        self.after = after;
+        for name in names {
+            let var = self
+                .declared(name.name)
+                .expect("a local that takes a register is a variable");
+            self.f()
+                .activate(Some(var), &tree[name.name.text], resolution[var].captured)?;
+        }
+        Ok(())
+    }
+
+    // Statements.
+
+    /// Compiles one statement: does what it can now, and pushes the tasks that do the rest.
+    fn statement(&mut self, id: StatId) -> Result<(), Stop> {
+        let tree = self.tree;
+        let stat = tree[id];
+        let line = self.line(stat.span.start);
+        self.after = stat.span.end;
+        self.f().line = line;
+        let unsupported = match stat.kind {
+            StatKind::Assign { targets, values } => {
+                let base = self.places.len();
+                self.tasks.push(Task::AssignValues { values, base });
+                for &target in tree[targets].iter().rev() {
+                    self.tasks.push(Task::Target { target, base });
+                }
+                return Ok(());
+            }
+            StatKind::Call(call) => {
+                self.tasks.push(Task::CallStatement);
+                self.call(call);
+                return Ok(());
+            }
+            StatKind::Do(body) => {
+                self.f().open_block();
+                self.tasks.push(Task::CloseBlock);
+                self.push_statements(body);
+                return Ok(());
+            }
+            StatKind::Function {
+                path,
+                method,
+                function,
+            } => {
+                let place = self.function_name(&tree[path], method);
+                self.places.push(place);
+                self.tasks.push(Task::StoreFunction { line });
+                // PUC-Rio counts a function statement from its `function` keyword.
+                self.tasks.push(Task::FunctionBody {
+                    id: function,
+                    line_defined: line,
+                });
+                return Ok(());
+            }
+            StatKind::LocalFunction { name, function } => {
+                let var = self
+                    .declared(name)
+                    .expect("a local function's name is a variable");
+                // PUC-Rio brings the local into scope with its `(` read next.
+                let start = tree[function].span.start;
+                self.after = start;
+                let captured = self.resolution[var].captured;
+                self.f().activate(Some(var), &tree[name.text], captured)?;
+                self.tasks.push(Task::LocalFunctionDefined);
+                self.tasks.push(Task::FunctionBody {
+                    id: function,
+                    line_defined: self.line(start),
+                });
+                return Ok(());
+            }
+            StatKind::GlobalFunction { name, function } => {
+                let place = self.assigned(name.span, name.text);
+                self.places.push(place);
+                self.tasks.push(Task::StoreGlobalFunction { name, line });
+                self.tasks.push(Task::FunctionBody {
+                    id: function,
+                    line_defined: self.line(tree[function].span.start),
+                });
+                return Ok(());
+            }
+            StatKind::Local { names, values } => return self.local(names, values, stat.span),
+            StatKind::Global { names, values } => {
+                self.global_declaration(names, values);
+                return Ok(());
+            }
+            StatKind::GlobalAll { .. } | StatKind::Nonlocal(_) => return Ok(()),
+            StatKind::Return(values) => {
+                let list = &tree[values];
+                let first = self.current().active;
+                match list.last() {
+                    None => {
+                        self.f().emit(Instruction::Return0);
+                    }
+                    Some(last) => self.push_list(
+                        list,
+                        Task::Return {
+                            first,
+                            values: list.len(),
+                            after: tree[*last].span.end,
+                        },
+                    ),
+                }
+                return Ok(());
+            }
+            StatKind::If { .. } => "'if' statements",
+            StatKind::While { .. } => "'while' loops",
+            StatKind::Repeat { .. } => "'repeat' loops",
+            StatKind::NumericFor { .. } => "numeric 'for' loops",
+            StatKind::GenericFor { .. } => "generic 'for' loops",
+            StatKind::Goto(_) => "'goto' statements",
+            StatKind::Label(_) => "labels",
+            StatKind::Break => "'break' statements",
+        };
+        Err(not_yet(unsupported, stat.span, line))
+    }
+
+    /// Compiles a `local` declaration of `names` with `values`, whose span is `span`, as
+    /// PUC-Rio's `localstat` does. When the last name is a `<const>` local whose value is a
+    /// constant, that value needs no code and the local no register.
+    fn local(
+        &mut self,
+        names: List<AttName>,
+        values: List<ExprId>,
+        span: Span,
+    ) -> Result<(), Stop> {
+        let tree = self.tree;
+        let declared = &tree[names];
+        if declared
+            .iter()
+            .any(|name| name.attrib == Some(Attrib::Close))
+        {
+            return Err(not_yet("'<close>' variables", span, self.line(span.start)));
+        }
+        let given = &tree[values];
+        let (last, _) = declared
+            .split_last()
+            .expect("a `local` declaration has a name");
+        if given.len() == declared.len() && self.declared(last.name).is_none() {
+            self.tasks.push(Task::ConstantLocal {
+                names,
+                after: span.end,
+            });
+            for at in (0..given.len() - 1).rev() {
+                self.tasks.push(Task::Next {
+                    after: tree[given[at + 1]].span.start,
+                });
+                self.tasks.push(Task::Expr(given[at]));
+            }
+        } else {
+            self.push_list(
+                given,
+                Task::Locals {
+                    names,
+                    values: given.len(),
+                    after: span.end,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Compiles a `global` declaration of `names`, which stores `values` if it has any, as
+    /// PUC-Rio's `initglobal` does.
+    fn global_declaration(&mut self, names: List<AttName>, values: List<ExprId>) {
+        let tree = self.tree;
+        let given = &tree[values];
+        let Some(first) = given.first() else {
+            return;
+        };
+        for name in &tree[names] {
+            let place = self.assigned(name.name.span, name.name.text);
+            self.places.push(place);
+        }
+        // PUC-Rio checks each global on the line of the token after the `=`.
+        let line = self.line(tree[*first].span.start);
+        self.push_list(
+            given,
+            Task::StoreGlobals {
+                names,
+                values: given.len(),
+                line,
+            },
+        );
+    }
+
+    /// Returns the variable that a function statement named `path`, and `method` after it,
+    /// stores into, as PUC-Rio's `funcname` finds it.
+    fn function_name(&mut self, path: &[Name], method: Option<Name>) -> Place {
+        let (first, rest) = path
+            .split_first()
+            .expect("a function statement's name has a part");
+        if rest.is_empty() && method.is_none() {
+            return self.assigned(first.span, first.text);
+        }
+        let mut e = self.read_name(first.span, first.text);
+        let mut place = Place::Local(0);
+        for name in rest.iter().chain(method.as_ref()) {
+            let mut key = self.string(name.text);
+            let f = self.f();
+            let table = f.table(&mut e);
+            place = f.indexed(table, &mut key);
+            e = Exp::new(Kind::Var(place));
+        }
+        place
+    }
+
+    /// Resolves an assignment's target, whose places start at `base`.
+    fn target(&mut self, target: Target, base: usize) {
+        match target.kind {
+            TargetKind::Name(text) => {
+                let place = self.assigned(target.span, text);
+                self.check_conflict(place, base);
+                self.places.push(place);
+            }
+            TargetKind::Field { object, field } => {
+                self.tasks.push(Task::Field {
+                    field,
+                    target: true,
+                });
+                self.tasks.push(Task::Expr(object));
+            }
+            TargetKind::Index { object, index } => {
+                self.tasks.push(Task::IndexKey {
+                    index,
+                    target: true,
+                });
+                self.tasks.push(Task::Expr(object));
+            }
+        }
+    }
+
+    /// Saves the local or upvalue `place`, which an assignment stores into, in a register of its
+    /// own when a target before it in the assignment, from `base` in the places, indexes it, so
+    /// that target uses the value from before the assignment, as PUC-Rio's `check_conflict` does.
+    fn check_conflict(&mut self, place: Place, base: usize) {
+        let extra = self.current().free;
+        let save = match place {
+            Place::Local(src) => Instruction::Move { dst: extra, src },
+            Place::Upvalue(upvalue) => Instruction::GetUpval {
+                dst: extra,
+                upvalue,
+            },
+            _ => return,
+        };
+        let mut conflict = false;
+        for earlier in &mut self.places[base..] {
+            match *earlier {
+                Place::UpvalueField { table, key } => {
+                    if place == Place::Upvalue(table) {
+                        conflict = true;
+                        *earlier = Place::Field { table: extra, key };
+                    }
+                }
+                Place::Field { ref mut table, .. }
+                | Place::Element { ref mut table, .. }
+                | Place::Indexed { ref mut table, .. } => {
+                    if place == Place::Local(*table) {
+                        conflict = true;
+                        *table = extra;
+                    }
+                }
+                Place::Local(_) | Place::Upvalue(_) => {}
+            }
+            if let Place::Indexed { ref mut key, .. } = *earlier
+                && place == Place::Local(*key)
+            {
+                conflict = true;
+                *key = extra;
+            }
+        }
+        if conflict {
+            let f = self.f();
+            f.emit(save);
+            f.reserve(1);
+        }
+    }
+
+    /// Stores an assignment's values, `values` of them, the last on top, into its targets, from
+    /// `base` in the places, as PUC-Rio's `restassign` does: the last target first.
+    fn assign(&mut self, base: usize, values: usize) {
+        let mut last = self.pop();
+        let targets = self.places.len() - base;
+        if values == targets {
+            let place = self.places.pop().expect("an assignment has a target");
+            let f = self.f();
+            f.discharge_vars(&mut last);
+            f.store(place, &mut last);
+        } else {
+            self.adjust(targets, values, &mut last);
+        }
+        while self.places.len() > base {
+            let place = self
+                .places
+                .pop()
+                .expect("an assignment's targets are its places");
+            self.store_top(place);
+        }
+    }
+
+    /// Adjusts a list of `values` values, the last of which is `e`, to `variables` values in
+    /// registers, as PUC-Rio's `adjust_assign` does: a last call or `...` gives the values
+    /// missing, `nil` fills them in otherwise, and the values too many are dropped.
+    fn adjust(&mut self, variables: usize, values: usize, e: &mut Exp) {
+        let more = variables.saturating_sub(values);
+        let fewer = values.saturating_sub(variables);
+        let f = self.f();
+        f.check_stack(more);
+        if let Some(multiple) = e.multiple() {
+            let extra = if fewer > 0 { 0 } else { more + 1 };
+            f.set_returns(multiple, extra);
+        } else {
+            if e.kind != Kind::Void {
+                f.put_next(e);
+            }
+            if more > 0 {
+                f.load_nil(f.free, u8::try_from(more).unwrap_or(u8::MAX));
+            }
+        }
+        if more > 0 {
+            f.reserve(more);
+        } else {
+            f.free = f
+                .free
+                .saturating_sub(u8::try_from(fewer).unwrap_or(u8::MAX));
+        }
+    }
+
+    /// Stores the value in the last register taken into `place`, and frees that register, as
+    /// PUC-Rio's `storevartop` does.
+    fn store_top(&mut self, place: Place) {
+        let f = self.f();
+        let mut top = Exp::new(Kind::Fixed(f.free.saturating_sub(1)));
+        f.store(place, &mut top);
+    }
+
+    /// Checks that the global `name` has no value yet, on `line`, before a `global` declaration or
+    /// a `global function` assigns it, as PUC-Rio's `checkglobal` does.
+    fn check_global(&mut self, name: Name, line: u32) {
+        let tree = self.tree;
+        let place = self.assigned(name.span, name.text);
+        let f = self.f();
+        let mut value = Exp::new(Kind::Var(place));
+        let src = f.put_any(&mut value);
+        f.fix_line(line);
+        let name = f.name_operand(&tree[name.text]);
+        f.emit(Instruction::CheckGlobal { src, name });
+        f.fix_line(line);
+        f.free_exp(&value);
+    }
+
+    /// Checks and stores the values of a `global` declaration of `names`, `values` of them with
+    /// the last on top, into their places, the last first, on `line`.
+    fn store_globals(&mut self, names: List<AttName>, values: usize, line: u32) {
+        let tree = self.tree;
+        let declared = &tree[names];
+        let mut last = self.pop();
+        self.adjust(declared.len(), values, &mut last);
+        for name in declared.iter().rev() {
+            self.check_global(name.name, line);
+            let place = self
+                .places
+                .pop()
+                .expect("a global's place is resolved first");
+            self.store_top(place);
+        }
+    }
+
+    /// Returns the values of a `return`, `values` of them with the last on top, from the register
+    /// `first`, as PUC-Rio's `retstat` does: a call alone becomes a tail call. For 255 values or
+    /// more, which `RETURN` can't count, it records [`Limit::Returns`].
+    fn return_values(&mut self, first: u8, values: usize, after: u32) {
+        self.after = after;
+        let mut last = self.pop();
+        let f = self.f();
+        let instruction = if let Some(multiple) = last.multiple() {
+            f.keep(multiple, 0);
+            if let (Multiple::Call(pc), 1) = (multiple, values) {
+                f.make_tail_call(pc);
+            }
+            Instruction::Return { first, values: 0 }
+        } else if values == 1 {
+            let src = f.put_any(&mut last);
+            Instruction::Return1 { src }
+        } else {
+            f.put_next(&mut last);
+            let operand = u8::try_from(values + 1).unwrap_or_else(|_| {
+                f.fail(Fail::TooMany(Limit::Returns));
+                u8::MAX
+            });
+            Instruction::Return {
+                first,
+                values: operand,
+            }
+        };
+        f.emit(instruction);
+    }
+
+    // Expressions.
+
+    /// Compiles an expression: leaves its descriptor if it needs no part compiled first, and
+    /// pushes the tasks that compile its parts otherwise.
+    fn expression(&mut self, id: ExprId) {
+        let tree = self.tree;
+        let expr = tree[id];
+        self.after = expr.span.end;
+        let line = self.line(expr.span.end);
+        self.f().line = line;
+        let kind = match expr.kind {
+            ExprKind::Nil => Kind::Const(Constant::Nil),
+            ExprKind::True => Kind::Const(Constant::Boolean(true)),
+            ExprKind::False => Kind::Const(Constant::Boolean(false)),
+            ExprKind::Number(value) => Kind::Const(fold::number(value)),
+            ExprKind::String(text) => Kind::Const(Constant::String(Box::from(&tree[text]))),
+            ExprKind::Vararg => {
+                let f = self.f();
+                let instruction = match f.varargs {
+                    Varargs::Table(table) => Instruction::VarargTab {
+                        dst: 0,
+                        table,
+                        results: 1,
+                    },
+                    _ => Instruction::Vararg { dst: 0, results: 1 },
+                };
+                Kind::Vararg(f.emit(instruction))
+            }
+            ExprKind::Name(text) => {
+                let value = self.read_name(expr.span, text);
+                self.values.push(value);
+                return;
+            }
+            ExprKind::Paren(inner) => {
+                self.tasks.push(Task::Paren);
+                self.tasks.push(Task::Expr(inner));
+                return;
+            }
+            ExprKind::Field { object, field } => {
+                self.tasks.push(Task::Field {
+                    field,
+                    target: false,
+                });
+                self.tasks.push(Task::Expr(object));
+                return;
+            }
+            ExprKind::Index { object, index } => {
+                self.tasks.push(Task::IndexKey {
+                    index,
+                    target: false,
+                });
+                self.tasks.push(Task::Expr(object));
+                return;
+            }
+            ExprKind::Call(call) => {
+                self.call(call);
+                return;
+            }
+            ExprKind::Binary {
+                left,
+                operator,
+                operator_span,
+                right,
+            } => {
+                self.tasks.push(Task::BinaryRight {
+                    operator,
+                    line: self.line(operator_span.start),
+                    right,
+                });
+                self.tasks.push(Task::Expr(left));
+                return;
+            }
+            ExprKind::Unary { operator, operand } => {
+                self.tasks.push(Task::Unary {
+                    operator,
+                    line: self.line(expr.span.start),
+                });
+                self.tasks.push(Task::Expr(operand));
+                return;
+            }
+            ExprKind::Compare { first, rest } => {
+                self.chains.push(None);
+                self.tasks.push(Task::CompareRight { rest, at: 0 });
+                self.tasks.push(Task::Expr(first));
+                return;
+            }
+            ExprKind::Conditional {
+                then_value,
+                condition,
+                else_value,
+            } => {
+                self.tasks.push(Task::ConditionTest {
+                    then_value,
+                    else_value,
+                });
+                self.tasks.push(Task::Expr(condition));
+                return;
+            }
+            ExprKind::Function(function) => {
+                // PUC-Rio counts a function expression from its `(`.
+                self.tasks.push(Task::FunctionBody {
+                    id: function,
+                    line_defined: self.line(tree[function].span.start),
+                });
+                return;
+            }
+            ExprKind::Table(fields) => {
+                self.begin_constructor(Building::Table);
+                self.tasks.push(Task::ConstructorEnd);
+                if !tree[fields].is_empty() {
+                    self.tasks.push(Task::TableField { fields, at: 0 });
+                }
+                return;
+            }
+            ExprKind::List(items) | ExprKind::Tuple(items) => {
+                let building = if matches!(expr.kind, ExprKind::List(_)) {
+                    Building::List
+                } else {
+                    Building::Tuple
+                };
+                self.begin_constructor(building);
+                self.tasks.push(Task::ConstructorEnd);
+                if !tree[items].is_empty() {
+                    self.tasks.push(Task::ListItem { items, at: 0 });
+                }
+                return;
+            }
+            ExprKind::FString(parts) => {
+                self.tasks.push(Task::FString(parts));
+                return;
+            }
+        };
+        self.values.push(Exp::new(kind));
+    }
+
+    /// Pushes the tasks that compile `call`.
+    fn call(&mut self, call: Call) {
+        match call {
+            Call::Function { callee, args } => {
+                self.tasks.push(Task::CallBase { args });
+                self.tasks.push(Task::Expr(callee));
+            }
+            Call::Method {
+                object,
+                method,
+                args,
+            } => {
+                self.tasks.push(Task::Method { method, args });
+                self.tasks.push(Task::Expr(object));
+            }
+        }
+    }
+
+    /// Emits a call whose arguments are `args`, with the last on top, as PUC-Rio's `funcargs`
+    /// does: one result, unless the code that uses it asks for another count.
+    fn call_end(&mut self, args: Args) {
+        self.after = args.span.end;
+        let line = self.line(args.span.start);
+        let mut last = self.pop();
+        let base = self
+            .calls
+            .pop()
+            .expect("a call's function is in its register first");
+        let f = self.f();
+        let count = if let Some(multiple) = last.multiple() {
+            f.keep(multiple, 0);
+            0
+        } else {
+            if last.kind != Kind::Void {
+                f.put_next(&mut last);
+            }
+            f.free - base
+        };
+        let pc = f.emit(Instruction::Call {
+            func: base,
+            args: count,
+            results: 2,
+        });
+        f.fix_line(line);
+        f.free = base + 1;
+        self.values.push(Exp::new(Kind::Call { pc, base }));
+    }
+
+    /// Emits the comparison `at` of a chain, on the two operands on top. Each comparison but the
+    /// last jumps out of the chain when it is false, and its right operand, evaluated once, stays
+    /// for the next, as the left one; the last leaves the chain's descriptor.
+    fn compare(&mut self, rest: List<Comparison>, at: usize) {
+        let tree = self.tree;
+        let comparisons = &tree[rest];
+        let operator = comparisons[at].operator;
+        let mut right = self.pop();
+        let left = self.pop();
+        let mut chain = self.chains.pop().expect("a chain of comparisons is open");
+        let f = self
+            .functions
+            .last_mut()
+            .expect("code is generated in a function");
+        if at + 1 == comparisons.len() {
+            let mut result = f.compare(operator, left, right);
+            f.concat(&mut result.f, chain);
+            self.values.push(result);
+            return;
+        }
+        let kept = if right.constant().is_none() {
+            Some(f.put_any(&mut right))
+        } else {
+            None
+        };
+        let mut result = f.compare(operator, left, right.clone());
+        f.go_if_true(&mut result);
+        f.concat(&mut chain, result.f);
+        // The comparison freed a temporary right operand; it goes back to the lowest free
+        // register, which the left operand may have used.
+        if let Some(register) = kept.filter(|&register| register >= f.active) {
+            if f.free < register {
+                f.emit(Instruction::Move {
+                    dst: f.free,
+                    src: register,
+                });
+            }
+            right = Exp::new(Kind::Fixed(f.free));
+            f.reserve(1);
+        }
+        self.chains.push(chain);
+        self.values.push(right);
+        self.tasks.push(Task::CompareRight { rest, at: at + 1 });
+    }
+
+    // Functions.
+
+    /// Starts a function's code: makes its builder, with its upvalues taken from the function
+    /// being built, and brings its parameters, the register for its extra arguments, the register
+    /// of its running closure, and its function-wide locals into scope, as PUC-Rio's `open_func`
+    /// and `parlist` do. The `)` after its parameters is at `close`.
+    fn begin_function(
+        &mut self,
+        line_defined: u32,
+        scope: &FunctionScope,
+        extra: Extra,
+        close: u32,
+    ) -> Result<(), Stop> {
+        let resolution = self.resolution;
+        let tree = self.tree;
+        let parent = self.functions.last();
+        let upvalues = scope
+            .upvalues
+            .iter()
+            .map(|upvalue| match upvalue.source {
+                // The host gives the main chunk its `_ENV`.
+                UpvalueSource::Host => UpvalueDesc::Register(0),
+                UpvalueSource::Local => {
+                    UpvalueDesc::Register(parent.map_or(0, |parent| parent.register(upvalue.var)))
+                }
+                UpvalueSource::Upvalue(index) => UpvalueDesc::Upvalue(index),
+                UpvalueSource::Running => {
+                    UpvalueDesc::Register(parent.and_then(|parent| parent.running).unwrap_or(0))
+                }
+            })
+            .collect();
+        let names = scope
+            .upvalues
+            .iter()
+            .map(|upvalue| String::from_utf8_lossy(&resolution[upvalue.var].name).into())
+            .collect();
+        let mut function = Function::new(line_defined, upvalues, names, self.caps);
+        function.line = self.line(close);
+        function.open_block();
+        self.functions.push(function);
+        // PUC-Rio brings the parameters into scope once it has read the `)` after them.
+        self.after = close;
+        for &var in &scope.params {
+            let variable = &resolution[var];
+            self.f()
+                .activate(Some(var), &variable.name, variable.captured)?;
+        }
+        let params = self.current().active;
+        let varargs = match extra {
+            Extra::None => Varargs::None,
+            Extra::Chunk => Varargs::Chunk,
+            Extra::Unnamed => {
+                self.f().activate(None, b"(vararg table)", false)?;
+                Varargs::Unnamed
+            }
+            Extra::Named(name) => {
+                let var = self
+                    .declared(name)
+                    .expect("a named vararg table is a variable");
+                let captured = resolution[var].captured;
+                Varargs::Table(self.f().activate(Some(var), &tree[name.text], captured)?)
+            }
+        };
+        let f = self.f();
+        f.set_params(params, varargs);
+        let active = usize::from(f.active);
+        f.reserve(active);
+        if let Varargs::Table(register) = varargs {
+            f.emit(Instruction::VarargPack { dst: register });
+        }
+        if scope.keeps_running {
+            let register = f.hide();
+            f.emit(Instruction::LoadSelf { dst: register });
+            f.running = Some(register);
+        }
+        let first = f.active;
+        for &var in &scope.locals {
+            let variable = &resolution[var];
+            self.after = variable.span.end;
+            self.f()
+                .activate(Some(var), &variable.name, variable.captured)?;
+        }
+        let f = self.f();
+        let count = f.active - first;
+        if count > 0 {
+            f.reserve(usize::from(count));
+            f.emit(Instruction::Unassign { first, count });
+        }
+        Ok(())
+    }
+
+    /// Opens the function body `id`, which starts on `line_defined`, and pushes the tasks that
+    /// compile its statements and close it.
+    fn open_function(&mut self, id: FunctionId, line_defined: u32) -> Result<(), Stop> {
+        let resolution = self.resolution;
+        let tree = self.tree;
+        let function = tree[id];
+        let scope = resolution
+            .function(id)
+            .expect("the resolution has a scope for each function body");
+        self.tasks.push(Task::CloseFunction { id });
+        self.push_statements(function.body);
+        let extra = match function.vararg {
+            None => Extra::None,
+            Some(Vararg::Unnamed) => Extra::Unnamed,
+            Some(Vararg::Named(name)) => Extra::Named(name),
+        };
+        let tokens = self.lexed.tokens();
+        let open = tokens.partition_point(|token| token.span.start < function.span.start);
+        let close = tokens[open..]
+            .iter()
+            .find(|token| token.kind == TokenKind::RightParen)
+            .map_or(function.span.start, |token| token.span.start);
+        self.begin_function(line_defined, scope, extra, close)
+    }
+
+    /// Ends the function body `id`, and makes its closure in the next free register of the
+    /// function around it, as PUC-Rio's `close_func` and `codeclosure` do.
+    fn close_function(&mut self, id: FunctionId) {
+        let span = self.tree[id].span;
+        let line = self.line(span.end);
+        let mut child = self.functions.pop().expect("a function body is open");
+        child.line = line;
+        child.emit(Instruction::Return0);
+        child.close_block(false);
+        let prototype = child.finish();
+        // PUC-Rio adds the prototype once it has read the `(` of the parameters.
+        self.after = span.start;
+        let f = self.f();
+        f.line = line;
+        let index = f.add_child(prototype);
+        let pc = f.emit(Instruction::Closure {
+            dst: 0,
+            child: index,
+        });
+        let mut closure = Exp::new(Kind::Reloc(pc));
+        f.put_next(&mut closure);
+        self.values.push(closure);
+    }
+
+    // Constructors.
+
+    /// Opens a constructor of `building`: emits the instruction that makes the table or the list,
+    /// whose sizes are set at its end, in the next free register.
+    fn begin_constructor(&mut self, building: Building) {
+        let f = self.f();
+        let register = f.free;
+        let pc = f.emit(match building {
+            Building::Table => Instruction::NewTable {
+                dst: register,
+                array: 0,
+                hash: 0,
+            },
+            Building::List | Building::Tuple => Instruction::NewList {
+                dst: register,
+                capacity: 0,
+            },
+        });
+        f.reserve(1);
+        let batch = batch(f.free);
+        self.constructors.push(Constructor {
+            building,
+            pc,
+            register,
+            stored: 0,
+            named: 0,
+            pending: 0,
+            item: None,
+            batch,
+        });
+    }
+
+    /// Compiles the field `at` of a table constructor, as PUC-Rio's `field` does: a positional
+    /// value waits for the next field, and a named one is stored at once.
+    fn table_field(&mut self, fields: List<TableField>, at: usize) -> Result<(), Stop> {
+        let tree = self.tree;
+        let list = &tree[fields];
+        let field = list[at];
+        let (TableField::Index { value, .. }
+        | TableField::Named { value, .. }
+        | TableField::Positional(value)) = field;
+        self.after = tree[value].span.end;
+        if at >= self.caps.items {
+            return Err(Fail::TooMany(Limit::ConstructorItems).into());
+        }
+        self.close_item();
+        if at + 1 < list.len() {
+            self.tasks.push(Task::TableField { fields, at: at + 1 });
+        }
+        match field {
+            TableField::Positional(value) => {
+                self.tasks.push(Task::Positional);
+                self.tasks.push(Task::Expr(value));
+            }
+            TableField::Named { name, value } => {
+                let mut key = self.string(name.text);
+                let constructor = self.constructor();
+                constructor.named += 1;
+                let register = constructor.register;
+                let f = self.f();
+                let saved = f.free;
+                let place = f.indexed(Table::Register(register), &mut key);
+                self.places.push(place);
+                self.tasks.push(Task::TableStore { saved });
+                self.tasks.push(Task::Expr(value));
+            }
+            TableField::Index { key, value } => {
+                self.constructor().named += 1;
+                let saved = self.current().free;
+                self.tasks.push(Task::TableKey { value, saved });
+                self.tasks.push(Task::Expr(key));
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the innermost constructor's waiting positional value in the next register, and stores
+    /// the values in registers once there are as many as it keeps, as PUC-Rio's
+    /// `closelistfield` does.
+    fn close_item(&mut self) {
+        let constructor = self
+            .constructors
+            .last_mut()
+            .expect("a constructor's field is in an open constructor");
+        let Some(mut item) = constructor.item.take() else {
+            return;
+        };
+        let f = self
+            .functions
+            .last_mut()
+            .expect("code is generated in a function");
+        f.put_next(&mut item);
+        if constructor.pending >= constructor.batch {
+            let count = u8::try_from(constructor.pending).unwrap_or(u8::MAX);
+            store_pending(f, constructor, count);
+        }
+    }
+
+    /// Ends the innermost constructor, as PUC-Rio's `lastlistfield` and `luaK_settablesize` do:
+    /// stores the values left, every value of a last call or `...` included, and sets the sizes
+    /// that the table or the list starts with.
+    fn constructor_end(&mut self) {
+        let mut constructor = self.constructors.pop().expect("a constructor is open");
+        let f = self
+            .functions
+            .last_mut()
+            .expect("code is generated in a function");
+        if constructor.pending > 0 {
+            let item = constructor.item.take();
+            match item.as_ref().and_then(Exp::multiple) {
+                Some(multiple) => {
+                    f.keep(multiple, 0);
+                    store_pending(f, &mut constructor, 0);
+                    // The number of values the last gives isn't known.
+                    constructor.stored -= 1;
+                }
+                None => {
+                    if let Some(mut item) = item {
+                        f.put_next(&mut item);
+                    }
+                    let count = u8::try_from(constructor.pending).unwrap_or(u8::MAX);
+                    store_pending(f, &mut constructor, count);
+                }
+            }
+        }
+        let register = constructor.register;
+        f.set(
+            constructor.pc,
+            match constructor.building {
+                Building::Table => Instruction::NewTable {
+                    dst: register,
+                    array: u8::try_from(constructor.stored).unwrap_or(u8::MAX),
+                    hash: u8::try_from(constructor.named).unwrap_or(u8::MAX),
+                },
+                Building::List | Building::Tuple => Instruction::NewList {
+                    dst: register,
+                    capacity: u16::try_from(constructor.stored).unwrap_or(u16::MAX),
+                },
+            },
+        );
+        if constructor.building == Building::Tuple {
+            f.emit(Instruction::Tuple { list: register });
+        }
+        self.values.push(Exp::new(Kind::Fixed(register)));
+    }
+
+    // f-strings.
+
+    /// Compiles an f-string, or a field's format spec, whose parts are `parts`: a constant string
+    /// if it holds only text, and otherwise its parts in registers from the next free one, which
+    /// one `JOIN` joins into the first.
+    fn fstring(&mut self, parts: List<FStringPart>) {
+        let tree = self.tree;
+        if let Some(text) = fold::text_only(tree, parts) {
+            self.values.push(Exp::new(Kind::Const(text)));
+            return;
+        }
+        let base = self.current().free;
+        self.fstrings.push(FString {
+            base,
+            count: 0,
+            batch: batch(base) + 1,
+            text: Vec::new(),
+        });
+        self.tasks.push(Task::FStringEnd);
+        self.tasks.push(Task::FStringPart { parts, at: 0 });
+    }
+
+    /// Compiles the part `at` of an f-string: text waits to join the text after it, and a field
+    /// puts that text in a register, then its own value.
+    fn fstring_part(&mut self, parts: List<FStringPart>, at: usize) {
+        let tree = self.tree;
+        let list = &tree[parts];
+        if at + 1 < list.len() {
+            self.tasks.push(Task::FStringPart { parts, at: at + 1 });
+        }
+        match list[at] {
+            FStringPart::Text(text) => self.fstring_state().text.extend_from_slice(&tree[text]),
+            FStringPart::Field(field) => {
+                if let Some(text) = field.expr_text {
+                    let state = self.fstring_state();
+                    state.text.extend_from_slice(&tree[text]);
+                    state.text.push(b'=');
+                }
+                self.flush_text();
+                self.make_room();
+                self.tasks.push(Task::FStringField { field });
+                self.tasks.push(Task::Expr(field.expr));
+            }
+        }
+    }
+
+    /// Joins the innermost f-string's parts in registers into its first, if it has as many as it
+    /// keeps there, so the next part has room.
+    fn make_room(&mut self) {
+        let state = self
+            .fstrings
+            .last_mut()
+            .expect("an f-string's part is in an open f-string");
+        if state.count >= state.batch {
+            let f = self
+                .functions
+                .last_mut()
+                .expect("code is generated in a function");
+            f.emit(Instruction::Join {
+                first: state.base,
+                count: u8::try_from(state.count).unwrap_or(u8::MAX),
+            });
+            f.free = state.base + 1;
+            state.count = 1;
+        }
+    }
+
+    /// Puts the text the innermost f-string has read since its last part in the next register,
+    /// as a string constant, if there is any.
+    fn flush_text(&mut self) {
+        let text = std::mem::take(&mut self.fstring_state().text);
+        if text.is_empty() {
+            return;
+        }
+        self.make_room();
+        let mut part = Exp::new(Kind::Const(Constant::String(text.into_boxed_slice())));
+        self.f().put_next(&mut part);
+        self.fstring_state().count += 1;
+    }
+
+    /// Puts the value on top of the f-string's field `field` in its register, then writes it as
+    /// the field asks: with `!r`, which `=` alone implies, through `REPR`, and with a spec
+    /// through `FORMAT`, after `tostring` for `!s`.
+    fn fstring_field(&mut self, field: FStringField) {
+        let mut value = self.pop();
+        let f = self.f();
+        let register = f.put_next(&mut value);
+        let repr = field.conversion == Some(Conversion::Repr)
+            || (field.expr_text.is_some() && field.conversion.is_none() && field.spec.is_none());
+        if repr {
+            f.emit(Instruction::Repr {
+                dst: register,
+                src: register,
+            });
+        }
+        if let Some(spec) = field.spec {
+            if field.conversion == Some(Conversion::Str) {
+                f.emit(Instruction::Join {
+                    first: register,
+                    count: 1,
+                });
+            }
+            self.tasks.push(Task::FStringFormat { register });
+            self.tasks.push(Task::FString(spec));
+        }
+        self.fstring_state().count += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lunaferra_syntax::{Limits, Origin, SourceId, lex, parse};
+
+    use super::*;
+    use crate::resolve::resolve;
+
+    /// Compiles `source` within the limits `caps`, and returns its error as `load` writes it.
+    fn message(source: &str, caps: Caps) -> (ErrorKind, String) {
+        let bytes = source.as_bytes();
+        let lexed = lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).unwrap();
+        let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).unwrap();
+        let resolution = resolve(bytes, &lexed, &tree).unwrap();
+        let error = generate_with(bytes, &lexed, &tree, &resolution, caps).unwrap_err();
+        let message = format!("input:{}: {error}", error.line);
+        (error.kind, message)
+    }
+
+    #[test]
+    fn a_function_with_more_constants_than_its_cap_is_an_error() {
+        let caps = Caps {
+            constants: 3,
+            ..Caps::DEFAULT
+        };
+        let (kind, message) = message("local x = 1.5\nreturn 2.5, 3.5,\n4.5, 5.5", caps);
+        assert_eq!(
+            kind,
+            ErrorKind::TooMany {
+                limit: Limit::Constants,
+                line_defined: 0
+            }
+        );
+        assert_eq!(
+            message,
+            "input:3: too many constants (limit is 16777216) in main function near '5.5'"
+        );
+    }
+
+    #[test]
+    fn a_function_with_more_children_than_its_cap_is_an_error() {
+        let caps = Caps {
+            children: 1,
+            ..Caps::DEFAULT
+        };
+        let (_, message) = message("local f = function() end\nlocal g = function() end", caps);
+        assert_eq!(
+            message,
+            "input:2: too many functions (limit is 65536) in main function near '('"
+        );
+    }
+
+    #[test]
+    fn a_jump_past_its_cap_is_a_control_structure_too_long() {
+        let caps = Caps {
+            jump: 2,
+            ..Caps::DEFAULT
+        };
+        let (kind, message) = message("local a = ...\nreturn a and a + a + a + a", caps);
+        assert_eq!(kind, ErrorKind::ControlStructureTooLong);
+        assert_eq!(message, "input:2: control structure too long near <eof>");
+    }
+
+    #[test]
+    fn a_table_constructor_with_more_fields_than_its_cap_is_an_error() {
+        let caps = Caps {
+            items: 2,
+            ..Caps::DEFAULT
+        };
+        let (_, message) = message("return {1, x = 2,\n3, 4}", caps);
+        assert_eq!(
+            message,
+            "input:2: too many items in a constructor (limit is 16777216) in main function \
+             near ','"
+        );
+    }
+}

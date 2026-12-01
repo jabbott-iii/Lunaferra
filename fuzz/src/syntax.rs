@@ -1,7 +1,8 @@
 //! The targets that check `lunaferra-syntax`: `lexer`, which checks that the tokens and trivia of
 //! every input give it back, and `parser`, which checks that the lossless tree of every input gives
 //! it back, that the compact tree is built for exactly the inputs with no error, and that
-//! `lunaferra-compiler` resolves the names of each compact tree the same way every time.
+//! `lunaferra-compiler` resolves the names of each compact tree, and compiles it, the same way
+//! every time.
 //!
 //! Both read each input under [`Limits::default`], the limits of a sandbox, because the fuzzer's
 //! inputs stand for scripts that a host doesn't trust. An input longer than those limits allow
@@ -15,7 +16,7 @@
 
 use std::fmt;
 
-use lunaferra_compiler::resolve;
+use lunaferra_compiler::{compile, resolve};
 use lunaferra_syntax::{
     CompactTree, Error, Lexed, Limits, Origin, SourceId, SyntaxTree, TokenKind, diagnostics, lex,
     parse,
@@ -65,7 +66,7 @@ pub(crate) fn lexer(input: &[u8]) {
 /// built from the events gives back the input byte for byte. It also checks that each diagnostic,
 /// and each edit of the fixes it offers, lies within the input, that the compact tree is built
 /// exactly when the input has no lexical or syntax error, and that resolving the compact tree's
-/// names twice gives the same resolution or the same compile error.
+/// names twice, and compiling it twice, give the same result or the same compile error.
 pub(crate) fn parser(input: &[u8]) {
     let Some(lexed) = lexed(input, Origin::String) else {
         return;
@@ -104,6 +105,14 @@ pub(crate) fn parser(input: &[u8]) {
         check(
             first == resolve(input, &lexed, tree),
             format_args!("resolving the names twice gives two results, the first {first:?}"),
+        );
+        let compiled = compile(input, &lexed, tree);
+        check(
+            compiled == compile(input, &lexed, tree),
+            format_args!(
+                "compiling twice gives two results, the first {:?}",
+                compiled.as_ref().err()
+            ),
         );
     }
 }

@@ -534,6 +534,70 @@ fn a_const_local_with_a_constant_value_is_a_constant_that_no_closure_captures() 
 }
 
 #[test]
+fn a_const_local_whose_value_folds_to_a_constant_is_a_constant_too() {
+    // PUC-Rio's `luaK_exp2const` takes the constants its parser folds, with Lunaferra's operators
+    // and truth here.
+    let chunk = chunk(
+        "local a <const> = 2 ** 10\n\
+         local b <const> = -1\n\
+         local c <const> = a + b\n\
+         local d <const> = 'x' + 'y'\n\
+         local e <const> = true and 5\n\
+         local f <const> = 0 or 6\n\
+         local g <const> = not ''\n\
+         local h <const> = f'text'\n\
+         local i <const> = 1 // 0\n\
+         local j <const> = 0.0 * -1\n\
+         local k <const> = 1 or 2\n\
+         local l <const> = 1 < 2\n\
+         local m <const> = x + 1\n\
+         function z() return a, b, c, d, e, f, g, h, i, j, k, l, m end",
+    );
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let var = chunk.var(name, 0);
+        assert!(
+            matches!(chunk.resolution[var].kind, VariableKind::Constant(_)),
+            "{name}"
+        );
+    }
+    for name in ["i", "j", "k", "l", "m"] {
+        let var = chunk.var(name, 0);
+        assert_eq!(
+            chunk.resolution[var].kind,
+            VariableKind::Local(Some(Attrib::Const)),
+            "{name}"
+        );
+    }
+    let captured: Vec<String> = chunk
+        .upvalues(chunk.scope(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(captured, ["i", "j", "k", "l", "m"]);
+}
+
+#[test]
+fn a_method_s_self_is_its_first_parameter() {
+    let chunk = chunk(
+        "local t = {}\n\
+         function t:m(a) return self, a end\n\
+         function t.f() return self end",
+    );
+    let place = chunk.place("self", 0);
+    assert_eq!(place.slot, Slot::Register);
+    assert!(!place.check);
+    let variable = &chunk.resolution[place.var];
+    assert_eq!(&*variable.name, b"self");
+    assert_eq!(variable.kind, VariableKind::Parameter);
+    let (id, _) = chunk.resolution.functions()[0];
+    assert_eq!(variable.function, Some(FunctionRef::Body(id)));
+    // `self` comes before the method's parameters, which follow it.
+    assert!(chunk.var("a", 0) > place.var);
+    // A function with a `.` has no `self`, so its `self` is a global.
+    assert_eq!(chunk.meaning("self", 1), chunk_global());
+}
+
+#[test]
 fn a_function_s_upvalues_come_in_the_order_it_first_names_them() {
     let chunk = chunk(
         "local a, b = 1, 2\n\

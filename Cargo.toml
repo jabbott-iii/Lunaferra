@@ -30,7 +30,9 @@ members = [
 # The crates that other members depend on, declared once so that each member refers to them with
 # `workspace = true`.
 [workspace.dependencies]
+lunaferra-bytecode = { path = "crates/bytecode" }
 lunaferra-compiler = { path = "crates/compiler" }
+lunaferra-math = { path = "crates/math" }
 lunaferra-syntax = { path = "crates/syntax" }
 lunaferra-testkit = { path = "crates/testkit" }
 

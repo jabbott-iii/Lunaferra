@@ -29,7 +29,10 @@ use lunaferra_syntax::compact::{
 };
 use lunaferra_syntax::{CompactTree, Lexed, Near, Span, Token};
 
+use lunaferra_bytecode::Constant;
+
 use crate::error::{Error, ErrorKind};
+use crate::fold;
 use crate::resolution::{
     Binding, FunctionRef, FunctionScope, Meaning, Place, Resolution, Slot, Upvalue, UpvalueSource,
     VarId, Variable, VariableKind,
@@ -252,8 +255,13 @@ enum Task<'t> {
         names: &'t [AttName],
         values: &'t [ExprId],
     },
-    /// Walks a function body, which starts on `line` as PUC-Rio counts it.
-    Function { id: FunctionId, line: u32 },
+    /// Walks a function body, which starts on `line` as PUC-Rio counts it, with a `self`
+    /// parameter first if `method` says it is a method.
+    Function {
+        id: FunctionId,
+        line: u32,
+        method: bool,
+    },
     /// Leaves the function body being walked, going back to the definite assignment where it was
     /// defined.
     LeaveFunction { checkpoint: Checkpoint },
@@ -295,6 +303,8 @@ struct Resolver<'t> {
     /// The functions about to be walked that an assignment or a function statement assigns to a
     /// variable, each with that variable.
     defining: HashMap<FunctionId, VarId>,
+    /// The value of each `<const>` local whose value is a constant.
+    constants: HashMap<VarId, Constant>,
 }
 
 impl<'t> Resolver<'t> {
@@ -320,6 +330,7 @@ impl<'t> Resolver<'t> {
                     var: VarId::ENV,
                     source: UpvalueSource::Host,
                 }],
+                ..FunctionScope::default()
             },
             keys: HashMap::from([(UpKey::Var(VarId::ENV), 0)]),
         };
@@ -344,6 +355,7 @@ impl<'t> Resolver<'t> {
             ifs: Vec::new(),
             pending: Vec::new(),
             defining: HashMap::new(),
+            constants: HashMap::new(),
         }
     }
 
@@ -351,7 +363,7 @@ impl<'t> Resolver<'t> {
 
     /// Walks the main chunk, a vararg function with no parameters, task by task.
     fn walk(&mut self) -> Result<(), Error> {
-        self.begin_body(&[], Some(Vararg::Unnamed), self.tree.block());
+        self.begin_body(None, &[], Some(Vararg::Unnamed), self.tree.block());
         while let Some(task) = self.tasks.pop() {
             self.task(task)?;
         }
@@ -388,7 +400,7 @@ impl<'t> Resolver<'t> {
             Task::Target { name, span, value } => return self.target(name, span, value),
             Task::FinishAssign { base } => self.finish_assign(base),
             Task::DeclareLocals { names, values } => self.declare_locals(names, values),
-            Task::Function { id, line } => self.enter_function(id, line),
+            Task::Function { id, line, method } => self.enter_function(id, line, method),
             Task::LeaveFunction { checkpoint } => {
                 self.assigned.restore(checkpoint);
                 // The function entered pushed the frame of the one that encloses it.
@@ -430,8 +442,8 @@ impl<'t> Resolver<'t> {
     }
 
     /// Enters the function body `id`, which starts on `line_defined` as PUC-Rio counts it, and
-    /// pushes the tasks that walk it and leave it.
-    fn enter_function(&mut self, id: FunctionId, line_defined: u32) {
+    /// pushes the tasks that walk it and leave it. A method has a `self` parameter first.
+    fn enter_function(&mut self, id: FunctionId, line_defined: u32, method: bool) {
         let tree = self.tree;
         let index = self.functions.len();
         self.functions.push(FunctionData {
@@ -459,14 +471,30 @@ impl<'t> Resolver<'t> {
             self.assigned.insert(var);
         }
         let function = tree[id];
-        self.begin_body(&tree[function.params], function.vararg, function.body);
+        // PUC-Rio's `body` makes a method's `self` before the parameters, where the `(` is.
+        let self_param = method.then_some(Span {
+            end: function.span.start,
+            ..function.span
+        });
+        self.begin_body(
+            self_param,
+            &tree[function.params],
+            function.vararg,
+            function.body,
+        );
     }
 
     /// Begins a function's body in the frame set up for it: scans the body, makes the function's
-    /// function-wide locals, declares its parameters, and pushes the tasks that walk its
-    /// statements.
-    fn begin_body(&mut self, params: &'t [Name], vararg: Option<Vararg>, body: List<StatId>) {
-        let scan = scan::scan(self.tree, params, vararg, body);
+    /// function-wide locals, declares its parameters, with a method's `self` first, made at
+    /// `self_param`, and pushes the tasks that walk its statements.
+    fn begin_body(
+        &mut self,
+        self_param: Option<Span>,
+        params: &'t [Name],
+        vararg: Option<Vararg>,
+        body: List<StatId>,
+    ) {
+        let scan = scan::scan(self.tree, self_param.is_some(), params, vararg, body);
         let function = self.frame.function;
         for (name, span) in scan.assigned {
             let covered = scan.declarations.contains_key(name)
@@ -483,9 +511,14 @@ impl<'t> Resolver<'t> {
         self.frame.declarations = scan.declarations;
         self.frame.collective = scan.collective;
         self.open_block(false);
-        for &param in params {
-            self.declare(param, VariableKind::Parameter);
+        let mut declared = Vec::with_capacity(params.len().saturating_add(1));
+        if let Some(at) = self_param {
+            declared.push(self.declare_text(b"self", at, VariableKind::Parameter));
         }
+        for &param in params {
+            declared.push(self.declare(param, VariableKind::Parameter));
+        }
+        self.functions[function].scope.params = declared;
         if let Some(Vararg::Named(name)) = vararg {
             self.declare(name, VariableKind::VarargTable);
         }
@@ -612,12 +645,12 @@ impl<'t> Resolver<'t> {
                 let var = self.declare(name, VariableKind::LocalFunction);
                 self.tasks.push(Task::LocalDefined { var, id: function });
                 // PUC-Rio counts a local or global function from its `(`.
-                self.push_function(function, tree[function].span.start);
+                self.push_function(function, tree[function].span.start, false);
             }
             StatKind::GlobalFunction { name, function } => {
                 self.declaration(name, DeclKind::global(None))?;
                 self.global(&tree[name.text], name.span, name.span.end)?;
-                self.push_function(function, tree[function].span.start);
+                self.push_function(function, tree[function].span.start, false);
             }
             StatKind::Local { names, values } => {
                 let values = &tree[values];
@@ -658,10 +691,11 @@ impl<'t> Resolver<'t> {
         self.tasks.push(Task::BeginLoop);
     }
 
-    /// Pushes the task that walks the function `id`, whose line PUC-Rio counts from `offset`.
-    fn push_function(&mut self, id: FunctionId, offset: u32) {
+    /// Pushes the task that walks the function `id`, whose line PUC-Rio counts from `offset`, and
+    /// which is a method if `method` says so.
+    fn push_function(&mut self, id: FunctionId, offset: u32, method: bool) {
         let line = self.line(offset);
-        self.tasks.push(Task::Function { id, line });
+        self.tasks.push(Task::Function { id, line, method });
     }
 
     /// Walks a function statement, `stat`, whose name is `path`, with a method's name after it if
@@ -689,7 +723,7 @@ impl<'t> Resolver<'t> {
             self.tasks.push(Task::Defined { var, id: function });
         }
         // PUC-Rio counts a function statement from its `function` keyword.
-        self.push_function(function, tree[stat].span.start);
+        self.push_function(function, tree[stat].span.start, method);
         Ok(())
     }
 
@@ -737,17 +771,23 @@ impl<'t> Resolver<'t> {
         }
         // As in PUC-Rio's `localstat`, only the last name can be a constant, when each name has a
         // value and the last is `<const>` with a constant value.
-        let kind = match values.last() {
+        let constant = match values.last() {
             Some(&value)
-                if rest.len() + 1 == values.len()
-                    && last.attrib == Some(Attrib::Const)
-                    && self.is_constant(value) =>
+                if rest.len() + 1 == values.len() && last.attrib == Some(Attrib::Const) =>
             {
-                VariableKind::Constant(value)
+                self.constant(value).map(|constant| (value, constant))
             }
-            _ => VariableKind::Local(last.attrib),
+            _ => None,
         };
-        self.declare(last.name, kind);
+        match constant {
+            Some((value, constant)) => {
+                let var = self.declare(last.name, VariableKind::Constant(value));
+                self.constants.insert(var, constant);
+            }
+            None => {
+                self.declare(last.name, VariableKind::Local(last.attrib));
+            }
+        }
     }
 
     /// Walks a `global` declaration of names, which assigns them if it has values.
@@ -908,7 +948,9 @@ impl<'t> Resolver<'t> {
                 else_value,
             } => self.push_exprs(&[then_value, condition, else_value]),
             // PUC-Rio counts a function expression from its `(`.
-            ExprKind::Function(function) => self.push_function(function, tree[function].span.start),
+            ExprKind::Function(function) => {
+                self.push_function(function, tree[function].span.start, false);
+            }
             ExprKind::Table(fields) => {
                 for field in tree[fields].iter().rev() {
                     match *field {
@@ -925,29 +967,15 @@ impl<'t> Resolver<'t> {
         Ok(())
     }
 
-    /// Returns whether `expr` is a constant that PUC-Rio's `luaK_exp2const` accepts without
-    /// folding: `nil`, a boolean, a number, a string, or a name of a local that is itself a
-    /// constant, each maybe in parentheses.
-    fn is_constant(&mut self, mut expr: ExprId) -> bool {
+    /// Returns the constant that `expr` folds to, as PUC-Rio's `luaK_exp2const` accepts one once
+    /// its parser has folded the expression, or `None` if it isn't one. A name in it is a
+    /// constant when it names a `<const>` local whose value is one.
+    fn constant(&mut self, expr: ExprId) -> Option<Constant> {
         let tree = self.tree;
-        loop {
-            match tree[expr].kind {
-                ExprKind::Nil
-                | ExprKind::True
-                | ExprKind::False
-                | ExprKind::Number(_)
-                | ExprKind::String(_) => return true,
-                ExprKind::Paren(inner) => expr = inner,
-                ExprKind::Name(name) => {
-                    return matches!(
-                        self.lookup(&tree[name], true),
-                        Found::Var(var)
-                            if matches!(self.variables[var.index()].kind, VariableKind::Constant(_))
-                    );
-                }
-                _ => return false,
-            }
-        }
+        fold::evaluate(tree, expr, |name| match self.lookup(name, true) {
+            Found::Var(var) => self.constants.get(&var).cloned(),
+            Found::Global { .. } => None,
+        })
     }
 
     // Names.
@@ -1102,12 +1130,19 @@ impl<'t> Resolver<'t> {
 
     /// Declares a local named `name`, of `kind`, in the innermost block, and returns it.
     fn declare(&mut self, name: Name, kind: VariableKind) -> VarId {
-        let text = &self.tree[name.text];
-        let var = self.new_variable(text, kind, name.span);
+        let var = self.declare_text(&self.tree[name.text], name.span, kind);
+        self.occur(name.span, name.span.end, Use::Var { var, check: false });
+        var
+    }
+
+    /// Declares a local named `text`, of `kind`, in the innermost block, and returns it, with no
+    /// meaning at its span: a method's `self`, which has no token, takes no meaning, and
+    /// [`Resolver::declare`] gives a named local its own.
+    fn declare_text(&mut self, text: &'t [u8], span: Span, kind: VariableKind) -> VarId {
+        let var = self.new_variable(text, kind, span);
         self.frame.visible.entry(text).or_default().push(var);
         self.frame.declared.push(text);
-        self.note_use(text, name.span.start);
-        self.occur(name.span, name.span.end, Use::Var { var, check: false });
+        self.note_use(text, span.start);
         var
     }
 
@@ -1229,6 +1264,19 @@ impl<'t> Resolver<'t> {
             names.push((occurrence.span.start, meaning));
         }
         walked?;
+        // A closure that takes its enclosing function's running closure as an upvalue captures it
+        // from a register, which that function keeps for the whole call.
+        for at in 0..self.functions.len() {
+            let function = &self.functions[at];
+            let takes_running = function
+                .scope
+                .upvalues
+                .iter()
+                .any(|upvalue| upvalue.source == UpvalueSource::Running);
+            if let Some(parent) = function.parent.filter(|_| takes_running) {
+                self.functions[parent].scope.keeps_running = true;
+            }
+        }
         let mut functions = self.functions.into_iter();
         let chunk = functions
             .next()
@@ -1249,6 +1297,7 @@ impl<'t> Resolver<'t> {
             functions,
             function_index,
             names,
+            constants: self.constants,
         })
     }
 

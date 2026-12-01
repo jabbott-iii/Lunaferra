@@ -76,6 +76,28 @@ impl Error {
                 format!("too many upvalues (limit is 255) in function at line {line_defined}")
                     .as_bytes(),
             ),
+            ErrorKind::TooMany {
+                limit,
+                line_defined,
+            } => {
+                let place = match line_defined {
+                    0 => String::from("main function"),
+                    line => format!("function at line {line}"),
+                };
+                let text = format!(
+                    "too many {} (limit is {}) in {place}",
+                    limit.what(),
+                    limit.value()
+                );
+                message.extend_from_slice(text.as_bytes());
+            }
+            ErrorKind::ControlStructureTooLong => {
+                message.extend_from_slice(b"control structure too long");
+            }
+            ErrorKind::NotCompiledYet { construct } => {
+                message.extend_from_slice(construct.as_bytes());
+                message.extend_from_slice(b" can't be compiled yet");
+            }
         }
         if let Some(near) = &self.near {
             near.append_to(&mut message);
@@ -105,9 +127,10 @@ impl std::error::Error for Error {}
 
 /// The kinds of [`Error`], each with the words of its message.
 ///
-/// Three kinds come from PUC-Rio Lua 5.5.1's parser, `lparser.c`, with the same words. The other two
-/// report Lunaferra's own scoping rules, which the [language spec] gives, in words modeled on
-/// PUC-Rio's.
+/// Five kinds come from PUC-Rio Lua 5.5.1's parser and code generator, `lparser.c` and `lcode.c`,
+/// with the same words. Two report Lunaferra's own scoping rules, which the [language spec] gives,
+/// in words modeled on PUC-Rio's, and one marks the statements that the code generator doesn't
+/// compile yet.
 ///
 /// [language spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/language.md#scoping-adr-0025
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +174,78 @@ pub enum ErrorKind {
         /// has too many.
         line_defined: u32,
     },
+    /// `too many registers (limit is 255) in main function`, or another [`Limit`]: a function
+    /// that needs more of something than its instructions' operands or PUC-Rio's parser allow.
+    TooMany {
+        /// What there are too many of.
+        limit: Limit,
+        /// The line PUC-Rio counts the function from, as in
+        /// [`ErrorKind::TooManyUpvalues`], or 0 for the main chunk, which the message calls the
+        /// main function.
+        line_defined: u32,
+    },
+    /// `control structure too long`: a jump farther than its instruction's operand reaches, as
+    /// PUC-Rio's `fixjump` reports it.
+    ControlStructureTooLong,
+    /// `'if' statements can't be compiled yet`: a statement or an attribute that the code
+    /// generator compiles from task M2.7 of the roadmap on, when this kind goes away.
+    NotCompiledYet {
+        /// What can't be compiled yet, such as `'if' statements`.
+        construct: &'static str,
+    },
+}
+
+/// What a function has too many of, in an [`ErrorKind::TooMany`].
+///
+/// PUC-Rio Lua 5.5.1 sets the first four limits, and the message gives its words. Lunaferra's
+/// instructions set the other three, which are higher than any source that PUC-Rio can compile
+/// reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Limit {
+    /// Registers in a function's frame: 255.
+    Registers,
+    /// Registers that local variables hold at once: 200.
+    LocalVariables,
+    /// Values one `return` gives: 254, which the message gives as a limit of 255, as PUC-Rio's
+    /// check of the operand that holds one more does.
+    Returns,
+    /// Results that one call keeps for an assignment: 254, given as 255 for the same reason.
+    MultipleResults,
+    /// Constants in a function: 16,777,216, the most that `LOADKX` reaches.
+    Constants,
+    /// Functions defined directly in a function: 65,536, the most that `CLOSURE` reaches.
+    Functions,
+    /// Fields of a table constructor: 16,777,216, so that each batch of positional fields starts
+    /// at a position that `SETLIST` reaches.
+    ConstructorItems,
+}
+
+impl Limit {
+    /// Returns the words for what there are too many of.
+    #[must_use]
+    pub const fn what(self) -> &'static str {
+        match self {
+            Self::Registers => "registers",
+            Self::LocalVariables => "local variables",
+            Self::Returns => "returns",
+            Self::MultipleResults => "multiple results",
+            Self::Constants => "constants",
+            Self::Functions => "functions",
+            Self::ConstructorItems => "items in a constructor",
+        }
+    }
+
+    /// Returns the limit that the message gives.
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        match self {
+            Self::Registers | Self::Returns | Self::MultipleResults => 255,
+            Self::LocalVariables => 200,
+            Self::Constants | Self::ConstructorItems => 1 << 24,
+            Self::Functions => 1 << 16,
+        }
+    }
 }
 
 /// A declaration that a [`ErrorKind::DeclaredAfterUse`] reports.

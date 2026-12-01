@@ -2286,3 +2286,67 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** a port of a Lua 5.5 program meets one of the declarations these rules refuse,
   or M2.14's conformance scripts show a compile error whose message or line differs from
   PUC-Rio's.
+
+## ADR-0045 — Ship a partial `compile` in M2.6, check folding with an evaluator in the test, and fold joins up to 40 bytes
+
+- **Status:** Accepted
+- **Date:** 2026-12-01
+- **Context:**
+  - M2.6 builds the compiler's code generator for expressions, its register allocation, and
+    constant folding ([`specs/compiler.md`](specs/compiler.md#registers-and-expressions)). M2.7
+    compiles the statements that control flow: `if`, `while`, `repeat`, both `for` loops, `goto`,
+    labels, `break`, and `<close>` variables. An expression can't be compiled on its own: it sits in
+    a statement, and a function expression holds a body of statements, so M2.6 must compile some
+    statements too. ADR-0044 (the rules for declarations and self-recursion that name resolution
+    settled) made `resolve` the compiler's first public API, after the owner turned down a
+    `compile` that emitted prototypes for part of the language, because no code generator existed
+    yet.
+  - M2.6's `Accept` line says folded and unfolded constant expressions give the same values, at
+    overflow, division by zero, and `**` of integers. Nothing runs bytecode until the interpreter
+    loop of M2.8 and the operators of M2.9.
+  - [`specs/compiler.md`](specs/compiler.md#registers-and-expressions) folds `+` on string
+    constants, which PUC-Rio Lua 5.5.1 never does for its `..`. With no limit on the result, a
+    `<const>` local can join another with itself, `local b <const> = a + a`, so each line doubles a
+    string, and 30 lines of source build gigabytes while the chunk compiles. A chain such as
+    `"a" + "a" + "a"` copies the whole string at each step, so its cost grows with the square of its
+    length.
+  - On 2026-12-01 the agent asked the owner three questions: what M2.6 ships as the code
+    generator's API, how M2.6 checks folding before anything runs bytecode, and what limit string
+    folding takes.
+- **Decision** (the owner chose the first answer to each of the three questions on 2026-12-01):
+  - M2.6 ships a public `compile`, which takes a chunk's source, tokens, and compact tree and
+    returns its main `Prototype`. It compiles every expression, and the statements that only
+    evaluate and store values: `local`, `global`, assignment, calls, `return`, `do`, and the three
+    function statements. Each statement that M2.7 builds returns an error of a kind of its own until
+    then, and M2.7 removes that kind.
+  - A property test compiles each generated constant expression twice: as written, which folds,
+    and with each literal read from a local that isn't `<const>`, which can't fold. A small
+    evaluator in the test, written from [`specs/language.md`](specs/language.md#meanings) apart
+    from the folder, runs the code that didn't fold, and the test compares the values or errors.
+    M2.9 runs the same comparison through the VM's operators.
+  - `+` on two string constants folds only when the joined string is 40 bytes or fewer, the length
+    of the short strings that the VM interns ([`specs/vm.md`](specs/vm.md#strings)). A longer join
+    runs when the code runs.
+- **Consequences:**
+  - Good: the tests drive the entry point that `load` will call, and read the prototypes it
+    returns, so M2.7 adds statements to working code instead of moving tests.
+  - Good: the folder is checked against code that computes the same values another way before the
+    VM exists, and M2.9 checks it again against the VM.
+  - Good: folding a string costs at most 40 bytes for each `+` in the source, however `<const>`
+    locals combine.
+  - Bad: until M2.7, `compile` refuses chunks that use the statements M2.7 builds, and its error
+    enum has a kind that M2.7 removes. No crate is published, so the removal breaks no one.
+  - Bad: the evaluator in the test is a second model of the arithmetic, which can share a misreading
+    of the spec with the folder; M2.9's run through the VM catches that.
+  - Bad: a join longer than 40 bytes of two constants runs each time its code runs.
+  - Follow-up: M2.7 builds the rest of the statements and removes the error kind; M2.9 reruns the
+    folding comparison through the VM.
+- **Alternatives considered:**
+  - For the API, building every statement in M2.6 as well, which merges M2.7 into it; or keeping
+    `compile` inside the crate until M2.7, with unit tests in `src/`.
+  - For the check, moving the comparison with run time to M2.9, with M2.6 checking the folder only
+    against a model of each expression's value.
+  - For strings, folding no joins, as PUC-Rio folds no `..`.
+- **Revisit when:** M2.9's run of the folding comparison through the VM finds a value that the
+  evaluator in the test and the folder agreed on and the VM doesn't, or M5.1's benchmarks show
+  joins of constants longer than 40 bytes among the costs that keep a budget out of reach.

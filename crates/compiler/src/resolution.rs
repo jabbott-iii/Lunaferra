@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Index;
 
+use lunaferra_bytecode::Constant;
 use lunaferra_syntax::Span;
 use lunaferra_syntax::compact::{Attrib, ExprId, FunctionId};
 
@@ -27,6 +28,8 @@ pub struct Resolution {
     pub(crate) function_index: HashMap<FunctionId, usize>,
     /// What each name means, by the offset where its token starts, in the order of the source.
     pub(crate) names: Vec<(u32, Meaning)>,
+    /// The value of each `<const>` local whose value is a constant, a [`VariableKind::Constant`].
+    pub(crate) constants: HashMap<VarId, Constant>,
 }
 
 impl Resolution {
@@ -72,6 +75,11 @@ impl Resolution {
     pub fn variables(&self) -> &[Variable] {
         &self.variables
     }
+
+    /// Returns the value of `var`, if it is a `<const>` local whose value is a constant.
+    pub(crate) fn constant(&self, var: VarId) -> Option<&Constant> {
+        self.constants.get(&var)
+    }
 }
 
 impl Index<VarId> for Resolution {
@@ -96,6 +104,7 @@ impl fmt::Debug for Resolution {
             .field("chunk", &self.chunk)
             .field("functions", &self.functions)
             .field("names", &self.names)
+            .field("constants", &self.constants)
             .finish_non_exhaustive()
     }
 }
@@ -192,6 +201,11 @@ pub struct FunctionScope {
     /// The function's upvalues, in the order the function first names them, which is PUC-Rio Lua
     /// 5.5.1's order. The main chunk's one upvalue is `_ENV`.
     pub upvalues: Vec<Upvalue>,
+    /// The function's named parameters, in order, with a method's `self` first.
+    pub(crate) params: Vec<VarId>,
+    /// Whether a closure nested in the function takes the function's running closure as an
+    /// upvalue, so the function keeps its running closure in a register for the whole call.
+    pub(crate) keeps_running: bool,
 }
 
 /// One upvalue of a function: the variable it holds, and where the closure gets it from when the

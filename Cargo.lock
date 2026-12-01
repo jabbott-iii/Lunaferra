@@ -29,6 +29,8 @@ dependencies = [
 name = "lunaferra-compiler"
 version = "0.0.0"
 dependencies = [
+ "lunaferra-bytecode",
+ "lunaferra-math",
  "lunaferra-syntax",
  "lunaferra-testkit",
 ]

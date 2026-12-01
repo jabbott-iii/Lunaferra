@@ -40,20 +40,22 @@ PUC-Rio's, and a work unit for each probe step past the first (M2.4);
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
 upvalue, with PUC-Rio's errors for an assignment to a `<const>` variable and for too many upvalues
-(M2.5);
+(M2.5); and the code generator, whose `compile` emits each function's prototype with every
+expression and the statements that store values, registers allocated in PUC-Rio's order, constant
+folding, and PUC-Rio's errors for the limits on registers, local variables, returns, and multiple
+results, while the statements that control flow wait for M2.7 (M2.6);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4) and the `lexer` and `parser` targets, which also run generated programs (M1.9), of
-which `parser` also resolves the names of each valid input (M2.5); and
+which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
 `tests/conformance/` holds four scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, and
 `length.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files. `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.6, which compiles expressions, allocates registers,
-and folds constants.
+merge to `main` (M0.6). The next task is M2.7, which compiles statements and control flow.
 
 ## Read before working
 

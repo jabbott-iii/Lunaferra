@@ -5,6 +5,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+lunaferra-bytecode.workspace = true
+lunaferra-math.workspace = true
 lunaferra-syntax.workspace = true
 
 [lints]

@@ -68,9 +68,11 @@ impl DeclKind {
     }
 }
 
-/// Scans the body of a function whose parameters are `params` and whose vararg is `vararg`.
+/// Scans the body of a function whose parameters are `params` and whose vararg is `vararg`, after
+/// a `self` parameter if `method` says it is a method.
 pub(super) fn scan<'t>(
     tree: &'t CompactTree,
+    method: bool,
     params: &'t [Name],
     vararg: Option<Vararg>,
     body: List<StatId>,
@@ -83,6 +85,9 @@ pub(super) fn scan<'t>(
         tasks: Vec::new(),
         scan: Scan::default(),
     };
+    if method {
+        scanner.declare_text(b"self");
+    }
     for param in params {
         scanner.declare(*param);
     }
@@ -223,7 +228,11 @@ impl<'t> Scanner<'t> {
 
     /// Puts a local named `name` in scope.
     fn declare(&mut self, name: Name) {
-        let text = &self.tree[name.text];
+        self.declare_text(&self.tree[name.text]);
+    }
+
+    /// Puts a local named `text` in scope.
+    fn declare_text(&mut self, text: &'t [u8]) {
         *self.locals.entry(text).or_insert(0) += 1;
         self.declared.push(text);
     }

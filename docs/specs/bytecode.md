@@ -192,7 +192,9 @@ An f-string puts its parts in consecutive registers, from left to right: each st
 string constant, and each field's value, through `REPR` when the field asks for `!r` and through
 `FORMAT` when it has a spec ([`language.md`](language.md#formatted-string-literals-adr-0025)). One
 `JOIN` then makes the f-string's one string from all the parts, and a field with no spec, which
-writes `tostring` of its value, needs no instruction of its own.
+writes `tostring` of its value, needs no instruction of its own. An f-string with more parts than
+the registers left free allow joins them in batches, each `JOIN` writing into the first part's
+register, which the next batch starts from ([`compiler.md`](compiler.md#registers)).
 
 ### Jumps and tests
 
@@ -333,6 +335,24 @@ into a register first. Where a source needs more, it raises an error, such as PU
 M2.5 records the upvalues': a function's 256th upvalue is
 `too many upvalues (limit is 255) in function at line N near 'x'`, as
 [`compiler.md`](compiler.md#compile-errors) gives it.
+
+M2.6 records the limits of the code an expression and a statement that stores values compile to,
+each as [`compiler.md`](compiler.md#compile-errors) gives its message:
+
+- Registers: PUC-Rio's limit of 255, `too many registers (limit is 255)`, which is the operands'
+  reach too.
+- A `RETURN`'s `B` and a `CALL`'s `C` count one more than the values: PUC-Rio's limit,
+  `too many returns (limit is 255)` and `too many multiple results (limit is 255)`, stops at 254
+  values, which an 8-bit operand counts.
+- Constants: 16,777,216, `too many constants (limit is 16777216)`, which only a source of more
+  than 32 MB reaches.
+- Children: 65,536, `too many functions (limit is 65536)`.
+- Jumps: `control structure too long` past 8,388,607 instructions ahead or 8,388,608 back.
+- A table constructor holds at most 16,777,216 fields,
+  `too many items in a constructor (limit is 16777216)`, so each batch of `SETLIST` starts at a
+  position its `EXTRA` word holds. `NEWTABLE` asks for at most 255 values of each kind, and
+  `NEWLIST` for at most 65,535, and a list, a tuple, and an f-string need no limit of their own:
+  each appends or joins its values in batches, from registers it frees after each batch.
 
 ## Prototypes
 

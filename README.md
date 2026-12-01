@@ -43,19 +43,22 @@ resolves names: it finds whether each name of a chunk is a local, a local of an 
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
 a local must check that it is assigned. A function that calls itself needs no reference to itself,
-and an assignment to a `<const>` variable gets the error PUC-Rio Lua 5.5.1 gives. The other crates
+and an assignment to a `<const>` variable gets the error PUC-Rio Lua 5.5.1 gives. The compiler
+also turns every expression, and the statements that store values, into bytecode, with registers
+allocated in PUC-Rio Lua 5.5.1's order and operations on constants worked out at compile time; the
+statements that control flow, such as `if` and loops, come next. The other crates
 hold only their documentation, except the test tools: the test kit, which has a seeded random
 generator, a property-test runner, and a generator of valid Lunaferra programs; the fuzzer, which
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and
 `xtask`, whose `cargo xtask coverage` measures which lines and regions of code the tests run, whose
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
 prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
-lexer and the parser, whose target also resolves the names of each valid input, and two test the
+lexer and the parser, whose target also resolves and compiles each valid input, and two test the
 fuzzer itself. The four conformance scripts, `hello.lua`,
 `lexer.lua`, `syntax_errors.lua`, and `length.lua`, have their twins' output recorded, and wait
 for the conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.6 in the
-[roadmap](docs/roadmap.md), which compiles expressions, allocates registers, and folds constants.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.7 in the
+[roadmap](docs/roadmap.md), which compiles statements and control flow.
 
 ## What is planned
 

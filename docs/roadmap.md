@@ -1089,7 +1089,43 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - Every function gives the stored bits, which M3.18 then checks on every target.
   - Verify: `cargo test -p lunaferra-math --locked`
 
-- [ ] **M2.6 — compiler: expressions, registers, and constant folding**
+- [x] **M2.6 — compiler: expressions, registers, and constant folding**
+  - Note: 2026-12-01, the owner's choices (ADR-0045: a partial `compile` in M2.6, folding checked by
+    an evaluator in the test, and joins folded up to 40 bytes): this task ships a public `compile`
+    that compiles every expression and the statements that only evaluate and store values, with an
+    error of a kind of its own for each statement M2.7 builds; a property test runs the code that
+    didn't fold in an evaluator written in the test and compares it with the folded value; and `+`
+    on two strings folds only to a string of 40 bytes or fewer.
+  - Note: Built on 2026-12-01 as `compile`, `ErrorKind::TooMany` with `Limit`,
+    `ErrorKind::ControlStructureTooLong`, and the temporary `ErrorKind::NotCompiledYet` in
+    `lunaferra-compiler`, as [`specs/compiler.md`](specs/compiler.md#registers-and-expressions)
+    describes. The code generator ports PUC-Rio Lua 5.5.1's `lcode.c` descriptors onto a stack of
+    tasks, so it doesn't recurse, and for the code Lunaferra shares with Lua 5.5 it emits the
+    registers and instructions `luac -l` printed on 2026-12-01, apart from the differences the
+    bytecode spec lists. The limits on registers, local variables, returns, and multiple results
+    give PUC-Rio's message, line, and token for the 17 sources tested against it.
+  - Note: Three choices the spec left open, made here: folding follows PUC-Rio's `constfolding`
+    and never folds a NaN or a zero float, nor a float `**` with an infinite result, which M2.9
+    decides; a function whose nested closure takes its running closure keeps it in a register of
+    its own, filled with `SELF` at the start, rather than loading `SELF` before each `CLOSURE` as
+    M2.5's note had it, because an upvalue taken from a register stays open on that register; and
+    a list of jumps is joined by walking both lists at once, so 100,000 `and`s compile in time in
+    proportion to their number, where PUC-Rio's join takes the square.
+  - Note: The builder records the first limit a function's code passes and goes on with operands in
+    range, and the generator reports it once the step ends, so the many steps that take a register
+    or a constant need no error path of their own, which no test could reach. Unit tests lower the
+    limits on constants, functions, jumps, and the fields of a constructor, which only sources of
+    more than 32 MB reach.
+  - Note: Fixed here, from M2.5: a method's `self` was never declared, so `self` in
+    `function t:m()` read a global. The resolver now declares it as the method's first parameter,
+    and `resolve` folds a `<const>` local's value with the folder's rules, as the note from M2.5
+    asked.
+  - Note: `crates/compiler/tests/folding.rs` compared 5,000 generated expressions folded and
+    unfolded with no difference, and failed for each of two bugs planted in the folder to check
+    it. `cargo xtask coverage` reports 100% of lines and regions, 3,560 lines and 4,128 regions of
+    `lunaferra-compiler`. The `parser` fuzz target now compiles each valid input twice, and 60 s
+    from seed 0 ran 188,000 inputs with no failure. Code generation for 100,000 `and`s takes about
+    0.2 s in a debug build on the x86-64 Linux development machine.
   - Note (from M2.19): `lunaferra_math::pow(x, y)` gives the float result of `x ** y`, for the
     folder here and the VM in M2.9 alike, and its special values follow Annex F of the C standard,
     such as `inf` for `pow(0, -1)`.
@@ -1137,6 +1173,14 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-compiler --locked`
 
 - [ ] **M2.7 — compiler: statements and control flow**
+  - Note (from M2.6): `compile` returns `ErrorKind::NotCompiledYet` for `if`, `while`, `repeat`,
+    both `for` loops, `goto`, labels, `break`, and `<close>` variables, from `statement` and `local`
+    in `crates/compiler/src/generate.rs`; this task compiles them and removes the kind, its
+    message, and its tests (ADR-0045). The builder in `crates/compiler/src/generate/function.rs`
+    has PUC-Rio's jump lists (`jump`, `concat`, `patch_list_with`, `patch_to_here`, `label`), and
+    `close_block`, which already emits a `CLOSE` for a `do` block whose local a closure captures;
+    `go_if_true` in `expression.rs` compiles a condition. `return f()` is always a `TAILCALL` until
+    `<close>` variables exist.
   - Note (from M2.5): `Variable::captured` says which locals a closure captures, whose block needs
     a `CLOSE` when it ends. The resolver checks no label, so this task reports a label defined
     twice and a `goto` with no visible label.
@@ -1158,6 +1202,13 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-compiler --locked`
 
 - [ ] **M2.8 — vm: the interpreter loop, calls, and varargs**
+  - Note (from M2.6): A frame starts with the named parameters, then, in a vararg function other
+    than the main chunk, the register of its `...`, which holds the table of a named `...` and
+    nothing for `...` alone; then the register of the running closure, which a `SELF` at the start
+    fills when a nested closure takes it as an upvalue; then the function-wide locals, which an
+    `UNASSIGN` at the start marks. A `TAILCALL` is followed by `RETURN A 0`, as in PUC-Rio. The main
+    chunk's one upvalue description, for `_ENV`, is `Register(0)`, which nothing reads: the host
+    gives the chunk its `_ENV`.
   - Note (from M2.1): A return closes the frame's upvalues and `<close>` variables with no flag
     in the instruction, so the VM finds them itself, and it sets up a vararg frame from
     `is_vararg`, as there is no `VARARGPREP`. A named `...` builds its table with `VARARGPACK`, and
@@ -1182,6 +1233,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.9 — vm: operators and number printing**
+  - Note (from M2.6): `crates/compiler/tests/folding.rs` compares folded and unfolded constant
+    expressions through an evaluator written in the test; this task runs the same comparison
+    through the VM's operators (ADR-0045). The folder in `crates/compiler/src/fold.rs` doesn't fold a
+    float `**` whose result is infinite, so that this task can decide which of those raise an
+    error.
   - Note: 2026-11-24, the owner's choice (ADR-0023): operators give Python's results, `+` joins
     strings, and nothing converts between strings and numbers.
   - Note: 2026-11-24, the owner's choice (ADR-0025): truth follows Python's rule.
@@ -1334,6 +1390,8 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+  - Note (from M2.6): `compile` leaves `debug.source` empty in every prototype, because nothing it
+    takes names the chunk, so `load` sets the chunk's name in each.
   - Note (from M1.8): `Lua::load` passes its source limit to `lex` as a `lunaferra_syntax::Limits`.
     For `ParseErrorKind::NestingTooDeep`, `load` returns `C stack overflow` with no chunk name or
     line before it, as PUC-Rio's `load` does for this error, which `lstate.c` raises.
@@ -1673,6 +1731,8 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.12 — bytecode: precompiled chunks and the verifier**
+  - Note (from M2.6): `check` in `crates/compiler/tests/generate.rs` checks the compiler's
+    prototypes against the structural rules the verifier will enforce; the verifier can replace it.
   - Note (from M2.1): `Instruction::decode` already refuses a byte that names no opcode, 128 to 255
     included, and an unused operand that isn't 0. A prototype holds its children, so cloning,
     comparing, and dropping one recurse once for each level, and the chunk reader must bound how

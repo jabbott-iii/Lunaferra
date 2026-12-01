@@ -135,8 +135,8 @@ flowchart TB
   vm -.-> compiler
   vm -.-> bytecode
   compiler --> syntax
-  compiler -.-> bytecode
-  compiler -.-> math
+  compiler --> bytecode
+  compiler --> math
   vm -.-> math
   stdlib -.-> math
   jit -.-> math
