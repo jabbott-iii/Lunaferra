@@ -25,7 +25,11 @@ with a stable code for each kind of syntax error. The command-line crate builds 
 binary, whose `lunaferra parse` reports each syntax error of a file with its source line and a caret
 under the mistake, and prints the file's lossless syntax tree with `--tree`. The bytecode crate
 defines the instructions that the compiler will emit and the VM will run, each packed in a 32-bit
-word, and the prototypes that hold a compiled function's code. The VM's crate has its heap: arenas
+word, and the prototypes that hold a compiled function's code. The math crate computes sine,
+cosine, tangent, their inverses, the exponential, the logarithms in every base, and float powers
+with only the operations that IEEE 754, the floating-point standard, defines exactly, so each
+result is within one unit in the last place of the exact value and has the same bits on every
+target. The VM's crate has its heap: arenas
 that keep objects in slots they reuse, handles that detect a freed slot, a count of the references
 to each object, a loop that frees everything an object alone kept alive without recursion, and a
 count of the heap's bytes by fixed charges, the same on every target. It also has the values that
@@ -50,9 +54,8 @@ lexer and the parser, whose target also resolves the names of each valid input, 
 fuzzer itself. The four conformance scripts, `hello.lua`,
 `lexer.lua`, `syntax_errors.lua`, and `length.lua`, have their twins' output recorded, and wait
 for the conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.19 in the
-[roadmap](docs/roadmap.md), which builds the floating-point functions that give the same bits on
-every target.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.6 in the
+[roadmap](docs/roadmap.md), which compiles expressions, allocates registers, and folds constants.
 
 ## What is planned
 

@@ -1048,11 +1048,33 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       with PUC-Rio's message.
   - Verify: `cargo test -p lunaferra-compiler --locked`
 
-- [ ] **M2.19 — math: floating-point functions with the same bits on every target**
+- [x] **M2.19 — math: floating-point functions with the same bits on every target**
   - Note: added on 2026-11-24, when the owner chose math functions of Lunaferra's own (ADR-0027).
     It is listed where it is to be done, before M2.6, whose constant folding uses it.
   - Note: 2026-11-24, the owner accepted ADR-0028 (the targets, host services, math, and tests of
     the six platforms), which sets the crate and the accuracy.
+  - Note: Built on 2026-12-01 as `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`,
+    `log`, `log2`, `log10`, `log_base`, and `pow` in `lunaferra-math`, as
+    [`specs/math.md`](specs/math.md#how-each-function-is-computed) describes. Each carries its value
+    as a double-double, two floats that hold about 106 bits, and rounds once at the end. Sine,
+    cosine, and tangent reduce every argument above π/4 by the method of Payne and Hanek, with
+    1,280 bits of 2/π. `log_base` gives `log2` and `log10` for bases 2 and 10, and `pow(x, 2)` is
+    `x * x`, as Lua 5.5 does. Every NaN result has the bits `0x7ff8_0000_0000_0000`, because
+    processors give a new NaN different signs and IEEE 754 lets an operation pass on any NaN.
+  - Note: `crates/math/tests/stored.txt` holds 1,271 inputs, the worst 0.53 units in the last place
+    (ulp) from its exact value. Its exact values, the tables, and the coefficients were computed with Python 3.12's
+    `decimal` module at 60 to 1,400 significant digits, by scripts that stayed in the session's
+    scratch folder, as the spec lets any high-precision tool do.
+  - Note: As a check outside the tests, about 1.4 million random inputs over three seeds, 120,000
+    for each function but sine, cosine, and tangent and 60,000 for each of those, gave no result
+    1 ulp or more from its exact value. The worst were 0.74 ulp for `exp` and 0.69 for `pow`
+    with a subnormal result, which rounds twice; 0.56 for sine, cosine, and tangent; and 0.50 to
+    0.51 for the rest.
+  - Note: On the x86-64 Linux development machine, an Intel Core i7-11800H, a release build takes
+    7 ns for `exp`, 25–33 ns for the logarithms, 33–52 ns for the trigonometric functions and their
+    inverses, and 56 ns for `pow`, against 4–20 ns for glibc 2.39's: about 2–6 times as long, with
+    `exp` faster. `cargo xtask coverage` reports 100% of lines and regions, 531 lines and 922
+    regions of `lunaferra-math`.
   - Depends: M0.2
   - Do:
     - Build `lunaferra-math`, with the functions of §6.7 of the manual that IEEE 754 doesn't define
@@ -1068,6 +1090,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-math --locked`
 
 - [ ] **M2.6 — compiler: expressions, registers, and constant folding**
+  - Note (from M2.19): `lunaferra_math::pow(x, y)` gives the float result of `x ** y`, for the
+    folder here and the VM in M2.9 alike, and its special values follow Annex F of the C standard,
+    such as `inf` for `pow(0, -1)`.
   - Note (from M2.5): `resolve` in `crates/compiler/src/resolve.rs` gives each name's `Meaning`
     by the offset of its token, each function's function-wide locals, and its upvalues in
     PUC-Rio's order. A function-wide local takes a register for the whole call, from `UNASSIGN`
@@ -1162,6 +1187,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note: 2026-11-24, the owner's choice (ADR-0025): truth follows Python's rule.
   - Note: 2026-11-24, the owner's choice (ADR-0027): float `**` comes from `lunaferra-math`, and
     every NaN prints as `nan` (ADR-0028).
+  - Note (from M2.19): `lunaferra_math::pow` gives Annex F's results, such as `inf` for
+    `pow(0, -1)`. [`specs/math.md`](specs/math.md#accuracy-and-method) says that the VM decides
+    which of them raise an error, such as a power of zero with a negative exponent, but
+    [`specs/language.md`](specs/language.md#meanings) names no error for `**`, so this task settles
+    which is meant. The function's NaN results all have the bits `0x7ff8_0000_0000_0000`; a NaN that
+    the VM's own arithmetic makes, such as `inf - inf`, still takes the processor's sign.
   - Depends: M2.8, M2.19
   - Do:
     - Build the operators of [`specs/language.md`](specs/language.md#meanings) on numbers and
@@ -1543,6 +1574,9 @@ scripts within limits, and gets every standard library it grants.
 
 - [ ] **M3.7 — stdlib: `math` and `utf8`**
   - Note: 2026-11-24, the owner's choice (ADR-0027): the math functions come from `lunaferra-math`.
+  - Note (from M2.19): `math.log(x, base)` is `lunaferra_math::log_base(x, base)`, which already
+    gives `log2` for base 2 and `log10` for base 10, as Lua 5.5 does, and `math.atan(y, x)` is
+    `atan2(y, x)`, with `x` 1 when it is left out.
   - Depends: M2.13, M2.19
   - Do:
     - Build §6.7 on `lunaferra-math`, with xoshiro256** seeded as PUC-Rio seeds it, and §6.5 with Lua
@@ -1747,6 +1781,9 @@ scripts within limits, and gets every standard library it grants.
     `\r\n`, and a `.out` file recorded there differs from one recorded on Linux. Git can also
     rewrite the line endings of a `.out` file on checkout when `core.autocrlf` is on. A
     `.gitattributes` line such as `*.out -text` keeps the bytes the conformance runner compares.
+  - Note (from M2.19): `crates/math/tests/stored.rs` compiles `stored.txt` into the test with
+    `include_str!`, so it needs no file on a device or in a simulator. The math tests have run only
+    on x86-64 Linux so far.
   - Depends: M3.17, M0.6
   - Do:
     - Add a CI job for each target in [`03-platforms.md`](03-platforms.md#targets) that runs
@@ -2066,6 +2103,10 @@ output with the JIT on or forced, and the agreed budgets are checked.
 
 - [ ] **M5.1 — xtask: benchmarks and the benchmark machine**
   - ⏳ needs PUC-Rio Lua 5.5.1: running the comparison
+  - Note (from M2.19): `lunaferra-math`'s functions take about 2–6 times as long as glibc's on the
+    development machine. Its trigonometric functions reduce even small arguments with 192-bit
+    integer products; a cheaper reduction for arguments below about 2^20, such as Cody and Waite's
+    subtraction of π/2 in three parts, is the first place to look if a benchmark shows the cost.
   - Depends: M3.13
   - Do:
     - Write the benchmark scripts in `benches/lua/`, each with a Lua 5.5 twin in

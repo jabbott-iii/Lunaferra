@@ -69,6 +69,9 @@ version = "0.0.0"
 [[package]]
 name = "lunaferra-math"
 version = "0.0.0"
+dependencies = [
+ "lunaferra-testkit",
+]
 
 [[package]]
 name = "lunaferra-sast"

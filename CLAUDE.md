@@ -27,6 +27,9 @@ source's size and nesting depth (M1.8), and a budget of 176 bytes of memory for 
 reading a source takes (M1.11);
 `lunaferra-bytecode`, which holds the instruction set, each instruction packed in a 32-bit word,
 and the function prototypes that hold the code (M2.1);
+`lunaferra-math`, which holds sine, cosine, tangent, their inverses, the exponential, the
+logarithms in every base, and float powers, each within one unit in the last place of the exact
+value and with the same bits on every target, from IEEE 754's exact operations only (M2.19);
 `lunaferra-vm`, which holds the heap's arenas of counted slots, the generational handles that name
 them, the freeing loop that walks their dying lists without recursion, and the count of bytes by
 fixed charges (M2.2), the values, the strings, with one copy of each short string, and each
@@ -49,8 +52,8 @@ which `parser` also resolves the names of each valid input (M2.5); and
 `tests/conformance/` holds four scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, and
 `length.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files. `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.19, which builds `lunaferra-math`, the floating-point
-functions that give the same bits on every target.
+merge to `main` (M0.6). The next task is M2.6, which compiles expressions, allocates registers,
+and folds constants.
 
 ## Read before working
 

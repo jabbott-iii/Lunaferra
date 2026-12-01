@@ -111,7 +111,7 @@ flowchart TB
   json["lunaferra-json<br/>(M6.9)"]:::planned
   toml["lunaferra-toml<br/>(M14.9)"]:::planned
   pkg["lunaferra-package<br/>(M14.1)"]:::planned
-  math["lunaferra-math<br/>(M2.19)"]:::planned
+  math["lunaferra-math<br/>(M2.19)"]
 
   cli -.-> api
   cli -.-> lsp
