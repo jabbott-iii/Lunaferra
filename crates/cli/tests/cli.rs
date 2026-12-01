@@ -1,11 +1,15 @@
 //! Runs the `lunaferra` binary the way a user would, and checks how it reads its command line:
 //! the help, each usage error, a closed standard output, and that no argument list makes it
 //! panic. `tests/parse.rs` checks the `parse` command itself.
+//!
+//! Every test starts its processes, and closes the reading end of a pipe, under one lock,
+//! [`SPAWNING`], so that a pipe a test closes is closed in every process.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use lunaferra_testkit::{Config, Source};
 
@@ -41,8 +45,60 @@ fn lunaferra(args: &[&str]) -> Command {
     command
 }
 
+/// Held while a test starts a process, and while a test makes a pipe and closes its reading end.
+///
+/// On Unix, a child process holds a copy of every file descriptor of this process from the moment
+/// it is forked until it starts its program, which closes the copies. The tests run on several
+/// threads, so without this lock a child that one test is starting could hold the reading end of
+/// a pipe that another test has just closed, and a write to that pipe would then succeed instead
+/// of failing. `Command::spawn` returns only once the child has started its program, so holding
+/// the lock until then is enough.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
+/// Takes [`SPAWNING`]. It guards no data, so a test that panicked while holding it left nothing
+/// broken, and its poisoning is ignored.
+fn lock_spawning() -> MutexGuard<'static, ()> {
+    SPAWNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts `command` while no other test starts a process or closes a pipe.
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    let _spawning = lock_spawning();
+    command.spawn()
+}
+
+/// Runs `command` as `Command::output` does, with no input and its output and errors captured.
+fn output(command: &mut Command) -> io::Result<Output> {
+    spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?
+    .wait_with_output()
+}
+
 fn run(command: &mut Command) -> Output {
-    command.output().expect("the binary runs")
+    output(command).expect("the binary runs")
+}
+
+/// Runs `command` with no input, its errors captured, and its standard output a pipe whose
+/// reading end is closed.
+fn run_with_closed_output(command: &mut Command) -> Output {
+    let child = {
+        let _spawning = lock_spawning();
+        let (reader, writer) = io::pipe().expect("a pipe can be made");
+        drop(reader);
+        command
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    child
+        .expect("the binary runs")
+        .wait_with_output()
+        .expect("the binary runs")
 }
 
 fn stdout(output: &Output) -> &str {
@@ -55,8 +111,12 @@ fn stderr(output: &Output) -> &str {
 
 /// The error that a write to a pipe whose reading end is closed gives on this system.
 fn closed_pipe_error() -> io::Error {
-    let (reader, mut writer) = io::pipe().expect("a pipe can be made");
-    drop(reader);
+    let mut writer = {
+        let _spawning = lock_spawning();
+        let (reader, writer) = io::pipe().expect("a pipe can be made");
+        drop(reader);
+        writer
+    };
     writer
         .write_all(b"x")
         .expect_err("a write to a closed pipe fails")
@@ -137,9 +197,7 @@ fn rejects_a_second_file_with_status_2() {
 
 #[test]
 fn reports_with_status_2_that_the_help_could_not_be_written() {
-    let (reader, writer) = io::pipe().expect("a pipe can be made");
-    drop(reader);
-    let output = run(lunaferra(&["--help"]).stdout(writer));
+    let output = run_with_closed_output(&mut lunaferra(&["--help"]));
     assert_eq!(
         stderr(&output),
         format!(
@@ -157,9 +215,11 @@ fn stops_with_status_2_when_the_tree_cannot_be_written() {
     let folder = folder("closed-output");
     let path = folder.join("long.lua");
     fs::write(&path, "x = 1\n".repeat(1000)).expect("the file can be written");
-    let (reader, writer) = io::pipe().expect("a pipe can be made");
-    drop(reader);
-    let output = run(lunaferra(&["parse", "--tree", path.to_str().expect("UTF-8")]).stdout(writer));
+    let output = run_with_closed_output(&mut lunaferra(&[
+        "parse",
+        "--tree",
+        path.to_str().expect("UTF-8"),
+    ]));
     assert_eq!(
         stderr(&output),
         format!(
@@ -218,9 +278,7 @@ fn exits_with_a_status_from_the_table_for_every_argument_list() {
                 .collect::<Vec<String>>()
         },
         |args: &Vec<String>| {
-            let output = Command::new(env!("CARGO_BIN_EXE_lunaferra"))
-                .args(args)
-                .output()
+            let output = output(Command::new(env!("CARGO_BIN_EXE_lunaferra")).args(args))
                 .map_err(|error| format!("the binary didn't run: {error}"))?;
             match output.status.code() {
                 Some(0..=2) if !stderr(&output).contains("panicked") => Ok(()),
