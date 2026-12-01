@@ -101,14 +101,25 @@ const PUC_RIO_LIMITS: [(Nested, usize); 19] = [
 ];
 
 /// Constructs of Lunaferra's own syntax, with the deepest nesting that the rule of `MAX_DEPTH`
-/// gives each: a level for each `subexpr` that reads an element or a field, and one for each
-/// value after a conditional's `else`.
-const OWN_LIMITS: [(Nested, usize); 4] = [
+/// gives each: a level for each `subexpr` that reads an element, a field, or a condition, and one
+/// for each value after a conditional's `else`. A conditional whose condition is in parentheses
+/// passes through the most functions of the parser for each level.
+const OWN_LIMITS: [(Nested, usize); 5] = [
     (nested("lists", "return ", "[ ", "", "]"), 196),
     (nested("tuples", "return ", "(1, ", "1", ")"), 195),
     (nested("f-strings", "return ", "f\"{", "1", "}\""), 195),
     (
         nested("conditionals", "return 1", " if x else 1", "", ""),
+        195,
+    ),
+    (
+        nested(
+            "conditions in parentheses",
+            "x = ",
+            "y if (",
+            "y",
+            ") else z ",
+        ),
         195,
     ),
 ];
@@ -145,6 +156,21 @@ fn nests_each_construct_to_its_limit_on_a_thread_with_a_256_kb_stack() {
     // a stack that size too (ADR-0028). A stack that overflows ends the test process.
     let thread = thread::Builder::new()
         .stack_size(256 * 1024)
+        .spawn(check_each_limit)
+        .expect("a thread starts");
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn nests_each_construct_to_its_limit_with_a_quarter_of_a_256_kb_stack_to_spare() {
+    // The code that calls the parser has frames of its own on the same stack, a host's or a
+    // test's, so the parser keeps a quarter of 256 KB free for them. In a debug build on the
+    // x86-64 Linux development machine, the construct that needs the most stack, local functions
+    // nested one level past the limit, needed 170 KB on 2026-12-01.
+    let thread = thread::Builder::new()
+        .stack_size(192 * 1024)
         .spawn(check_each_limit)
         .expect("a thread starts");
     if let Err(panic) = thread.join() {

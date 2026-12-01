@@ -92,6 +92,10 @@ impl Parser<'_> {
     /// When the token after the condition isn't `else` and `if_after` allows it, the `if` and
     /// the condition start an `if` statement instead, so their events move to
     /// [`Parser::pending_if`] and `value` ends the expression.
+    ///
+    /// The condition may hold another conditional expression in parentheses, so this function's
+    /// frame is on the stack once for each such level. What it does after the condition is in
+    /// functions of their own, so that their locals don't make that frame larger.
     pub(super) fn conditional(&mut self, value: Done, if_after: IfAfter) -> Done {
         if !self.at(T::If) {
             return value;
@@ -103,14 +107,27 @@ impl Parser<'_> {
         // The real token decides, so that after an error in the condition, an `else` at the stop
         // still makes the expression conditional, and its `expect` ends the unwinding.
         if self.token().kind != T::Else && if_after == IfAfter::ConditionalOrStatement {
-            let events = self.events.split_off(mark);
-            self.pending_if = Some(PendingIf {
-                events,
-                line,
-                condition,
-            });
+            self.defer_if(mark, line, condition);
             return value;
         }
+        self.else_value(value, if_after)
+    }
+
+    /// Moves the events from `mark` on, an `if` that ends on `line` and its condition, whose node
+    /// is `condition`, to [`Parser::pending_if`], for the `if` statement they start.
+    fn defer_if(&mut self, mark: usize, line: u32, condition: Option<Done>) {
+        let events = self.events.split_off(mark);
+        self.pending_if = Some(PendingIf {
+            events,
+            line,
+            condition,
+        });
+    }
+
+    /// Reads the `else` of a conditional expression whose first value, `value`, and condition the
+    /// parser has read, and the value after it, after which an `if` may start what `if_after`
+    /// says, and returns the expression's node.
+    fn else_value(&mut self, value: Done, if_after: IfAfter) -> Done {
         let node = self.precede(value);
         self.expect(T::Else);
         // The value after `else` may be another conditional expression, read by a call of its
@@ -244,41 +261,49 @@ impl Parser<'_> {
     /// Reads an operand that no unary operator starts: a literal, `...`, an f-string, a function
     /// expression, a table constructor, a list, an expression that starts with a name or `(`, or
     /// a token the lexer couldn't read.
+    ///
+    /// Most nesting passes through this function, so each kind of operand is read by a function
+    /// of its own, whose locals don't make this frame larger.
     fn simple_expr(&mut self) -> Option<Done> {
         match self.current() {
             T::Nil | T::True | T::False | T::Integer | T::Float | T::String => {
-                let literal = self.start();
-                self.bump();
-                Some(self.complete(literal, N::LiteralExpr))
+                Some(self.token_node(N::LiteralExpr))
             }
-            T::DotDotDot => {
-                if !self.function().vararg {
-                    self.report(ParseErrorKind::VarargOutsideVarargFunction);
-                }
-                let vararg = self.start();
-                self.bump();
-                Some(self.complete(vararg, N::VarargExpr))
-            }
+            T::DotDotDot => Some(self.vararg_expr()),
             // A token the lexer couldn't read, such as a malformed number or a string with a bad
             // escape, stands where it is as an operand, in an error node. The lexer has reported
             // it, so the parser reports nothing and goes on.
-            T::Error => {
-                let error = self.start();
-                self.bump();
-                Some(self.complete(error, N::Error))
-            }
+            T::Error => Some(self.token_node(N::Error)),
             T::FStringStart => Some(self.fstring()),
-            T::Function => {
-                let line = self.line();
-                let function = self.start();
-                self.bump();
-                self.func_body(line);
-                Some(self.complete(function, N::FunctionExpr))
-            }
+            T::Function => Some(self.function_expr()),
             T::LeftBrace => Some(self.table()),
             T::LeftBracket => Some(self.list()),
             _ => self.suffixed_expr(),
         }
+    }
+
+    /// Reads the current token as a node of `kind` of its own, such as a literal.
+    fn token_node(&mut self, kind: NodeKind) -> Done {
+        let node = self.start();
+        self.bump();
+        self.complete(node, kind)
+    }
+
+    /// Reads `...`, which only a vararg function may hold.
+    fn vararg_expr(&mut self) -> Done {
+        if !self.function().vararg {
+            self.report(ParseErrorKind::VarargOutsideVarargFunction);
+        }
+        self.token_node(N::VarargExpr)
+    }
+
+    /// Reads a function expression: `function` and the function's body.
+    fn function_expr(&mut self) -> Done {
+        let line = self.line();
+        let function = self.start();
+        self.bump();
+        self.func_body(line);
+        self.complete(function, N::FunctionExpr)
     }
 
     /// Reads a name or a parenthesized expression, then each field, index, call, and method call
@@ -291,9 +316,17 @@ impl Parser<'_> {
     /// Reads what [`Parser::suffixed_expr`] reads, after which recovery from a token that starts
     /// no such expression skips as `skip` says.
     pub(super) fn suffixed_expr_or_skip(&mut self, skip: Skip) -> Option<Done> {
-        let mut done = self.primary_expr(skip)?;
+        let done = self.primary_expr(skip)?;
+        Some(self.suffixes(done))
+    }
+
+    /// Reads each field, index, call, and method call after `done`, a name or a parenthesized
+    /// expression, and returns the node of the whole. A function of its own, so that its locals
+    /// don't make the frame of [`Parser::suffixed_expr_or_skip`] larger, which nested
+    /// parentheses put on the stack once for each level.
+    fn suffixes(&mut self, mut done: Done) -> Done {
         if done.kind == N::TupleExpr {
-            return Some(done);
+            return done;
         }
         loop {
             let (marker, kind) = match self.current() {
@@ -322,7 +355,7 @@ impl Parser<'_> {
                     self.args();
                     (call, N::CallExpr)
                 }
-                _ => return Some(done),
+                _ => return done,
             };
             done = self.complete(marker, kind);
         }
@@ -334,37 +367,47 @@ impl Parser<'_> {
     /// says.
     fn primary_expr(&mut self, skip: Skip) -> Option<Done> {
         match self.current() {
-            T::Name => {
-                let name = self.start();
-                self.bump();
-                Some(self.complete(name, N::NameExpr))
-            }
-            T::LeftParen => {
-                let line = self.line();
-                let paren = self.start();
-                self.bump();
-                let kind = if self.at(T::RightParen) {
-                    N::TupleExpr
-                } else {
-                    self.bracketed(|parser| {
-                        parser.expr();
-                        if parser.at(T::Comma) {
-                            parser.more_elements(T::RightParen);
-                            N::TupleExpr
-                        } else {
-                            N::ParenExpr
-                        }
-                    })
-                };
-                self.expect_closing(T::RightParen, T::LeftParen, line);
-                Some(self.complete(paren, kind))
-            }
+            T::Name => Some(self.token_node(N::NameExpr)),
+            T::LeftParen => Some(self.paren_expr()),
             _ => {
-                let near = self.near(self.token());
-                self.error_with(ParseErrorKind::UnexpectedSymbol, near, skip);
+                self.unexpected_symbol(skip);
                 None
             }
         }
+    }
+
+    /// Reports the current token as an `unexpected symbol`, and recovers as `skip` says.
+    fn unexpected_symbol(&mut self, skip: Skip) {
+        let near = self.near(self.token());
+        self.error_with(ParseErrorKind::UnexpectedSymbol, near, skip);
+    }
+
+    /// Reads what starts with `(`: a parenthesized expression, `(`, an expression, and `)`, or a
+    /// tuple, which a `,` after the first expression or a `)` right after the `(` makes.
+    ///
+    /// Nested parentheses put this frame on the stack once for each level, so it sets and restores
+    /// [`Parser::in_brackets`] itself, as [`Parser::bracketed`] does, rather than through a
+    /// closure, whose frames would each take more stack for every level.
+    fn paren_expr(&mut self) -> Done {
+        let line = self.line();
+        let paren = self.start();
+        self.bump();
+        let kind = if self.at(T::RightParen) {
+            N::TupleExpr
+        } else {
+            let outer = std::mem::replace(&mut self.in_brackets, true);
+            self.expr();
+            let kind = if self.at(T::Comma) {
+                self.more_elements(T::RightParen);
+                N::TupleExpr
+            } else {
+                N::ParenExpr
+            };
+            self.in_brackets = outer;
+            kind
+        };
+        self.expect_closing(T::RightParen, T::LeftParen, line);
+        self.complete(paren, kind)
     }
 
     /// Reads the elements of a list or a tuple after its first: each `,` and the element after

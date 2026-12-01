@@ -369,10 +369,21 @@ reads a chunk, so 197 levels parse there, and one level more stops (the owner's 
 2026-11-26, of that count everywhere, with no setting). PUC-Rio allows 198 for a file that `lua`
 runs, and one fewer for each C call, such as `pcall`, around `load`, which Lunaferra doesn't
 reproduce. No host can raise the limit, because the parser calls itself for each level, and a
-call stack that overflows ends the process. At 197 levels, a debug build on x86-64 Linux needs at
-most 208 KB of stack, for tuples, and 192 KB for parentheses and calls, as measured on 2026-11-26,
-and the tests also run each construct at its limit on a thread with a 256 KB stack, as ADR-0028
-(the targets, host services, math, and tests of the six platforms) asks.
+call stack that overflows ends the process.
+
+The tests run each construct at its limit, and one level past it, on a thread with a 256 KB stack,
+as ADR-0028 (the targets, host services, math, and tests of the six platforms) asks, and on one
+with 192 KB, so that a quarter of 256 KB stays free for the frames of the code that calls the
+parser. In a debug build, each local of a function takes a slot of its own in the function's
+frame, whichever branch uses it, so the functions that the deepest nesting passes through keep
+what they don't do on every level in functions of their own: the split of a conditional's `if`
+into an `if` statement, the value after its `else`, the fields, indexes, and calls after an
+operand, and the literals, `...`, and errors that end the nesting. Measured on 2026-12-01 with
+Rust 1.100.0 on the x86-64 Linux development machine, as the smallest thread stack, in steps of
+1 KB, on which each construct one level past its limit parses in a debug build, that took a
+conditional whose condition is in parentheses, `x = y if (y if ( ... ) else z) else z`, from
+252 KB to 145 KB, tuples from 196 KB to 120 KB, and parentheses from 187 KB to 111 KB. The most
+that any construct needs is now 170 KB, for local functions.
 
 One level past the limit is a `ParseErrorKind::NestingTooDeep` at the token the parser would have
 read next, with PUC-Rio's message and no `near`. The level isn't counted, and recovery skips that
@@ -836,10 +847,11 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   main chunk, and one level more: parentheses, `do`, `while`, `if`, and `repeat` blocks, a `return`
   in blocks, tables, table fields, function expressions and statements, local functions, unary
   `-`, `not`, `**`, calls, indexes, call statements, assignment targets, and `global` names. It does
-  the same for lists, tuples, f-strings, and conditional expressions, at the depth the rule gives
-  them, on the test's own thread and on one with a 256 KB stack, and checks the error's kind,
-  message, span, and line, its code `P0028`, that the parser goes on after it, and that a nesting
-  far past the limit gives one error.
+  the same for lists, tuples, f-strings, conditional expressions, and conditional expressions whose
+  condition is in parentheses, at the depth the rule gives them, on the test's own thread and on
+  threads with a 256 KB and a 192 KB stack, and checks the error's kind, message, span, and line,
+  its code `P0028`, that the parser goes on after it, and that a nesting far past the limit gives
+  one error.
 - Invariant 6: a property test in `crates/syntax/tests/expression.rs` generates 3,000 expressions
   from the grammar of [`language.md`](language.md#precedence), with every operator, `not`, chained
   comparisons, conditional expressions, and parentheses, and writes beside each the grouping that

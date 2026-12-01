@@ -620,6 +620,14 @@ builds on.
     lexes and parses in 10 s in a debug build, in proportion to its size (0.55 s per MB), and peaks
     at 4.6 GB, which M1.11 addresses. At the limit, a debug build needs at most 208 KB of stack,
     for tuples, after `sub_expr` was kept to one stack frame for each level.
+  - Note: 2026-12-01, found in M2.7: a conditional expression whose condition is in parentheses,
+    `x = y if (y if ( ... ) else z) else z`, which no test nested, needed 252 KB of stack one level
+    past the limit in a debug build, so a caller's own frames could overflow a 256 KB thread. The
+    expression parser's functions on the path of the deepest nesting now keep what they don't do
+    on every level in functions of their own, which took that shape to 145 KB and the most any
+    construct needs to 170 KB, for local functions, as
+    [`specs/syntax.md`](specs/syntax.md#limits) records. `hostile_syntax.rs` nests the
+    shape too, and runs every construct on a 192 KB thread as well as a 256 KB one.
   - Note: Every test that calls `lex` now passes `&Limits::default()`, and each test of
     `Error::SourceTooLong` expects its `limit` too. The two tests that build a source of 4 GB read
     it as a file whose `#` line is all of it: when a mutation removed the lexer's cap on the limit,
@@ -1828,11 +1836,12 @@ scripts within limits, and gets every standard library it grants.
 - [ ] **M3.18 — ci: the interpreter on every target**
   - Note: added on 2026-11-24, when the owner chose all six platforms by the first release
     (ADR-0027).
-  - Note (from M1.8): At 197 levels of nesting, a debug build of the parser needs at most 208 KB of
-    stack on x86-64 Linux, for tuples, and 192 KB for parentheses and calls, and
-    `crates/syntax/tests/hostile_syntax.rs` parses each construct at the limit on a thread with a
-    256 KB stack, as ADR-0028 asks. Each target's frames differ in size, so the test shows whether
-    the margin holds there.
+  - Note (from M1.8): At 197 levels of nesting, a debug build of the parser needs at most 170 KB of
+    stack on x86-64 Linux, for local functions, as measured on 2026-12-01, and
+    `crates/syntax/tests/hostile_syntax.rs` parses each construct at the limit on threads with a
+    256 KB and a 192 KB stack, the first as ADR-0028 asks, the second to keep a quarter of it free
+    for callers. Each target's frames differ in size, so the tests show whether the margin holds
+    there.
   - Note (from M0.3): `cargo xtask coverage` and its tests have run only on x86-64 Linux so far. It
     adds `EXE_SUFFIX` to the names of the LLVM tools, and `xtask/tests/coverage.rs` expects Windows to
     print Cargo's failure status as `exit code: 101`.
