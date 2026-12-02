@@ -9,6 +9,10 @@
 //! register, a constant operand is always on the right, and only an integer is an immediate
 //! operand. Every prototype a test compiles also passes the structural checks of [`check`].
 
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Instant;
+
 use lunaferra_bytecode::{Constant, Instruction, Prototype, UpvalueDesc};
 use lunaferra_compiler::{Error, ErrorKind, Limit, compile};
 use lunaferra_syntax::{CompactTree, Event, Limits, Origin, SourceId, lex, parse};
@@ -2791,14 +2795,52 @@ fn chains_of_100_000_operators_fields_calls_and_logic_compile_without_recursion(
     }
 }
 
+/// Compiles `small` five times and `large` once, on a thread of its own, and returns `large`'s
+/// prototype. It panics once `large` has taken 64 times the shortest time for `small`.
+///
+/// Each test gives `large` 16 times as many of a construct as `small`. A compiler linear in their
+/// number takes about 16 times as long for `large`, and a quadratic one 256 times. The bound of 64
+/// is four times the first and a quarter of the second. On the x86-64 Linux development machine,
+/// `large` took 14 to 26 times as long, in a debug build and under `cargo xtask coverage`, alone
+/// and beside the other tests.
+///
+/// A bound relative to `small` holds on a machine of any speed. The fixed limit of 30 s that it
+/// replaced left about 1.7 times room under coverage on that machine, and failed there once. The
+/// shortest of five runs leaves out a run that other tests slowed. The deadline makes a quadratic
+/// step fail in about a minute instead of running for hours.
+fn prototype_in_proportional_time(small: &str, large: String) -> Prototype {
+    let shortest = (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            let prototype = prototype(small);
+            let time = start.elapsed();
+            drop(prototype);
+            time
+        })
+        .min()
+        .expect("five runs");
+    let (sender, receiver) = mpsc::channel();
+    // The thread may still run when the test fails; the process ends it when it exits. The box
+    // keeps the error that a failed send returns small.
+    thread::spawn(move || sender.send(Box::new(prototype(&large))));
+    match receiver.recv_timeout(shortest * 64) {
+        Ok(prototype) => *prototype,
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "{shortest:?} for the small source, and more than {:?} for the large one",
+            shortest * 64
+        ),
+        Err(RecvTimeoutError::Disconnected) => {
+            panic!("compiling the large source panicked, as the message above says")
+        }
+    }
+}
+
 #[test]
 fn a_long_chain_of_and_joins_its_jumps_in_time_in_proportion_to_its_length() {
     // Appending each jump at the end of a list that grows, as PUC-Rio does, would take five
     // billion steps for these 100,000 jumps.
-    let source = format!("local a = ... return {}a", "a and ".repeat(100_000));
-    let start = std::time::Instant::now();
-    let p = prototype(&source);
-    assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    let chain = |count: usize| format!("local a = ... return {}a", "a and ".repeat(count));
+    let p = prototype_in_proportional_time(&chain(6_250), chain(100_000));
     assert_eq!(listing(&p).len(), 200_004);
 }
 
@@ -2806,11 +2848,12 @@ fn a_long_chain_of_and_joins_its_jumps_in_time_in_proportion_to_its_length() {
 fn a_hundred_thousand_labels_and_gotos_compile_in_time_in_proportion_to_their_number() {
     // Searching the visible labels for each label and each `goto`, as PUC-Rio does, would take
     // ten billion steps for these.
-    let labels: String = (0..100_000).map(|at| format!("::l{at}:: ")).collect();
-    let gotos: String = (0..100_000).map(|at| format!("goto l{at} ")).collect();
-    let start = std::time::Instant::now();
-    let p = prototype(&format!("{labels}{gotos}"));
-    assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    let source = |count: usize| {
+        let labels: String = (0..count).map(|at| format!("::l{at}:: ")).collect();
+        let gotos: String = (0..count).map(|at| format!("goto l{at} ")).collect();
+        format!("{labels}{gotos}")
+    };
+    let p = prototype_in_proportional_time(&source(6_250), source(100_000));
     assert_eq!(p.code.len(), 200_001);
     // The last `goto` jumps back to the first label.
     assert_eq!(listing(&p)[199_998], "Jmp -199999");

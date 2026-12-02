@@ -805,7 +805,9 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   `crates/syntax/tests/hostile_syntax.rs` checks that the time to lex and parse grows in proportion
   to the size, from 1 MB to 16 MB, the default source limit, for seven kinds of input: ordinary
   code, a broken line repeated, nesting at the limit, parentheses and blocks far past it,
-  f-strings, and long strings and comments. It also parses a 16 MB source of few tokens, and each construct nested 25,000 levels
+  f-strings, and long strings and comments. The 16 MB input must finish within 64 times the 1 MB
+  input's time: linear parsing takes about 16 times, and quadratic parsing 256 times. The same
+  file also parses a 16 MB source of few tokens, and each construct nested 25,000 levels
   deep, and checks each tree's round trip. `crates/syntax/tests/lexer.rs` also checks the lexer's
   half of invariant 1: a property test writes out the tokens and trivia of 5,000 generated
   sources, lexed both as a string and as a file, and compares them with the source, and other

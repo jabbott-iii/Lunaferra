@@ -457,7 +457,9 @@ Hints never change what the bytecode does.
   `crates/compiler/tests/generate.rs` compiles, each construct nested as deep as the parser
   accepts, statements that control flow included, on the test's own thread and on one with a
   256 KB stack, and `generate.rs` compiles chains of 100,000 operators, fields, calls, `and`s,
-  `or`s, and comparisons, and 100,000 labels and `goto` statements.
+  `or`s, and comparisons, and 100,000 labels and `goto` statements. The tests of the `and`s and
+  of the labels also check their time: 100,000 must compile within 64 times the time of 6,250,
+  where linear time takes about 16 times and quadratic time 256.
 - The scoping property of [`language.md`](language.md#tests) (its invariant 8):
   `crates/compiler/tests/scoping.rs` generates 2,000 programs of nested functions, assignments,
   locals, blocks, and declarations, and checks each assignment against a model of the scoping

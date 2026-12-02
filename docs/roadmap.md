@@ -637,6 +637,15 @@ builds on.
     limit, or making recovery look back over every token, failed a test, apart from one that made a
     redundant check always pass, which was then removed. The last, a quadratic step, made the
     timing test run for hours, so the test now gives the large input a deadline and fails at it.
+  - Note: 2026-12-01, the owner's choice: the timing test now parses the 16 MB input once, with a
+    deadline of 64 times the 1 MB input's shortest time, as its comment said. The deadline had
+    covered two runs, so each got about 32 times. Under `cargo xtask coverage`, one run takes
+    17–19 times as long and two took 35–39 times, so load from other work that began after the
+    1 MB runs could fail the test. It did once: the 1 MB runs of the `x = = 1` lines took their
+    usual 0.75 s, and the two 16 MB runs more than 48 s, against about 25 s on an idle machine.
+    With 16 memory-copy processes started 4 s into the test, the old code failed, and the new code
+    passed with the 16 MB run at 48 times. The test now takes about 50 s in a debug build, down
+    from 85 s.
   - Note (from M1.7): `CompactTree::build` reads the events with a stack of the nodes that are
     open, so it needs no limit of its own, and builds and drops 100,000 nested parentheses in
     `crates/syntax/tests/compact.rs`. The hostile-input tests can build each valid input's compact
@@ -1138,6 +1147,8 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `lunaferra-compiler`. The `parser` fuzz target now compiles each valid input twice, and 60 s
     from seed 0 ran 188,000 inputs with no failure. Code generation for 100,000 `and`s takes about
     0.2 s in a debug build on the x86-64 Linux development machine.
+  - Note: 2026-12-01, the owner's choice: the test of 100,000 `and`s now compares their time with
+    that of 6,250, not with a fixed 30 s, as the note on M2.7 of the same day says.
   - Note (from M2.19): `lunaferra_math::pow(x, y)` gives the float result of `x ** y`, for the
     folder here and the VM in M2.9 alike, and its special values follow Annex F of the C standard,
     such as `inf` for `pow(0, -1)`.
@@ -1226,6 +1237,14 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     function of `crates/compiler/tests/generate.rs` that nests that shape overflowed its 256 KB
     thread (ADR-0028). The statements stay in a function of their own, and a change of its own the
     same day cut the parser's frames, as the note on M1.8 says.
+  - Note: 2026-12-01, the owner's choice: the tests of 100,000 labels and `goto` statements here
+    and of 100,000 `and`s from M2.6 now compile 6,250 of each five times, then 100,000 once on a
+    thread of its own. Each fails once the large source takes 64 times the small one's shortest
+    time. Their fixed limit of 30 s left about 1.7 times room under `cargo xtask coverage`, where
+    the labels' test took 17.6 s alone and failed once. On one core shared with one busy process,
+    the old labels' test passed, and with two it failed; the new bound held with four, at 17 and 23
+    times. The large sources take 14–26 times as long as the small ones, in a debug build and
+    under coverage.
   - Note (from M2.6): `compile` returns `ErrorKind::NotCompiledYet` for `if`, `while`, `repeat`,
     both `for` loops, `goto`, labels, `break`, and `<close>` variables, from `statement` and `local`
     in `crates/compiler/src/generate.rs`; this task compiles them and removes the kind, its

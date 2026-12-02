@@ -407,12 +407,18 @@ fn parses_inputs_of_each_kind_in_time_proportional_to_their_size() {
     // An input 16 times as large takes about 16 times as long to parse if parsing is linear, and
     // 256 times as long if it is quadratic. The large input is 16 MB, the default source limit.
     // On the x86-64 Linux machine where this was written, each kind took 17 to 19 times as long,
-    // the rest from caches that the larger input outgrows. The bound of 64 times leaves room for
-    // that and for a machine's noise, whatever its speed, and still catches a quadratic step; the
-    // shortest of a few runs of each leaves out a run that other tests slowed. The large input is
-    // parsed on a thread of its own, and the test fails once that bound has passed, so a quadratic
-    // step fails it in less than a minute instead of running for days. A debug build parses about
-    // 2.5 MB of dense code a second on that machine, so the test takes about 85 s there.
+    // in a debug build and under `cargo xtask coverage` alike, the rest from caches that the
+    // larger input outgrows. The bound of 64 times, four times linear and a quarter of quadratic,
+    // leaves room for that and for a machine's noise, whatever its speed, and still catches a
+    // quadratic step. The small input's time is the shortest of five runs, which leaves out a run
+    // that other work slowed.
+    //
+    // The large input is parsed once, on a thread of its own, and the test fails once that bound
+    // has passed, so a quadratic step fails it in less than a minute instead of running for days.
+    // The deadline covers every run the thread makes, so a second run would halve the bound for
+    // each. With two runs, load that began after the small input's runs and slowed the large
+    // input's by about 1.7 times was enough to fail the test. A debug build parses about 2.5 MB of
+    // dense code a second on that machine, so the test takes about 50 s there.
     const SMALL: usize = 1024 * 1024;
     const LARGE: usize = 16 * SMALL;
     let nested = format!("x = {}1{}\n", "(".repeat(195), ")".repeat(195));
@@ -430,7 +436,7 @@ fn parses_inputs_of_each_kind_in_time_proportional_to_their_size() {
         let small = parse_time(&small, 5);
         let (sender, receiver) = mpsc::channel();
         // The thread may still run when the test fails; the process ends it when it exits.
-        thread::spawn(move || sender.send(parse_time(&large, 2)));
+        thread::spawn(move || sender.send(parse_time(&large, 1)));
         let large = receiver.recv_timeout(small * 64);
         assert!(
             large.is_ok(),
