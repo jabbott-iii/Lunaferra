@@ -1,8 +1,11 @@
 //! Tests of tables through the crate's public API: `#` against the output PUC-Rio Lua 5.5.1
-//! recorded for the length conformance script's twin, the order of keys under a seed, work units
-//! for keys crafted to collide, keys, entries, references, `next`, and errors.
+//! recorded for the length conformance script's twin, the order of keys under a seed, functions
+//! among them, work units for keys crafted to collide, keys, entries, references, `next`, and
+//! errors.
 
-use lunaferra_vm::{Arenas, Error, Handle, Heap, Value};
+use lunaferra_compiler::compile;
+use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
+use lunaferra_vm::{Arenas, Error, Handle, Heap, NativeCall, Value, Vm};
 
 /// The bytes a table's object counts.
 const TABLE: u64 = 88;
@@ -243,18 +246,55 @@ fn describe(heap: &Heap, key: Value) -> String {
     }
 }
 
-/// Builds a table with strings, tables, integers, floats, and booleans as keys in a heap with
-/// `seed`, and returns the keys in the order `next` visits them.
+/// Returns `count` Lua functions that a chunk run in `vm` makes, as counted references the caller
+/// owns.
+fn lua_functions(vm: &mut Vm, count: usize) -> Vec<Value> {
+    let source = format!("return {}", vec!["function() end"; count].join(", "));
+    let bytes = source.as_bytes();
+    let lexed =
+        lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
+    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).expect("the source parses");
+    let chunk = vm
+        .load(compile(bytes, &lexed, &tree).expect("the source compiles"))
+        .expect("the chunk loads");
+    let functions = vm.call(chunk, &[]).expect("the chunk runs");
+    vm.heap_mut().release(chunk).expect("a release");
+    functions
+}
+
+/// Does nothing: a native function to use as a key.
+fn nothing(_: &mut NativeCall<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Returns the bytes a state with `seed` counts once it has made 6 Lua functions and released
+/// them.
+fn settled(seed: u64) -> u64 {
+    let mut vm = Vm::with_seed(seed).expect("a state");
+    for function in lua_functions(&mut vm, 6) {
+        vm.heap_mut().release(function).expect("a release");
+    }
+    vm.heap().bytes()
+}
+
+/// Builds a table with strings, tables, Lua functions, native functions, integers, floats, and
+/// booleans as keys in a state with `seed`, and returns the keys in the order `next` visits them.
 fn order(seed: u64) -> Vec<String> {
-    let mut heap = Heap::with_seed(seed);
-    let t = table(&mut heap, 0, 0);
+    let mut vm = Vm::with_seed(seed).expect("a state");
+    let functions = lua_functions(&mut vm, 6);
+    let heap = vm.heap_mut();
+    let t = table(heap, 0, 0);
     let mut keys = Vec::new();
     for index in 0..24 {
-        keys.push(string(&mut heap, format!("key {index}").as_bytes()));
+        keys.push(string(heap, format!("key {index}").as_bytes()));
     }
-    keys.push(string(&mut heap, &[b'l'; 50]));
+    keys.push(string(heap, &[b'l'; 50]));
     for _ in 0..12 {
-        keys.push(Value::Table(table(&mut heap, 0, 0)));
+        keys.push(Value::Table(table(heap, 0, 0)));
+    }
+    keys.extend(functions);
+    for _ in 0..6 {
+        keys.push(heap.create_native(nothing).expect("a native function"));
     }
     keys.extend([
         Value::Integer(-5),
@@ -263,12 +303,12 @@ fn order(seed: u64) -> Vec<String> {
         Value::Boolean(true),
     ]);
     for (value, &key) in (0..).zip(&keys) {
-        set(&mut heap, t, key, Value::Integer(value));
+        set(heap, t, key, Value::Integer(value));
         heap.release(key).expect("a release");
     }
-    let visited = keys_of(&mut heap, t);
+    let visited = keys_of(heap, t);
     heap.release(Value::Table(t)).expect("a release");
-    assert_eq!(heap.bytes(), 0);
+    assert_eq!(heap.bytes(), settled(seed));
     visited
 }
 
@@ -283,9 +323,9 @@ fn keys_of(heap: &mut Heap, table: Handle) -> Vec<String> {
 #[test]
 fn two_heaps_with_the_same_seed_visit_a_tables_keys_in_the_same_order() {
     let first = order(7);
-    assert_eq!(first.len(), 41);
+    assert_eq!(first.len(), 53);
     assert_eq!(order(7), first);
-    // Another seed puts strings and tables in other nodes.
+    // Another seed puts strings, tables, and functions in other nodes.
     assert_ne!(order(8), first);
 }
 

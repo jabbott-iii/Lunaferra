@@ -1,0 +1,159 @@
+//! The register stack: the slots that hold every running Lua function's registers, and the
+//! arguments and results of each call. It is a module of its own because every slot holds a
+//! counted reference, so each write releases the value it replaces, and because the stack's
+//! growth is counted and bounded like any other buffer's.
+
+use std::mem;
+
+use crate::meter::{self, Meter};
+use crate::{Arenas, Error, Heap, Value};
+
+/// The most slots the stack holds: PUC-Rio Lua 5.5.1's `LUAI_MAXSTACK`. A call that needs more
+/// raises `stack overflow`, as PUC-Rio's does.
+pub(crate) const MAX_SLOTS: usize = 1_000_000;
+
+/// The bytes each slot of the stack's capacity counts: a [`Value`].
+const SLOT_CHARGE: u64 = 16;
+
+/// The register stack of a state.
+///
+/// Its length is the end of the slots in use. Each slot below it holds a counted reference, `nil`
+/// in a slot that holds nothing, and a slot past it holds nothing. Reading past the end gives
+/// `nil`, and writing past it drops the value, so code that breaks the bytecode's rules can't make
+/// the stack panic.
+#[derive(Debug, Default)]
+pub(crate) struct Stack {
+    slots: Vec<Value>,
+}
+
+impl Stack {
+    /// Returns an empty stack, which allocates nothing until it first grows.
+    pub(crate) const fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    /// Returns the number of slots in use.
+    pub(crate) const fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the value in `slot`, without a reference of its own: `nil` past the end.
+    pub(crate) fn get(&self, slot: usize) -> Value {
+        self.slots.get(slot).copied().unwrap_or(Value::Nil)
+    }
+
+    /// Returns the `len` values from `start`, or as many of them as are in use.
+    pub(crate) fn slice(&self, start: usize, len: usize) -> &[Value] {
+        let start = start.min(self.slots.len());
+        let end = start.saturating_add(len).min(self.slots.len());
+        self.slots.get(start..end).unwrap_or(&[])
+    }
+
+    /// Makes the stack at least `len` slots long, filling the new slots with `nil`, and charges
+    /// `meter` 16 bytes for each slot of capacity it adds. The capacity grows by the rule of the
+    /// memory spec, or to `len` when that is more.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StackOverflow`] when `len` is more than 1,000,000, and
+    /// [`Error::OutOfMemory`] when the system refuses the allocation.
+    pub(crate) fn ensure(&mut self, len: usize, meter: &mut Meter) -> Result<(), Error> {
+        if len <= self.slots.len() {
+            return Ok(());
+        }
+        if len > MAX_SLOTS {
+            return Err(Error::StackOverflow);
+        }
+        meter::reserve(&mut self.slots, len, MAX_SLOTS, SLOT_CHARGE, meter)
+            .map(|()| self.slots.resize(len, Value::Nil))
+    }
+
+    /// Puts `value`, a counted reference that the stack takes over, in `slot`, and releases the
+    /// value the slot held. A slot past the end can't hold it, so `value` is released instead.
+    pub(crate) fn put(&mut self, slot: usize, value: Value, heap: &mut Heap) -> Result<(), Error> {
+        let old = match self.slots.get_mut(slot) {
+            Some(place) => mem::replace(place, value),
+            None => value,
+        };
+        heap.release(old)
+    }
+
+    /// Takes the value out of `slot`, leaving `nil`, with the counted reference it held: `nil`
+    /// past the end.
+    pub(crate) fn take(&mut self, slot: usize) -> Value {
+        self.slots.get_mut(slot).map_or(Value::Nil, mem::take)
+    }
+
+    /// Ends the slots in use at `len`, releasing the value of each slot past it. A stack no
+    /// longer than `len` is left as it is. Every value is released, even after one fails.
+    pub(crate) fn truncate(&mut self, len: usize, heap: &mut Heap) -> Result<(), Error> {
+        let start = len.min(self.slots.len());
+        let mut released = Ok(());
+        for value in self.slots.drain(start..) {
+            released = released.and(heap.release(value));
+        }
+        released
+    }
+
+    /// Puts `value`, a counted reference that the stack takes over, in a new slot at the end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StackOverflow`] or [`Error::OutOfMemory`] as [`Stack::ensure`] does, and
+    /// releases `value` then.
+    pub(crate) fn push(&mut self, value: Value, heap: &mut Heap) -> Result<(), Error> {
+        let len = self.slots.len();
+        match self.ensure(len + 1, &mut heap.meter) {
+            Ok(()) => self.put(len, value, heap),
+            Err(error) => heap.release(value).and(Err(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_takes_the_size_of_a_value() {
+        assert!(size_of::<Value>() as u64 <= SLOT_CHARGE);
+    }
+
+    #[test]
+    fn the_stack_grows_by_the_rule_and_counts_its_capacity() {
+        let (mut stack, mut heap) = (Stack::new(), Heap::with_seed(0));
+        stack.ensure(3, &mut heap.meter).unwrap();
+        assert_eq!((stack.len(), heap.bytes()), (3, 4 * SLOT_CHARGE));
+        stack.ensure(2, &mut heap.meter).unwrap();
+        assert_eq!(stack.len(), 3);
+        stack.ensure(30, &mut heap.meter).unwrap();
+        assert_eq!((stack.len(), heap.bytes()), (30, 30 * SLOT_CHARGE));
+        assert_eq!(stack.slice(28, 5), [Value::Nil; 2]);
+    }
+
+    #[test]
+    fn the_stack_stops_at_a_million_slots() {
+        let (mut stack, mut heap) = (Stack::new(), Heap::with_seed(0));
+        stack.ensure(MAX_SLOTS, &mut heap.meter).unwrap();
+        assert_eq!(
+            stack.ensure(MAX_SLOTS + 1, &mut heap.meter),
+            Err(Error::StackOverflow)
+        );
+        let string = heap.create_string(b"dropped").unwrap();
+        let before = heap.bytes();
+        assert_eq!(stack.push(string, &mut heap), Err(Error::StackOverflow));
+        // The value pushed was released.
+        assert!(heap.bytes() < before);
+    }
+
+    #[test]
+    fn a_write_past_the_end_releases_the_value() {
+        let (mut stack, mut heap) = (Stack::new(), Heap::with_seed(0));
+        let string = heap.create_string(b"lost").unwrap();
+        stack.put(5, string, &mut heap).unwrap();
+        assert_eq!(heap.bytes(), 0);
+        assert_eq!(stack.get(5), Value::Nil);
+        assert_eq!(stack.take(5), Value::Nil);
+        assert_eq!(stack.slice(7, 2), []);
+    }
+}

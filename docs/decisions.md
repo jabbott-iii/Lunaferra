@@ -2350,3 +2350,57 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** M2.9's run of the folding comparison through the VM finds a value that the
   evaluator in the test and the folder agreed on and the VM doesn't, or M5.1's benchmarks show
   joins of constants longer than 40 bytes among the costs that keep a budget out of reach.
+
+## ADR-0046 — Run every instruction but the operators in M2.8, with native functions that can't call back
+
+- **Status:** Accepted
+- **Date:** 2026-12-01
+- **Context:**
+  - M2.8 builds the interpreter loop, frames, calls, returns, multiple results, varargs, named
+    vararg tables, and proper tail calls ([`specs/vm.md`](specs/vm.md#the-interpreter)). Later
+    tasks build the rest of what the instructions mean: M2.9 the operators and the tests of truth,
+    M2.10 metamethods, M2.11 errors as values with their positions and variable names, and M2.18
+    lists and tuples. The loop must do something with every opcode before those tasks land.
+  - M2.8's first `Accept` line asks that 10,000,000 tail calls in a loop use the stack of one. A
+    Lua loop that counts down needs `-` and a comparison, which M2.9 builds.
+  - [`specs/vm.md`](specs/vm.md#the-interpreter) says the interpreter calls native functions, the
+    ones written in Rust, but no task names building them, and M2.13's base library needs them.
+  - ADR-0045 (a partial `compile` in M2.6) settled the same kind of split for the compiler, with an
+    error of a kind of its own for each statement M2.7 built.
+  - On 2026-12-01 the agent asked the owner two questions: what M2.8's loop does with the
+    instructions later tasks own, and how much of native functions M2.8 builds.
+- **Decision** (the owner chose the first answer to each question on 2026-12-01):
+  - M2.8's interpreter runs every instruction but the operators, from `ADD` to `LEN`; the tests,
+    from `EQ` to `TESTSET`, and `NOT`; the f-string instructions `REPR`, `FORMAT`, and `JOIN`; and
+    the list instructions `NEWLIST`, `APPEND`, and `TUPLE`. Each of those raises
+    `Error::NotRunYet`, which names its opcode, until M2.9 or M2.18 builds it; M2.18 removes the
+    kind. Tables are read and written without metamethods, so indexing a value that isn't a table
+    or calling one that isn't a function raises PUC-Rio Lua 5.5.1's message without the variable's
+    name, and a `<close>` variable takes only `nil` and `false`.
+  - M2.8 builds native functions as calls that run to their end: a `NativeFunction` is a Rust
+    `fn` that gets a `NativeCall`, which holds its arguments and the heap, and pushes its results.
+    It can't call back into Lua until M2.11 and M2.12 settle how `pcall` calls a function and how a
+    coroutine yields across a native call. The test of tail calls counts down with a native
+    function.
+- **Consequences:**
+  - Good: each later task adds meanings to a loop that already runs every other instruction, and
+    its tests already have a way to run code.
+  - Good: the test of tail calls runs with M2.8 alone.
+  - Good: a native function never runs the interpreter inside itself, so nested calls never use
+    the Rust stack, and no limit on nested native calls is needed until natives can call back.
+  - Bad: until M2.9, a script can't compute, compare, or branch on a value, so M2.8's tests reach
+    their results with loops, tables, and native functions.
+  - Bad: the native function API changes when M2.11 and M2.12 let natives call Lua. No crate is
+    published, so the change breaks no one.
+  - Follow-up: M2.9 runs the operators and the tests of truth, and M2.18 the list instructions,
+    each removing its opcodes from the error; M2.10 adds metamethods to indexing, calls, and
+    `<close>`; M2.11 adds positions and variable names to runtime errors; M2.11 and M2.12 let a
+    native function call Lua.
+- **Alternatives considered:**
+  - For the instructions, running the number-only forms of the operators and tests in M2.8, which
+    splits each operator between two tasks; or building every operator in M2.8, which merges M2.9
+    into it.
+  - For native functions, building none until M2.13, which leaves the test of tail calls needing
+    the operators of M2.9.
+- **Revisit when:** M2.11's `pcall` or M2.12's coroutines need a native function to call Lua in a
+  way that `NativeCall` can't grow to allow.

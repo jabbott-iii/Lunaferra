@@ -38,7 +38,12 @@ bytes or fewer. Each state hashes its strings under a seed of its own, random un
 one, so a script can't choose strings that collide. Its tables keep the values of the keys 0 to
 n − 1 in an array and the other keys in a hash part laid out as PUC-Rio Lua 5.5.1's, so that the
 length operator `#` gives PUC-Rio's answer for a table with holes; each probe of a hash table past
-the first counts as a unit of work, which the instruction limit will count. The compiler's crate
+the first counts as a unit of work, which the instruction limit will count. The VM also runs
+compiled code: calls, returns, functions that take any number of arguments and return any number
+of results, tail calls that run a loop of any length in the space of one call, closures that share
+the locals they capture, tables, both kinds of `for` loop, and functions written in Rust. It runs
+every instruction but the operators and the tests of truth, which the next task builds, and those
+of f-strings, lists, and tuples. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -58,8 +63,8 @@ lexer and the parser, whose target also resolves and compiles each valid input, 
 fuzzer itself. The four conformance scripts, `hello.lua`,
 `lexer.lua`, `syntax_errors.lua`, and `length.lua`, have their twins' output recorded, and wait
 for the conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.8 in the
-[roadmap](docs/roadmap.md), which builds the interpreter loop, calls, and varargs.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.9 in the
+[roadmap](docs/roadmap.md), which builds the operators and number printing.
 
 ## What is planned
 

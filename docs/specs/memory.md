@@ -88,9 +88,11 @@ enum Value {
     List(Handle),
     Tuple(Handle),
     Set(Handle),
-    Function(Handle),
+    Function(Handle),   // a Lua closure
+    Native(Handle),     // a native function
     Userdata(Handle),
     Thread(Handle),
+    Unassigned,         // the mark of a function-wide local not yet assigned
 }
 ```
 
@@ -99,7 +101,12 @@ no C API (ADR-0017). Classes and instances appear as variants of their own once 
 how `type` reports them.
 
 Built in M2.3 as `lunaferra_vm::Value`, with `Nil`, `Boolean`, `Integer`, `Float`, and `String`,
-and M2.4 added `Table`. Each later task adds the variant of the object it builds, so the enum is
+and M2.4 added `Table`. M2.8 added `Function`, for a Lua closure; `Native`, for a native function,
+which has an arena of its own, so a handle alone doesn't say which arena it names; and
+`Unassigned`, the mark that `UNASSIGN` puts in the register of a function-wide local that no
+assignment has reached yet. No script sees `Unassigned`: `CHECKASSIGNED` raises an error when it
+reads one ([`bytecode.md`](bytecode.md#function-wide-locals-and-global-declarations)), and it holds
+no object. Each later task adds the variant of the object it builds, so the enum is
 `#[non_exhaustive]` until the last one joins. `lunaferra_vm::Heap` implements `Arenas` with
 `Value` as its counted reference.
 
@@ -130,7 +137,11 @@ Every place that holds a `Value` holds a counted reference:
 
 Copying a value into one of these increments its count, and overwriting or dropping one decrements
 it. The string intern table names its strings without counting them: a short string leaves it when
-its last counted reference goes ([`vm.md`](vm.md#strings)). A count that would pass `u32::MAX`
+its last counted reference goes ([`vm.md`](vm.md#strings)). So does the list of open upvalue cells:
+a cell that every closure let go of is freed while its local's frame still runs, and the next
+closure that captures the local gets a new cell (M2.8). Each closure holds a counted reference to
+its prototype and to each of its cells, and each prototype to its constants and to the prototypes
+of the functions nested in it. A count that would pass `u32::MAX`
 stays at `u32::MAX`, and that object is freed only when the state is dropped. The memory limit
 makes this unreachable in practice, because four billion references need at least 64 GB.
 
@@ -155,8 +166,10 @@ the same order. A dying object keeps its slot and its charge until the loop take
 to it is already stale.
 
 `lunaferra_vm::Heap` takes from its arenas in the order of the table in "Objects and arenas":
-strings, then tables (M2.4). A freed table decrements each value it held and the key of each entry
-it hadn't deleted; it decrements them all even when one fails, and returns the first error.
+strings, prototypes, tables, closures, native functions, then upvalue cells (M2.4, M2.8). A freed
+table decrements each value it held and the key of each entry it hadn't deleted; a freed prototype
+its constants and its children; a freed closure its prototype and its cells; and a freed cell that
+was closed its value. Each decrements them all even when one fails, and returns the first error.
 
 ### Finalizers
 
@@ -348,10 +361,22 @@ Each task that builds a kind of object or a buffer records its charges here:
 | A string | 48 bytes for its object, and 1 for each of its bytes | M2.3 |
 | An entry of the string intern table | 32 bytes for each short string the table holds: four thirds of a bucket of 24 bytes, the buckets each entry takes when the table is fullest, at 3/4 | M2.3 |
 | A table | 88 bytes for its object, 16 for each slot of its array part, and 40 for each node of its hash part: two values and a link | M2.4 |
+| A prototype | 232 bytes for its object; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, and 16 and its bytes for each upvalue's name | M2.8 |
+| A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
+| A native function | 24 bytes for its object | M2.8 |
+| An upvalue cell | 40 bytes for its object | M2.8 |
+| The register stack | 16 bytes for each slot of its capacity, which grows by the rule above, or to the slots a call needs when that is more, up to 1,000,000 slots | M2.8 |
+| The list of frames that wait for a call to return | 64 bytes for each frame of its capacity | M2.8 |
+| The list of open upvalue cells | 16 bytes for each entry of its capacity: a slot and a handle | M2.8 |
 
 The intern table's buckets grow by the rule above, before an entry would fill more than 3/4 of
 them, and never shrink. Like an arena's free slots, its empty buckets count nothing beyond the
 entries' charges.
+
+A prototype's parts count by their lengths, as the compiler made them: a prototype never grows, so
+the same chunk counts the same bytes on every target. The register stack and the lists of frames
+and open cells keep their capacity once they have grown, so a state's bytes show the deepest its
+calls went.
 
 A table's parts don't follow the rule above: they take the sizes PUC-Rio Lua 5.5.1 gives them, so
 that `#` gives PUC-Rio's border ([`vm.md`](vm.md#sizes)). A constructor asks for the slots and the

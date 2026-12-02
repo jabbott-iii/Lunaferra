@@ -197,6 +197,73 @@ A call pushes a frame with a base register and a return address; a tail call reu
 proper tail calls use no stack. Native functions, the ones written in Rust, are called with a view
 of their argument registers and return values the same way.
 
+Built in M2.8 as `lunaferra_vm::Vm`, a state that holds a heap, the register stack, the frames of
+the running Lua functions, and the table of globals. `Vm::load` puts a chunk's main prototype, and
+each prototype nested in it, in the heap's prototypes arena, and returns a Lua function of it whose
+first upvalue is the table of globals, its `_ENV`, and whose other upvalues are `nil`, as PUC-Rio's
+`lua_load` sets them. `Vm::call` calls a function with arguments and returns its results. The loop
+runs every instruction of [`bytecode.md`](bytecode.md) but the operators, the tests of truth, and
+the instructions of f-strings, lists, and tuples, each of which raises `Error::NotRunYet` until
+M2.9 or M2.18 builds it (ADR-0046: every instruction but the operators in M2.8, with native
+functions that can't call back). The code settled what the design left open:
+
+- **One stack, and no recursion in Rust.** Every frame's registers live in one register stack,
+  each slot of which holds a counted reference. A call keeps the function in a slot and its
+  arguments after it, and a Lua function's registers start after the function, so the arguments
+  are its first registers. A call of a Lua function suspends the caller's frame in a list and
+  makes the callee's the running one, and a return makes the caller's the running one again, so
+  nesting depth costs no Rust stack. A call that would need more than 1,000,000 slots, PUC-Rio Lua 5.5.1's
+  `LUAI_MAXSTACK`, raises `stack overflow`, as PUC-Rio's does.
+- **Results go to the function's slot.** A return moves its results down to the slot of the
+  function it returns from, keeps as many as the caller asked for, with `nil` for each one missing,
+  and releases every value above them. A call that keeps every result sets the top after the last.
+- **A tail call reuses the frame.** `TAILCALL` closes the frame's cells, moves the function and its
+  arguments down to the frame's function slot, and sets up the callee's frame there, so a loop of
+  tail calls of any length runs in the stack of one call.
+- **A vararg function's frame starts after all its arguments.** Its fixed parameters move up to its
+  first registers, and its extra arguments stay below them, where `VARARG` copies them from, as
+  PUC-Rio Lua 5.4's `luaT_adjustvarargs` lays them out. `VARARGPACK` makes a named vararg table
+  with an array part of exactly the extra arguments and one node, and stores `n` before the values,
+  as PUC-Rio Lua 5.5.1's `createvarargtab` does, so `#` gives PUC-Rio's border for a table with
+  holes. `VARARGTAB` reads `n`
+  from the table, and raises `vararg table has no proper 'n'` unless it is an integer from 0 to
+  1,073,741,823, as PUC-Rio Lua 5.5.1's `getnumargs` does.
+- **Captured locals live in cells.** A closure's upvalue is a cell, which is open while the local's
+  frame runs and names its stack slot, and closed once a return, a `CLOSE`, or an error leaves the
+  local's scope, when it takes the slot's value. Closures made in one frame that capture the same
+  local share its cell. The list of open cells, sorted by slot, names its cells without counting
+  them, so a cell that every closure let go of is freed while its frame runs, and a later closure
+  gets a new one.
+- **A native function runs to its end.** A `NativeFunction` is a Rust `fn` that gets a
+  `NativeCall`: its arguments, borrowed from the stack, and the heap. It pushes its results with
+  `NativeCall::push`, and an error it returns is raised where it was called. It can't call back
+  into Lua until M2.11 and M2.12 settle how `pcall` calls a function and how a yield crosses a
+  native call (ADR-0046).
+- **The loops.** `FORPREP` and `FORLOOP` keep PUC-Rio Lua 5.5.1's state in the loop's registers,
+  as [`bytecode.md`](bytecode.md#loops) lays it out, with Lunaferra's half-open range: an integer
+  loop counts its passes before the first from the last integer before the stop, so a stop of
+  `i64::MIN` with a positive step, or a NaN, makes no pass, and a float stop above every integer
+  lets the loop run to `i64::MAX`. A float loop runs while its variable is below the stop for a
+  positive step and above it otherwise, so a NaN ends it. A start, stop, or step that isn't a number
+  raises PUC-Rio's `bad 'for' initial value (number expected, got string)`, naming the limit or the
+  step in PUC-Rio's order, and a step of 0 raises `'for' step is zero`. `TFORCALL` calls the
+  iterator as `CALL` calls a function, so a Lua iterator runs in the same loop too.
+- **`<close>` variables take `nil` and `false` only.** `TBC` and `TFORPREP` raise
+  `variable 'x' got a non-closable value` for any other value, naming the local that holds the
+  register at that instruction in the debug information, or `?` when none does, as PUC-Rio's
+  `luaG_findlocal` does. Until M2.10 adds `__close`, no value can be closed.
+- **Tables are raw.** Indexing a value that isn't a table raises `attempt to index a nil value`,
+  and calling a value that isn't a function `attempt to call a nil value`, with the value's type,
+  until M2.10 adds `__index`, `__newindex`, and `__call`. `SETLIST` first grows the table's array
+  part to hold every value it stores, as PUC-Rio's `luaH_resizearray` does.
+- **Errors.** An error stops the host's call, closes the cells of the locals its frames captured, so
+  closures made in it keep their values, and releases every value its frames held. Its message has
+  no `chunk:line:` before it and no variable name after it until M2.11.
+- **Code that breaks the bytecode's rules.** A word that decodes to no instruction, a jump outside
+  the code, a missing `EXTRA` word, or an index past a prototype's children raises
+  `Error::InvalidCode`, an internal error, and a register, constant, or upvalue past the last reads
+  `nil`. No prototype panics the interpreter.
+
 Operators follow [`language.md`](language.md#meanings): integer operations wrap around on overflow,
 `//` and `%` round toward minus infinity, `**` of two integers gives an integer when the exponent
 isn't negative, `>>` keeps the sign, division by zero raises an error, and nothing converts between
@@ -301,8 +368,15 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `crates/vm/src/table.rs` check node layouts, sizes after a rehash, each path of `#`, and the
   float hash against the values PUC-Rio Lua 5.5.1's code gives.
 - Invariant 2: the `interpreter` fuzz target runs generated programs under instruction and memory
-  limits.
-- Invariant 3: `tests/conformance/tail_calls.lua`, and a unit test that measures the frame count.
+  limits (M2.16). `crates/vm/tests/hostile_code.rs` runs prototypes built by hand that break each
+  rule of the verifier that the interpreter meets, and checks that each raises
+  `Error::InvalidCode` or reads `nil`.
+- Invariant 3: `tests/conformance/tail_calls.lua`, once the conformance runner of M2.14 runs it,
+  and a unit test that measures the frame count. Built in M2.8:
+  `a_chain_of_tail_calls_suspends_no_frame` in `crates/vm/src/vm.rs` runs a chain of 150 tail
+  calls and checks that no frame waits, and
+  `ten_million_tail_calls_in_a_loop_use_the_stack_of_one` in `crates/vm/tests/interpreter.rs`
+  checks that a loop of 10,000,000 tail calls ends with the bytes of a loop of one.
 - Invariant 6: the conformance runner runs every script with specialization on and off and
   compares both outputs and logs (M5.10).
 - Invariant 7: a property test builds strings and lists by `+` with and without other holders and
@@ -318,8 +392,8 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `crates/vm/src/hash.rs` check the same code run as SipHash-2-4 against the standard library's
   `SipHasher` and the SipHash paper's test vector, and SipHash-1-3 against CPython 3.12's hashes.
 - Invariant 11: `crates/vm/tests/tables.rs` builds a table with strings, tables, integers, floats,
-  and booleans as keys in two heaps with one seed, and compares the orders `next` gives; another
-  seed gives another order. M2.8 adds functions as keys.
+  booleans, and, since M2.8, Lua and native functions as keys in two states with one seed, and
+  compares the orders `next` gives; another seed gives another order.
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

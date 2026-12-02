@@ -1,6 +1,8 @@
 //! The count of a heap's bytes, and the rule by which its buffers grow. Both live here because they
 //! decide together how much memory a state counts, the same way on every target (ADR-0021).
 
+use crate::Error;
+
 /// Counts the bytes a heap holds, by the fixed charges of the memory spec's "Memory accounting".
 ///
 /// The count never comes from `size_of`, `Vec::capacity`, or the allocator, so the same
@@ -43,6 +45,33 @@ impl Meter {
 
 /// The capacity a buffer takes when it first grows.
 pub(crate) const MIN_CAPACITY: usize = 4;
+
+/// Returns the bytes `len` elements count at `each` bytes apiece.
+pub(crate) fn charge(len: usize, each: u64) -> u64 {
+    u64::try_from(len).map_or(u64::MAX, |len| len.saturating_mul(each))
+}
+
+/// Makes room in `buffer` for `len` elements, which is at most `max`, and charges `meter` `each`
+/// bytes for each element of capacity it adds. A buffer with room already is left as it is; any
+/// other grows by [`grown`]'s rule, or to `len` when that is more, and reserves exactly that
+/// capacity, so a refused allocation is an error instead of an abort.
+pub(crate) fn reserve<T>(
+    buffer: &mut Vec<T>,
+    len: usize,
+    max: usize,
+    each: u64,
+    meter: &mut Meter,
+) -> Result<(), Error> {
+    let capacity = buffer.capacity();
+    if len <= capacity {
+        return Ok(());
+    }
+    let target = grown(capacity, max).map_or(len, |grown| grown.max(len));
+    buffer
+        .try_reserve_exact(target - buffer.len())
+        .map_err(Error::from)
+        .map(|()| meter.charge(charge(target - capacity, each)))
+}
 
 /// Returns the capacity that a full buffer of `capacity` elements grows to: twice its capacity, at
 /// least [`MIN_CAPACITY`], and at most `max`. Returns `None` when `capacity` is already `max` or
@@ -100,6 +129,37 @@ mod tests {
         assert_eq!(grown(6, 10), Some(10));
         assert_eq!(grown(0, 2), Some(2));
         assert_eq!(grown(usize::MAX - 1, usize::MAX), Some(usize::MAX));
+    }
+
+    #[test]
+    fn a_reservation_grows_by_the_rule_and_charges_what_it_adds() {
+        let (mut buffer, mut meter) = (Vec::<u64>::new(), Meter::new());
+        reserve(&mut buffer, 1, 100, 8, &mut meter).unwrap();
+        assert_eq!((buffer.capacity(), meter.bytes()), (4, 32));
+        // Room enough already: nothing changes.
+        reserve(&mut buffer, 4, 100, 8, &mut meter).unwrap();
+        assert_eq!((buffer.capacity(), meter.bytes()), (4, 32));
+        // Doubling gives 8, but 20 are asked for.
+        reserve(&mut buffer, 20, 100, 8, &mut meter).unwrap();
+        assert_eq!((buffer.capacity(), meter.bytes()), (20, 160));
+        reserve(&mut buffer, 21, 30, 8, &mut meter).unwrap();
+        assert_eq!((buffer.capacity(), meter.bytes()), (30, 240));
+    }
+
+    #[test]
+    fn a_refused_reservation_charges_nothing() {
+        let (mut buffer, mut meter) = (Vec::<u64>::new(), Meter::new());
+        assert_eq!(
+            reserve(&mut buffer, usize::MAX, usize::MAX, 8, &mut meter),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(meter.bytes(), 0);
+    }
+
+    #[test]
+    fn charges_multiply_and_stop_at_the_maximum() {
+        assert_eq!(charge(3, 16), 48);
+        assert_eq!(charge(usize::MAX, 16), u64::MAX);
     }
 
     #[test]

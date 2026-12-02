@@ -35,7 +35,11 @@ them, the freeing loop that walks their dying lists without recursion, and the c
 fixed charges (M2.2), the values, the strings, with one copy of each short string, and each
 state's hash seed, which keys a SipHash-1-3 of Lunaferra's own (M2.3), and the tables, with an
 array part for keys 0 to n − 1, a hash part laid out as PUC-Rio Lua 5.5.1's, `#` and `next` as
-PUC-Rio's, and a work unit for each probe step past the first (M2.4);
+PUC-Rio's, and a work unit for each probe step past the first (M2.4), and the interpreter, with
+frames, calls, returns, multiple results, varargs, named vararg tables, proper tail calls,
+closures that share the cells of the locals they capture, both `for` loops, and native functions,
+which runs every instruction but the operators, the tests of truth, and the instructions of
+f-strings, lists, and tuples, each of which raises an error until M2.9 or M2.18 (M2.8);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -56,8 +60,7 @@ which `parser` also resolves the names of each valid input (M2.5) and compiles i
 `tests/conformance/` holds four scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, and
 `length.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files. `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.8, which builds the interpreter loop, calls, and
-varargs.
+merge to `main` (M0.6). The next task is M2.9, which builds the operators and number printing.
 
 ## Read before working
 

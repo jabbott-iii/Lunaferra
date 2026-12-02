@@ -253,7 +253,9 @@ register, which the next batch starts from ([`compiler.md`](compiler.md#register
 - `C` of 0 copies every value and sets the top after the last.
 - A function with a named `...`, such as `function f(...args)`, starts with a `VARARGPACK` into the
   register of `args`, and its `...` is a `VARARGTAB` that reads that table, so `...` shows the
-  writes the function makes to it, as in Lua 5.5. M2.8 records the error when `n` isn't a count.
+  writes the function makes to it, as in Lua 5.5. When the table's field `n` isn't an integer
+  from 0 to 1,073,741,823, `...` raises `vararg table has no proper 'n'`, as PUC-Rio Lua 5.5.1's
+  `getnumargs` does (M2.8).
 - The VM sets up a vararg function's frame when it calls it, from the prototype's `is_vararg`, so
   there is no `VARARGPREP`.
 
@@ -280,7 +282,8 @@ register, which the next batch starts from ([`compiler.md`](compiler.md#register
   PUC-Rio Lua 5.5.1's `forprep` keeps it: for an integer loop, the number of passes left after
   this one and the step; for a float loop, the stop and the step. So a body that changes its
   variable through `debug.setlocal` changes the values of the passes after it, and for a float
-  loop their number too, as in PUC-Rio. M2.8 builds both instructions on this layout.
+  loop their number too, as in PUC-Rio. M2.8 built both instructions on this layout, as
+  [`vm.md`](vm.md#the-interpreter) describes.
 - A generic `for`'s values are its iterator, its state, its control value, and its closing value,
   in `R[A]` to `R[A+3]`. `TFORPREP` swaps the last two, as PUC-Rio Lua 5.5.1's does, so the
   closing value sits in `R[A+2]` for the whole loop, and the loop's variables take `R[A+3]` on,

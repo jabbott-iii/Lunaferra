@@ -105,21 +105,25 @@ impl Context<'_> {
     /// Returns the main position of `key` among `size` nodes, a power of two. A number or a
     /// boolean has PUC-Rio's, with an integer key at the position PUC-Rio gives its Lua index, so
     /// that a table of numbers and booleans fills the nodes its twin's does. A string has the low
-    /// bits of its hash, and a table those of its handle's hash, both under the heap's seed.
+    /// bits of its hash, and a table or a function those of its handle's hash, both under the
+    /// heap's seed.
     fn main_position(&mut self, key: Value, size: usize) -> usize {
         let mask = size - 1;
         match key {
             Value::Integer(integer) => modulo(integer.cast_unsigned().wrapping_add(1), size),
             Value::Float(number) => modulo(u64::from(float_hash(number)), size),
             // `nil` is never a key; it shares `false`'s position so that the match needs no arm
-            // of its own.
-            Value::Nil | Value::Boolean(false) => 0,
+            // of its own. So does the mark of an unassigned local, which only code that breaks
+            // the bytecode's rules can make a key of.
+            Value::Nil | Value::Boolean(false) | Value::Unassigned => 0,
             Value::Boolean(true) => 1 & mask,
             // A handle that names no live string, which only a bug in Lunaferra makes, hashes as 0.
             Value::String(handle) => {
                 low_bits(self.strings.hash(handle, self.key).unwrap_or(0), mask)
             }
-            Value::Table(handle) => low_bits(self.key.hash_handle(handle), mask),
+            Value::Table(handle) | Value::Function(handle) | Value::Native(handle) => {
+                low_bits(self.key.hash_handle(handle), mask)
+            }
         }
     }
 
@@ -436,6 +440,26 @@ impl Table {
         })
     }
 
+    /// Gives the array part exactly `len` slots when it has fewer, keeping the hash part's size, as
+    /// PUC-Rio's `luaH_resizearray` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TableOverflow`] for more than 2^31 slots and [`Error::OutOfMemory`] when
+    /// the system refuses the allocation, and the table is unchanged.
+    pub(crate) fn grow_array(
+        &mut self,
+        len: usize,
+        cx: &mut Context<'_>,
+        meter: &mut Meter,
+    ) -> Result<(), Error> {
+        if len <= self.array.len() {
+            return Ok(());
+        }
+        Part::new(self.hash.nodes.len())
+            .and_then(|part| slots(len).map(|slots| self.rebuild(part, slots, cx, meter)))
+    }
+
     /// Returns a border of the table, the one PUC-Rio's `luaH_getn` finds in the twin's table. It
     /// looks first near the border it found last, then searches the array part, and searches the
     /// hash part only when the array part's last slot holds a value and the next Lua index is in
@@ -741,7 +765,7 @@ fn normal(key: Value) -> Value {
     clippy::cast_possible_truncation,
     reason = "the number is a whole number within i64's range"
 )]
-fn integer_of(number: f64) -> Option<i64> {
+pub(crate) fn integer_of(number: f64) -> Option<i64> {
     const LIMIT: f64 = 9_223_372_036_854_775_808.0;
     (number.fract() == 0.0 && (-LIMIT..LIMIT).contains(&number)).then_some(number as i64)
 }

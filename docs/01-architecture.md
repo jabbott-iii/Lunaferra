@@ -133,7 +133,7 @@ flowchart TB
   jit -.-> vm
   stdlib -.-> vm
   vm -.-> compiler
-  vm -.-> bytecode
+  vm --> bytecode
   compiler --> syntax
   compiler --> bytecode
   compiler --> math

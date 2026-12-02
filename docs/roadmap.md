@@ -1254,7 +1254,34 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - Every prototype the compiler emits for the conformance scripts passes the verifier.
   - Verify: `cargo test -p lunaferra-compiler --locked`
 
-- [ ] **M2.8 — vm: the interpreter loop, calls, and varargs**
+- [x] **M2.8 — vm: the interpreter loop, calls, and varargs**
+  - Note: 2026-12-01, the owner's choice (ADR-0046): the loop runs every instruction but the
+    operators, the tests of truth, and the instructions of f-strings, lists, and tuples, which raise
+    `Error::NotRunYet` until M2.9 and M2.18 build them; and native functions run to their end, and
+    can't call back into Lua until M2.11 and M2.12.
+  - Note: Built on 2026-12-01 in `lunaferra-vm` as `Vm`, as
+    [`specs/vm.md`](specs/vm.md#the-interpreter) describes: `Vm::load` puts a chunk's prototypes in
+    the heap and gives it the table of globals as `_ENV`, and `Vm::call` runs a function. Lua calls
+    suspend their caller's frame in a list instead of recursing in Rust, a tail call takes its
+    caller's frame, a vararg frame starts above its arguments, closures made in one frame share the
+    cell of each local they capture, and `SETLIST` grows a table's array part as PUC-Rio's
+    `luaH_resizearray` does. `Heap::create_native` makes a native function, a `NativeFunction`
+    called with a `NativeCall`. The memory spec records the charges of prototypes, closures, native
+    functions, cells, the register stack, and the lists of frames and open cells.
+  - Note: The messages for a numeric `for`, a `<close>` variable, a named vararg table's `n`, a
+    call, an index, and a stack overflow, and the limit of 1,000,000 slots, come from PUC-Rio Lua
+    5.5.1's source at lua.org, read on 2026-12-01. This machine has no PUC-Rio Lua 5.5.1, so no
+    script recorded them; `tests/conformance/errors.lua` (M2.11) checks them against its output.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 3,162 lines and 4,488 regions of
+    `lunaferra-vm`. The 10,000,000 tail calls of `crates/vm/tests/interpreter.rs` end with the
+    bytes of one, and a state that runs the same loop without tail calls ends with more. On the
+    x86-64 Linux development machine they take about 43 s in a debug build, 66 s under coverage,
+    and 3.3 s in a release build, where decoding one word takes about 108 ns in a debug build; the
+    test binary's other tests take about 1 s. M5.1's benchmarks measure the interpreter against
+    PUC-Rio.
+  - Note: The test of key order under one seed now uses two states, with 6 Lua and 6 native
+    functions among its keys, 53 in all, and compares the bytes left with those of a state that
+    made and released the same functions, since a state keeps its table of globals and its stack.
   - Note (from M2.6): A frame starts with the named parameters, then, in a vararg function other
     than the main chunk, the register of its `...`, which holds the table of a named `...` and
     nothing for `...` alone; then the register of the running closure, which a `SELF` at the start
@@ -1294,6 +1321,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.9 — vm: operators and number printing**
+  - Note (from M2.8): The operators, the tests from `EQ` to `TESTSET`, `NOT`, and `REPR`, `FORMAT`,
+    and `JOIN` raise `Error::NotRunYet` from the last arm of `step` in
+    `crates/vm/src/vm/interpreter.rs` (ADR-0046); this task runs them and takes them out of that
+    arm. `crates/vm/tests/interpreter.rs` shows how a test compiles a source and runs it with
+    `Vm::load` and `Vm::call`, and how a native function such as its `append` records values.
   - Note (from M2.6): `crates/compiler/tests/folding.rs` compares folded and unfolded constant
     expressions through an evaluator written in the test; this task runs the same comparison
     through the VM's operators (ADR-0045). The folder in `crates/compiler/src/fold.rs` doesn't fold a
@@ -1328,6 +1360,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.10 — vm: metatables, metamethods, finalizers, and weak tables**
+  - Note (from M2.8): `index`, `set_into`, and `invoke` in `crates/vm/src/vm/interpreter.rs` read
+    and write tables raw and raise `Error::NotIndexable` and `Error::NotCallable` for any other
+    value. `check_closable` raises `Error::NonClosable` for every value but `nil` and `false`, from
+    `TBC` and `TFORPREP`, and the VM keeps no list of `<close>` variables, so this task adds one that
+    `CLOSE`, each return, and an error close.
   - Note (from M2.2): An object whose count reaches 0 joins its arena's dying list in
     `Arena::decrement`, so that is where a marked object goes to the queue of pending finalizers
     instead.
@@ -1371,6 +1408,8 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`; `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.18 — vm: lists, tuples, and sets**
+  - Note (from M2.8): `NEWLIST`, `APPEND`, and `TUPLE` raise `Error::NotRunYet` (ADR-0046); this task
+    runs them and removes the kind, its message, and its tests.
   - Note: added on 2026-11-24, when the owner chose lists, tuples, and sets beside tables
     (ADR-0025). It is listed where it is to be done, after M2.17.
   - Note (from M2.1): `TFORLOOP` stops at the first `nil`, but a generic `for` over a list, a
@@ -1395,6 +1434,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.11 — vm: errors and protected calls**
+  - Note (from M2.8): Runtime errors are variants of `lunaferra_vm::Error` with PUC-Rio's messages,
+    without the `chunk:line:` before them or the variable name after them. `Vm::call` stops at an
+    error, and `unwind` in `crates/vm/src/vm.rs` closes the cells of the frames it leaves and
+    releases their values. A native function can't run Lua yet (ADR-0046), so `pcall` needs a way
+    to call its function that leaves the interpreter's loop the one loop.
   - Depends: M2.10
   - Do:
     - Build errors as values, `<close>` on unwinding, and the variable descriptions in runtime
@@ -1432,6 +1476,10 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.13 — stdlib: the base library**
+  - Note (from M2.8): A native function is a `lunaferra_vm::NativeFunction`,
+    `fn(&mut NativeCall<'_>) -> Result<(), Error>`, which `Heap::create_native` makes. It reads its
+    arguments, borrowed, from `NativeCall::arguments` and pushes its results, counted references, with
+    `NativeCall::push`; it holds no captured values and can't call Lua yet (ADR-0046).
   - Depends: M2.11
   - Do:
     - Build the base library of [`specs/stdlib.md`](specs/stdlib.md#libraries), with the argument
@@ -1451,6 +1499,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+  - Note (from M2.8): `Vm::load` takes a main prototype, puts it in the heap, and gives the chunk the
+    state's table of globals as its first upvalue, `_ENV`. `Vm::call` returns each result as a
+    counted reference that the caller releases.
   - Note (from M2.6): `compile` leaves `debug.source` empty in every prototype, because nothing it
     takes names the chunk, so `load` sets the chunk's name in each.
   - Note (from M1.8): `Lua::load` passes its source limit to `lex` as a `lunaferra_syntax::Limits`.
@@ -1594,6 +1645,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra-syntax --locked`
 
 - [ ] **M3.2 — vm: limits**
+  - Note (from M2.8): The register stack stops at PUC-Rio's `LUAI_MAXSTACK` of 1,000,000 slots,
+    `MAX_SLOTS` in `crates/vm/src/stack.rs`, with `stack overflow`. A Lua call doesn't recurse in
+    Rust, and a native function can't call Lua, so no limit on nested native calls exists yet.
   - Note (from M2.4): `Heap::work_units` gives the work units that tables and the intern table
     have counted since the heap was made, so the limit counts its difference across each call.
     `Heap::create_table` and a rehash allocate their parts before they charge the meter, as a

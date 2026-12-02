@@ -2,6 +2,7 @@
 //! tables' probes take, and the seed its hashes use. The values that refer into it are its counted
 //! references.
 
+use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
 use crate::string::Strings;
 use crate::table::{self, Context, KeyChange, Table};
@@ -11,9 +12,11 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 /// The heap of one state: the objects its [`Value`]s refer to, the count of their bytes, the count
 /// of the work units its hash tables' probes take, and the seed that its hashes use.
 ///
-/// A heap holds strings and tables. The memory spec's other kinds of object join it from M2.8 on,
-/// each in an arena of its own. It implements [`Arenas`] with [`Value`] as its counted reference,
-/// so [`Arenas::release`] drops a value, and frees what only that value kept alive.
+/// A heap holds strings, tables, and functions: the prototypes that hold compiled code, the Lua
+/// closures of them, native functions, and the cells of captured locals. The memory spec's other
+/// kinds of object join it from M2.12 on, each in an arena of its own. It implements [`Arenas`]
+/// with [`Value`] as its counted reference, so [`Arenas::release`] drops a value, and frees what
+/// only that value kept alive.
 ///
 /// # Strings
 ///
@@ -35,6 +38,11 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 ///
 /// A table holds a counted reference to each value it holds, and to the key of each entry. Setting
 /// an entry's value to `nil` deletes the entry and drops both.
+///
+/// # Functions
+///
+/// [`Heap::create_native`] makes a native function, a Rust function that scripts call. A
+/// [`Vm`](crate::Vm) loads compiled code into its heap and makes Lua closures of it.
 ///
 /// # Work units
 ///
@@ -77,8 +85,12 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 #[derive(Debug)]
 pub struct Heap {
     strings: Strings,
+    pub(crate) prototypes: Arena<Proto>,
     tables: Arena<Table>,
-    meter: Meter,
+    pub(crate) closures: Arena<Closure>,
+    pub(crate) natives: Arena<Native>,
+    pub(crate) cells: Arena<Cell>,
+    pub(crate) meter: Meter,
     work: Work,
     seed: u64,
     key: Key,
@@ -101,7 +113,11 @@ impl Heap {
     pub const fn with_seed(seed: u64) -> Self {
         Self {
             strings: Strings::new(),
+            prototypes: Arena::new(),
             tables: Arena::new(),
+            closures: Arena::new(),
+            natives: Arena::new(),
+            cells: Arena::new(),
             meter: Meter::new(),
             work: Work::new(),
             seed,
@@ -180,17 +196,23 @@ impl Heap {
     }
 
     /// Adds a counted reference to the object `value` refers to, as copying it into another place
-    /// that holds values does. A number, a boolean, or `nil` refers to no object, so this does
-    /// nothing for one.
+    /// that holds values does. A number, a boolean, `nil`, or [`Value::Unassigned`] refers to no
+    /// object, so this does nothing for one.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleHandle`] when `value` refers to no live object.
     pub fn increment(&mut self, value: Value) -> Result<(), Error> {
         match value {
-            Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Float(_) => Ok(()),
+            Value::Nil
+            | Value::Boolean(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::Unassigned => Ok(()),
             Value::String(handle) => self.strings.increment(handle),
             Value::Table(handle) => self.tables.increment(handle),
+            Value::Function(handle) => self.closures.increment(handle),
+            Value::Native(handle) => self.natives.increment(handle),
         }
     }
 
@@ -229,14 +251,18 @@ impl Heap {
     /// # }
     /// ```
     pub fn create_table(&mut self, array: usize, hash: usize) -> Result<Value, Error> {
-        Table::new(array, hash)
-            .and_then(|table| {
-                let charge = table.parts_charge();
-                self.tables
-                    .insert(table, &mut self.meter)
-                    .inspect(|_| self.meter.charge(charge))
-            })
-            .map(Value::Table)
+        self.new_table(array, hash).map(Value::Table)
+    }
+
+    /// Returns the handle of a new, empty table with room for `array` and `hash` entries, as
+    /// [`Heap::create_table`] makes it.
+    pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<Handle, Error> {
+        Table::new(array, hash).and_then(|table| {
+            let charge = table.parts_charge();
+            self.tables
+                .insert(table, &mut self.meter)
+                .inspect(|_| self.meter.charge(charge))
+        })
     }
 
     /// Returns the value of `key` in the table `table` names, without metamethods, as a counted
@@ -335,6 +361,22 @@ impl Heap {
         }
     }
 
+    /// Gives the array part of the table `table` names exactly `len` slots when it has fewer, as
+    /// PUC-Rio's `luaH_resizearray` does before `SETLIST` stores a constructor's values, keeping
+    /// the hash part's size. Entries of the hash part that the new slots hold move to them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TableOverflow`] when `len` is more than 2^31, [`Error::OutOfMemory`] when
+    /// the system refuses the allocation, and [`Error::StaleHandle`] when `table` names no live
+    /// table.
+    pub(crate) fn table_grow_array(&mut self, table: Handle, len: usize) -> Result<(), Error> {
+        let (tables, mut cx, meter) = self.tables_and_context();
+        tables
+            .get_mut(table)
+            .and_then(|table| table.grow_array(len, &mut cx, meter))
+    }
+
     /// Returns the number of entries in the table `table` names, the keys whose value isn't `nil`.
     /// A table with no entries and no metatable is false in a truth test (ADR-0025).
     ///
@@ -343,6 +385,12 @@ impl Heap {
     /// Returns [`Error::StaleHandle`] when `table` names no live table.
     pub fn table_entries(&self, table: Handle) -> Result<usize, Error> {
         self.tables.get(table).map(Table::entries)
+    }
+
+    /// Frees every object on a dying list, and each object whose count reaches 0 in turn.
+    fn free_pending(&mut self) -> Result<(), Error> {
+        while self.free_dying()? {}
+        Ok(())
     }
 
     /// Returns the tables' arena, what a table needs from the rest of the heap, and the meter,
@@ -371,37 +419,84 @@ impl Default for Heap {
 impl Arenas for Heap {
     type Ref = Value;
 
+    /// Drops a counted reference to the object `reference` refers to, if any, and frees each
+    /// object whose count that brings to 0, as [`Arenas::release`] does. A value that refers to no
+    /// object returns at once, since dropping it frees nothing.
+    fn release(&mut self, reference: Value) -> Result<(), Error> {
+        match reference {
+            Value::Nil
+            | Value::Boolean(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::Unassigned => Ok(()),
+            object => self.decrement(object).and_then(|()| self.free_pending()),
+        }
+    }
+
     /// Drops a counted reference to the object `reference` refers to, if any. A short string whose
     /// last reference goes leaves the intern table at once, so that making a string with its
     /// bytes makes a new one, and it waits on its arena's dying list to be freed.
     fn decrement(&mut self, reference: Value) -> Result<(), Error> {
         match reference {
-            Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Float(_) => Ok(()),
+            Value::Nil
+            | Value::Boolean(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::Unassigned => Ok(()),
             Value::String(handle) => {
                 self.strings
                     .decrement(handle, &mut self.meter, &mut self.work)
             }
             Value::Table(handle) => self.tables.decrement(handle),
+            Value::Function(handle) => self.closures.decrement(handle),
+            Value::Native(handle) => self.natives.decrement(handle),
         }
     }
 
     /// Frees one dying object, taking from the arenas in the order of the memory spec's table of
-    /// them: strings, then tables. A string holds no references. A table drops its references to
-    /// every key and value it holds, so those whose count reaches 0 join their dying lists.
+    /// them: strings, prototypes, tables, closures, native functions, then cells. A string and a
+    /// native function hold no references. A prototype drops its references to its constants and
+    /// its children; a table to every key and value it holds; a closure to its prototype and its
+    /// cells; and a closed cell to its value. Those whose count reaches 0 join their dying lists.
+    ///
+    /// Every reference an object held is dropped, even after one fails, so that no count is left
+    /// high.
     fn free_dying(&mut self) -> Result<bool, Error> {
         if self.strings.take_dying(&mut self.meter) {
             return Ok(true);
         }
-        match self.tables.take_dying(&mut self.meter) {
-            Some(table) => {
-                self.meter.refund(table.parts_charge());
-                // Every reference is dropped, even after one fails, so that no count is left high.
-                let mut dropped = Ok(true);
-                for value in table.into_references() {
-                    dropped = dropped.and(self.decrement(value).map(|()| true));
-                }
-                dropped
+        let mut dropped = Ok(());
+        if let Some(proto) = self.prototypes.take_dying(&mut self.meter) {
+            self.meter.refund(proto.parts_charge());
+            for value in proto.constants {
+                dropped = dropped.and(self.decrement(value));
             }
+            for child in proto.children {
+                dropped = dropped.and(self.prototypes.decrement(child));
+            }
+            return dropped.map(|()| true);
+        }
+        if let Some(table) = self.tables.take_dying(&mut self.meter) {
+            self.meter.refund(table.parts_charge());
+            for value in table.into_references() {
+                dropped = dropped.and(self.decrement(value));
+            }
+            return dropped.map(|()| true);
+        }
+        if let Some(closure) = self.closures.take_dying(&mut self.meter) {
+            self.meter.refund(closure.parts_charge());
+            dropped = self.prototypes.decrement(closure.proto);
+            for cell in closure.cells {
+                dropped = dropped.and(self.cells.decrement(cell));
+            }
+            return dropped.map(|()| true);
+        }
+        if self.natives.take_dying(&mut self.meter).is_some() {
+            return Ok(true);
+        }
+        match self.cells.take_dying(&mut self.meter) {
+            Some(Cell::Closed(value)) => self.decrement(value).map(|()| true),
+            Some(Cell::Open(_)) => Ok(true),
             None => Ok(false),
         }
     }
