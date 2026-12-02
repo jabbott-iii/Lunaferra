@@ -2501,3 +2501,86 @@ it is `Proposed`, and no code may depend on it.
     `unsupported operand type(s) for |: 'float' and 'int'` and `negative shift count`.
 - **Revisit when:** a user reports a bug that Python's error for `0 ** -1` would have caught, or
   M2.14's runner prints something different from what the VM's tests printed for the same script.
+
+## ADR-0048 — Check M2.10's scripts in the VM's tests, build the metamethods the VM reads, read `__mode` at `setmetatable`, and send warnings to a host sink
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Context:**
+  - M2.10 builds metatables, metamethods, finalizers, and weak tables
+    ([`specs/vm.md`](specs/vm.md#metamethods), [`specs/memory.md`](specs/memory.md)). Its `Verify`
+    line runs `cargo test -p lunaferra --test conformance`, the runner that M2.14 builds after it,
+    and its scripts need `print`, `setmetatable`, `collectgarbage`, and `pcall`, which M2.13 and
+    M2.11 build. M2.9 met the same problem, and ADR-0047 (M2.9's scripts checked in the VM's tests)
+    ran its scripts in `crates/vm/tests/scripts.rs` with a `print` of the test's own.
+  - Some events of §2.4 of the manual are read only by library functions that don't exist yet:
+    `__tostring` and `__name` by `tostring`, `__metatable` by `getmetatable` and `setmetatable`, and
+    `__pairs` by `pairs`, all in M2.13, and `__format` by the f-string instruction `FORMAT`, which
+    M3.4 builds (ADR-0047). `__close` gets the error object when an error closes a variable, and
+    errors become Lua values in M2.11.
+  - Reference counting must know, at each store into a table, whether the table holds the reference
+    weakly, so that it counts it or not. PUC-Rio Lua 5.5.1 reads a table's `__mode` only when it
+    collects, so a script there may set `__mode` in a metatable after `setmetatable` has given it
+    to a table.
+  - An error in a finalizer becomes a warning in Lua 5.5, which PUC-Rio Lua 5.5.1's `luaE_warnerror`
+    words as `error in __gc (` and the error's message and `)`, and sends to the host's warning
+    function. The standalone `lua` drops warnings until a script calls `warn("@on")`. Lunaferra had
+    no warning system, and the memory spec has a state's finalizers run when the state is dropped,
+    when nothing else of the state can reach the host.
+  - On 2026-12-02 the agent asked the owner four questions: how M2.10 checks its scripts, which
+    metamethods it builds, when `__mode` takes effect, and where warnings go.
+- **Decision** (the owner chose the first answer to each of the four questions on 2026-12-02):
+  - **The scripts run in the VM's tests.** `crates/vm/tests/scripts.rs` runs
+    `tests/conformance/metamethods.lua` and the scripts in `tests/extensions/gc/` through `Vm`,
+    with test-written `print`, `setmetatable`, `getmetatable`, `rawget`, `rawset`, `rawequal`, and
+    `rawlen`, and a `collectgarbage` that does nothing but let the safe point after its call run the
+    pending finalizers. The scripts call no `pcall`, so Rust tests in `crates/vm/tests/` check the
+    errors that metamethods raise, and M2.11's `tests/conformance/errors.lua` prints them. M2.10's
+    `Verify` line becomes `cargo test -p lunaferra-vm --locked`, and M2.14's runner takes the scripts
+    over.
+  - **M2.10 builds the events the VM reads.** These are the arithmetic and bitwise events,
+    `__len`, `__eq`, `__lt`, `__le`, `__index`, `__newindex`, `__call`, `__close` when a block, a
+    loop, or a return closes a variable, `__contains`, `__bool`, `__gc`, and `__mode`, with a
+    metatable for each table and one for each other type, which the string library and
+    `debug.setmetatable` will set. `__tostring`, `__name`, `__metatable`, and `__pairs` move to
+    M2.13, with the functions that read them; `__format` stays with M3.4; and `__close` when an
+    error closes a variable moves to M2.11.
+  - **`__mode` takes effect at `setmetatable`.** A table's weak mode is read when `setmetatable`
+    gives it a metatable, as an object is marked for finalization then (§2.5.3 of the manual). A
+    later change to the metatable's `__mode` takes effect at the table's next `setmetatable`.
+  - **Warnings go to a sink the host sets.** A state holds an optional warning sink, a Rust closure
+    that gets each whole warning, such as `error in __gc (attempt to call a nil value)`. A state
+    without one drops its warnings, as `lua` does until `warn("@on")`. Warnings raised while the
+    state is dropped still reach the sink. M2.13's `warn` and M3.1's embedding API build on it.
+- **Consequences:**
+  - Good: M2.10 is checked and ticked in its milestone's order, and M2.17, M2.18, and M2.11 are
+    unblocked.
+  - Good: each event is built by the task that has what reads it, and no helper lands before
+    anything calls it.
+  - Good: a store into a table counts or skips its references in constant time, with no list of
+    the tables that share a metatable.
+  - Good: a host sees every warning, those of the finalizers that run when a state is dropped
+    included, without draining a list.
+  - Bad: until M2.14, the scripts run with test-written functions rather than the base library's,
+    so a difference between the two shows up only then.
+  - Bad: a script that sets `__mode` after `setmetatable` keeps a strong table, where PUC-Rio Lua
+    5.5.1 makes it weak at its next collection. This is a new intended difference from PUC-Rio,
+    which [`specs/memory.md`](specs/memory.md#weak-tables) records.
+  - Bad: until M2.11, an error doesn't call `__close`, so a `<close>` variable stays open when an
+    error leaves its block.
+  - Bad: the `Vm` holds a boxed closure, so it implements `Debug` by hand.
+  - Follow-up: M2.11 calls `__close` with the error object when an error leaves a block; M2.13
+    builds `tostring` with `__tostring` and `__name`, `getmetatable` and `setmetatable` with
+    `__metatable`, `pairs` with `__pairs`, and `warn` on the sink; M3.1 gives the sink to hosts
+    through `lunaferra`; M2.14's runner runs the scripts.
+- **Alternatives considered:**
+  - For the checks, leaving M2.10 unticked until M2.14's runner runs its scripts, which blocks every
+    later task of M2.
+  - For the scope, building heap helpers for `__tostring`, `__name`, `__metatable`, and `__pairs`
+    now, for M2.13 to wrap.
+  - For `__mode`, converting every table that uses a metatable when a store changes its `__mode`,
+    which matches PUC-Rio but keeps a list of tables for each metatable.
+  - For warnings, a list the state keeps and the host drains, which loses the warnings raised while
+    the state is dropped; or dropping them until M2.13.
+- **Revisit when:** a user reports a script that sets `__mode` after `setmetatable` and expects a
+  weak table, or a host needs warnings in a form a closure can't give.

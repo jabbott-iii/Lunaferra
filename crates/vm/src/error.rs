@@ -41,11 +41,11 @@ pub enum Error {
     /// that decodes to no instruction, a jump past the code's end, or an index past a prototype's
     /// constants or children. The compiler emits no such code, so this is an internal error.
     InvalidCode,
-    /// A call of a value that isn't a function, whose type the error names. Its message is
-    /// PUC-Rio Lua 5.5.1's.
+    /// A call of a value that isn't a function and has no `__call` metamethod, whose type the
+    /// error names. Its message is PUC-Rio Lua 5.5.1's.
     NotCallable(&'static str),
-    /// An index of a value that isn't a table, whose type the error names. Its message is PUC-Rio
-    /// Lua 5.5.1's. Until M2.10 adds metamethods, every value but a table is one.
+    /// An index of a value that isn't a table and has no `__index` or `__newindex` metamethod,
+    /// whose type the error names. Its message is PUC-Rio Lua 5.5.1's.
     NotIndexable(&'static str),
     /// A read of a function-wide local, whose name the error holds, before any assignment to it
     /// (ADR-0025: locals by default, for the whole function).
@@ -64,8 +64,7 @@ pub enum Error {
     /// A numeric `for` with a step of 0. Its message is PUC-Rio Lua 5.5.1's.
     ForStepZero,
     /// A `<close>` variable, whose name the error holds, given a value other than `nil` or `false`
-    /// that has no `__close` metamethod. Until M2.10 adds metamethods, every such value is one. Its
-    /// message is PUC-Rio Lua 5.5.1's.
+    /// that has no `__close` metamethod. Its message is PUC-Rio Lua 5.5.1's.
     NonClosable(Box<str>),
     /// A read of `...` from a named vararg table whose field `n` isn't an integer from 0 to
     /// 1,073,741,823. Its message is PUC-Rio Lua 5.5.1's.
@@ -123,6 +122,25 @@ pub enum Error {
     /// `in` looking for a value that isn't a string, whose type the error names, in a string
     /// (ADR-0024).
     MembershipInString(&'static str),
+    /// An index that went through 2,000 `__index` metamethods that are tables or other values,
+    /// none of them a function, without finding a value: PUC-Rio Lua 5.5.1's `MAXTAGLOOP`. Its
+    /// message is PUC-Rio Lua 5.5.1's.
+    IndexChain,
+    /// An assignment that went through 2,000 `__newindex` metamethods that aren't functions
+    /// without storing its value: PUC-Rio Lua 5.5.1's `MAXTAGLOOP`. Its message is PUC-Rio Lua
+    /// 5.5.1's.
+    NewIndexChain,
+    /// A call of a value whose `__call` metamethods, one leading to the next, passed 15 objects
+    /// before reaching a function, as §8.1 of the Lua 5.5 manual allows. Its message is PUC-Rio
+    /// Lua 5.5.1's.
+    CallChain,
+    /// A metamethod or a finalizer called while 200 others wait for theirs to return: PUC-Rio Lua
+    /// 5.5.1's `LUAI_MAXCCALLS`, the limit on calls that its C code nests. A metamethod that runs
+    /// itself again without end stops here. Its message is PUC-Rio Lua 5.5.1's.
+    CStackOverflow,
+    /// A `__bool` metamethod that returned a value other than a boolean, whose type the error
+    /// names (ADR-0026: the details of truth).
+    BoolNotBoolean(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -180,6 +198,13 @@ impl fmt::Display for Error {
                     f,
                     "attempt to test membership of a {name} value in a string"
                 )
+            }
+            Self::IndexChain => f.write_str("'__index' chain too long; possible loop"),
+            Self::NewIndexChain => f.write_str("'__newindex' chain too long; possible loop"),
+            Self::CallChain => f.write_str("'__call' chain too long"),
+            Self::CStackOverflow => f.write_str("C stack overflow"),
+            Self::BoolNotBoolean(name) => {
+                write!(f, "'__bool' must return a boolean, not a {name} value")
             }
         }
     }
@@ -318,6 +343,34 @@ mod tests {
                 "attempt to test membership in a number value",
                 "attempt to test membership of a number value in a string",
             ]
+        );
+    }
+
+    #[test]
+    fn the_metamethods_errors_have_the_messages_lua_gives() {
+        let messages = [
+            Error::IndexChain,
+            Error::NewIndexChain,
+            Error::CallChain,
+            Error::CStackOverflow,
+        ]
+        .map(|error| error.to_string());
+        assert_eq!(
+            messages,
+            [
+                "'__index' chain too long; possible loop",
+                "'__newindex' chain too long; possible loop",
+                "'__call' chain too long",
+                "C stack overflow",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bool_metamethod_that_returns_another_type_names_it() {
+        assert_eq!(
+            Error::BoolNotBoolean("number").to_string(),
+            "'__bool' must return a boolean, not a number value"
         );
     }
 

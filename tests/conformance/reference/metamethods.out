@@ -1,0 +1,27 @@
+object	2	base	hello from object	nil
+nil	object	true
+hey!	you!	nil
+2	4	1
+nil	1	2	nil
+tag	1	two
+tag	outer	5
+tag	7	tail
+8	8	4	12	1.5
+1	8.0	3	-5	true
+8	15	6	16	16	-1
+true
+42	true	3	0
+true	false	true	true	true	false
+true	false	true	true	true	false	true	false
+in the block
+close	b	nil
+close	a	nil
+close	r	nil
+returned	1	2
+close	loop	nil
+close	loop	nil
+finalize	first
+finalize	second
+after the finalizers
+2	kept	2	true
+nil	1	true

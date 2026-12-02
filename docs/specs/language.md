@@ -197,8 +197,8 @@ defines `FString`.
 - **Chained comparisons:** `a op1 b op2 c` means `a op1 b and b op2 c`, except that `b` is
   evaluated once. Any number of comparisons chain the same way, and the chain stops at the first
   that is false.
-- **`k in v`** calls `v`'s `__contains` metamethod when it has one (ADR-0024), and
-  converts the result to a boolean. Otherwise, for a table `v`, it is true when `rawget(v, k)` isn't
+- **`k in v`** calls `v`'s `__contains` metamethod with `v` and `k` when it has one (ADR-0024),
+  and converts the result to a boolean. Otherwise, for a table `v`, it is true when `rawget(v, k)` isn't
   `nil`; for strings `k` and `v`, when `k` occurs in `v` as plain text, not as a pattern. Any other
   pair raises an error. On a table it tests keys, as Python's `in` does for a dictionary, so
   `3 in {1, 2, 3}` is false: that table's keys are 0, 1, and 2. On a list or a tuple it tests
@@ -770,8 +770,8 @@ return { load = function(text) return rules.check(json.decode(text)) end }
   `global *`, and checks that only names under a `global` declaration resolve to global writes,
   each as a model of the rules above, written apart from the compiler, expects.
 - Invariant 9: `tests/extensions/truth.lua` tests each kind of value in each place that tests
-  truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression. M2.10 adds
-  `__bool` and its cases, and M2.18 those of lists, tuples, and sets (ADR-0047).
+  truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression, `__bool`
+  included since M2.10, and M2.18 adds those of lists, tuples, and sets (ADR-0047).
 - Invariant 10: a property test in `lunaferra-vm` builds equal tuples separately and checks that a
   table and a set each hold one entry for them (M2.18).
 - Each grammar rule has a parser test for the accepted form and for each nearby error, with the

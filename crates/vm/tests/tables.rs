@@ -8,7 +8,7 @@ use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
 use lunaferra_vm::{Arenas, Error, Handle, Heap, NativeCall, Value, Vm};
 
 /// The bytes a table's object counts.
-const TABLE: u64 = 88;
+const TABLE: u64 = 104;
 /// The bytes each slot of an array part counts.
 const SLOT: u64 = 16;
 /// The bytes each node of a hash part counts.

@@ -2,11 +2,15 @@
 //! tables' probes take, and the seed its hashes use. The values that refer into it are its counted
 //! references.
 
+use std::collections::VecDeque;
+use std::mem;
+
 use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
+use crate::meta::{EVENTS, Event};
 use crate::number;
 use crate::string::Strings;
-use crate::table::{self, Context, KeyChange, Table};
+use crate::table::{self, Context, KeyChange, Mode, Table};
 use crate::work::Work;
 use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 
@@ -18,6 +22,15 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 /// kinds of object join it from M2.12 on, each in an arena of its own. It implements [`Arenas`]
 /// with [`Value`] as its counted reference, so [`Arenas::release`] drops a value, and frees what
 /// only that value kept alive.
+///
+/// # Metatables
+///
+/// [`Heap::set_metatable`] gives a table a metatable of its own, and every value of another type the
+/// metatable its type shares, and [`Heap::metatable`] reads it. A table whose metatable has `__gc`
+/// is marked for finalization: when its last reference goes, it waits in a queue for a
+/// [`Vm`](crate::Vm) to run its finalizer, instead of being freed. A table whose metatable's
+/// `__mode` holds `k` or `v` is weak: it holds no count on the tables and functions of its weak keys
+/// or values, so an entry goes when nothing else holds its weak part.
 ///
 /// # Strings
 ///
@@ -85,17 +98,62 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 /// [VM spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/vm.md#tables
 #[derive(Debug)]
 pub struct Heap {
-    strings: Strings,
+    pub(crate) strings: Strings,
     pub(crate) prototypes: Arena<Proto>,
-    tables: Arena<Table>,
+    pub(crate) tables: Arena<Table>,
     pub(crate) closures: Arena<Closure>,
     pub(crate) natives: Arena<Native>,
     pub(crate) cells: Arena<Cell>,
     pub(crate) meter: Meter,
-    work: Work,
+    pub(crate) work: Work,
     seed: u64,
-    key: Key,
+    pub(crate) key: Key,
     border: u32,
+    /// The name of each metamethod event, such as `__index`, a counted reference made the first
+    /// time a lookup needs it.
+    pub(crate) events: [Option<Handle>; EVENTS],
+    /// The metatable of every value of a type other than a table, a counted reference: one each
+    /// for `nil`, booleans, numbers, strings, and functions.
+    pub(crate) type_metatables: [Option<Handle>; 5],
+    /// The objects marked for finalization, in the order they were marked. An entry whose object
+    /// was since queued or freed stays until the list is next compacted; an object's entry is the
+    /// one whose position its arena's slot names.
+    pub(crate) marks: Vec<Value>,
+    /// The number of objects marked for finalization.
+    pub(crate) marked: usize,
+    /// The objects whose finalizers wait to run, each with one counted reference, in the order
+    /// they were queued. Its capacity always has room for every marked object as well, so
+    /// queueing one never allocates.
+    pub(crate) finalizers: VecDeque<Value>,
+    /// Whether the state is being dropped, when `setmetatable` marks no object.
+    pub(crate) closing: bool,
+}
+
+/// Which objects of a heap are live, for the operations on a weak table, which hold no count on
+/// the objects of their weak keys or values. Strings, numbers, booleans, and `nil` are always
+/// live: a weak table counts them.
+#[derive(Clone, Copy)]
+pub(crate) struct Live<'a> {
+    tables: &'a Arena<Table>,
+    closures: &'a Arena<Closure>,
+    natives: &'a Arena<Native>,
+}
+
+impl Live<'_> {
+    /// Returns whether `value` names a live object, or is a value that names no table or function.
+    pub(crate) fn holds(&self, value: Value) -> bool {
+        match value {
+            Value::Table(handle) => self.tables.is_live(handle),
+            Value::Function(handle) => self.closures.is_live(handle),
+            Value::Native(handle) => self.natives.is_live(handle),
+            Value::Nil
+            | Value::Boolean(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Unassigned => true,
+        }
+    }
 }
 
 impl Heap {
@@ -124,6 +182,12 @@ impl Heap {
             seed,
             key: Key::from_seed(seed),
             border: hash::border_bits(seed),
+            events: [None; EVENTS],
+            type_metatables: [None; 5],
+            marks: Vec::new(),
+            marked: 0,
+            finalizers: VecDeque::new(),
+            closing: false,
         }
     }
 
@@ -220,7 +284,7 @@ impl Heap {
     /// Returns a new, empty table, as a counted reference that the caller owns, with an array part
     /// of `array` slots and a hash part with room for `hash` keys, as a table constructor asks for.
     ///
-    /// A table counts 88 bytes, 16 for each slot of its array part, and 40 for each node of its
+    /// A table counts 104 bytes, 16 for each slot of its array part, and 40 for each node of its
     /// hash part, whose number of nodes is the power of two at or above `hash`, or 0 for 0.
     ///
     /// # Errors
@@ -276,9 +340,19 @@ impl Heap {
     ///
     /// Returns [`Error::StaleHandle`] when `table` names no live table.
     pub fn table_get(&mut self, table: Handle, key: Value) -> Result<Value, Error> {
-        let (tables, mut cx, _) = self.tables_and_context();
-        let value = tables.get(table).map(|table| table.get(key, &mut cx))?;
-        self.increment(value).map(|()| value)
+        self.peek(table, key)
+            .and_then(|value| self.increment(value).map(|()| value))
+    }
+
+    /// Returns the value of `key` in the table `table` names, without metamethods and without a
+    /// counted reference of its own: `nil` when the table has none, or when its entry is dead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `table` names no live table.
+    pub(crate) fn peek(&mut self, table: Handle, key: Value) -> Result<Value, Error> {
+        let (tables, mut cx, _) = self.reading();
+        tables.get(table).map(|table| table.get(key, &mut cx))
     }
 
     /// Sets the value of `key` in the table `table` names to `value`, without metamethods. The
@@ -296,26 +370,124 @@ impl Heap {
     /// can't allocate. The table is unchanged after an error.
     pub fn table_set(&mut self, table: Handle, key: Value, value: Value) -> Result<(), Error> {
         let key = table::key(key)?;
+        // A table that names no live table counts as strong here; the store below then fails, and
+        // its references are given back.
+        let mode = self.tables.get(table).map_or(Mode::Strong, Table::mode);
+        let (counts_key, counts_value) = (mode.counts_key(key), mode.counts_value(value));
         // The table's own references, counted first, so that a stale key or value changes nothing.
-        self.increment(key)?;
-        self.increment(value)
-            .or_else(|error| self.release(key).and(Err(error)))?;
-        let (tables, mut cx, meter) = self.tables_and_context();
-        let stored = tables
-            .get_mut(table)
-            .and_then(|table| table.set(key, value, &mut cx, meter));
+        // A weak table holds none on its weak parts, which must still name live objects.
+        self.hold(key, counts_key)?;
+        self.hold(value, counts_value)
+            .or_else(|error| self.let_go(key, counts_key).and(Err(error)))?;
+        let stored = self.with_table(table, |table, cx, meter| table.set(key, value, cx, meter));
         match stored {
             Ok(stored) => {
-                let old = self.release(stored.old);
+                let old = self.let_go(stored.old, mode.counts_value(stored.old));
                 let key = match stored.key {
-                    KeyChange::Same => self.release(key),
+                    KeyChange::Same => self.let_go(key, counts_key),
                     KeyChange::Added => Ok(()),
-                    KeyChange::Dropped(held) => self.release(key).and(self.release(held)),
+                    KeyChange::Dropped(held) => self
+                        .let_go(key, counts_key)
+                        .and(self.let_go(held, mode.counts_key(held))),
                 };
                 old.and(key)
             }
-            Err(error) => self.release(value).and(self.release(key)).and(Err(error)),
+            Err(error) => self
+                .let_go(value, counts_value)
+                .and(self.let_go(key, counts_key))
+                .and(Err(error)),
         }
+    }
+
+    /// Adds a counted reference to `value` when `counted` is set, as [`Heap::increment`] does, and
+    /// otherwise only checks that it names a live object, for a weak table's weak part.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `value` refers to no live object.
+    fn hold(&mut self, value: Value, counted: bool) -> Result<(), Error> {
+        // Counting the reference checks the handle; a weak part then gives the count back.
+        self.increment(value).and_then(|()| {
+            if counted {
+                Ok(())
+            } else {
+                self.decrement(value)
+            }
+        })
+    }
+
+    /// Drops a counted reference to `value` when `counted` is set, as [`Arenas::release`] does.
+    fn let_go(&mut self, value: Value, counted: bool) -> Result<(), Error> {
+        if counted { self.release(value) } else { Ok(()) }
+    }
+
+    /// Returns which of the heap's objects are live.
+    pub(crate) const fn live(&self) -> Live<'_> {
+        Live {
+            tables: &self.tables,
+            closures: &self.closures,
+            natives: &self.natives,
+        }
+    }
+
+    /// Runs `operation` on the table `table` names, with what a table needs from the heap, and
+    /// releases the references of the dead entries it removed. A weak table leaves its slot while
+    /// `operation` runs, so that the operation can tell which of the other objects are live; a
+    /// table's own slot stays live meanwhile, so a weak table that holds itself sees itself live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `table` names no live table, and the error of
+    /// `operation`.
+    pub(crate) fn with_table<R>(
+        &mut self,
+        table: Handle,
+        operation: impl FnOnce(&mut Table, &mut Context<'_>, &mut Meter) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let mode = self.tables.get(table).map(Table::mode)?;
+        if mode == Mode::Strong {
+            let (tables, mut cx, meter) = self.tables_and_context();
+            return tables
+                .get_mut(table)
+                .and_then(|table| operation(table, &mut cx, meter));
+        }
+        // The table was just found live, and nothing frees it while it is out of its slot.
+        let mut taken = self
+            .tables
+            .get_mut(table)
+            .map_or(Table::default(), mem::take);
+        let (_, mut cx, meter) = self.reading();
+        let result = operation(&mut taken, &mut cx, meter);
+        let dropped = cx.dropped;
+        let restored = self.tables.get_mut(table).map(|place| *place = taken);
+        dropped
+            .into_iter()
+            .fold(restored, |released, value| {
+                released.and(self.decrement(value))
+            })
+            .and(self.free_pending())
+            .and(result)
+    }
+
+    /// Returns the tables' arena, and what a table needs from the rest of the heap to be read,
+    /// with a view of which objects are live, and the meter, borrowed apart.
+    fn reading(&mut self) -> (&Arena<Table>, Context<'_>, &mut Meter) {
+        (
+            &self.tables,
+            Context {
+                strings: &mut self.strings,
+                key: self.key,
+                border: self.border,
+                work: &mut self.work,
+                live: Some(Live {
+                    tables: &self.tables,
+                    closures: &self.closures,
+                    natives: &self.natives,
+                }),
+                dropped: Vec::new(),
+            },
+            &mut self.meter,
+        )
     }
 
     /// Returns `#t` for the table `table` names, without metamethods: a border, an n where the key
@@ -327,10 +499,9 @@ impl Heap {
     ///
     /// Returns [`Error::StaleHandle`] when `table` names no live table.
     pub fn table_length(&mut self, table: Handle) -> Result<i64, Error> {
-        let (tables, mut cx, _) = self.tables_and_context();
-        tables
-            .get_mut(table)
-            .map(|table| i64::try_from(table.length(&mut cx)).unwrap_or(i64::MAX))
+        self.with_table(table, |table, cx, _| {
+            Ok(i64::try_from(table.length(cx)).unwrap_or(i64::MAX))
+        })
     }
 
     /// Returns the entry after `key` in the table `table` names, or its first entry when `key` is
@@ -349,7 +520,7 @@ impl Heap {
         table: Handle,
         key: Value,
     ) -> Result<Option<(Value, Value)>, Error> {
-        let (tables, mut cx, _) = self.tables_and_context();
+        let (tables, mut cx, _) = self.reading();
         match tables
             .get(table)
             .and_then(|table| table.next(key, &mut cx))?
@@ -372,33 +543,36 @@ impl Heap {
     /// the system refuses the allocation, and [`Error::StaleHandle`] when `table` names no live
     /// table.
     pub(crate) fn table_grow_array(&mut self, table: Handle, len: usize) -> Result<(), Error> {
-        let (tables, mut cx, meter) = self.tables_and_context();
-        tables
-            .get_mut(table)
-            .and_then(|table| table.grow_array(len, &mut cx, meter))
+        self.with_table(table, |table, cx, meter| table.grow_array(len, cx, meter))
     }
 
     /// Returns the number of entries in the table `table` names, the keys whose value isn't `nil`.
-    /// A table with no entries and no metatable is false in a truth test (ADR-0025).
+    /// A table with no entries and no metatable is false in a truth test (ADR-0025). A weak table
+    /// counts only its entries whose weak objects are still live, which takes a look at each.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleHandle`] when `table` names no live table.
     pub fn table_entries(&self, table: Handle) -> Result<usize, Error> {
-        self.tables.get(table).map(Table::entries)
+        self.tables.get(table).map(|table| match table.mode() {
+            Mode::Strong => table.entries(),
+            Mode::Keys | Mode::Values | Mode::Both => table.live_entries(&self.live()),
+        })
     }
 
-    /// Returns whether `value` is true when a condition tests it, by Python's rule (ADR-0025):
-    /// `nil`, `false`, a zero, `-0.0` included, the empty string, and a table with no entries are
-    /// false, and every other value is true, a NaN and every function included.
-    /// [`Value::Unassigned`], which no script sees, is false, as `nil` is.
+    /// Returns whether `value` is true when a condition tests it, by Python's rule (ADR-0025), or
+    /// `None` when a call of its `__bool` metamethod decides, which only the interpreter makes.
     ///
-    /// No value has a metatable yet, so a table with entries is true. M2.10 adds metatables, which
-    /// make an empty table true and let `__bool` decide (ADR-0047).
+    /// `nil`, `false`, a zero, `-0.0` included, the empty string, and a table with no entries and
+    /// no metatable are false. A table whose metatable has `__bool` is false when `__bool` returns
+    /// `false` (ADR-0026: the details of truth), and every other value is true, a NaN, every
+    /// function, and a table with a metatable but no `__bool` included. [`Value::Unassigned`],
+    /// which no script sees, is false, as `nil` is.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `value` refers to no live string or table.
+    /// Returns [`Error::StaleHandle`] when `value` refers to no live string or table, or a table
+    /// whose metatable names none, and [`Error::OutOfMemory`] when the name `__bool` can't be made.
     ///
     /// # Example
     ///
@@ -407,22 +581,42 @@ impl Heap {
     ///
     /// # fn main() -> Result<(), Error> {
     /// let mut heap = Heap::with_seed(1);
-    /// assert!(!heap.truth(Value::Integer(0))?);
-    /// assert!(heap.truth(Value::Float(f64::NAN))?);
+    /// assert_eq!(heap.truth(Value::Integer(0))?, Some(false));
+    /// assert_eq!(heap.truth(Value::Float(f64::NAN))?, Some(true));
     /// let empty = heap.create_string(b"")?;
-    /// assert!(!heap.truth(empty)?);
+    /// assert_eq!(heap.truth(empty)?, Some(false));
+    ///
+    /// // An empty table is false, until a metatable makes it an object.
+    /// let (table, metatable) = (heap.create_table(0, 0)?, heap.create_table(0, 0)?);
+    /// if let (Value::Table(table), Value::Table(metatable)) = (table, metatable) {
+    ///     assert_eq!(heap.truth(Value::Table(table))?, Some(false));
+    ///     heap.set_metatable(Value::Table(table), Some(metatable))?;
+    ///     assert_eq!(heap.truth(Value::Table(table))?, Some(true));
+    /// }
     /// # Ok(())
     /// # }
     /// ```
-    pub fn truth(&self, value: Value) -> Result<bool, Error> {
+    pub fn truth(&mut self, value: Value) -> Result<Option<bool>, Error> {
+        self.decide(value).map(|decided| decided.ok())
+    }
+
+    /// Returns the truth of `value`, as [`Heap::truth`] does, or the `__bool` metamethod whose
+    /// call decides it, without a counted reference of its own.
+    pub(crate) fn decide(&mut self, value: Value) -> Result<Result<bool, Value>, Error> {
         match value {
-            Value::Nil | Value::Unassigned => Ok(false),
-            Value::Boolean(value) => Ok(value),
-            Value::Integer(value) => Ok(value != 0),
-            Value::Float(value) => Ok(value != 0.0),
-            Value::String(handle) => self.string_bytes(handle).map(|bytes| !bytes.is_empty()),
-            Value::Table(handle) => self.table_entries(handle).map(|entries| entries > 0),
-            Value::Function(_) | Value::Native(_) => Ok(true),
+            Value::Nil | Value::Unassigned => Ok(Ok(false)),
+            Value::Boolean(value) => Ok(Ok(value)),
+            Value::Integer(value) => Ok(Ok(value != 0)),
+            Value::Float(value) => Ok(Ok(value != 0.0)),
+            Value::String(handle) => self.string_bytes(handle).map(|bytes| Ok(!bytes.is_empty())),
+            Value::Table(handle) => match self.tables.get(handle).map(Table::meta)? {
+                None => self.table_entries(handle).map(|entries| Ok(entries > 0)),
+                Some(_) => self.metamethod(value, Event::Bool).map(|bool| match bool {
+                    Value::Nil => Ok(true),
+                    bool => Err(bool),
+                }),
+            },
+            Value::Function(_) | Value::Native(_) => Ok(Ok(true)),
         }
     }
 
@@ -455,7 +649,7 @@ impl Heap {
     }
 
     /// Frees every object on a dying list, and each object whose count reaches 0 in turn.
-    fn free_pending(&mut self) -> Result<(), Error> {
+    pub(crate) fn free_pending(&mut self) -> Result<(), Error> {
         while self.free_dying()? {}
         Ok(())
     }
@@ -470,6 +664,8 @@ impl Heap {
                 key: self.key,
                 border: self.border,
                 work: &mut self.work,
+                live: None,
+                dropped: Vec::new(),
             },
             &mut self.meter,
         )
@@ -514,7 +710,14 @@ impl Arenas for Heap {
                 self.strings
                     .decrement(handle, &mut self.meter, &mut self.work)
             }
-            Value::Table(handle) => self.tables.decrement(handle),
+            Value::Table(handle) => self.tables.decrement_or_unmark(handle).map(|queued| {
+                if queued {
+                    // The queue takes over the last reference, and has room for every object
+                    // marked, so this doesn't allocate.
+                    self.marked -= 1;
+                    self.finalizers.push_back(reference);
+                }
+            }),
             Value::Function(handle) => self.closures.decrement(handle),
             Value::Native(handle) => self.natives.decrement(handle),
         }
@@ -566,5 +769,28 @@ impl Arenas for Heap {
             Some(Cell::Open(_)) => Ok(true),
             None => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_that_names_no_object_is_always_live() {
+        let mut heap = Heap::with_seed(0);
+        let string = heap.create_string(b"held").unwrap();
+        let live = heap.live();
+        assert!(
+            [
+                Value::Nil,
+                Value::Boolean(false),
+                Value::Integer(1),
+                string,
+                Value::Unassigned
+            ]
+            .into_iter()
+            .all(|value| live.holds(value))
+        );
     }
 }

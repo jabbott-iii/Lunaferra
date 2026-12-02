@@ -45,8 +45,9 @@ list of dying ones, whose objects' counts have reached zero and wait to be freed
 | Classes and instances | A class's methods and field layout, and an instance's fields (ADR-0007) | Yes |
 
 Built in M2.2 as `lunaferra_vm::Arena`, with this slot and handle. The loop collector's
-`candidate` flag joins the slot in M2.17, the mark for finalization in M2.10, and the flag for an
-object ID in M2.13.
+`candidate` flag joins the slot in M2.17, and the flag for an object ID in M2.13. M2.10 keeps the
+mark for finalization in `link`, which a live slot doesn't otherwise use: while an object is
+marked, its `link` is the position, plus one, of its entry in the heap's list of marks.
 
 ```rust
 struct Slot<T> {
@@ -156,7 +157,7 @@ When a count reaches zero:
    clears its slot, raises the slot's generation, and puts the slot on the free list. Then it
    decrements each value the object held, which can add more objects to the dying lists.
 
-M2.2 builds the second step, and M2.10 adds the first.
+M2.2 built the second step, and M2.10 the first.
 
 The dying lists are the freeing loop's work list. They link the dying slots through the slots
 themselves, so freeing uses no recursion and allocates nothing: freeing a linked list of ten million
@@ -167,9 +168,10 @@ to it is already stale.
 
 `lunaferra_vm::Heap` takes from its arenas in the order of the table in "Objects and arenas":
 strings, prototypes, tables, closures, native functions, then upvalue cells (M2.4, M2.8). A freed
-table decrements each value it held and the key of each entry it hadn't deleted; a freed prototype
-its constants and its children; a freed closure its prototype and its cells; and a freed cell that
-was closed its value. Each decrements them all even when one fails, and returns the first error.
+table decrements its metatable, each value it held, and the key of each entry it hadn't deleted,
+apart from the weak ones it never counted (M2.10); a freed prototype its constants and its
+children; a freed closure its prototype and its cells; and a freed cell that was closed its value.
+Each decrements them all even when one fails, and returns the first error.
 
 ### Finalizers
 
@@ -193,8 +195,35 @@ Two more rules hold for every finalizer:
 
 - A finalizer that stores its object somewhere brings it back; the object's count rises, and the
   finalizer doesn't run again unless `setmetatable` marks the object again.
-- An error in a finalizer becomes a warning, as in Lua 5.5, with PUC-Rio Lua 5.5.1's wording,
-  which M2.10 records.
+- An error in a finalizer becomes a warning, as in Lua 5.5, with PUC-Rio Lua 5.5.1's wording:
+  `error in __gc (`, the error's message, and `)`, such as
+  `error in __gc (attempt to call a number value)`. The warning goes to the warning sink the host
+  set on the state, a closure that gets each whole warning, and a state without one drops it, as
+  `lua` drops warnings until a script calls `warn("@on")` (ADR-0048: warnings go to a sink the host
+  sets). PUC-Rio's `luaE_warnerror` sends the same text in pieces.
+
+Built in M2.10 as described here, for objects freed by counting; M2.17 adds the objects a loop
+collection queues. The code settled what the design left open:
+
+- **Marking.** `Heap::set_metatable` marks a table when the metatable's `__gc` isn't `nil` at that
+  moment, unless the table is marked already or the state is being dropped. The heap keeps a list of
+  the marked objects in the order they were marked, which dropping the state reads, and M2.17's
+  collector will. An entry whose object was since queued or freed stays until the list is full, when the list
+  drops such entries, if they are at least half of it, before it grows.
+- **The queue.** An object marked for finalization whose count reaches 0 loses its mark and goes to
+  the queue of pending finalizers, which takes over its last reference. Marking an object makes room
+  in the queue for it, so queueing never allocates and never fails.
+- **Safe points.** The interpreter runs the queue after each instruction and before `Vm::call`
+  returns, whether with results or an error. The queue runs in order, those that finalizers queue
+  included, and a finalizer runs to its end before the next starts: finalizers never nest, as
+  PUC-Rio runs none inside another. The interpreter keeps the top of the registers across them, so
+  the instruction that follows sees the values the instruction before left.
+- **A finalizer's call.** The finalizer is the object's `__gc` at that moment, as PUC-Rio's `GCTM`
+  reads it: `nil` calls nothing, and any other value is called as `Vm::call` calls a value, through
+  `__call` metamethods, with the object as its one argument. Its results are dropped. A finalizer
+  counts as one of the 200 nested calls of [`vm.md`](vm.md#metamethods), so one that a safe point
+  meets at that limit gives the warning `error in __gc (C stack overflow)`. An error stops it,
+  releases what its frames held, and becomes a warning; the script goes on.
 
 ### Recursion without a loop
 
@@ -309,6 +338,30 @@ back to its own key therefore doesn't keep the pair alive, as §2.5.4 of the man
 weak key is freed, its entry is removed and its value released at the next collection, or when the
 table next resizes, whichever comes first.
 
+Built in M2.10 as described here, apart from the collection, which M2.17 builds. The code settled
+what the design left open:
+
+- **When `__mode` counts.** A table's weak mode is read from its metatable's `__mode` when
+  `Heap::set_metatable` gives it the metatable, as an object is marked for finalization then
+  (ADR-0048: `__mode` takes effect at `setmetatable`). A later change to the metatable's `__mode`
+  takes effect at the table's next `setmetatable`, which is an intended difference from PUC-Rio
+  Lua 5.5.1, whose collector reads `__mode` at each collection, so a script that sets `__mode` after
+  `setmetatable` keeps a strong table here.
+- **Changing the mode.** A `setmetatable` that changes a table's mode first deletes its dead
+  entries, then counts the parts that become strong and stops counting those that become weak, so
+  an object that only the table held is freed at once.
+- **What counts as weak.** Tables and functions, Lua and native, are weak in a weak part, and every
+  later kind of object will be. Each operation of a weak table checks the handles of its weak parts,
+  so `next`, `#`, a lookup, and the count of entries skip a dead entry.
+- **Removal.** A dead entry is deleted when the table rehashes, before it counts its keys, so the new
+  sizes are those PUC-Rio gives after its collector cleared the entry, and the counted part of the
+  entry, a string key or a strong value, is released then.
+- **Objects being finalized.** An object that counting queued for finalization stays live, so it
+  stays in weak tables while its finalizer runs, and leaves them when it is freed. PUC-Rio removes it
+  from weak values before its finalizer runs, and from weak keys only after, as §2.5.4 of the manual
+  says, so a finalizer that reads a weak table of values can see its object there on Lunaferra and
+  not on PUC-Rio. M2.17 builds the §2.5.4 rules for the collector, and settles this case.
+
 ## Memory accounting
 
 Every allocation the state makes, from an arena slot to a table's array part, is counted in bytes.
@@ -360,7 +413,7 @@ Each task that builds a kind of object or a buffer records its charges here:
 | :- | :- | :- |
 | A string | 48 bytes for its object, and 1 for each of its bytes | M2.3 |
 | An entry of the string intern table | 32 bytes for each short string the table holds: four thirds of a bucket of 24 bytes, the buckets each entry takes when the table is fullest, at 3/4 | M2.3 |
-| A table | 88 bytes for its object, 16 for each slot of its array part, and 40 for each node of its hash part: two values and a link | M2.4 |
+| A table | 104 bytes for its object, 88 until M2.10 gave it its metatable; 16 for each slot of its array part, and 40 for each node of its hash part: two values and a link | M2.4, M2.10 |
 | A prototype | 232 bytes for its object; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, and 16 and its bytes for each upvalue's name | M2.8 |
 | A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
 | A native function | 24 bytes for its object | M2.8 |
@@ -368,6 +421,10 @@ Each task that builds a kind of object or a buffer records its charges here:
 | The register stack | 16 bytes for each slot of its capacity, which grows by the rule above, or to the slots a call needs when that is more, up to 1,000,000 slots | M2.8 |
 | The list of frames that wait for a call to return | 64 bytes for each frame of its capacity | M2.8 |
 | The list of open upvalue cells | 16 bytes for each entry of its capacity: a slot and a handle | M2.8 |
+| The list of objects marked for finalization | 16 bytes for each entry of its capacity: a value | M2.10 |
+| The queue of pending finalizers | 16 bytes for each entry of its capacity: a value | M2.10 |
+| The list of open `<close>` variables | 8 bytes for each entry of its capacity: a slot | M2.10 |
+| The name of each metamethod event the heap looks up, such as `__index` | A string's charges, from the first lookup of the event until the heap is dropped | M2.10 |
 
 The intern table's buckets grow by the rule above, before an entry would fill more than 3/4 of
 them, and never shrink. Like an arena's free slots, its empty buckets count nothing beyond the
@@ -404,6 +461,12 @@ than PUC-Rio's collector does.
 Dropping a state runs every pending finalizer, then the finalizers of every object still marked,
 in the reverse of the order they were marked, as `lua_close` does. It then drops the arenas, which
 frees every value left.
+
+Built in M2.10 as `Drop` for `lunaferra_vm::Vm`: a marked object that something still holds is
+queued with a counted reference of its own, and no `setmetatable` marks an object from then on, as
+PUC-Rio's `GCSTPCLS` stops it. A finalizer's warning still reaches the state's warning sink. A
+`Heap` dropped alone runs no finalizer, because only the interpreter calls Lua code. M3.2 decides
+under what limit these finalizers run.
 
 ## Invariants
 
@@ -457,7 +520,12 @@ frees every value left.
   seed, and once with the JIT forced on, and compares them; the `differential` fuzz target does the
   same on generated programs (M5.8).
 - Invariant 9: `tests/extensions/gc/` covers resurrection, re-marking, errors in finalizers, the
-  order within a collection, and the order at state drop.
+  order within a collection, and the order at state drop. Built in M2.10:
+  `tests/extensions/gc/finalizers.lua` covers each of them but the order within a collection, which
+  M2.17 adds, and `crates/vm/tests/metamethods.rs` checks finalizers of each kind, their errors
+  and warnings, a table marked twice, the list of marks that drops what it no longer needs, and the
+  order at state drop. `tests/extensions/gc/weak.lua` and `crates/vm/tests/metatables.rs` check
+  weak tables of each mode, a mode set after `setmetatable`, and the removal of dead entries.
 - Invariant 11: the workspace lint `unsafe_code = "forbid"` applies to `lunaferra-vm`.
 - Invariant 12: a property test creates, names, and frees objects in generated orders, and
   checks that every ID it saw is distinct.

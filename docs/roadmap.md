@@ -1418,7 +1418,42 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       the integer 1024.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.10 — vm: metatables, metamethods, finalizers, and weak tables**
+- [x] **M2.10 — vm: metatables, metamethods, finalizers, and weak tables**
+  - Note: 2026-12-02, the owner's choices (ADR-0048: M2.10's scripts checked in the VM's tests, the
+    metamethods the VM reads, `__mode` read at `setmetatable`, and warnings to a host sink).
+    `crates/vm/tests/scripts.rs` runs this task's scripts with test-written base functions until
+    M2.14's runner takes them over, so `Verify` runs the VM's tests instead of the runner.
+    `__tostring`, `__name`, `__metatable`, and `__pairs` move to M2.13, `__format` stays with M3.4,
+    and `__close` when an error closes a variable moves to M2.11.
+  - Note: Built on 2026-12-02 in `lunaferra-vm`, as [`specs/vm.md`](specs/vm.md#metamethods) and
+    [`specs/memory.md`](specs/memory.md#finalizers) describe. `crates/vm/src/meta.rs` holds the
+    metatables, a table's own or its type's, with `Heap::set_metatable` and `Heap::metatable`, the
+    names of the events, and the marks for finalization; `crates/vm/src/vm/metamethods.rs` calls
+    metamethods, each Lua one in a frame whose return finishes the instruction that called it, as
+    PUC-Rio's `luaV_finishOp` does; and `crates/vm/src/vm/finalizers.rs` runs `__gc` at safe points
+    and when a `Vm` is dropped. `Heap::truth` returns `None` for a table whose `__bool` decides, and
+    `Vm::set_warning_sink` sets the sink. A table's charge rose from 88 to 104 bytes, for its
+    metatable and weak mode, and `TABLE` in `crates/vm/tests/tables.rs` with it.
+  - Note: PUC-Rio Lua 5.5.1's source and its `lua`, read and run on 2026-12-02, gave the limits and
+    messages the VM keeps: `'__index' chain too long; possible loop` and its `__newindex` twin after
+    `MAXTAGLOOP`, 2,000; `'__call' chain too long` at a sixteenth object; `C stack overflow` at
+    `LUAI_MAXCCALLS`, 200, which `lua` reaches at a depth of 196 metamethods; a `__close` that gets
+    one argument when no error closes its variable; and `error in __gc (` and the message and `)` as
+    the warning, which `lua` writes after `Lua warning: ` once `warn("@on")` turns warnings on.
+  - Note: `tests/conformance/reference/metamethods.out` was recorded on 2026-12-02 with the PUC-Rio
+    Lua 5.5.1 at `~/.local/share/lua/src/lua-5.5.1/src/lua`, through `LUNAFERRA_PUC_LUA`, and a
+    second `cargo xtask record` reported `unchanged`. `tests/extensions/metamethods.out`,
+    `tests/extensions/gc/finalizers.out`, `tests/extensions/gc/weak.out`, and the `__bool` lines of
+    `tests/extensions/truth.out` were written from the specs before the VM first ran the scripts.
+  - Note: The 10,000,000 tail calls of `crates/vm/tests/interpreter.rs`, which call a native function
+    each pass, took 4.9–5.5 s of processor time in a release build after this task and 4.4–4.8 s
+    before it, in runs that took turns on the x86-64 Linux development machine while another
+    program kept 11 of its 16 threads busy; a second set, under a lighter load, took 5.1–6.1 s after
+    and 5.0–7.6 s before, so the difference is within the noise of a loaded machine. That path now
+    also resolves `__call` and checks the queue of finalizers after each instruction. M5.1's
+    benchmarks measure it properly.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 5,269 lines and 7,540 regions of
+    `lunaferra-vm`, up from 4,293 and 6,283.
   - Note (from M2.8): `index`, `set_into`, and `invoke` in `crates/vm/src/vm/interpreter.rs` read
     and write tables raw and raise `Error::NotIndexable` and `Error::NotCallable` for any other
     value. `check_closable` raises `Error::NonClosable` for every value but `nil` and `false`, from
@@ -1442,13 +1477,24 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Accept:
     - The conformance script prints its recorded output, and the extension scripts their written
       output.
-  - Verify: `cargo test -p lunaferra --test conformance --locked`
+  - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.17 — vm: the deterministic loop collector**
   - Note: added on 2026-11-24, when the owner chose a deterministic loop collector on top of
     reference counting (ADR-0018). It is listed where it is to be done, after M2.10.
   - Note (from M2.2): A decrement that leaves a count above 0, which records a candidate, is the
     last arm of `Arena::decrement`'s `match`, and the slot has no `candidate` flag yet.
+  - Note (from M2.10): The heap keeps its marks for finalization in `Heap::marks`, in the order they
+    were marked, with each marked object's position in its slot's `link` (`Arena::mark`), and its
+    queue of pending finalizers in `Heap::finalizers`, whose capacity always has room for every
+    marked object. `Heap::queue_marked` queues every marked object, the last marked first, as
+    dropping a `Vm` does. A weak table deletes its dead entries only when it rehashes
+    (`Table::remove_dead` in `crates/vm/src/table.rs`), so a collection should delete them too.
+  - Note (from M2.10): settle §2.5.4 of the manual for objects that counting queues for
+    finalization: PUC-Rio removes an object being finalized from weak values before its finalizer
+    runs, and from weak keys only after, while Lunaferra keeps it in both until it is freed. On
+    2026-12-02, a finalizer on PUC-Rio Lua 5.5.1 found `values.x == o` false and `keys[o]` still
+    set, after `collectgarbage()`.
   - Depends: M2.10
   - Do:
     - Build candidate recording, trial deletion, the schedule by allocation count, the ephemeron
@@ -1502,6 +1548,14 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.11 — vm: errors and protected calls**
+  - Note (from M2.10): 2026-12-02, the owner's choice (ADR-0048): `__close` when an error closes a
+    variable moves here. `unwind` in `crates/vm/src/vm.rs` forgets the open `<close>` variables of
+    the frames it leaves, in `Vm::to_close`, without calling them; PUC-Rio Lua 5.5.1 calls each with
+    the error object as a second argument. `finalize` in `crates/vm/src/vm/finalizers.rs` unwinds to
+    its own frames, `unwind(func, frames)`, as `pcall` will, and `Vm::call` restores
+    `Vm::nested`, the count of metamethods waiting to return, as `pcall` must too. PUC-Rio names a
+    metamethod in an error, as in `attempt to call a number value (metamethod '__gc')`, which this
+    task adds.
   - Note (from M2.8): Runtime errors are variants of `lunaferra_vm::Error` with PUC-Rio's messages,
     without the `chunk:line:` before them or the variable name after them. `Vm::call` stops at an
     error, and `unwind` in `crates/vm/src/vm.rs` closes the cells of the frames it leaves and
@@ -1544,6 +1598,13 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.13 — stdlib: the base library**
+  - Note (from M2.10): 2026-12-02, the owner's choice (ADR-0048): `__tostring`, `__name`,
+    `__metatable`, and `__pairs` move here, with `tostring`, `getmetatable`, `setmetatable`, and
+    `pairs`. `Heap::set_metatable` and `Heap::metatable` do what `lua_setmetatable` and
+    `lua_getmetatable` do, and `crates/vm/tests/scripts.rs` has test-written versions of these and
+    of `rawget`, `rawset`, `rawequal`, `rawlen`, `next`, `type`, and `collectgarbage`, without
+    argument checks. `warn` writes to the sink of `Vm::set_warning_sink` (ADR-0048). `Heap::truth`
+    returns `None` for a table whose `__bool` decides, so `assert` needs to call Lua (M2.11).
   - Note (from M2.8): A native function is a `lunaferra_vm::NativeFunction`,
     `fn(&mut NativeCall<'_>) -> Result<(), Error>`, which `Heap::create_native` makes. It reads its
     arguments, borrowed, from `NativeCall::arguments` and pushes its results, counted references, with
@@ -1584,6 +1645,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `tests/conformance/arithmetic.lua`, `tests/conformance/tostring.lua`,
     `tests/extensions/operators.lua`, and `tests/extensions/truth.lua` through `Vm`, with a `print`
     of its own that writes `nil`, booleans, numbers, and strings (ADR-0047).
+  - Note (from M2.10): It also runs `tests/conformance/metamethods.lua`,
+    `tests/extensions/metamethods.lua`, and the scripts in `tests/extensions/gc/` (ADR-0048). It
+    drops the state before it compares the output, so that the finalizers a dropped state runs
+    print, and writes each warning to the output as `Lua warning: `, the warning, and a line feed,
+    as `lua` writes one to standard error. The runner settles where warnings go.
   - Depends: M2.13, M2.17, M2.18
   - Note: 2026-11-24, the owner accepted ADR-0034 (handles with no lifetime, checked against their
     state), which sets the shape of every handle.
@@ -1665,6 +1731,9 @@ originals.
 scripts within limits, and gets every standard library it grants.
 
 - [ ] **M3.1 — lunaferra: the full embedding API**
+  - Note (from M2.10): `Vm::set_warning_sink` takes the host's warning sink (ADR-0048), which
+    `lunaferra` gives hosts. A userdata takes `__gc` and `__bool` as a table does, so
+    `Heap::set_metatable` marks one and `Heap::decide` tests one.
   - Depends: M2.14
   - Decide first: whether `Lua` implements `Send`, as [`specs/lunaferra.md`](specs/lunaferra.md#open-questions)
     describes.
@@ -1755,6 +1824,8 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
 
 - [ ] **M3.3 — stdlib: strings and patterns**
+  - Note (from M2.10): The string metatable is the one `Heap::set_metatable` gives the string type,
+    with any string as the value, and the interpreter follows its `__index` for `s:upper()`.
   - Depends: M2.13, M3.2
   - Do:
     - Build `string.byte` through `string.upper`, with the positions of
@@ -1770,6 +1841,8 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.4 — stdlib: `string.format` and number formatting**
+  - Note (from M2.10): `__format` stays here (ADR-0048). `Event` in `crates/vm/src/meta.rs` lists
+    the events the heap looks up, and takes a new one for it.
   - Note (from M2.9): 2026-12-02, the owner's choice (ADR-0047): `FORMAT` raises
     `Error::NotRunYet` until this task, which runs it and then removes the kind, its message, and its
     tests, in place of M2.18. `REPR` already quotes a string as `%q` does, in
@@ -1917,6 +1990,8 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --locked`
 
 - [ ] **M3.11 — stdlib: the `debug` library**
+  - Note (from M2.10): `debug.setmetatable` is `Heap::set_metatable`, which takes any value, and
+    `debug.getmetatable` is `Heap::metatable`, without `__metatable`.
   - Depends: M2.12
   - Do:
     - Build §6.10 on Lunaferra's frames, with locals and upvalues numbered from 0 (ADR-0024), and

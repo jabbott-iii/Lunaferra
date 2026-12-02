@@ -1,0 +1,79 @@
+//! Finalizers: running the `__gc` metamethods of the tables queued for finalization, at the safe
+//! points of the memory spec, and when the state is dropped. It is a module of its own because a
+//! finalizer runs as a call of its own, apart from the instruction it follows, and turns its error
+//! into a warning instead of stopping the script.
+
+use super::Vm;
+use super::metamethods::MAX_NESTED;
+use crate::meta::Event;
+use crate::{Arenas, Error, Value};
+
+impl Vm {
+    /// Runs every pending finalizer, in the order its object was queued, including those that the
+    /// finalizers themselves queue, unless a finalizer is running already: then they wait for it to
+    /// return, as PUC-Rio Lua 5.5.1 runs no finalizer inside another. The registers' top is kept,
+    /// so the instruction that follows sees what it would have seen.
+    pub(super) fn run_finalizers(&mut self) {
+        if self.finalizing {
+            return;
+        }
+        self.finalizing = true;
+        let top = self.top;
+        while let Some(object) = self.heap.next_finalizer() {
+            self.finalize(object);
+        }
+        self.top = top;
+        self.finalizing = false;
+    }
+
+    /// Calls the `__gc` metamethod of `object`, which the queue held a counted reference to, as
+    /// PUC-Rio's `GCTM` does: looked up now, and not called when it is `nil`. An error stops the
+    /// finalizer and becomes the warning `error in __gc (` and its message and `)`.
+    fn finalize(&mut self, object: Value) {
+        let (func, frames, nested) = (self.stack.len(), self.frames.len(), self.nested);
+        let ran = self.heap.metamethod(object, Event::Gc).and_then(|gc| {
+            if gc == Value::Nil {
+                return self.heap.release(object);
+            }
+            if self.nested >= MAX_NESTED {
+                return self.heap.release(object).and(Err(Error::CStackOverflow));
+            }
+            self.nested += 1;
+            // The object goes first, taking the queue's reference, so that a failure to grow the
+            // stack releases it; then the function goes in front of it.
+            self.stack
+                .push(object, &mut self.heap)
+                .and_then(|()| self.heap.increment(gc))
+                .and_then(|()| self.stack.push(gc, &mut self.heap))
+                .and_then(|()| {
+                    let argument = self.stack.take(func);
+                    let function = self.stack.take(func + 1);
+                    self.put(func, function).and(self.put(func + 1, argument))
+                })
+                .and_then(|()| self.run(func, 1))
+                .and_then(|results| {
+                    results
+                        .into_iter()
+                        .try_for_each(|result| self.heap.release(result))
+                })
+        });
+        if let Err(error) = ran {
+            // The error is the finalizer's to report, as a warning; unwinding its frames releases
+            // what they held, and its own errors would come from the same broken state.
+            let _ = self.unwind(func, frames);
+            self.warn(format!("error in __gc ({error})").as_bytes());
+        }
+        self.nested = nested;
+    }
+}
+
+impl Drop for Vm {
+    /// Runs the finalizers that wait, then those of every table still marked for finalization, in
+    /// the reverse of the order they were marked, as `lua_close` does, before the heap frees what
+    /// is left. Their errors become warnings, which reach the sink the host set.
+    fn drop(&mut self) {
+        self.run_finalizers();
+        self.heap.queue_marked();
+        self.run_finalizers();
+    }
+}

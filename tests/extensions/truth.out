@@ -19,4 +19,9 @@ table of nil	false	false	false	true	false	false	false
 emptied table	false	false	false	true	false	false	false
 function	true	true	true	false	true	true	true
 native function	true	true	true	false	true	true	true
+empty table with a metatable	true	true	true	false	true	true	true
+table whose __bool is false	false	false	false	true	false	false	false
+table whose __bool is true	true	true	true	false	true	true	true
+counted	false	false	false	true	false	false	false
+8
 true	true	true	zero		0	10	0	b

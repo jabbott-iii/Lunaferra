@@ -389,3 +389,38 @@ fn operators_and_tests_on_registers_and_constants_past_the_last_read_nil() {
         Err(Error::Arithmetic("nil"))
     );
 }
+
+/// Does nothing.
+fn nothing(_: &mut lunaferra_vm::NativeCall<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+#[test]
+fn a_tail_call_while_a_close_variable_is_open_is_invalid() {
+    let mut vm = Vm::with_seed(0).expect("a state");
+    // Booleans get a `__close`, so that `true` can be a `<close>` variable.
+    let heap = vm.heap_mut();
+    let Value::Table(metatable) = heap.create_table(0, 1).expect("a table") else {
+        unreachable!("a table");
+    };
+    let (name, native) = (
+        heap.create_string(b"__close").expect("a string"),
+        heap.create_native(nothing).expect("a native"),
+    );
+    heap.table_set(metatable, name, native).expect("a store");
+    heap.set_metatable(Value::Boolean(true), Some(metatable))
+        .expect("a metatable");
+    let code = [
+        Instruction::LoadTrue { dst: 0 },
+        Instruction::Tbc { src: 0 },
+        Instruction::TailCall { func: 1, args: 1 },
+        Instruction::Return {
+            first: 1,
+            values: 0,
+        },
+    ];
+    let function = vm
+        .load(prototype(&code, Vec::new(), 2))
+        .expect("the prototype loads");
+    assert_eq!(vm.call(function, &[]), Err(Error::InvalidCode));
+}

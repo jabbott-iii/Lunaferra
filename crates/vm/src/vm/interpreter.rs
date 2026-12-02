@@ -9,8 +9,10 @@ use std::mem;
 
 use lunaferra_bytecode::{Instruction, UpvalueDesc};
 
-use super::{FRAME_CHARGE, Frame, Vm, for_loop, operators};
+use super::metamethods::{Callee, Then, is_number};
+use super::{FRAME_CHARGE, Frame, Kind, Vm, for_loop, operators};
 use crate::function::Cell;
+use crate::meta::Event;
 use crate::meter;
 use crate::number::{self, Arithmetic, Bitwise};
 use crate::stack::MAX_SLOTS;
@@ -79,11 +81,15 @@ fn back(pc: usize, count: u16) -> usize {
 
 impl Vm {
     /// Runs `frame`, and the frames it calls, until it returns, and returns the number of results
-    /// it left at its function's slot.
+    /// it left at its function's slot. After each instruction, a safe point, the finalizers that
+    /// wait run.
     pub(super) fn execute(&mut self, mut frame: Frame) -> Result<usize, Error> {
         loop {
             if let Some(results) = self.step(&mut frame)? {
                 return Ok(results);
+            }
+            if self.heap.has_finalizers() {
+                self.run_finalizers();
             }
         }
     }
@@ -152,62 +158,58 @@ impl Vm {
             Instruction::LoadSelf { dst } => self
                 .copy_to(slot(frame, dst), Value::Function(frame.closure))
                 .map(running),
-            Instruction::GetTabUp { dst, upvalue, key } => self
-                .get_into(
-                    slot(frame, dst),
+            Instruction::GetTabUp { dst, upvalue, key } => {
+                let (object, key) = (
                     self.upvalue(frame, upvalue),
                     self.constant(frame, usize::from(key)),
-                )
-                .map(running),
-            Instruction::GetTable { dst, table, key } => self
-                .get_into(
-                    slot(frame, dst),
-                    self.register(frame, table),
-                    self.register(frame, key),
-                )
-                .map(running),
-            Instruction::GetI { dst, table, index } => self
-                .get_into(
-                    slot(frame, dst),
-                    self.register(frame, table),
-                    Value::Integer(i64::from(index)),
-                )
-                .map(running),
-            Instruction::GetField { dst, table, key } => self
-                .get_into(
-                    slot(frame, dst),
+                );
+                self.get_into(frame, dst, object, key).map(running)
+            }
+            Instruction::GetTable { dst, table, key } => {
+                let (object, key) = (self.register(frame, table), self.register(frame, key));
+                self.get_into(frame, dst, object, key).map(running)
+            }
+            Instruction::GetI { dst, table, index } => {
+                let object = self.register(frame, table);
+                self.get_into(frame, dst, object, Value::Integer(i64::from(index)))
+                    .map(running)
+            }
+            Instruction::GetField { dst, table, key } => {
+                let (object, key) = (
                     self.register(frame, table),
                     self.constant(frame, usize::from(key)),
-                )
-                .map(running),
-            Instruction::SetTabUp { upvalue, key, src } => self
-                .set_into(
+                );
+                self.get_into(frame, dst, object, key).map(running)
+            }
+            Instruction::SetTabUp { upvalue, key, src } => {
+                let (object, key, value) = (
                     self.upvalue(frame, upvalue),
                     self.constant(frame, usize::from(key)),
                     self.register(frame, src),
-                )
-                .map(running),
-            Instruction::SetTable { table, key, src } => self
-                .set_into(
+                );
+                self.set_into(frame, object, key, value).map(running)
+            }
+            Instruction::SetTable { table, key, src } => {
+                let (object, key, value) = (
                     self.register(frame, table),
                     self.register(frame, key),
                     self.register(frame, src),
-                )
-                .map(running),
-            Instruction::SetI { table, index, src } => self
-                .set_into(
-                    self.register(frame, table),
-                    Value::Integer(i64::from(index)),
-                    self.register(frame, src),
-                )
-                .map(running),
-            Instruction::SetField { table, key, src } => self
-                .set_into(
+                );
+                self.set_into(frame, object, key, value).map(running)
+            }
+            Instruction::SetI { table, index, src } => {
+                let (object, value) = (self.register(frame, table), self.register(frame, src));
+                self.set_into(frame, object, Value::Integer(i64::from(index)), value)
+                    .map(running)
+            }
+            Instruction::SetField { table, key, src } => {
+                let (object, key, value) = (
                     self.register(frame, table),
                     self.constant(frame, usize::from(key)),
                     self.register(frame, src),
-                )
-                .map(running),
+                );
+                self.set_into(frame, object, key, value).map(running)
+            }
             Instruction::Method { dst, object, key } => {
                 self.method(frame, dst, object, key).map(running)
             }
@@ -230,22 +232,22 @@ impl Vm {
             } => {
                 let at = slot(frame, func);
                 let count = self.count(at + 1, args);
-                self.invoke(frame, at, count, results.checked_sub(1))
+                self.invoke(frame, at, count, Kind::Lua(results.checked_sub(1)))
                     .map(running)
             }
             Instruction::TailCall { func, args } => self.tail_call(frame, func, args),
             Instruction::Return { first, values } => {
                 let start = slot(frame, first);
                 let count = self.count(start, values);
-                self.leave(frame, start, count)
+                self.finish_return(frame, start, count)
             }
             Instruction::Return0 => {
                 let base = frame.base;
-                self.leave(frame, base, 0)
+                self.finish_return(frame, base, 0)
             }
             Instruction::Return1 { src } => {
                 let at = slot(frame, src);
-                self.leave(frame, at, 1)
+                self.finish_return(frame, at, 1)
             }
             Instruction::Vararg { dst, results } => self.vararg(frame, dst, results).map(running),
             Instruction::VarargTab {
@@ -267,20 +269,25 @@ impl Vm {
                 Ok(None)
             }
             Instruction::Closure { dst, child } => self.closure(frame, dst, child).map(running),
-            Instruction::Close { first } => self.close(slot(frame, first)).map(running),
-            Instruction::Tbc { src } => self.check_closable(frame, usize::from(src)).map(running),
+            Instruction::Close { first } => {
+                let level = slot(frame, first);
+                self.close(level)
+                    .and_then(|()| self.close_variable(frame, level, level))
+                    .map(|_| None)
+            }
+            Instruction::Tbc { src } => self.mark_closable(frame, usize::from(src)).map(running),
             Instruction::Extra { .. } => Err(Error::InvalidCode),
             Instruction::Add { dst, lhs, rhs } => {
-                self.binary(frame, dst, Arithmetic::Add, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Arithmetic::Add, lhs, Operand::Register(rhs))
             }
-            Instruction::Sub { dst, lhs, rhs } => self.binary(
+            Instruction::Sub { dst, lhs, rhs } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Subtract,
                 lhs,
                 Operand::Register(rhs),
             ),
-            Instruction::Mul { dst, lhs, rhs } => self.binary(
+            Instruction::Mul { dst, lhs, rhs } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Multiply,
@@ -288,15 +295,15 @@ impl Vm {
                 Operand::Register(rhs),
             ),
             Instruction::Mod { dst, lhs, rhs } => {
-                self.binary(frame, dst, Arithmetic::Modulo, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Arithmetic::Modulo, lhs, Operand::Register(rhs))
             }
             Instruction::Pow { dst, lhs, rhs } => {
-                self.binary(frame, dst, Arithmetic::Power, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Arithmetic::Power, lhs, Operand::Register(rhs))
             }
             Instruction::Div { dst, lhs, rhs } => {
-                self.binary(frame, dst, Arithmetic::Divide, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Arithmetic::Divide, lhs, Operand::Register(rhs))
             }
-            Instruction::IDiv { dst, lhs, rhs } => self.binary(
+            Instruction::IDiv { dst, lhs, rhs } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::FloorDivide,
@@ -304,63 +311,63 @@ impl Vm {
                 Operand::Register(rhs),
             ),
             Instruction::BAnd { dst, lhs, rhs } => {
-                self.binary(frame, dst, Bitwise::And, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Bitwise::And, lhs, Operand::Register(rhs))
             }
             Instruction::BOr { dst, lhs, rhs } => {
-                self.binary(frame, dst, Bitwise::Or, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Bitwise::Or, lhs, Operand::Register(rhs))
             }
             Instruction::BXor { dst, lhs, rhs } => {
-                self.binary(frame, dst, Bitwise::Xor, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Bitwise::Xor, lhs, Operand::Register(rhs))
             }
             Instruction::Shl { dst, lhs, rhs } => {
-                self.binary(frame, dst, Bitwise::ShiftLeft, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Bitwise::ShiftLeft, lhs, Operand::Register(rhs))
             }
             Instruction::Shr { dst, lhs, rhs } => {
-                self.binary(frame, dst, Bitwise::ShiftRight, lhs, Operand::Register(rhs))
+                self.binary_op(frame, dst, Bitwise::ShiftRight, lhs, Operand::Register(rhs))
             }
-            Instruction::AddK { dst, lhs, constant } => self.binary(
+            Instruction::AddK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Add,
                 lhs,
                 Operand::Constant(constant),
             ),
-            Instruction::SubK { dst, lhs, constant } => self.binary(
+            Instruction::SubK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Subtract,
                 lhs,
                 Operand::Constant(constant),
             ),
-            Instruction::MulK { dst, lhs, constant } => self.binary(
+            Instruction::MulK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Multiply,
                 lhs,
                 Operand::Constant(constant),
             ),
-            Instruction::ModK { dst, lhs, constant } => self.binary(
+            Instruction::ModK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Modulo,
                 lhs,
                 Operand::Constant(constant),
             ),
-            Instruction::PowK { dst, lhs, constant } => self.binary(
+            Instruction::PowK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Power,
                 lhs,
                 Operand::Constant(constant),
             ),
-            Instruction::DivK { dst, lhs, constant } => self.binary(
+            Instruction::DivK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::Divide,
                 lhs,
                 Operand::Constant(constant),
             ),
-            Instruction::IDivK { dst, lhs, constant } => self.binary(
+            Instruction::IDivK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Arithmetic::FloorDivide,
@@ -368,22 +375,22 @@ impl Vm {
                 Operand::Constant(constant),
             ),
             Instruction::BAndK { dst, lhs, constant } => {
-                self.binary(frame, dst, Bitwise::And, lhs, Operand::Constant(constant))
+                self.binary_op(frame, dst, Bitwise::And, lhs, Operand::Constant(constant))
             }
             Instruction::BOrK { dst, lhs, constant } => {
-                self.binary(frame, dst, Bitwise::Or, lhs, Operand::Constant(constant))
+                self.binary_op(frame, dst, Bitwise::Or, lhs, Operand::Constant(constant))
             }
             Instruction::BXorK { dst, lhs, constant } => {
-                self.binary(frame, dst, Bitwise::Xor, lhs, Operand::Constant(constant))
+                self.binary_op(frame, dst, Bitwise::Xor, lhs, Operand::Constant(constant))
             }
-            Instruction::ShlK { dst, lhs, constant } => self.binary(
+            Instruction::ShlK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Bitwise::ShiftLeft,
                 lhs,
                 Operand::Constant(constant),
             ),
-            Instruction::ShrK { dst, lhs, constant } => self.binary(
+            Instruction::ShrK { dst, lhs, constant } => self.binary_op(
                 frame,
                 dst,
                 Bitwise::ShiftRight,
@@ -391,22 +398,36 @@ impl Vm {
                 Operand::Constant(constant),
             ),
             Instruction::AddI { dst, lhs, value } => {
-                self.binary(frame, dst, Arithmetic::Add, lhs, Operand::Integer(value))
+                self.binary_op(frame, dst, Arithmetic::Add, lhs, Operand::Integer(value))
             }
-            Instruction::Unm { dst, src } => {
-                self.unary(frame, dst, src, number::negate).map(running)
-            }
+            Instruction::Unm { dst, src } => self
+                .unary_meta(frame, dst, src, Event::Unm, is_number, number::negate)
+                .map(running),
             Instruction::Plus { dst, src } => {
                 self.unary(frame, dst, src, number::plus).map(running)
             }
-            Instruction::BNot { dst, src } => {
-                self.unary(frame, dst, src, number::bit_not).map(running)
+            Instruction::BNot { dst, src } => self
+                .unary_meta(
+                    frame,
+                    dst,
+                    src,
+                    Event::BNot,
+                    |value| matches!(value, Value::Integer(_)),
+                    number::bit_not,
+                )
+                .map(running),
+            Instruction::Not { dst, src } => {
+                let value = self.register(frame, src);
+                self.truth_then(frame, value, Then::Not(dst)).map(running)
             }
-            Instruction::Not { dst, src } => self.not(frame, dst, src).map(running),
             Instruction::Len { dst, src } => self.length(frame, dst, src).map(running),
             Instruction::Repr { dst, src } => self.repr(frame, dst, src).map(running),
             Instruction::Join { first, count } => self.join(frame, first, count).map(running),
-            Instruction::Eq { lhs, rhs, jump_if } | Instruction::Is { lhs, rhs, jump_if } => self
+            Instruction::Eq { lhs, rhs, jump_if } => {
+                let (a, b) = (self.register(frame, lhs), self.register(frame, rhs));
+                self.equal(frame, a, b, jump_if).map(running)
+            }
+            Instruction::Is { lhs, rhs, jump_if } => self
                 .heap
                 .raw_equal(self.register(frame, lhs), self.register(frame, rhs))
                 .map(|equal| operators::branch(frame, equal, jump_if)),
@@ -429,72 +450,64 @@ impl Vm {
                 let equal = number::equal(self.register(frame, lhs), Value::Integer(value.into()));
                 Ok(operators::branch(frame, equal == Some(true), jump_if))
             }
-            Instruction::Lt { lhs, rhs, jump_if } => self.compare(
-                frame,
-                self.register(frame, lhs),
-                self.register(frame, rhs),
-                false,
-                jump_if,
-            ),
-            Instruction::Le { lhs, rhs, jump_if } => self.compare(
-                frame,
-                self.register(frame, lhs),
-                self.register(frame, rhs),
-                true,
-                jump_if,
-            ),
+            Instruction::Lt { lhs, rhs, jump_if } => {
+                let (a, b) = (self.register(frame, lhs), self.register(frame, rhs));
+                self.compare(frame, a, b, false, jump_if).map(running)
+            }
+            Instruction::Le { lhs, rhs, jump_if } => {
+                let (a, b) = (self.register(frame, lhs), self.register(frame, rhs));
+                self.compare(frame, a, b, true, jump_if).map(running)
+            }
             Instruction::LtI {
                 lhs,
                 value,
                 jump_if,
-            } => self.compare(
-                frame,
-                self.register(frame, lhs),
-                Value::Integer(value.into()),
-                false,
-                jump_if,
-            ),
+            } => {
+                let a = self.register(frame, lhs);
+                self.compare(frame, a, Value::Integer(value.into()), false, jump_if)
+                    .map(running)
+            }
             Instruction::LeI {
                 lhs,
                 value,
                 jump_if,
-            } => self.compare(
-                frame,
-                self.register(frame, lhs),
-                Value::Integer(value.into()),
-                true,
-                jump_if,
-            ),
+            } => {
+                let a = self.register(frame, lhs);
+                self.compare(frame, a, Value::Integer(value.into()), true, jump_if)
+                    .map(running)
+            }
             Instruction::GtI {
                 lhs,
                 value,
                 jump_if,
-            } => self.compare(
-                frame,
-                Value::Integer(value.into()),
-                self.register(frame, lhs),
-                false,
-                jump_if,
-            ),
+            } => {
+                let b = self.register(frame, lhs);
+                self.compare(frame, Value::Integer(value.into()), b, false, jump_if)
+                    .map(running)
+            }
             Instruction::GeI {
                 lhs,
                 value,
                 jump_if,
-            } => self.compare(
-                frame,
-                Value::Integer(value.into()),
-                self.register(frame, lhs),
-                true,
-                jump_if,
-            ),
-            Instruction::In { lhs, rhs, jump_if } => self
-                .contains(self.register(frame, lhs), self.register(frame, rhs))
-                .map(|found| operators::branch(frame, found, jump_if)),
-            Instruction::Test { src, jump_if } => self
-                .heap
-                .truth(self.register(frame, src))
-                .map(|truth| operators::branch(frame, truth, jump_if)),
-            Instruction::TestSet { dst, src, jump_if } => self.test_set(frame, dst, src, jump_if),
+            } => {
+                let b = self.register(frame, lhs);
+                self.compare(frame, Value::Integer(value.into()), b, true, jump_if)
+                    .map(running)
+            }
+            Instruction::In { lhs, rhs, jump_if } => {
+                let (key, container) = (self.register(frame, lhs), self.register(frame, rhs));
+                self.membership(frame, key, container, jump_if).map(running)
+            }
+            Instruction::Test { src, jump_if } => {
+                let value = self.register(frame, src);
+                self.truth_then(frame, value, Then::Branch(jump_if))
+                    .map(running)
+            }
+            Instruction::TestSet { dst, src, jump_if } => {
+                let value = self.register(frame, src);
+                self.truth_then(frame, value, Then::TestSet { dst, src, jump_if })
+                    .map(running)
+            }
             Instruction::Format { .. }
             | Instruction::NewList { .. }
             | Instruction::Append { .. }
@@ -504,9 +517,9 @@ impl Vm {
 
     /// Puts `R[lhs] op rhs` in register `dst`, for a binary operator whose right operand is
     /// `rhs`.
-    fn binary(
+    fn binary_op(
         &mut self,
-        frame: &Frame,
+        frame: &mut Frame,
         dst: u8,
         op: impl Into<Binary>,
         lhs: u8,
@@ -523,20 +536,6 @@ impl Vm {
             Binary::Bitwise(op) => self.bitwise(frame, dst, op, a, b),
         }
         .map(running)
-    }
-
-    /// Runs an ordering test: `a < b`, or `a <= b` when `or_equal` is set, skipping the next
-    /// instruction unless its result is `jump_if`.
-    fn compare(
-        &self,
-        frame: &mut Frame,
-        a: Value,
-        b: Value,
-        or_equal: bool,
-        jump_if: bool,
-    ) -> Result<Option<usize>, Error> {
-        self.order(a, b, or_equal)
-            .map(|result| operators::branch(frame, result, jump_if))
     }
 
     /// Returns the running frame's next instruction, and moves past it.
@@ -656,34 +655,13 @@ impl Vm {
         })
     }
 
-    /// Returns `table[key]`, without metamethods, as a counted reference that the caller owns.
-    fn index(&mut self, table: Value, key: Value) -> Result<Value, Error> {
-        match table {
-            Value::Table(handle) => self.heap.table_get(handle, key),
-            other => Err(Error::NotIndexable(other.type_name())),
-        }
-    }
-
-    /// Puts `table[key]` in `slot`.
-    fn get_into(&mut self, slot: usize, table: Value, key: Value) -> Result<(), Error> {
-        self.index(table, key)
-            .and_then(|value| self.put(slot, value))
-    }
-
-    /// Sets `table[key]` to `value`, without metamethods.
-    fn set_into(&mut self, table: Value, key: Value, value: Value) -> Result<(), Error> {
-        match table {
-            Value::Table(handle) => self.heap.table_set(handle, key, value),
-            other => Err(Error::NotIndexable(other.type_name())),
-        }
-    }
-
-    /// Runs `METHOD`: puts the object in `dst + 1`, then its field `key` in `dst`.
-    fn method(&mut self, frame: &Frame, dst: u8, object: u8, key: u8) -> Result<(), Error> {
+    /// Runs `METHOD`: puts the object in `dst + 1`, then its field `key` in `dst`, through
+    /// `__index` metamethods.
+    fn method(&mut self, frame: &mut Frame, dst: u8, object: u8, key: u8) -> Result<(), Error> {
         let object = self.register(frame, object);
-        let at = slot(frame, dst);
-        self.copy_to(at + 1, object)
-            .and_then(|()| self.get_into(at, object, self.constant(frame, usize::from(key))))
+        let key = self.constant(frame, usize::from(key));
+        self.copy_to(slot(frame, dst) + 1, object)
+            .and_then(|()| self.get_into(frame, dst, object, key))
     }
 
     /// Runs `SETLIST`: stores the `count` values after the table in `table` at the positions from
@@ -715,63 +693,97 @@ impl Vm {
             })
     }
 
-    /// Calls the function in slot `func` with the `count` arguments after it, keeping `wanted`
-    /// results, or every result for `None`. A Lua function's frame becomes the running one, and
-    /// `frame` waits for it to return; a native function runs to its end.
-    fn invoke(
+    /// Calls the value in slot `func` with the `count` arguments after it, through `__call`
+    /// metamethods, for a return that does what `kind` says. A Lua function's frame becomes the
+    /// running one, and `frame` waits for it to return; a native function runs to its end, and a
+    /// metamethod's result then finishes the instruction that called it.
+    pub(super) fn invoke(
         &mut self,
         frame: &mut Frame,
         func: usize,
         count: usize,
-        wanted: Option<u8>,
+        kind: Kind,
     ) -> Result<(), Error> {
         let frames = self.frames.len() + 1;
-        match self.stack.get(func) {
-            Value::Function(closure) => meter::reserve(
-                &mut self.frames,
-                frames,
-                MAX_SLOTS,
-                FRAME_CHARGE,
-                &mut self.heap.meter,
-            )
-            .and_then(|()| self.enter(closure, func, count, wanted))
-            .map(|callee| {
-                self.frames.push(*frame);
-                *frame = callee;
-            }),
-            Value::Native(native) => self
-                .call_native(native, func, count)
-                .and_then(|results| self.place_results(func, func + 1 + count, results, wanted))
-                .and_then(|kept| {
-                    self.top = func + kept;
-                    self.stack.ensure(frame.extent, &mut self.heap.meter)
+        self.callable(func, count)
+            .and_then(|(callee, count)| match callee {
+                Callee::Lua(closure) => meter::reserve(
+                    &mut self.frames,
+                    frames,
+                    MAX_SLOTS,
+                    FRAME_CHARGE,
+                    &mut self.heap.meter,
+                )
+                .and_then(|()| self.enter(closure, func, count, kind))
+                .map(|callee| {
+                    self.frames.push(*frame);
+                    *frame = callee;
                 }),
-            other => Err(Error::NotCallable(other.type_name())),
-        }
+                Callee::Native(native) => self
+                    .call_native(native, func, count)
+                    .and_then(|results| {
+                        self.place_results(func, func + 1 + count, results, kind.wanted())
+                    })
+                    .and_then(|kept| {
+                        self.top = func + kept;
+                        self.stack.ensure(frame.extent, &mut self.heap.meter)
+                    })
+                    .and_then(|()| match kind {
+                        Kind::Meta(finish) => {
+                            self.nested -= 1;
+                            self.finish(frame, func, finish)
+                        }
+                        Kind::Host | Kind::Lua(_) => Ok(()),
+                    }),
+            })
     }
 
-    /// Runs `TAILCALL`: closes the running frame's cells, then calls the function in `func` in the
-    /// running frame's place, so its results go to the running frame's caller.
+    /// Runs `TAILCALL`: closes the running frame's cells, then calls the value in `func`, through
+    /// `__call` metamethods, in the running frame's place, so its results go to the running frame's
+    /// caller. The compiler emits no `TAILCALL` where a `<close>` variable is open.
     fn tail_call(&mut self, frame: &mut Frame, func: u8, args: u8) -> Result<Option<usize>, Error> {
         let at = slot(frame, func);
         let count = self.count(at + 1, args);
-        let (target, wanted) = (frame.func, frame.wanted);
+        if self.to_close.last().is_some_and(|&open| open >= frame.base) {
+            return Err(Error::InvalidCode);
+        }
+        let (target, kind) = (frame.func, frame.kind);
         self.close(frame.base)
-            .and_then(|()| match self.stack.get(at) {
-                Value::Function(closure) => (0..=count)
+            .and_then(|()| self.callable(at, count))
+            .and_then(|(callee, count)| match callee {
+                Callee::Lua(closure) => (0..=count)
                     .try_for_each(|index| {
                         let value = self.stack.take(at + index);
                         self.put(target + index, value)
                     })
-                    .and_then(|()| self.enter(closure, target, count, wanted))
+                    .and_then(|()| self.enter(closure, target, count, kind))
                     .map(|callee| {
                         *frame = callee;
                         None
                     }),
-                Value::Native(native) => self
+                Callee::Native(native) => self
                     .call_native(native, at, count)
                     .and_then(|results| self.leave(frame, at + 1 + count, results)),
-                other => Err(Error::NotCallable(other.type_name())),
+            })
+    }
+
+    /// Runs a return of the `count` values from slot `first`: closes the frame's `<close>`
+    /// variables one at a time, running the return again after each, then leaves the frame.
+    fn finish_return(
+        &mut self,
+        frame: &mut Frame,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<usize>, Error> {
+        let base = frame.base;
+        self.close(base)
+            .and_then(|()| self.close_variable(frame, base, first + count))
+            .and_then(|closed| {
+                if closed {
+                    Ok(None)
+                } else {
+                    self.leave(frame, first, count)
+                }
             })
     }
 
@@ -923,7 +935,7 @@ impl Vm {
         let closing = self.stack.take(at + 3);
         self.put(at + 2, closing)
             .and(self.put(at + 3, control))
-            .and_then(|()| self.check_closable(frame, usize::from(base) + 2))
+            .and_then(|()| self.mark_closable(frame, usize::from(base) + 2))
             .map(|()| frame.pc = frame.pc.saturating_add(usize::from(skip)))
     }
 
@@ -935,7 +947,7 @@ impl Vm {
         self.copy_to(at + 5, self.stack.get(at + 3))
             .and_then(|()| self.copy_to(at + 4, self.stack.get(at + 1)))
             .and_then(|()| self.copy_to(at + 3, self.stack.get(at)))
-            .and_then(|()| self.invoke(frame, at + 3, 2, Some(results)))
+            .and_then(|()| self.invoke(frame, at + 3, 2, Kind::Lua(Some(results))))
     }
 
     /// Runs `CLOSURE`: puts a new closure of the running function's child `child` in `dst`, with a
@@ -1005,18 +1017,9 @@ impl Vm {
         }
     }
 
-    /// Raises [`Error::NonClosable`] when `register` holds a value that a `<close>` variable can't
-    /// take: anything but `nil` and `false`, until M2.10 adds `__close`.
-    fn check_closable(&self, frame: &Frame, register: usize) -> Result<(), Error> {
-        match self.stack.get(frame.base + register) {
-            Value::Nil | Value::Boolean(false) => Ok(()),
-            _ => Err(Error::NonClosable(self.local_name(frame, register))),
-        }
-    }
-
     /// Returns the name of the local variable that `register` holds at the running instruction,
     /// from the debug information, or `?` when it names none, as PUC-Rio's `luaG_findlocal` does.
-    fn local_name(&self, frame: &Frame, register: usize) -> Box<str> {
+    pub(super) fn local_name(&self, frame: &Frame, register: usize) -> Box<str> {
         let pc = u32::try_from(frame.pc.saturating_sub(1)).unwrap_or(u32::MAX);
         self.heap
             .prototypes

@@ -1,9 +1,10 @@
 //! `lunaferra-vm` runs Lunaferra's bytecode. It holds the heap: the arenas of counted slots that
 //! hold objects, the handles that name them, the counts of references to them, the count of the
 //! bytes they take, and the values that refer to them, with the heap's strings, tables, and
-//! functions. It holds the interpreter, which runs the prototypes the compiler emits, with the
-//! operators on numbers and strings. Later tasks of the [roadmap] add metamethods, coroutines,
-//! limits, and debug hooks, as the [VM spec] and the [memory spec] describe.
+//! functions, with their metatables. It holds the interpreter, which runs the prototypes the
+//! compiler emits, with the operators on numbers and strings, metamethods, and finalizers. Later
+//! tasks of the [roadmap] add the loop collector, coroutines, limits, and debug hooks, as the [VM
+//! spec] and the [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and contains no
 //! `unsafe` code (ADR-0011: the heap is safe Rust, with generational handles). The `lunaferra`
@@ -16,16 +17,18 @@
 //!   instruction but those of lists and tuples and an f-string field's format spec, which later
 //!   tasks build (ADR-0046, ADR-0047); until then, each raises [`Error::NotRunYet`]. Its operators
 //!   give Python's results on numbers, `+` joins strings, and nothing converts between strings and
-//!   numbers (ADR-0023).
+//!   numbers (ADR-0023). It calls the metamethods the VM reads, runs finalizers at its safe points
+//!   and when it is dropped, and sends their errors as warnings to the host's sink (ADR-0048).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
 //!   hash part is laid out as PUC-Rio Lua 5.5.1's, so that `#` gives PUC-Rio's border, and it
 //!   counts a work unit for each probe step past the first in a hash table. It holds functions:
-//!   the prototypes of compiled code, Lua closures of them, and native functions. [`Value`] is
-//!   what a register or a table holds: a number, a boolean, `nil`, or a counted reference to an
-//!   object in a heap. [`Heap::truth`] tests a value's truth by Python's rule (ADR-0025), and
-//!   [`Value::to_number_text`] writes a number as `tostring` does.
+//!   the prototypes of compiled code, Lua closures of them, and native functions. It gives values
+//!   metatables with [`Heap::set_metatable`], which also makes a table weak or marks it for
+//!   finalization. [`Value`] is what a register or a table holds: a number, a boolean, `nil`, or a
+//!   counted reference to an object in a heap. [`Heap::truth`] tests a value's truth by Python's
+//!   rule (ADR-0025), and [`Value::to_number_text`] writes a number as `tostring` does.
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
 //!   arguments, the heap, and the place for its results.
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
@@ -78,8 +81,9 @@
 //!   hash is SipHash-1-3 of Lunaferra's own (ADR-0043). The same seed and the same operations give
 //!   the same order of every table's keys, because a table or a function used as a key hashes by
 //!   its handle.
-//! - A table holds a counted reference to each value it holds and to each entry's key, and drops
-//!   both when the entry is deleted or the table freed.
+//! - A table holds a counted reference to its metatable, to each value it holds, and to each
+//!   entry's key, and drops them when the entry is deleted or the table freed, apart from a weak
+//!   table's weak keys or values, which it doesn't count.
 //! - Dropping an arena drops every object it holds, whatever their counts.
 //! - Each kind's [`Object::CHARGE`] is no smaller than the slot that holds it, which
 //!   [`Arena::new`] checks at compile time.
@@ -92,6 +96,10 @@
 //!   stack of one call.
 //! - No compiled prototype, and no prototype built by hand, makes the interpreter panic: code that
 //!   breaks the bytecode's rules raises [`Error::InvalidCode`] or reads `nil`.
+//! - A metamethod that is a Lua function runs in a frame of its own, so metamethods nest without
+//!   using the native stack; more than 200 waiting at once raise [`Error::CStackOverflow`].
+//! - Finalizers run only at safe points, one at a time, in the order their tables were queued, and
+//!   an error in one becomes a warning instead of stopping the script.
 //!
 //! [VM spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/vm.md
 //! [memory spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/memory.md
@@ -103,6 +111,7 @@ mod error;
 mod function;
 mod hash;
 mod heap;
+mod meta;
 mod meter;
 mod number;
 mod stack;

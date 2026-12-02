@@ -1,0 +1,24 @@
+before
+finalize	a
+after
+finalize	b
+finalize	c
+after the pair
+finalize	d
+back	d
+gone without a finalizer
+finalize	e
+finalize	e
+e is gone
+finalize	outer
+outer done
+finalize	inner
+no finalizers ran
+finalizing broken
+Lua warning: error in __gc (attempt to index a nil value)
+Lua warning: error in __gc (attempt to call a number value)
+the errors became warnings
+the end of the script
+finalize	marked third, marks none
+finalize	marked second
+finalize	marked first

@@ -1,6 +1,8 @@
 //! The count of a heap's bytes, and the rule by which its buffers grow. Both live here because they
 //! decide together how much memory a state counts, the same way on every target (ADR-0021).
 
+use std::collections::{TryReserveError, VecDeque};
+
 use crate::Error;
 
 /// Counts the bytes a heap holds, by the fixed charges of the memory spec's "Memory accounting".
@@ -51,12 +53,50 @@ pub(crate) fn charge(len: usize, each: u64) -> u64 {
     u64::try_from(len).map_or(u64::MAX, |len| len.saturating_mul(each))
 }
 
+/// A growable buffer whose capacity the meter counts: a `Vec` or a `VecDeque`.
+pub(crate) trait Buffer {
+    /// Returns the number of elements in the buffer.
+    fn len(&self) -> usize;
+    /// Returns the number of elements the buffer has room for.
+    fn capacity(&self) -> usize;
+    /// Reserves room for exactly `additional` more elements than the buffer holds.
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError>;
+}
+
+impl<T> Buffer for Vec<T> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_exact(additional)
+    }
+}
+
+impl<T> Buffer for VecDeque<T> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_exact(additional)
+    }
+}
+
 /// Makes room in `buffer` for `len` elements, which is at most `max`, and charges `meter` `each`
 /// bytes for each element of capacity it adds. A buffer with room already is left as it is; any
 /// other grows by [`grown`]'s rule, or to `len` when that is more, and reserves exactly that
 /// capacity, so a refused allocation is an error instead of an abort.
-pub(crate) fn reserve<T>(
-    buffer: &mut Vec<T>,
+pub(crate) fn reserve(
+    buffer: &mut impl Buffer,
     len: usize,
     max: usize,
     each: u64,

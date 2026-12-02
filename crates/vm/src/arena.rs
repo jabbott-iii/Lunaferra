@@ -38,7 +38,9 @@ const MAX_SLOTS: usize = u32::MAX as usize;
 ///
 /// A slot is in one of three states:
 ///
-/// - live: `object` holds an object, and `count` is its number of references, 1 or more;
+/// - live: `object` holds an object, and `count` is its number of references, 1 or more. `link`
+///   is `None`, unless the object is marked for finalization: then it is the position plus one of
+///   the object's entry in its heap's list of marks;
 /// - dying: `object` holds an object whose count reached 0, `count` is 0, and `link` is the next
 ///   slot of the arena's dying list;
 /// - free: `object` is `None`, `count` is 0, and `link` is the next slot of the free list, unless
@@ -237,6 +239,57 @@ impl<T: Object> Arena<T> {
             count => slot.count = count - 1,
         }
         Ok(())
+    }
+
+    /// Takes one from the count of the live object `handle` names, as [`Arena::decrement`] does,
+    /// unless the object is marked for finalization and this is its last reference. Then the
+    /// object loses its mark and keeps its count, which the heap's queue of pending finalizers
+    /// takes over, and this returns `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub(crate) fn decrement_or_unmark(&mut self, handle: Handle) -> Result<bool, Error> {
+        let slot = live_mut(&mut self.slots, handle)?;
+        if slot.count == 1 && slot.link.is_some() {
+            slot.link = None;
+            return Ok(true);
+        }
+        self.decrement(handle).map(|()| false)
+    }
+
+    /// Marks the live object `handle` names for finalization, with its entry at `position` in its
+    /// heap's list of marks. A position below `u32::MAX` names the entry; [`Arena::mark_of`]
+    /// gives it back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub(crate) fn mark(&mut self, handle: Handle, position: u32) -> Result<(), Error> {
+        live_mut(&mut self.slots, handle).map(|slot| slot.link = link_to(position))
+    }
+
+    /// Takes away the mark for finalization of the live object `handle` names, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub(crate) fn unmark(&mut self, handle: Handle) -> Result<(), Error> {
+        live_mut(&mut self.slots, handle).map(|slot| slot.link = None)
+    }
+
+    /// Returns the position of the entry in its heap's list of marks of the object `handle` names,
+    /// or `None` when it names no live object or one that isn't marked for finalization.
+    pub(crate) fn mark_of(&self, handle: Handle) -> Option<u32> {
+        live(&self.slots, handle)
+            .ok()
+            .and_then(|slot| slot.link)
+            .map(|link| link.get() - 1)
+    }
+
+    /// Returns whether `handle` names a live object, one whose count is above 0.
+    pub(crate) fn is_live(&self, handle: Handle) -> bool {
+        live(&self.slots, handle).is_ok()
     }
 
     /// Frees the object that joined the dying list last, refunds its [`Object::CHARGE`] to `meter`,
@@ -490,6 +543,41 @@ mod tests {
         assert_eq!(arena.count(handle), Ok(u32::MAX));
         assert_eq!(arena.take_dying(&mut meter), None);
         assert_eq!(arena.get(handle), Ok(&Thing(0)));
+    }
+
+    #[test]
+    fn a_marked_object_keeps_its_last_reference_and_loses_its_mark() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handle = insert(&mut arena, &mut meter, 0);
+        arena.increment(handle).unwrap();
+        arena.mark(handle, 7).unwrap();
+        assert_eq!(arena.mark_of(handle), Some(7));
+        assert_eq!(arena.decrement_or_unmark(handle), Ok(false));
+        assert_eq!(arena.mark_of(handle), Some(7));
+        assert_eq!(arena.decrement_or_unmark(handle), Ok(true));
+        assert_eq!((arena.count(handle), arena.mark_of(handle)), (Ok(1), None));
+        // Unmarked now, its last reference frees it.
+        assert_eq!(arena.decrement_or_unmark(handle), Ok(false));
+        assert_eq!(arena.take_dying(&mut meter), Some(Thing(0)));
+        assert!(!arena.is_live(handle));
+        assert_eq!(arena.mark_of(handle), None);
+        assert_eq!(
+            arena.decrement_or_unmark(handle),
+            Err(Error::StaleHandle(handle))
+        );
+        assert_eq!(arena.mark(handle, 0), Err(Error::StaleHandle(handle)));
+        assert_eq!(arena.unmark(handle), Err(Error::StaleHandle(handle)));
+    }
+
+    #[test]
+    fn an_unmarked_object_dies_with_its_last_reference() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handle = insert(&mut arena, &mut meter, 1);
+        arena.mark(handle, 0).unwrap();
+        arena.unmark(handle).unwrap();
+        assert!(arena.is_live(handle));
+        assert_eq!(arena.decrement_or_unmark(handle), Ok(false));
+        assert_eq!(arena.take_dying(&mut meter), Some(Thing(1)));
     }
 
     #[test]

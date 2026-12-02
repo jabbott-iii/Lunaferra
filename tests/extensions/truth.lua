@@ -1,11 +1,11 @@
 -- Truth by Python's rule (ADR-0025): `nil`, `false`, zeros, the empty string, and a table with no
--- entries are false, and every other value is true, a NaN included. `places` tests a value in each
--- place that tests truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional
--- expression, and prints what each decided. `__bool` comes with metatables in M2.10, and lists,
--- tuples, and sets in M2.18, which add their cases here (ADR-0047). Lua 5.5 has no counterpart to
--- compare with, so truth.out holds the output written from the language spec's "Truth". Until the
--- conformance runner (M2.14) runs it, `crates/vm/tests/scripts.rs` runs this script through the
--- VM.
+-- entries and no metatable are false, and every other value is true, a NaN included, unless a
+-- table's `__bool` says otherwise (ADR-0026). `places` tests a value in each place that tests
+-- truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression, and prints what
+-- each decided. Lists, tuples, and sets come in M2.18, which adds their cases here (ADR-0047). Lua
+-- 5.5 has no counterpart to compare with, so truth.out holds the output written from the language
+-- spec's "Truth". Until the conformance runner (M2.14) runs it, `crates/vm/tests/scripts.rs` runs
+-- this script through the VM.
 
 local function places(name, v)
   local by_if = false
@@ -50,6 +50,19 @@ places("table of nil", {nil})
 places("emptied table", emptied)
 places("function", places)
 places("native function", print)
+
+-- A metatable makes an empty table an object, which is true, unless its `__bool` returns `false`;
+-- `__bool` decides for a table with entries too, and runs once for each test.
+places("empty table with a metatable", setmetatable({}, {}))
+places("table whose __bool is false", setmetatable({1}, {__bool = function(t) return false end}))
+places("table whose __bool is true", setmetatable({}, {__bool = function(t) return true end}))
+local calls = {n = 0}
+local counted = setmetatable({}, {__bool = function(t)
+  calls.n = calls.n + 1
+  return false
+end})
+places("counted", counted)
+print(calls.n)
 
 -- `and` and `or` return one of their operands, and constants fold by the same rule.
 local count = 0

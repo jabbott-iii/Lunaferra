@@ -1,13 +1,18 @@
 //! The state that runs code: [`Vm`] holds a heap, the register stack, the frames of the Lua
-//! functions that are running, and the cells of the locals they captured, and runs prototypes in
-//! its interpreter. It is a module of its own because calls, returns, and closing cells change all
-//! of these together; the interpreter's loop, in a module inside this one, runs the instructions.
+//! functions that are running, the cells of the locals they captured, and their `<close>`
+//! variables, and runs prototypes in its interpreter. It is a module of its own because calls,
+//! returns, and closing cells change all of these together; the interpreter's loop, in a module
+//! inside this one, runs the instructions, and the metamethods and finalizers it calls are in
+//! modules of their own.
 
+mod finalizers;
 mod for_loop;
 mod interpreter;
+mod metamethods;
 mod operators;
 mod text;
 
+use std::fmt;
 use std::iter;
 
 use lunaferra_bytecode::Prototype;
@@ -17,11 +22,16 @@ use crate::meter;
 use crate::stack::{MAX_SLOTS, Stack};
 use crate::{Error, Handle, Heap, Value};
 
+use metamethods::{Callee, Finish};
+
 /// The bytes each frame of the list of suspended frames counts.
 const FRAME_CHARGE: u64 = 64;
 
 /// The bytes each entry of the list of open cells counts: a slot and a handle.
 const OPEN_CHARGE: u64 = 16;
+
+/// The bytes each entry of the list of `<close>` variables counts: a slot.
+const CLOSE_CHARGE: u64 = 8;
 
 /// A state that runs Lunaferra's bytecode: a [`Heap`], the register stack, the frames of the Lua
 /// functions that are running, and the table of globals.
@@ -31,8 +41,7 @@ const OPEN_CHARGE: u64 = 16;
 /// every instruction of the [bytecode spec] but those of lists and tuples, which M2.18 builds, and
 /// an f-string field's format spec, which M3.4 builds: until then, each raises
 /// [`Error::NotRunYet`] (ADR-0046, ADR-0047), as does an f-string field that holds a table or a
-/// function, whose text M2.13 builds. Tables are read and written without metamethods, which M2.10
-/// builds, so the operators work on numbers, strings, and tables as they are.
+/// function, whose text M2.13 builds.
 ///
 /// # Calls
 ///
@@ -45,12 +54,31 @@ const OPEN_CHARGE: u64 = 16;
 ///
 /// A native function runs to its end before the call returns, and can't call back into Lua yet.
 ///
+/// # Metamethods
+///
+/// The interpreter calls the metamethods of §2.4 of the Lua 5.5 manual that the VM reads, plus
+/// `__contains` for `in` and `__bool` for truth, as [`Heap::set_metatable`] gives values
+/// metatables. A metamethod that is a Lua function runs in a frame of its own, as any Lua call
+/// does, and its result finishes the instruction that called it when it returns, so metamethods
+/// nest without using the native stack. More than 200 of them waiting at once raise
+/// [`Error::CStackOverflow`], as PUC-Rio Lua 5.5.1's limit on nested C calls does.
+///
+/// # Finalizers
+///
+/// A table marked for finalization goes to a queue when its last reference is dropped, and its
+/// `__gc` runs at the next safe point: after the running instruction, or before [`Vm::call`]
+/// returns. A finalizer runs to its end before the next one starts, and one that raises an error
+/// is stopped there and gives the warning `error in __gc (` and the error's message and `)`, which
+/// goes to the sink [`Vm::set_warning_sink`] set. Dropping the state runs the finalizers still
+/// waiting, then those of every table still marked, in the reverse of the order they were marked.
+///
 /// # Errors
 ///
 /// An error stops the call that [`Vm::call`] made, closes the cells of the locals its frames
 /// captured, so closures made in it keep their values, and releases every value its frames held.
-/// Its message is PUC-Rio Lua 5.5.1's where Lua 5.5 has the same error, without the `chunk:line:`
-/// before it or the variable it names after it, which M2.11 adds.
+/// It doesn't call `__close` yet, which M2.11 adds. Its message is PUC-Rio Lua 5.5.1's where Lua
+/// 5.5 has the same error, without the `chunk:line:` before it or the variable it names after it,
+/// which M2.11 adds.
 ///
 /// # Example
 ///
@@ -82,11 +110,60 @@ pub struct Vm {
     frames: Vec<Frame>,
     /// The open cells, by the stack slot each names, from the lowest.
     open: Vec<Open>,
+    /// The slots of the open `<close>` variables, from the lowest.
+    to_close: Vec<usize>,
     /// The slot after the last value that the latest instruction with open results wrote: "the
     /// top" of the bytecode spec.
     top: usize,
     /// The table of globals, which each loaded chunk gets as its `_ENV`.
     globals: Handle,
+    /// The metamethods and finalizers called and not yet returned.
+    nested: usize,
+    /// Whether a finalizer runs, when the finalizers that wait don't start until it returns.
+    finalizing: bool,
+    /// Where warnings go.
+    warnings: Sink,
+}
+
+/// A closure that gets each whole warning a state raises.
+type Warn = dyn FnMut(&[u8]);
+
+/// The host's warning sink: a closure that gets each warning, or none, when warnings are dropped.
+#[derive(Default)]
+struct Sink(Option<Box<Warn>>);
+
+impl fmt::Debug for Sink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Sink(set)"
+        } else {
+            "Sink(none)"
+        })
+    }
+}
+
+/// What the return of a frame does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// The frame the host or a finalizer called: its return ends the interpreter's loop, and
+    /// leaves every result at its function's slot.
+    Host,
+    /// A call from Lua code, whose caller keeps this many results, or every one for `None`.
+    Lua(Option<u8>),
+    /// A metamethod's call, whose return finishes the instruction that called it.
+    Meta(Finish),
+}
+
+impl Kind {
+    /// Returns the number of results the caller keeps, or `None` for every result.
+    const fn wanted(self) -> Option<u8> {
+        match self {
+            Self::Host => None,
+            Self::Lua(wanted) => wanted,
+            Self::Meta(Finish::Discard) => Some(0),
+            Self::Meta(_) => Some(1),
+        }
+    }
 }
 
 /// What the interpreter knows of a running Lua function.
@@ -106,8 +183,8 @@ struct Frame {
     extent: usize,
     /// The number of extra arguments, which sit directly below `base`.
     varargs: usize,
-    /// The number of results the caller keeps, or `None` for every result.
-    wanted: Option<u8>,
+    /// What its return does.
+    kind: Kind,
 }
 
 /// An open cell, and the slot it names.
@@ -146,9 +223,31 @@ impl Vm {
             stack: Stack::new(),
             frames: Vec::new(),
             open: Vec::new(),
+            to_close: Vec::new(),
             top: 0,
             globals,
+            nested: 0,
+            finalizing: false,
+            warnings: Sink::default(),
         })
+    }
+
+    /// Sends each warning the state raises to `sink`, in place of the sink set before, if any. A
+    /// warning is a whole message, such as `error in __gc (attempt to call a nil value)`, which
+    /// PUC-Rio Lua 5.5.1 sends to its warning function in pieces. A state without a sink drops its
+    /// warnings, as `lua` does until a script calls `warn("@on")` (ADR-0048: warnings go to a sink
+    /// the host sets).
+    ///
+    /// The warnings of the finalizers that run when the state is dropped reach the sink too.
+    pub fn set_warning_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
+        self.warnings = Sink(Some(Box::new(sink)));
+    }
+
+    /// Sends `message` to the warning sink, if the host set one.
+    fn warn(&mut self, message: &[u8]) {
+        if let Some(sink) = &mut self.warnings.0 {
+            sink(message);
+        }
     }
 
     /// Returns the state's heap.
@@ -206,12 +305,18 @@ impl Vm {
     /// # Errors
     ///
     /// Returns the error that stopped the call: [`Error::NotCallable`] when `function` isn't a
-    /// function, [`Error::StaleHandle`] when it or an argument refers to no live object, a runtime
-    /// error a Lua function raised, or an error a native function returned. The state is ready for
-    /// another call afterward.
+    /// function and has no `__call` metamethod, [`Error::StaleHandle`] when it or an argument
+    /// refers to no live object, a runtime error a Lua function raised, or an error a native
+    /// function returned. The state is ready for another call afterward.
+    ///
+    /// The finalizers that wait run before the call returns, whether it returns its results or an
+    /// error.
     pub fn call(&mut self, function: Value, arguments: &[Value]) -> Result<Vec<Value>, Error> {
         let func = self.stack.len();
-        iter::once(&function)
+        // An error leaves the metamethods it stopped uncounted as they return, so the count goes
+        // back to what it was when the call ends either way.
+        let nested = self.nested;
+        let results = iter::once(&function)
             .chain(arguments)
             .try_for_each(|&value| {
                 self.heap
@@ -219,31 +324,39 @@ impl Vm {
                     .and_then(|()| self.stack.push(value, &mut self.heap))
             })
             .and_then(|()| self.run(func, arguments.len()))
-            .or_else(|error| self.unwind(func).and(Err(error)))
+            .or_else(|error| self.unwind(func, 0).and(Err(error)));
+        self.nested = nested;
+        self.run_finalizers();
+        results
     }
 
     /// Calls the function in slot `func` with the `count` arguments after it, and returns its
-    /// results, leaving the stack as long as it was before the function went in.
+    /// results, leaving the stack as long as it was before the function went in. A Lua function's
+    /// frame is a host's frame, whose return ends the interpreter's loop.
     fn run(&mut self, func: usize, count: usize) -> Result<Vec<Value>, Error> {
-        let kept = match self.stack.get(func) {
-            Value::Function(closure) => self
-                .enter(closure, func, count, None)
-                .and_then(|frame| self.execute(frame)),
-            Value::Native(native) => self
-                .call_native(native, func, count)
-                .and_then(|results| self.place_results(func, func + 1 + count, results, None)),
-            other => Err(Error::NotCallable(other.type_name())),
-        }?;
+        let kept = self
+            .callable(func, count)
+            .and_then(|(callee, count)| match callee {
+                Callee::Lua(closure) => self
+                    .enter(closure, func, count, Kind::Host)
+                    .and_then(|frame| self.execute(frame)),
+                Callee::Native(native) => self
+                    .call_native(native, func, count)
+                    .and_then(|results| self.place_results(func, func + 1 + count, results, None)),
+            })?;
         let results = (func..func + kept)
             .map(|slot| self.stack.take(slot))
             .collect();
         self.stack.truncate(func, &mut self.heap).map(|()| results)
     }
 
-    /// Abandons every frame of the call whose function is in slot `func`: closes the cells of the
-    /// locals they captured, and releases every value from `func` on.
-    fn unwind(&mut self, func: usize) -> Result<(), Error> {
-        self.frames.clear();
+    /// Abandons every frame of the call whose function is in slot `func`, all but the first
+    /// `frames` of the list of suspended frames: closes the cells of the locals they captured,
+    /// forgets their `<close>` variables, and releases every value from `func` on.
+    fn unwind(&mut self, func: usize, frames: usize) -> Result<(), Error> {
+        self.frames.truncate(frames);
+        let open = self.to_close.partition_point(|&slot| slot < func);
+        self.to_close.truncate(open);
         self.close(func)
             .and(self.stack.truncate(func, &mut self.heap))
     }
@@ -260,7 +373,7 @@ impl Vm {
         closure: Handle,
         func: usize,
         count: usize,
-        wanted: Option<u8>,
+        kind: Kind,
     ) -> Result<Frame, Error> {
         self.heap
             .closures
@@ -301,7 +414,7 @@ impl Vm {
                         base,
                         extent,
                         varargs,
-                        wanted,
+                        kind,
                     })
             })
     }
@@ -351,27 +464,37 @@ impl Vm {
 
     /// Returns from the running frame, `frame`, with the `count` values from slot `first`: closes
     /// the cells of its locals, places its results for its caller, and makes the caller's frame
-    /// the running one. Returns the number of results when the frame was the one the host called,
-    /// whose results stay at its function's slot.
+    /// the running one. A metamethod's return then finishes the instruction that called it.
+    /// Returns the number of results when the frame was a host's, whose results stay at its
+    /// function's slot.
     fn leave(
         &mut self,
         frame: &mut Frame,
         first: usize,
         count: usize,
     ) -> Result<Option<usize>, Error> {
-        self.close(frame.base)
-            .and_then(|()| self.place_results(frame.func, first, count, frame.wanted))
+        let callee = *frame;
+        self.close(callee.base)
+            .and_then(|()| self.place_results(callee.func, first, count, callee.kind.wanted()))
             .and_then(|kept| {
-                self.top = frame.func + kept;
-                match self.frames.pop() {
-                    Some(caller) => {
-                        *frame = caller;
-                        self.stack
-                            .ensure(caller.extent, &mut self.heap.meter)
-                            .map(|()| None)
-                    }
-                    None => Ok(Some(kept)),
+                self.top = callee.func + kept;
+                if callee.kind == Kind::Host {
+                    return Ok(Some(kept));
                 }
+                // Only a host's frame has no caller.
+                self.frames.pop().map_or(Ok(Some(kept)), |caller| {
+                    *frame = caller;
+                    self.stack
+                        .ensure(caller.extent, &mut self.heap.meter)
+                        .and_then(|()| match callee.kind {
+                            Kind::Meta(finish) => {
+                                self.nested -= 1;
+                                self.finish(frame, callee.func, finish)
+                            }
+                            Kind::Host | Kind::Lua(_) => Ok(()),
+                        })
+                        .map(|()| None)
+                })
             })
     }
 
@@ -474,5 +597,20 @@ mod tests {
     fn a_frame_takes_no_more_than_its_charge() {
         assert!(size_of::<Frame>() as u64 <= FRAME_CHARGE);
         assert!(size_of::<Open>() as u64 <= OPEN_CHARGE);
+        assert!(size_of::<usize>() as u64 <= CLOSE_CHARGE);
+    }
+
+    #[test]
+    fn a_sink_shows_whether_it_is_set() {
+        let mut vm = Vm::with_seed(0).unwrap();
+        assert_eq!(format!("{:?}", vm.warnings), "Sink(none)");
+        // Without a sink, a warning goes nowhere.
+        vm.warn(b"dropped");
+        let warnings = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = std::rc::Rc::clone(&warnings);
+        vm.set_warning_sink(move |warning| sink.borrow_mut().push(warning.to_vec()));
+        assert_eq!(format!("{:?}", vm.warnings), "Sink(set)");
+        vm.warn(b"kept");
+        assert_eq!(*warnings.borrow(), [b"kept".to_vec()]);
     }
 }

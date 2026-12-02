@@ -42,7 +42,10 @@ closures that share the cells of the locals they capture, both `for` loops, and 
 Lua 5.5 shares, the tests of truth by Python's rule, `in`, `is`, numbers written as PUC-Rio writes
 them, and f-strings whose fields hold `nil`, booleans, numbers, and strings; the instructions of
 lists and tuples, a field's format spec, and a field that holds a table or a function raise an
-error until M2.18, M3.4, or M2.13 (M2.9);
+error until M2.18, M3.4, or M2.13 (M2.9), and metatables, a table's own or its type's, the
+metamethods the VM reads, each Lua one called in a frame of its own, `__contains` and `__bool`
+among them, finalizers at safe points and when a state is dropped, whose errors go as warnings to
+the host's sink, and weak tables, whose `__mode` takes effect at `setmetatable` (M2.10);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -60,13 +63,13 @@ targets (M0.4) and the `lexer` and `parser` targets, which also run generated pr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds six scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, and `tostring.lua`, and their Lua 5.5 twins with the twins'
-recorded `.out` files, and `tests/extensions/` holds `operators.lua` and `truth.lua` with their
-written `.out` files. `.github/workflows/ci.yml` runs a CI job
+`tests/conformance/` holds seven scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, and `metamethods.lua`, and their Lua 5.5 twins with
+the twins' recorded `.out` files, and `tests/extensions/` holds `operators.lua`, `truth.lua`,
+`metamethods.lua`, `gc/finalizers.lua`, and `gc/weak.lua` with their written `.out` files.
+`.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.10, which builds metatables, metamethods, finalizers,
-and weak tables.
+merge to `main` (M0.6). The next task is M2.17, which builds the deterministic loop collector.
 
 ## Read before working
 

@@ -6,7 +6,7 @@ handling, coroutines, the limits of [`sandbox.md`](sandbox.md), and the hooks th
 Where the language keeps Lua 5.5's behavior, it matches PUC-Rio Lua 5.5.1's results and error
 messages, and it contains no `unsafe` code (ADR-0011: the heap is safe Rust with generational
 handles). It doesn't depend on the JIT: it defines a trait that a compiled tier implements, and the
-`lunaferra` crate plugs the JIT in. It lands in M2.2–M2.12.
+`lunaferra` crate plugs the JIT in. It lands in M2.2–M2.20.
 
 ## Why an interpreter in safe Rust
 
@@ -204,11 +204,12 @@ first upvalue is the table of globals, its `_ENV`, and whose other upvalues are 
 `lua_load` sets them. `Vm::call` calls a function with arguments and returns its results. M2.8
 built the loop with every instruction but the operators (ADR-0046: every instruction but the
 operators in M2.8, with native functions that can't call back), and M2.9 added the operators, the
-tests, and `JOIN` and `REPR`. The loop now runs every instruction of [`bytecode.md`](bytecode.md)
-but those of lists and tuples, which M2.18 builds, and `FORMAT`, an f-string field with a format
-spec, which M3.4 builds. Each of those raises `Error::NotRunYet` until then, as do `JOIN` and
-`REPR` of a table or a function, whose text M2.13 builds (ADR-0047: what M2.9 left to later tasks,
-`**` without errors, and the operators' messages). The code settled what the design left open:
+tests, and `JOIN` and `REPR`, and M2.10 the metamethods. The loop now runs every instruction of
+[`bytecode.md`](bytecode.md) but those of lists and tuples, which M2.18 builds, and `FORMAT`, an
+f-string field with a format spec, which M3.4 builds. Each of those raises `Error::NotRunYet` until
+then, as do `JOIN` and `REPR` of a table or a function, whose text M2.13 builds (ADR-0047: what M2.9
+left to later tasks, `**` without errors, and the operators' messages). The code settled what the
+design left open:
 
 - **One stack, and no recursion in Rust.** Every frame's registers live in one register stack,
   each slot of which holds a counted reference. A call keeps the function in a slot and its
@@ -251,17 +252,16 @@ spec, which M3.4 builds. Each of those raises `Error::NotRunYet` until then, as 
   raises PUC-Rio's `bad 'for' initial value (number expected, got string)`, naming the limit or the
   step in PUC-Rio's order, and a step of 0 raises `'for' step is zero`. `TFORCALL` calls the
   iterator as `CALL` calls a function, so a Lua iterator runs in the same loop too.
-- **`<close>` variables take `nil` and `false` only.** `TBC` and `TFORPREP` raise
-  `variable 'x' got a non-closable value` for any other value, naming the local that holds the
-  register at that instruction in the debug information, or `?` when none does, as PUC-Rio's
-  `luaG_findlocal` does. Until M2.10 adds `__close`, no value can be closed.
-- **Tables are raw.** Indexing a value that isn't a table raises `attempt to index a nil value`,
-  and calling a value that isn't a function `attempt to call a nil value`, with the value's type,
-  until M2.10 adds `__index`, `__newindex`, and `__call`. `SETLIST` first grows the table's array
-  part to hold every value it stores, as PUC-Rio's `luaH_resizearray` does.
+- **`<close>` variables.** `TBC` and `TFORPREP` skip `nil` and `false`, and raise
+  `variable 'x' got a non-closable value` for a value with no `__close` metamethod, naming the local
+  that holds the register at that instruction in the debug information, or `?` when none does, as
+  PUC-Rio's `luaG_findlocal` does. They keep the slot of each other value in a list, which
+  [Metamethods](#metamethods) closes. `SETLIST` first grows the table's array part to hold every
+  value it stores, as PUC-Rio's `luaH_resizearray` does.
 - **Errors.** An error stops the host's call, closes the cells of the locals its frames captured, so
-  closures made in it keep their values, and releases every value its frames held. Its message has
-  no `chunk:line:` before it and no variable name after it until M2.11.
+  closures made in it keep their values, forgets its open `<close>` variables without calling
+  `__close`, which M2.11 adds, and releases every value its frames held. Its message has no
+  `chunk:line:` before it and no variable name after it until M2.11.
 - **Code that breaks the bytecode's rules.** A word that decodes to no instruction, a jump outside
   the code, a missing `EXTRA` word, or an index past a prototype's children raises
   `Error::InvalidCode`, an internal error, and a register, constant, or upvalue past the last reads
@@ -278,8 +278,9 @@ writes the generic ones (M5.10).
 Built in M2.9 as described here: `crates/vm/src/number.rs` holds the rules on numbers, and
 `crates/vm/src/vm/operators.rs` and `crates/vm/src/vm/text.rs` run the instructions. Operators
 follow [`language.md`](language.md#meanings) (ADR-0023: Python's operators and results on
-numbers). No value has a metatable until M2.10, so each operator works on the values below and
-raises its error for any other.
+numbers). Each operator works on the values below without a metamethod. For any other operands it
+calls a metamethod, as [Metamethods](#metamethods) describes, and raises its error when neither
+operand has one.
 
 - **Integers** wrap around on overflow with `+`, `-`, `*`, unary `-`, and `**`, so
   `9223372036854775807 + 1` is `-9223372036854775808` and `2 ** 64` is 0. `//` and `%` round
@@ -301,22 +302,24 @@ raises its error for any other.
 - **Bitwise operators** take two integers. `<<` by 64 or more gives 0, and `>>` keeps the sign:
   `-8 >> 1` is -4, and `>>` by 64 or more gives 0, or -1 for a negative number. A negative count
   raises an error.
-- **`==` and `is`** compare without metamethods, as `rawequal` does: numbers by value, so `1` equals
-  `1.0`, strings by their bytes, booleans and `nil` by value, and tables and functions by identity.
-  `Heap::raw_equal` gives the result.
+- **`==` and `is`** compare as `rawequal` does: numbers by value, so `1` equals `1.0`, strings by
+  their bytes, booleans and `nil` by value, and tables and functions by identity.
+  `Heap::raw_equal` gives the result. `==` of two different tables calls `__eq`; `is` never does.
 - **`<` and `<=`** compare two numbers exactly, even an integer with a float when no float holds the
   integer, as PUC-Rio's `LTintfloat` does, so `9007199254740993 > 9007199254740992.0` is true. They
   compare two strings byte by byte, as C's `strcmp` orders them in the C locale, a shorter string
   before a longer one that starts with it. A NaN compares false with every value. `a > b` and
   `a >= b` run as `b < a` and `b <= a`.
-- **`in`** looks up a key in a table without metamethods, so `nil in t` is false, and a float key
-  with an integer value finds the integer's entry. For two strings it searches the text with the
+- **`in`** looks up a key in a table without `__index`, so `nil in t` is false, and a float key
+  with an integer value finds the integer's entry, unless the container has `__contains`. For two strings it searches the text with the
   Knuth–Morris–Pratt algorithm, which takes time linear in the two lengths, so no pair of strings
   makes one `in` run long.
 - **`#`** gives a string's length in bytes and a table's border, as [Borders](#borders) describes.
 - **Truth:** `Heap::truth` follows Python's rule (ADR-0025): `nil`, `false`, `0`, `0.0`, `-0.0`,
-  `""`, and a table with no entries are false, and every other value is true, a NaN included.
-  M2.10 adds metatables, which make an empty table with one true, and `__bool` (ADR-0047).
+  `""`, and a table with no entries and no metatable are false, and every other value is true, a
+  NaN and an empty table with a metatable included, unless a table's `__bool` decides
+  (ADR-0026: the details of truth). `Heap::truth` returns `None` for such a table, whose `__bool`
+  only the interpreter calls.
 
 Each error has PUC-Rio Lua 5.5.1's message where Lua 5.5 raises the same error, and a message in
 its style where only Lunaferra raises one (ADR-0047). The table gives each `Error` variant, an
@@ -337,6 +340,11 @@ variable's name after it, such as `(local 'x')`.
 | `#nil` | `Length` | `attempt to get length of a nil value` |
 | `1 in 2` | `Membership` | `attempt to test membership in a number value` |
 | `1 in "abc"` | `MembershipInString` | `attempt to test membership of a number value in a string` |
+| `t.x`, for a `t` whose `__index` is `t` | `IndexChain` | `'__index' chain too long; possible loop` |
+| `t.x = 1`, for a `t` whose `__newindex` is `t` | `NewIndexChain` | `'__newindex' chain too long; possible loop` |
+| A call through 16 `__call` objects | `CallChain` | `'__call' chain too long` |
+| An `__index` function that indexes its table again | `CStackOverflow` | `C stack overflow` |
+| `not t`, for a `t` whose `__bool` returns `1` | `BoolNotBoolean` | `'__bool' must return a boolean, not a number value` |
 
 ### Number to string
 
@@ -376,9 +384,66 @@ Every event in §2.4 of the manual is supported: arithmetic, bitwise, `__len`, `
 `__metatable`, and `__pairs`, apart from `__concat`, which went with `..`. Three are new:
 `__contains`, for `in` (ADR-0024: the details Python's operators and 0-based indexes leave open),
 and `__bool`, for truth, and `__format`, for an f-string field with a spec (ADR-0026:
-the details of f-strings, locals, collections, and truth). A chain of
-`__index` or `__newindex` tables stops at PUC-Rio Lua 5.5.1's limit, with its message, which M2.10
-records here. A chain of `__call` stops after 15 objects, as §8.1 of the manual says.
+the details of f-strings, locals, collections, and truth).
+
+Built in M2.10 for the events the VM reads (ADR-0048: the metamethods the VM reads, `__mode` read at
+`setmetatable`, and warnings to a host sink): the arithmetic and bitwise events, `__unm`, `__bnot`,
+`__len`, `__eq`, `__lt`, `__le`, `__index`, `__newindex`, `__call`, `__close` when a block, a loop,
+or a return closes a variable, `__contains`, `__bool`, `__gc`, and `__mode`, as
+`crates/vm/src/meta.rs`, `crates/vm/src/vm/metamethods.rs`, and `crates/vm/src/vm/finalizers.rs`
+hold them. `__tostring`, `__name`, `__metatable`, and `__pairs` come with the functions that read
+them in M2.13, `__format` in M3.4, and `__close` when an error closes a variable in M2.11.
+[`memory.md`](memory.md) describes `__gc` and `__mode`. The code settled what the design left open:
+
+- **Which metatable.** A table has its own. Every other value shares its type's: one each for `nil`,
+  booleans, numbers, strings, and functions, as PUC-Rio's `G(L)->mt` keeps them, which the string
+  library and `debug.setmetatable` will set. `Heap::set_metatable` sets either, and
+  `Heap::metatable` reads it. A metamethod is a metatable's field, read without metamethods, and
+  `nil` means none.
+- **Calls without native recursion.** A metamethod that is a Lua function runs in a frame of its
+  own, as any call does, and the frame records how its result finishes the instruction that called
+  it: stored in a register, tested for truth, or dropped, as PUC-Rio's `luaV_finishOp` finishes an
+  instruction after a metamethod yields. A native metamethod runs at once. More than 200 metamethods
+  and finalizers waiting for their calls to return at once raise `C stack overflow`, PUC-Rio
+  Lua 5.5.1's message at its `LUAI_MAXCCALLS` of 200 nested C calls. A metamethod that calls itself
+  without end stops with that message at a depth of 200 here, and at 196 in `lua`, whose own C calls
+  count toward the limit too.
+- **Operators.** An operator whose operands it doesn't take calls the metamethod of the first
+  operand that has one, then the second's, with both operands, as PUC-Rio's `luaT_trybinTM` does,
+  and its first result is the value. `+` of two strings joins them without a metamethod, so
+  `"x" + t` calls `t`'s `__add`. A bitwise operator calls a metamethod for any operand that isn't an
+  integer, a float included, and raises the error of the table above when neither has one. Unary
+  `-`, `~`, and `#` pass their operand twice. `#` of a string never calls `__len`, and `#` of a table
+  without `__len` gives its border. Unary `+` has no metamethod (ADR-0024).
+- **Comparisons.** `==` calls `__eq` only for two tables that aren't the same table. `<` and `<=`
+  call `__lt` and `__le` for any pair that isn't two numbers or two strings, with `>` and `>=` and
+  the immediate forms passing the operands in the order of the comparison they run as, as PUC-Rio's
+  do; there is no `__le` from `__lt`. `k in v` calls `v`'s `__contains` with `v` and then `k`, as
+  Python's `v.__contains__(k)` takes them. The truth of the first result, by Python's rule, `__bool`
+  included, decides each of them (ADR-0026).
+- **`__bool`.** A truth test of a table whose metatable has `__bool` calls it with the table, and
+  it must return a boolean, or the test raises `'__bool' must return a boolean, not a number
+  value`, naming the type it returned. Only tables have `__bool` until userdata are built.
+- **`__index` and `__newindex`.** An index of a table that has a value for the key gives it;
+  otherwise the table's `__index`, or for any other value its type's, is called with the object and
+  the key when it is a function, and indexed in turn when it is any other value. An assignment
+  stores into a table that has the key, or has no `__newindex`, and otherwise follows `__newindex`
+  the same way, with the value as a third argument. After 2,000 metamethods that aren't functions,
+  PUC-Rio's `MAXTAGLOOP`, an index raises `'__index' chain too long; possible loop` and an
+  assignment `'__newindex' chain too long; possible loop`. A value with no metamethod along the way
+  raises `attempt to index a boolean value`, with its type.
+- **`__call`.** A call of a value that isn't a function calls its `__call` with the value as the
+  first argument, as PUC-Rio's `tryfuncTM` does, through as many as 15 objects; a sixteenth raises
+  `'__call' chain too long`. This holds for `CALL`, `TAILCALL`, `TFORCALL`, `Vm::call`, a
+  metamethod's own call, and a finalizer. A value with no `__call` raises
+  `attempt to call a table value`.
+- **`__close`.** A block's `CLOSE`, a loop's end or `break`, and each return close the open
+  `<close>` variables of their scope, the last opened first, by calling each one's `__close` with
+  its value alone, as PUC-Rio Lua 5.5.1 does when no error closes it. `__close` is read when the
+  variable closes, so a metatable that lost it raises `attempt to call a nil value`. The instruction
+  runs again after each call, as PUC-Rio's `luaV_finishOp` repeats it, and a return's values stay
+  below the call. A `TAILCALL` while a `<close>` variable of the frame is open, which the compiler
+  never emits, raises `Error::InvalidCode`.
 
 ## Errors
 
@@ -493,6 +558,14 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   text of 20,000 floats spread over every exponent, and `floats_print_as_puc_rio_prints_them`
   compares 26 texts with those PUC-Rio Lua 5.5.1 printed; `tests/conformance/tostring.lua` prints
   277 lines of numbers, compared with its twin's recorded output.
+- Metamethods: `tests/conformance/metamethods.lua` prints what each event shared with Lua 5.5
+  gives, `__gc` and `__mode` after `collectgarbage()` included, compared with its twin's recorded
+  output, and `tests/extensions/metamethods.lua`, `tests/extensions/truth.lua`, and the scripts in
+  `tests/extensions/gc/` print their written output for `__contains`, `__bool`, finalizers, and weak
+  tables, all run by `crates/vm/tests/scripts.rs` (ADR-0048). `crates/vm/tests/metamethods.rs`
+  checks native metamethods, each error and limit above, `__close` on every exit, and finalizers'
+  errors and order, and `crates/vm/tests/metatables.rs` checks the heap's metatables of each type
+  and its weak tables.
 - The operators: unit tests in `crates/vm/src/number.rs` check each edge case of the operators on
   numbers above, `crates/vm/tests/operators.rs` runs each operator in the interpreter and checks
   each error of the table above, and `tests/extensions/operators.lua` and

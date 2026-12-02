@@ -3,15 +3,47 @@
 //! its own because these share the rules of the language spec's "Meanings" and need the heap only
 //! for strings and tables; the rules on numbers alone are in `crate::number`.
 //!
-//! No value has a metatable until M2.10, so every operator here works on numbers, strings, and
-//! tables as they are, and raises its error for any other value.
+//! Each operator works on numbers, and on strings where it takes them, without a metamethod. For
+//! any other operands it calls the metamethod of the first that has one, then the second's, and
+//! raises its error when neither does.
 
 use std::cmp::Ordering;
 
-use super::interpreter::{integer, slot};
+use super::interpreter::integer;
+use super::metamethods::{Finish, Then, is_number};
 use super::{Frame, Vm};
+use crate::meta::Event;
 use crate::number::{self, Arithmetic, Bitwise};
 use crate::{Arenas, Error, Handle, Value};
+
+/// Returns the metamethod event of an arithmetic operator.
+const fn arithmetic_event(op: Arithmetic) -> Event {
+    match op {
+        Arithmetic::Add => Event::Add,
+        Arithmetic::Subtract => Event::Sub,
+        Arithmetic::Multiply => Event::Mul,
+        Arithmetic::Modulo => Event::Mod,
+        Arithmetic::Power => Event::Pow,
+        Arithmetic::Divide => Event::Div,
+        Arithmetic::FloorDivide => Event::IDiv,
+    }
+}
+
+/// Returns the metamethod event of a bitwise operator.
+const fn bitwise_event(op: Bitwise) -> Event {
+    match op {
+        Bitwise::And => Event::BAnd,
+        Bitwise::Or => Event::BOr,
+        Bitwise::Xor => Event::BXor,
+        Bitwise::ShiftLeft => Event::Shl,
+        Bitwise::ShiftRight => Event::Shr,
+    }
+}
+
+/// Returns whether two values compare without a metamethod: two numbers, or two strings.
+const fn ordered(a: Value, b: Value) -> bool {
+    is_number(a) && is_number(b) || matches!((a, b), (Value::String(_), Value::String(_)))
+}
 
 /// Moves `frame` past the next instruction, a jump, unless a test's `result` is `jump_if`, as each
 /// test of the bytecode spec's "Jumps and tests" does. Returns `None`: the frame goes on.
@@ -64,20 +96,28 @@ fn advance(needle: &[u8], border: &[usize], mut matched: usize, byte: u8) -> usi
 }
 
 impl Vm {
-    /// Puts `a op b` in register `dst`. Two strings with `+` join into a new string.
+    /// Puts `a op b` in register `dst`, or calls the operator's metamethod. Two strings with `+`
+    /// join into a new string.
     pub(super) fn arithmetic(
         &mut self,
-        frame: &Frame,
+        frame: &mut Frame,
         dst: u8,
         op: Arithmetic,
         a: Value,
         b: Value,
     ) -> Result<(), Error> {
-        let result = match (op, a, b) {
-            (Arithmetic::Add, Value::String(a), Value::String(b)) => self.join_strings(a, b),
-            _ => number::arithmetic(op, a, b),
-        };
-        result.and_then(|value| self.put(slot(frame, dst), value))
+        let needs = Self::needs_arithmetic_metamethod(op == Arithmetic::Add, a, b);
+        self.binary(
+            frame,
+            dst,
+            (a, b),
+            arithmetic_event(op),
+            needs,
+            move |vm, a, b| match (op, a, b) {
+                (Arithmetic::Add, Value::String(a), Value::String(b)) => vm.join_strings(a, b),
+                _ => number::arithmetic(op, a, b),
+            },
+        )
     }
 
     /// Returns a new string, the bytes of `a` followed by those of `b`, as a counted reference.
@@ -99,20 +139,29 @@ impl Vm {
             .and_then(|()| self.heap.create_string(&joined))
     }
 
-    /// Puts `a op b` in register `dst`, for a bitwise operator.
+    /// Puts `a op b` in register `dst`, for a bitwise operator, or calls its metamethod: two
+    /// integers take it without one.
     pub(super) fn bitwise(
         &mut self,
-        frame: &Frame,
+        frame: &mut Frame,
         dst: u8,
         op: Bitwise,
         a: Value,
         b: Value,
     ) -> Result<(), Error> {
-        number::bitwise(op, a, b).and_then(|value| self.put(slot(frame, dst), value))
+        let needs = !matches!((a, b), (Value::Integer(_), Value::Integer(_)));
+        self.binary(
+            frame,
+            dst,
+            (a, b),
+            bitwise_event(op),
+            needs,
+            move |_, a, b| number::bitwise(op, a, b),
+        )
     }
 
-    /// Puts what `operator` gives for register `src` in register `dst`, for a unary operator on
-    /// numbers.
+    /// Puts what `operator` gives for register `src` in register `dst`, for unary `+`, which takes
+    /// only numbers and has no metamethod (ADR-0024).
     pub(super) fn unary(
         &mut self,
         frame: &Frame,
@@ -120,31 +169,114 @@ impl Vm {
         src: u8,
         operator: fn(Value) -> Result<Value, Error>,
     ) -> Result<(), Error> {
-        operator(self.register(frame, src)).and_then(|value| self.put(slot(frame, dst), value))
+        operator(self.register(frame, src))
+            .and_then(|value| self.put(super::interpreter::slot(frame, dst), value))
     }
 
-    /// Puts `not R[src]` in register `dst`.
-    pub(super) fn not(&mut self, frame: &Frame, dst: u8, src: u8) -> Result<(), Error> {
-        self.heap
-            .truth(self.register(frame, src))
-            .and_then(|truth| self.put(slot(frame, dst), Value::Boolean(!truth)))
+    /// Puts `#R[src]` in register `dst`: a string's length in bytes, or the result of the value's
+    /// `__len` metamethod, or a table's border when it has none.
+    pub(super) fn length(&mut self, frame: &mut Frame, dst: u8, src: u8) -> Result<(), Error> {
+        let value = self.register(frame, src);
+        let needs = !matches!(value, Value::String(_));
+        self.binary(
+            frame,
+            dst,
+            (value, value),
+            Event::Len,
+            needs,
+            |vm, value, _| match value {
+                Value::String(handle) => vm
+                    .heap
+                    .string_bytes(handle)
+                    .map(|bytes| integer(bytes.len())),
+                Value::Table(handle) => vm.heap.table_length(handle).map(Value::Integer),
+                other => Err(Error::Length(other.type_name())),
+            },
+        )
     }
 
-    /// Puts `#R[src]` in register `dst`: a string's length in bytes, or a table's border.
-    pub(super) fn length(&mut self, frame: &Frame, dst: u8, src: u8) -> Result<(), Error> {
-        let length = match self.register(frame, src) {
-            Value::String(handle) => self
-                .heap
-                .string_bytes(handle)
-                .map(|bytes| integer(bytes.len())),
-            Value::Table(handle) => self.heap.table_length(handle).map(Value::Integer),
-            other => Err(Error::Length(other.type_name())),
+    /// Runs `EQ` on `a` and `b`, skipping the next instruction unless their equality is
+    /// `jump_if`: two tables that aren't the same table are equal when the `__eq` metamethod of the
+    /// first that has one says so, and every other pair compares without metamethods.
+    pub(super) fn equal(
+        &mut self,
+        frame: &mut Frame,
+        a: Value,
+        b: Value,
+        jump_if: bool,
+    ) -> Result<(), Error> {
+        let handler = match (a, b) {
+            (Value::Table(x), Value::Table(y)) if x != y => self.binary_handler(a, b, Event::Eq),
+            _ => Ok(Value::Nil),
         };
-        length.and_then(|length| self.put(slot(frame, dst), length))
+        handler.and_then(|handler| {
+            if handler == Value::Nil {
+                self.heap
+                    .raw_equal(a, b)
+                    .map(|equal| branch_on(frame, equal, jump_if))
+            } else {
+                let at = self.stack.len();
+                let finish = Finish::Truth(Then::Branch(jump_if));
+                self.call_meta(frame, handler, &[a, b], at, finish)
+            }
+        })
     }
 
-    /// Returns whether `a < b`, or `a <= b` when `or_equal` is set: for two numbers by value, and
-    /// for two strings by their bytes, as C's `strcmp` orders them.
+    /// Runs an ordering test: `a < b`, or `a <= b` when `or_equal` is set, skipping the next
+    /// instruction unless its result is `jump_if`. Two numbers and two strings compare without a
+    /// metamethod; any other pair calls the `__lt` or `__le` metamethod of the first that has one.
+    pub(super) fn compare(
+        &mut self,
+        frame: &mut Frame,
+        a: Value,
+        b: Value,
+        or_equal: bool,
+        jump_if: bool,
+    ) -> Result<(), Error> {
+        let event = if or_equal { Event::Le } else { Event::Lt };
+        let handler = if ordered(a, b) {
+            Ok(Value::Nil)
+        } else {
+            self.binary_handler(a, b, event)
+        };
+        handler.and_then(|handler| {
+            if handler == Value::Nil {
+                self.order(a, b, or_equal)
+                    .map(|result| branch_on(frame, result, jump_if))
+            } else {
+                let at = self.stack.len();
+                let finish = Finish::Truth(Then::Branch(jump_if));
+                self.call_meta(frame, handler, &[a, b], at, finish)
+            }
+        })
+    }
+
+    /// Runs `IN`: `key in container`, skipping the next instruction unless its result is
+    /// `jump_if`. A container whose metatable has `__contains` decides by calling it with itself
+    /// and the key, and the truth of its result is the answer (ADR-0024).
+    pub(super) fn membership(
+        &mut self,
+        frame: &mut Frame,
+        key: Value,
+        container: Value,
+        jump_if: bool,
+    ) -> Result<(), Error> {
+        self.heap
+            .metamethod(container, Event::Contains)
+            .and_then(|handler| {
+                if handler == Value::Nil {
+                    self.contains(key, container)
+                        .map(|found| branch_on(frame, found, jump_if))
+                } else {
+                    let at = self.stack.len();
+                    let finish = Finish::Truth(Then::Branch(jump_if));
+                    self.call_meta(frame, handler, &[container, key], at, finish)
+                }
+            })
+    }
+
+    /// Returns whether `a < b`, or `a <= b` when `or_equal` is set, without metamethods: for two
+    /// numbers by value, and for two strings by their bytes, as C's `strcmp` orders them.
     ///
     /// # Errors
     ///
@@ -196,25 +328,12 @@ impl Vm {
             (_, other) => Err(Error::Membership(other.type_name())),
         }
     }
+}
 
-    /// Runs `TESTSET`: copies register `src` to register `dst` when its truth is `jump_if`, and
-    /// skips the next instruction otherwise.
-    pub(super) fn test_set(
-        &mut self,
-        frame: &mut Frame,
-        dst: u8,
-        src: u8,
-        jump_if: bool,
-    ) -> Result<Option<usize>, Error> {
-        let value = self.register(frame, src);
-        self.heap.truth(value).and_then(|truth| {
-            if truth == jump_if {
-                self.copy_to(slot(frame, dst), value).map(|()| None)
-            } else {
-                Ok(branch(frame, truth, jump_if))
-            }
-        })
-    }
+/// Moves `frame` past the next instruction unless `result` is `jump_if`, as [`branch`] does, for a
+/// test whose handler returns nothing.
+fn branch_on(frame: &mut Frame, result: bool, jump_if: bool) {
+    branch(frame, result, jump_if);
 }
 
 #[cfg(test)]

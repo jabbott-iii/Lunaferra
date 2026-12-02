@@ -13,15 +13,22 @@
 //! through the nodes, linked by index. A key whose main position holds another chain's key takes
 //! that node, and the other key moves to a free node (Brent's variation). The part fills every
 //! node before it grows, so it grows at the same insertions as PUC-Rio's.
+//!
+//! A table also holds its metatable and its weak mode, which `setmetatable` reads from the
+//! metatable's `__mode` (ADR-0048: `__mode` takes effect at `setmetatable`). A weak table holds no
+//! count on the objects of its weak keys or values, so an entry whose weak object was freed is
+//! *dead*: every operation treats it as absent, and a rehash removes it, as PUC-Rio's collector
+//! clears it.
 
 use std::mem;
 use std::num::NonZeroU32;
 
 use crate::hash::Key;
+use crate::heap::Live;
 use crate::meter::Meter;
 use crate::string::Strings;
 use crate::work::Work;
-use crate::{Error, Object, Value};
+use crate::{Error, Handle, Object, Value};
 
 /// The most slots an array part holds, 2^31: PUC-Rio's `MAXASIZE` on a 64-bit target, and the same
 /// here on every target, so that the same keys go to the array part everywhere.
@@ -60,14 +67,78 @@ pub(crate) struct Table {
     hash: Part,
     /// The Lua index where `#` starts to look for a border: PUC-Rio's `lenhint`.
     hint: usize,
-    /// The entries whose value isn't `nil`, in both parts (ADR-0025: Python's truth).
+    /// The entries whose value isn't `nil`, in both parts, dead ones included (ADR-0025: Python's
+    /// truth).
     entries: usize,
+    /// The metatable, a counted reference, and the weak mode it gave the table.
+    meta: Option<Meta>,
 }
 
 impl Object for Table {
-    /// The slot that holds a table takes 88 bytes on a 64-bit target, and fewer on a 32-bit one.
+    /// The slot that holds a table takes 104 bytes on a 64-bit target, and fewer on a 32-bit one.
     /// Its array part and hash part count on top of this.
-    const CHARGE: u64 = 88;
+    const CHARGE: u64 = 104;
+}
+
+/// A table's metatable, and the weak mode its `__mode` gave the table when `setmetatable` set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Meta {
+    /// The metatable.
+    pub(crate) table: Handle,
+    /// Which parts of the table's entries it holds weakly.
+    pub(crate) mode: Mode,
+}
+
+/// Which parts of its entries a table holds weakly: none, the keys, the values, or both, as a
+/// metatable's `__mode` holding `k`, `v`, or both says (§2.5.4 of the Lua 5.5 manual).
+///
+/// A weak table holds no counted reference to the object a weak key or value names, so the
+/// object is freed when nothing else holds it, and the entry is dead from then on. Strings,
+/// numbers, and booleans are never weak, as in Lua: a weak table counts them as any table does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Every reference is counted.
+    #[default]
+    Strong,
+    /// The keys are weak.
+    Keys,
+    /// The values are weak.
+    Values,
+    /// The keys and the values are weak.
+    Both,
+}
+
+impl Mode {
+    /// Returns the mode that the bytes of a `__mode` string give: weak keys for a `k` among them,
+    /// and weak values for a `v`.
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        match (bytes.contains(&b'k'), bytes.contains(&b'v')) {
+            (false, false) => Self::Strong,
+            (true, false) => Self::Keys,
+            (false, true) => Self::Values,
+            (true, true) => Self::Both,
+        }
+    }
+
+    /// Returns whether a table of this mode holds a counted reference to `key`, as an entry's key.
+    pub(crate) const fn counts_key(self, key: Value) -> bool {
+        !(matches!(self, Self::Keys | Self::Both) && collectable(key))
+    }
+
+    /// Returns whether a table of this mode holds a counted reference to `value`, as an entry's
+    /// value.
+    pub(crate) const fn counts_value(self, value: Value) -> bool {
+        !(matches!(self, Self::Values | Self::Both) && collectable(value))
+    }
+}
+
+/// Returns whether `value` names an object that a weak table holds weakly: a table or a function.
+/// A string is a value, not an object, for a weak table, as in Lua.
+const fn collectable(value: Value) -> bool {
+    matches!(
+        value,
+        Value::Table(_) | Value::Function(_) | Value::Native(_)
+    )
 }
 
 /// What a store changed in the references a table holds, for the heap to settle.
@@ -93,12 +164,17 @@ pub(crate) enum KeyChange {
 /// What a table needs from the rest of its heap: the strings, to hash and compare string keys; the
 /// hash key, for reference keys; the bits `#` searches a hash part with; and the count of work
 /// units, to which each probe step past the first adds one (ADR-0020: probe steps bounded).
-#[derive(Debug)]
+///
+/// For a weak table, `live` tells whether a weak key or value still names a live object, and
+/// `dropped` collects the counted references of the dead entries an operation removes, which the
+/// heap then releases.
 pub(crate) struct Context<'a> {
     pub(crate) strings: &'a mut Strings,
     pub(crate) key: Key,
     pub(crate) border: u32,
     pub(crate) work: &'a mut Work,
+    pub(crate) live: Option<Live<'a>>,
+    pub(crate) dropped: Vec<Value>,
 }
 
 impl Context<'_> {
@@ -130,7 +206,7 @@ impl Context<'_> {
     /// Returns whether `node` holds `key`: the same value, or, while the entry isn't deleted, a
     /// long string with the same bytes. A deleted entry's key holds no reference, so its object
     /// may be gone, and it matches only the same value, as PUC-Rio's dead keys do.
-    fn holds(&self, node: &Node, key: Value) -> bool {
+    fn has_key(&self, node: &Node, key: Value) -> bool {
         node.key == key
             || match (node.key, key) {
                 (Value::String(held), Value::String(wanted)) => {
@@ -198,7 +274,7 @@ impl Part {
         let mut index = cx.main_position(key, self.nodes.len());
         loop {
             let node = &self.nodes[index];
-            if cx.holds(node, key) {
+            if cx.has_key(node, key) {
                 return Some(index);
             }
             index = index_of(node.next?);
@@ -338,6 +414,134 @@ impl Table {
                 array: slots,
                 hash: part,
                 entries: 0,
+                meta: None,
+            })
+        })
+    }
+
+    /// Returns the metatable and the weak mode it gave the table, if the table has a metatable.
+    pub(crate) const fn meta(&self) -> Option<Meta> {
+        self.meta
+    }
+
+    /// Returns which parts of its entries the table holds weakly.
+    pub(crate) fn mode(&self) -> Mode {
+        self.meta.map_or(Mode::Strong, |meta| meta.mode)
+    }
+
+    /// Gives the table `meta` as its metatable and weak mode, and returns the ones it had. The
+    /// caller counts the references to the metatables, and calls [`Table::reweigh`] first when
+    /// the mode changes.
+    pub(crate) const fn set_meta(&mut self, meta: Option<Meta>) -> Option<Meta> {
+        mem::replace(&mut self.meta, meta)
+    }
+
+    /// Returns whether the entry of `key` and `value` is dead: a weak key or a weak value of it
+    /// names an object that `live` says has been freed. Without `live`, no entry is dead.
+    fn is_dead(&self, key: Value, value: Value, live: Option<&Live<'_>>) -> bool {
+        let mode = self.mode();
+        live.is_some_and(|live| {
+            (!mode.counts_key(key) && !live.holds(key))
+                || (!mode.counts_value(value) && !live.holds(value))
+        })
+    }
+
+    /// Returns whether the entry of `key` holds a value: one that isn't `nil` and isn't dead.
+    fn is_present(&self, key: Value, value: Value, live: Option<&Live<'_>>) -> bool {
+        value != Value::Nil && !self.is_dead(key, value, live)
+    }
+
+    /// Returns the number of entries that hold a value and aren't dead.
+    pub(crate) fn live_entries(&self, live: &Live<'_>) -> usize {
+        let array = self
+            .array
+            .iter()
+            .enumerate()
+            .filter(|&(slot, &value)| self.is_present(integer_key(slot), value, Some(live)))
+            .count();
+        let nodes = self
+            .hash
+            .nodes
+            .iter()
+            .filter(|node| self.is_present(node.key, node.value, Some(live)))
+            .count();
+        array + nodes
+    }
+
+    /// Deletes every dead entry, as PUC-Rio's collector clears an entry of a weak table whose
+    /// object it collected, and puts the counted references those entries held in `cx.dropped`.
+    /// A deleted entry's node keeps its key, as any deleted entry's does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OutOfMemory`] when `cx.dropped` can't grow, and changes nothing then.
+    fn remove_dead(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
+        let mode = self.mode();
+        let end = self.array.len() + self.hash.nodes.len();
+        let is_dead = |table: &Self, cx: &Context<'_>, position| {
+            let (key, value) = table.entry(position);
+            value != Value::Nil && table.is_dead(key, value, cx.live.as_ref())
+        };
+        let dead = (0..end)
+            .filter(|&position| is_dead(self, cx, position))
+            .count();
+        cx.dropped
+            .try_reserve(dead * 2)
+            .map_err(Error::from)
+            .map(|()| {
+                for position in 0..end {
+                    if !is_dead(self, cx, position) {
+                        continue;
+                    }
+                    let (key, value) = self.entry(position);
+                    match position.checked_sub(self.array.len()) {
+                        None => self.array[position] = Value::Nil,
+                        Some(index) => self.hash.nodes[index].value = Value::Nil,
+                    }
+                    self.entries -= 1;
+                    // A dead object's handle holds no count, so only the live part of the entry
+                    // is released, and only if the table counted it.
+                    if mode.counts_key(key) {
+                        cx.dropped.push(key);
+                    }
+                    if mode.counts_value(value) {
+                        cx.dropped.push(value);
+                    }
+                }
+            })
+    }
+
+    /// Returns the references that a change of the table's weak mode from its own to `to` makes
+    /// it count, and those it makes it stop counting, after deleting its dead entries into
+    /// `cx.dropped`. The caller increments the first and decrements the second.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OutOfMemory`] when a list can't grow.
+    pub(crate) fn reweigh(
+        &mut self,
+        to: Mode,
+        cx: &mut Context<'_>,
+    ) -> Result<(Vec<Value>, Vec<Value>), Error> {
+        let from = self.mode();
+        self.remove_dead(cx).and_then(|()| {
+            // The parts of the entries whose counting goes from `before` to `after`.
+            let changed = |before: bool, after: bool| {
+                (0..self.array.len() + self.hash.nodes.len())
+                    .map(|position| self.entry(position))
+                    .filter(|&(_, value)| value != Value::Nil)
+                    .flat_map(move |(key, value)| {
+                        [
+                            (key, from.counts_key(key), to.counts_key(key)),
+                            (value, from.counts_value(value), to.counts_value(value)),
+                        ]
+                    })
+                    .filter(move |&(_, was, will)| (was, will) == (before, after))
+                    .map(|(part, _, _)| part)
+            };
+            gather(changed(false, true), changed(false, true).count()).and_then(|counted| {
+                gather(changed(true, false), changed(true, false).count())
+                    .map(|uncounted| (counted, uncounted))
             })
         })
     }
@@ -354,28 +558,49 @@ impl Table {
         self.entries
     }
 
-    /// Returns the values the table holds counted references to: every value, and the key of every
-    /// entry that isn't deleted.
+    /// Returns the values the table holds counted references to: its metatable, and the key and
+    /// the value of every entry that isn't deleted, apart from the weak ones.
     pub(crate) fn into_references(self) -> impl Iterator<Item = Value> {
+        let mode = self.mode();
+        let metatable = self.meta.map(|meta| Value::Table(meta.table));
         let nodes = self
             .hash
             .nodes
             .into_iter()
             .filter(|node| node.value != Value::Nil)
-            .flat_map(|node| [node.key, node.value]);
-        self.array.into_iter().chain(nodes)
+            .flat_map(move |node| {
+                [
+                    (node.key, mode.counts_key(node.key)),
+                    (node.value, mode.counts_value(node.value)),
+                ]
+            });
+        let array = self
+            .array
+            .into_iter()
+            .map(move |value| (value, mode.counts_value(value)));
+        metatable.into_iter().chain(
+            array
+                .chain(nodes)
+                .filter_map(|(part, counted)| counted.then_some(part)),
+        )
     }
 
     /// Returns the value of `key`, `nil` when the table has none, as PUC-Rio's `luaH_get` finds it.
     /// A float with an integer value reads the integer's entry.
     pub(crate) fn get(&self, key: Value, cx: &mut Context<'_>) -> Value {
-        match normal(key) {
+        let value = match normal(key) {
             Value::Nil => Value::Nil,
             Value::Integer(integer) => match self.array_slot(integer) {
                 Some(slot) => self.array[slot],
                 None => self.hash.get(Value::Integer(integer), cx),
             },
             key => self.hash.get(key, cx),
+        };
+        // A key that a script holds is live, so only a weak value can make the entry dead.
+        if self.is_dead(key, value, cx.live.as_ref()) {
+            Value::Nil
+        } else {
+            value
         }
     }
 
@@ -469,28 +694,28 @@ impl Table {
         if size > 0 {
             let mut limit = self.hint.max(1);
             let mut steps = 0;
-            if self.is_empty_at(limit) {
+            if self.is_empty_at(limit, cx) {
                 // A border is below the hint: look near it, then search below it.
                 while steps < VICINITY && limit > 1 {
                     limit -= 1;
-                    if !self.is_empty_at(limit) {
+                    if !self.is_empty_at(limit, cx) {
                         return self.found(limit);
                     }
                     steps += 1;
                 }
-                let border = self.search(0, limit);
+                let border = self.search(0, limit, cx);
                 return self.found(border);
             }
             // The hint's slot holds a value: look just past it, then search up to the end.
             while steps < VICINITY && limit < size {
                 limit += 1;
-                if self.is_empty_at(limit) {
+                if self.is_empty_at(limit, cx) {
                     return self.found(limit - 1);
                 }
                 steps += 1;
             }
-            if self.is_empty_at(size) {
-                let border = self.search(limit, size);
+            if self.is_empty_at(size, cx) {
+                let border = self.search(limit, size, cx);
                 return self.found(border);
             }
             self.hint = size;
@@ -518,7 +743,10 @@ impl Table {
     ) -> Result<Option<(Value, Value)>, Error> {
         let start = self.position_after(key, cx)?;
         let end = self.array.len() + self.hash.nodes.len();
-        let found = (start..end).find(|&position| self.entry(position).1 != Value::Nil);
+        let found = (start..end).find(|&position| {
+            let (key, value) = self.entry(position);
+            self.is_present(key, value, cx.live.as_ref())
+        });
         let examined = found.map_or(end, |position| position + 1) - start;
         cx.work.add(examined.saturating_sub(1));
         Ok(found.map(|position| self.entry(position)))
@@ -541,6 +769,23 @@ impl Table {
     /// part that holds the most array indices while at least a third of its slots hold one, and a
     /// hash part for every other key, with a quarter more room when the part held a deleted entry.
     fn rehash(
+        &mut self,
+        extra: Value,
+        cx: &mut Context<'_>,
+        meter: &mut Meter,
+    ) -> Result<(), Error> {
+        // A weak table first deletes its dead entries, as PUC-Rio's collector would have, so the
+        // new sizes leave them out.
+        let removed = if self.mode() == Mode::Strong {
+            Ok(())
+        } else {
+            self.remove_dead(cx)
+        };
+        removed.and_then(|()| self.resize_for(extra, cx, meter))
+    }
+
+    /// Gives the table the parts PUC-Rio's `rehash` gives it for its entries and `extra`.
+    fn resize_for(
         &mut self,
         extra: Value,
         cx: &mut Context<'_>,
@@ -638,16 +883,21 @@ impl Table {
     }
 
     /// Returns whether the array part's slot for the Lua index `index`, from 1 to its length, is
-    /// `nil`.
-    fn is_empty_at(&self, index: usize) -> bool {
-        self.array[index - 1] == Value::Nil
+    /// `nil` or dead.
+    fn is_empty_at(&self, index: usize, cx: &Context<'_>) -> bool {
+        !self.is_present(
+            integer_key(index - 1),
+            self.array[index - 1],
+            cx.live.as_ref(),
+        )
     }
 
     /// Returns whether the hash part has no value for the Lua index `index`, from 1 to
     /// `MAX_INTEGER`.
     fn hash_is_empty_at(&self, index: u64, cx: &mut Context<'_>) -> bool {
         let key = Value::Integer(i64::try_from(index - 1).unwrap_or(i64::MAX));
-        self.hash.get(key, cx) == Value::Nil
+        let value = self.hash.get(key, cx);
+        !self.is_present(key, value, cx.live.as_ref())
     }
 
     /// Keeps `border` as the hint for the next `#`, and returns it.
@@ -658,10 +908,10 @@ impl Table {
 
     /// Returns a border between the Lua indices `present`, 0 or one whose slot holds a value, and
     /// `absent`, whose slot is `nil`, by binary search, as PUC-Rio's `binsearch` does.
-    fn search(&self, mut present: usize, mut absent: usize) -> usize {
+    fn search(&self, mut present: usize, mut absent: usize, cx: &Context<'_>) -> usize {
         while absent - present > 1 {
             let middle = (present + absent) / 2;
-            if self.is_empty_at(middle) {
+            if self.is_empty_at(middle, cx) {
                 absent = middle;
             } else {
                 present = middle;
@@ -733,6 +983,16 @@ impl Table {
             Some(index) => (self.hash.nodes[index].key, self.hash.nodes[index].value),
         }
     }
+}
+
+/// Returns the `len` values `values` yields in a vector that reserves exactly that many, so that a
+/// refused allocation is an error instead of an abort.
+fn gather(values: impl Iterator<Item = Value>, len: usize) -> Result<Vec<Value>, Error> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(len).map_err(Error::from).map(|()| {
+        list.extend(values);
+        list
+    })
 }
 
 /// Returns the key a table stores for `key` in a new entry: an integer for a float with an integer
@@ -930,6 +1190,8 @@ mod tests {
                 key: Key::from_seed(1),
                 border: self.border,
                 work: &mut self.work,
+                live: None,
+                dropped: Vec::new(),
             }
         }
 
@@ -940,6 +1202,8 @@ mod tests {
                 key: Key::from_seed(1),
                 border: self.border,
                 work: &mut self.work,
+                live: None,
+                dropped: Vec::new(),
             };
             table.set(key, value, &mut cx, &mut self.meter).unwrap()
         }
