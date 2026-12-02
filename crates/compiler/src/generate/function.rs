@@ -95,8 +95,6 @@ struct Block {
     open: usize,
     /// The number of variables in scope when it opened, as PUC-Rio's `nactvar` counts them.
     variables: usize,
-    /// The registers that held no counted local when it opened.
-    hidden: u8,
     /// The function's labels before its own.
     first_label: usize,
     /// The function's pending gotos before its own.
@@ -234,9 +232,8 @@ pub(super) struct Function {
     /// The register that holds the running closure, for the closures nested in it that take it
     /// as an upvalue, if any does.
     pub(super) running: Option<u8>,
-    /// The registers that PUC-Rio's limit on local variables doesn't count, because PUC-Rio has
-    /// no register for them: the running closure's, for the whole call, and one of each `for`
-    /// loop's, which keeps one more register of state than PUC-Rio Lua 5.5.1's.
+    /// The registers that hold no local variable but stay in use for the whole call: the running
+    /// closure's, which PUC-Rio's limit on local variables doesn't count.
     hidden: u8,
     /// The registers that active locals hold, as PUC-Rio's `luaY_nvarstack` gives them.
     pub(super) active: u8,
@@ -372,9 +369,7 @@ impl Function {
     ///
     /// # Errors
     ///
-    /// Returns [`Limit::LocalVariables`] for the 201st register that locals hold at once, and
-    /// [`Limit::Registers`] for a local past the frame, which only the registers that the limit
-    /// on locals doesn't count leave room for.
+    /// Returns [`Limit::LocalVariables`] for the 201st register that locals hold at once.
     pub(super) fn activate(
         &mut self,
         var: Option<VarId>,
@@ -385,9 +380,6 @@ impl Function {
         let locals = usize::from(register) + 1 - usize::from(self.hidden);
         if locals > MAX_LOCALS {
             return Err(Fail::TooMany(Limit::LocalVariables));
-        }
-        if usize::from(register) >= MAX_REGISTERS {
-            return Err(Fail::TooMany(Limit::Registers));
         }
         self.active += 1;
         if let Some(var) = var {
@@ -427,13 +419,6 @@ impl Function {
         self.variables.push(Box::from(name));
     }
 
-    /// Leaves the last local brought into scope out of the count of the 200 local variables, for
-    /// the locals after it, until its block ends: a `for` loop's extra register of state, which
-    /// PUC-Rio Lua 5.5.1's loop doesn't have.
-    pub(super) fn uncount_last(&mut self) {
-        self.hidden += 1;
-    }
-
     /// Returns the register of `var`, a local in scope.
     pub(super) fn register(&self, var: VarId) -> u8 {
         *self
@@ -452,7 +437,6 @@ impl Function {
             active: self.active,
             open: self.open.len(),
             variables: self.variables.len(),
-            hidden: self.hidden,
             first_label: self.labels.len(),
             first_goto: self.gotos.len(),
             captured: false,
@@ -484,7 +468,6 @@ impl Function {
         }
         self.active = block.active;
         self.free = block.active;
-        self.hidden = block.hidden;
         if block.kind == BlockKind::BrokenLoop {
             let pc = self.label();
             self.push_label(Label {

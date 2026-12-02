@@ -780,39 +780,40 @@ pub enum Instruction {
     },
     /// `FORPREP A Bx`: checks a numeric `for`'s start, stop, and step in `R[A]`, `R[A+1]`, and
     /// `R[A+2]`. If the loop makes no pass, jump `Bx+1` instructions, past its `FORLOOP`;
-    /// otherwise `R[A+3] :=` the first value.
+    /// otherwise keep the loop's state in `R[A]` and `R[A+1]`, and `R[A+2] :=` the first value.
     ForPrep {
-        /// `A`, the first of the loop's four registers.
+        /// `A`, the first of the loop's three registers: two of its state, then its variable.
         base: u8,
         /// `Bx`, the number of instructions in the loop's body.
         skip: u16,
     },
-    /// `FORLOOP A Bx`: steps a numeric `for`. If the loop makes another pass, `R[A+3] :=` the next
+    /// `FORLOOP A Bx`: steps a numeric `for`. If the loop makes another pass, `R[A+2] :=` the next
     /// value, and jump back `Bx` instructions.
     ForLoop {
-        /// `A`, the first of the loop's four registers.
+        /// `A`, the first of the loop's three registers.
         base: u8,
         /// `Bx`, the number of instructions to jump back.
         back: u16,
     },
-    /// `TFORPREP A Bx`: marks a generic `for`'s closing value, `R[A+3]`, as a `<close>` variable,
-    /// and jumps `Bx` instructions, to its `TFORCALL`.
+    /// `TFORPREP A Bx`: swaps a generic `for`'s control value, `R[A+2]`, and its closing value,
+    /// `R[A+3]`, marks the closing value, now in `R[A+2]`, as a `<close>` variable, and jumps
+    /// `Bx` instructions, to its `TFORCALL`.
     TForPrep {
-        /// `A`, the first of the loop's registers: its iterator, state, control value, and closing
-        /// value.
+        /// `A`, the first of the loop's four registers: its iterator, its state, and its control
+        /// value and closing value, which it swaps.
         base: u8,
         /// `Bx`, the number of instructions to jump.
         skip: u16,
     },
-    /// `TFORCALL A C`: `R[A+4], ..., R[A+3+C] := R[A](R[A+1], R[A+2])`, a generic `for`'s next
-    /// values.
+    /// `TFORCALL A C`: `R[A+3], ..., R[A+2+C] := R[A](R[A+1], R[A+3])`, a generic `for`'s next
+    /// values, of which the first is its new control value.
     TForCall {
         /// `A`, the first of the loop's registers.
         base: u8,
         /// `C`, the number of the loop's variables.
         results: u8,
     },
-    /// `TFORLOOP A Bx`: if `R[A+4]` isn't `nil`, `R[A+2] := R[A+4]`, and jump back `Bx`
+    /// `TFORLOOP A Bx`: if `R[A+3]`, a generic `for`'s control value, isn't `nil`, jump back `Bx`
     /// instructions.
     TForLoop {
         /// `A`, the first of the loop's registers.

@@ -10,9 +10,7 @@
 //! takes no more of the call stack than one statement does, as in the resolver.
 //!
 //! Statements that control flow open blocks in the builder of [`function`], which joins each
-//! `goto` and `break` to its label when the label's block ends, as PUC-Rio's `leaveblock` does. A
-//! `for` loop keeps its state in one register more than PUC-Rio Lua 5.5.1's, as the bytecode's
-//! loop instructions lay it out, so its registers differ from PUC-Rio's after the loop's start.
+//! `goto` and `break` to its label when the label's block ends, as PUC-Rio's `leaveblock` does.
 
 mod expression;
 mod function;
@@ -1489,12 +1487,14 @@ impl Generator<'_> {
         });
     }
 
-    /// Starts the body of the innermost open `for` loop, whose values are in the registers of its
-    /// state. A numeric loop does as PUC-Rio's `fornum` does: a step of 1 goes in the register
-    /// after the stop when the loop has none, and the loop's state takes the three registers
-    /// before its variable. A generic loop does as PUC-Rio's `forlist` does: its values are
-    /// adjusted to four, the iterator, its state, the control value, and the closing value, which
-    /// a `<close>` variable holds, before its variables.
+    /// Starts the body of the innermost open `for` loop, whose values are in the registers from
+    /// the first of its state on. A numeric loop does as PUC-Rio's `fornum` does: a step of 1 goes in the
+    /// register after the stop when the loop has none, the first two of the three registers hold
+    /// the loop's state, and its variable takes the third. A generic loop does as PUC-Rio's
+    /// `forlist` does: its values are adjusted to four, the iterator, its state, the control
+    /// value, and the closing value, which a `<close>` variable holds. `TFORPREP` swaps the last
+    /// two, so the first three registers hold the loop's state, and its variables take the
+    /// fourth on.
     fn for_body(&mut self) -> Result<(), Stop> {
         let tree = self.tree;
         let open = *self
@@ -1512,7 +1512,7 @@ impl Generator<'_> {
                     f.line = stop_line;
                     f.put_next(&mut Exp::new(Kind::Const(Constant::Integer(1))));
                 }
-                self.for_state(3)?;
+                self.for_state(2)?;
                 let header = ForHeader {
                     at_do,
                     line: self.line(open.span.start),
@@ -1531,11 +1531,12 @@ impl Generator<'_> {
                 self.after = at_do;
                 let mut last = self.pop();
                 self.adjust(4, given.len(), &mut last);
-                self.for_state(4)?;
+                self.for_state(3)?;
                 let f = self.f();
                 f.mark_to_be_closed();
-                // `TFORCALL` calls the iterator in the three registers after the loop's state.
-                f.check_stack(3);
+                // `TFORCALL` calls the iterator in the three registers from the last of the four,
+                // where `TFORPREP` puts the control value, so the frame holds two more.
+                f.check_stack(2);
                 let names = &tree[names];
                 let header = ForHeader {
                     at_do,
@@ -1550,23 +1551,19 @@ impl Generator<'_> {
     }
 
     /// Brings the `count` registers of a `for` loop's state into scope, as PUC-Rio's
-    /// `adjustlocalvars` does for its `(for state)` variables. The loop keeps one register more
-    /// than PUC-Rio Lua 5.5.1's, which doesn't count toward the 200 local variables, so the limit
-    /// stops at the same local.
+    /// `adjustlocalvars` does for its `(for state)` variables.
     fn for_state(&mut self, count: usize) -> Result<(), Stop> {
         let f = self.f();
-        for at in 0..count {
+        for _ in 0..count {
             f.activate(None, b"(for state)", false)?;
-            if at == 0 {
-                f.uncount_last();
-            }
         }
         Ok(())
     }
 
     /// Starts the `body` of a `for` loop that ends at `end`, as PUC-Rio's `forbody` does: emits
-    /// the `FORPREP` or `TFORPREP` that `header` calls for, brings `names` into scope after the
-    /// loop's state, and pushes the tasks that compile the body and end the loop.
+    /// the `FORPREP` or `TFORPREP` that `header` calls for, brings `names` into scope in the
+    /// registers from the last of the loop's values, and pushes the tasks that compile the body
+    /// and end the loop.
     fn for_names(
         &mut self,
         names: &[Name],
@@ -1592,6 +1589,9 @@ impl Generator<'_> {
             Some(_) => Instruction::TForPrep { base, skip: 0 },
             None => Instruction::ForPrep { base, skip: 0 },
         });
+        // Both preps free the register of the loop's last value, which its first variable takes,
+        // as PUC-Rio's `forbody` frees it.
+        f.free = f.active;
         f.open_block(BlockKind::Plain);
         self.after = after_do;
         for name in names {

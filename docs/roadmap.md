@@ -876,6 +876,10 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `+`, lists and tuples, f-strings, and a named `...`.
   - Note: `crates/bytecode/tests/spec.rs` reads the spec's opcode tables, and fails when a row's
     byte, name, form, or operands drift from the code.
+  - Note: 2026-12-01, the owner's choice: `FORPREP`, `FORLOOP`, `TFORPREP`, `TFORCALL`, and
+    `TFORLOOP` take PUC-Rio Lua 5.5.1's registers, with one register of loop state fewer than the
+    Lua 5.4 layout they had at first, so the loops that M2.7 compiles keep the registers that
+    `luac -l` shows. Their bytes, forms, and operands are unchanged.
   - Depends: M0.1
   - Do:
     - Define the instruction words and `Prototype` of [`specs/bytecode.md`](specs/bytecode.md), and
@@ -1197,6 +1201,14 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     PUC-Rio's error at the same local. Lua 5.5's layout would remove the difference; it changes
     what `FORPREP`, `FORLOOP`, `TFORPREP`, `TFORCALL`, and `TFORLOOP` do, which only the owner
     can decide, best before M2.8 builds them.
+  - Note: 2026-12-01, the owner's choice: the loops take Lua 5.5.1's layout, which
+    [`specs/bytecode.md`](specs/bytecode.md#loops) now gives. A numeric loop keeps two registers of
+    state and its variable in the third, and a generic loop keeps three, with its variables from
+    the fourth once `TFORPREP` has swapped its control value and its closing value. The registers,
+    frames, and debug locals of the loops tested are now the ones `luac -l` printed, apart from the
+    differences the compiler spec lists; 66 nested numeric loops take 199 registers, and the 67th
+    is PUC-Rio's `too many local variables` on the same line. Every register of a loop's state
+    counts toward the 200 local variables again, as in PUC-Rio.
   - Note: Choices the spec left open, made here: a label is found by its name in a map, since the
     labels visible in a function differ in name, and each block's pending gotos are joined in one
     pass, so 100,000 labels and 100,000 gotos compile in time in proportion to their number, where
@@ -1263,9 +1275,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note (from M2.4): `SETLIST` grows a table's array part to exactly the last position it stores
     when the part is shorter, as PUC-Rio's `luaH_resizearray` does, before it stores the values.
     The heap has no operation for that yet; `rebuild` in `crates/vm/src/table.rs` does the work.
-  - Note (from M2.7): `FORPREP` and `FORLOOP` keep a numeric loop's state in `R[A]` to `R[A+2]`,
-    as [`specs/bytecode.md`](specs/bytecode.md#loops) now records, and `TFORCALL` may use
-    `R[A+4]` to `R[A+6]` to call the iterator, which the compiler keeps in the frame. Each `goto`
+  - Note (from M2.7): The loops take PUC-Rio Lua 5.5.1's registers, the owner's choice on
+    2026-12-01, as [`specs/bytecode.md`](specs/bytecode.md#loops) records: `FORPREP` and `FORLOOP`
+    keep a numeric loop's state in `R[A]` and `R[A+1]` and its variable in `R[A+2]`, `TFORPREP`
+    swaps a generic loop's control value and closing value, and `TFORCALL` may use `R[A+3]` to
+    `R[A+5]` to call the iterator, which the compiler keeps in the frame. Each `goto`
     and `break` is a `JMP` followed by a `CLOSE` that never runs, or a `CLOSE` and then the `JMP`
     when the jump leaves a captured local or a `<close>` variable; `TBC` marks a `<close>` variable,
     and a block's `CLOSE` and each return close it.

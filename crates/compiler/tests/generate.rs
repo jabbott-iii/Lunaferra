@@ -172,13 +172,12 @@ fn registers(instruction: Instruction) -> Vec<u8> {
             (func..func + args.max(1)).collect()
         }
         I::Return { first, values } => (first..first + values.saturating_sub(1)).collect(),
-        // A loop's state is in the four registers from `base`, and a generic loop's variables
-        // after them. `TFORCALL` calls the iterator in the three registers after the state.
-        I::ForPrep { base, .. } | I::ForLoop { base, .. } | I::TForPrep { base, .. } => {
-            (base..=base + 3).collect()
-        }
-        I::TForCall { base, results } => (base..base + 4 + results.max(3)).collect(),
-        I::TForLoop { base, .. } => (base..=base + 4).collect(),
+        // A numeric loop's state and its variable are in the three registers from `base`, and a
+        // generic loop's state and its control value in the four, with its other variables after
+        // them. `TFORCALL` calls the iterator in the three registers from the control value's.
+        I::ForPrep { base, .. } | I::ForLoop { base, .. } => (base..=base + 2).collect(),
+        I::TForPrep { base, .. } | I::TForLoop { base, .. } => (base..=base + 3).collect(),
+        I::TForCall { base, results } => (base..base + 3 + results.max(3)).collect(),
         I::Close { first } => vec![first],
         I::Jmp { .. } | I::Return0 | I::Extra { .. } => Vec::new(),
     }
@@ -2083,13 +2082,13 @@ fn a_numeric_for_keeps_its_state_before_its_variable_and_a_step_of_1_by_default(
             "LoadI 2 10",
             "LoadI 3 1",
             "ForPrep 1 1",
-            "Add 0 0 4",
+            "Add 0 0 3",
             "ForLoop 1 2",
             "LoadI 1 10",
             "LoadI 2 0",
             "LoadI 3 -2",
             "ForPrep 1 1",
-            "Sub 0 0 4",
+            "Sub 0 0 3",
             "ForLoop 1 2",
             "Return1 0",
             "Return0"
@@ -2101,20 +2100,22 @@ fn a_numeric_for_keeps_its_state_before_its_variable_and_a_step_of_1_by_default(
         .debug
         .locals
         .iter()
-        .take(5)
         .map(|local| (&*local.name, local.register, local.start, local.end))
         .collect();
+    // The loop's variable takes the register of its step, as in PUC-Rio Lua 5.5.1.
     assert_eq!(
         locals,
         [
             ("s", 0, 1, 15),
             ("(for state)", 1, 4, 7),
             ("(for state)", 2, 4, 7),
-            ("(for state)", 3, 4, 7),
-            ("i", 4, 5, 6)
+            ("i", 3, 5, 6),
+            ("(for state)", 1, 10, 13),
+            ("(for state)", 2, 10, 13),
+            ("i", 3, 11, 12)
         ]
     );
-    assert_eq!(p.max_registers, 5);
+    assert_eq!(p.max_registers, 4);
 }
 
 #[test]
@@ -2128,7 +2129,7 @@ fn a_generic_for_adjusts_its_values_to_four_and_closes_its_closing_value_when_it
             "Move 2 0",
             "LoadNil 3 2",
             "TForPrep 1 1",
-            "SetTable 0 5 6",
+            "SetTable 0 4 5",
             "TForCall 1 2",
             "TForLoop 1 3",
             "Close 1",
@@ -2137,8 +2138,9 @@ fn a_generic_for_adjusts_its_values_to_four_and_closes_its_closing_value_when_it
     );
     // The `TFORCALL` and the `TFORLOOP` are on the line of the loop's first value.
     assert_eq!(p.debug.lines, [1, 2, 2, 2, 2, 3, 2, 2, 4, 4]);
-    // `TFORCALL` calls the iterator in the three registers after the variables' first.
-    assert_eq!(p.max_registers, 8);
+    // The first variable takes the register of the closing value, which `TFORPREP` swaps with
+    // the control value, and `TFORCALL` calls the iterator in the three registers from it.
+    assert_eq!(p.max_registers, 7);
     // Values past the fourth are evaluated and dropped.
     assert_eq!(
         code("for k in a, b, c, d, e do end"),
@@ -2169,15 +2171,15 @@ fn a_loop_variable_that_a_closure_captures_is_closed_at_the_end_of_each_pass() {
             "LoadI 2 2",
             "LoadI 3 1",
             "ForPrep 1 3",
-            "Closure 5 0",
-            "SetTable 0 4 5",
-            "Close 4",
+            "Closure 4 0",
+            "SetTable 0 3 4",
+            "Close 3",
             "ForLoop 1 4",
             "Return1 0",
             "Return0"
         ]
     );
-    assert_eq!(p.children[0].upvalues, [UpvalueDesc::Register(4)]);
+    assert_eq!(p.children[0].upvalues, [UpvalueDesc::Register(3)]);
 }
 
 #[test]
@@ -2195,7 +2197,7 @@ fn break_jumps_past_its_innermost_loop() {
             "LoadI 2 1",
             "LoadI 3 1",
             "ForPrep 1 4",
-            "Test 4 false",
+            "Test 3 false",
             "Jmp 2",
             // Each `break` is a jump followed by a `CLOSE` that never runs, for a `break` that
             // leaves a local to close.
@@ -2228,13 +2230,13 @@ fn break_closes_the_locals_of_the_blocks_it_leaves() {
             "Move 1 0",
             "LoadNil 2 3",
             "TForPrep 1 7",
-            "Test 6 false",
+            "Test 5 false",
             "Jmp 2",
             "Close 1",
             "Jmp 6",
-            "Closure 7 0",
-            "SetTable 0 5 7",
-            "Close 5",
+            "Closure 6 0",
+            "SetTable 0 4 6",
+            "Close 4",
             "TForCall 1 2",
             "TForLoop 1 9",
             "Close 1",
@@ -2266,14 +2268,14 @@ fn goto_jumps_to_a_label_ahead_or_back_and_closes_the_locals_it_leaves() {
             "LoadI 2 2",
             "LoadI 3 1",
             "ForPrep 1 7",
-            "Closure 5 0",
+            "Closure 4 0",
             "Test 0 false",
             "Jmp 2",
             // A jump ahead, to the label at the end of the body, which is out of the scope of `f`.
             "Jmp 2",
             "Close 0",
-            "Move 0 5",
-            "Close 4",
+            "Move 0 4",
+            "Close 3",
             "ForLoop 1 8",
             "Move 1 0",
             "Closure 2 1",
@@ -2344,9 +2346,9 @@ fn a_close_variable_is_marked_and_a_return_of_a_call_in_its_scope_is_no_tail_cal
             "GetTabUp 0 0 0",
             "LoadNil 1 3",
             "TForPrep 0 3",
-            "GetTabUp 5 0 1",
-            "Call 5 1 0",
-            "Return 5 0",
+            "GetTabUp 4 0 1",
+            "Call 4 1 0",
+            "Return 4 0",
             "TForCall 0 1",
             "TForLoop 0 5",
             "Close 0",
@@ -2669,8 +2671,7 @@ fn each_instruction_takes_the_line_puc_rio_gives_it() {
 #[test]
 fn a_for_loop_s_state_counts_toward_the_200_local_variables_as_puc_rio_s_does() {
     // The messages PUC-Rio Lua 5.5.1's `load` gave for the same sources on 2026-12-01. A numeric
-    // loop's state counts as two locals and a generic loop's as three, as in PUC-Rio, though each
-    // takes one register more.
+    // loop's state counts as two locals and a generic loop's as three, as in PUC-Rio.
     let cases = [
         (
             197,
@@ -2714,9 +2715,9 @@ fn a_for_loop_s_state_counts_toward_the_200_local_variables_as_puc_rio_s_does() 
 }
 
 #[test]
-fn nested_numeric_for_loops_reach_the_255_registers_before_the_200_local_variables() {
-    // Each numeric loop takes four registers, one more than PUC-Rio Lua 5.5.1's, so 64 nested
-    // loops need register 255, where PUC-Rio's limit on local variables stops 67.
+fn nested_numeric_for_loops_reach_the_200_local_variables_at_puc_rio_s_67th_loop() {
+    // Each numeric loop takes three registers, as in PUC-Rio Lua 5.5.1, whose `luac` gave the
+    // same frame and the same message for the same sources on 2026-12-01.
     let nested = |depth: usize| {
         format!(
             "{}f() {}",
@@ -2724,20 +2725,20 @@ fn nested_numeric_for_loops_reach_the_255_registers_before_the_200_local_variabl
             "end ".repeat(depth)
         )
     };
-    // 63 loops take registers 0 to 251, and the call takes 252.
-    let p = prototype(&nested(63));
-    assert_eq!(p.max_registers, 253);
-    let error = compiled(&nested(64)).expect_err("the loops need register 255");
+    // 66 loops take registers 0 to 197, and the call takes 198.
+    let p = prototype(&nested(66));
+    assert_eq!(p.max_registers, 199);
+    let error = compiled(&nested(67)).expect_err("the loops need 201 local variables");
     assert_eq!(
         error.kind,
         ErrorKind::TooMany {
-            limit: Limit::Registers,
+            limit: Limit::LocalVariables,
             line_defined: 0
         }
     );
     assert_eq!(
-        message(&nested(64)),
-        "input:65: too many registers (limit is 255) in main function near 'f'"
+        message(&nested(67)),
+        "input:68: too many local variables (limit is 200) in main function near 'f'"
     );
 }
 
@@ -2877,10 +2878,14 @@ fn compile_each_statement_at_the_parser_s_limit() {
     for open in ["for i = 0, 1 do ", "for k in x do "] {
         let (source, depth) = deepest("", open, "f() ", "end ", 197);
         assert_eq!(depth, 196, "{open}");
-        let error = compiled(&source).expect_err("the loops need too many registers");
-        assert!(
-            matches!(error.kind, ErrorKind::TooMany { .. }),
-            "{open}: {error}"
+        let error = compiled(&source).expect_err("the loops need too many local variables");
+        assert_eq!(
+            error.kind,
+            ErrorKind::TooMany {
+                limit: Limit::LocalVariables,
+                line_defined: 0
+            },
+            "{open}"
         );
     }
 }

@@ -261,27 +261,32 @@ register, which the next batch starts from ([`compiler.md`](compiler.md#register
 
 | Byte | Opcode | Form | Operands | Effect |
 | :- | :- | :- | :- | :- |
-| 84 | `FORPREP` | ABx | `A Bx` | Check the start, stop, and step in `R[A]`, `R[A+1]`, and `R[A+2]`; if the loop makes no pass, jump `Bx+1`, past its `FORLOOP`, and otherwise `R[A+3] :=` the first value |
-| 85 | `FORLOOP` | ABx | `A Bx` | Step; if the loop makes another pass, `R[A+3] :=` the next value, and jump back `Bx` |
-| 86 | `TFORPREP` | ABx | `A Bx` | Mark `R[A+3]`, the closing value, as a `<close>` variable, and jump `Bx`, to the `TFORCALL` |
-| 87 | `TFORCALL` | ABC | `A C` | `R[A+4], ..., R[A+3+C] := R[A](R[A+1], R[A+2])` |
-| 88 | `TFORLOOP` | ABx | `A Bx` | If `R[A+4]` isn't `nil`, `R[A+2] := R[A+4]`, and jump back `Bx` |
+| 84 | `FORPREP` | ABx | `A Bx` | Check the start, stop, and step in `R[A]`, `R[A+1]`, and `R[A+2]`; if the loop makes no pass, jump `Bx+1`, past its `FORLOOP`, and otherwise keep the loop's state in `R[A]` and `R[A+1]`, and `R[A+2] :=` the first value |
+| 85 | `FORLOOP` | ABx | `A Bx` | Step; if the loop makes another pass, `R[A+2] :=` the next value, and jump back `Bx` |
+| 86 | `TFORPREP` | ABx | `A Bx` | Swap `R[A+2]` and `R[A+3]`, the control value and the closing value; mark the closing value, now in `R[A+2]`, as a `<close>` variable; and jump `Bx`, to the `TFORCALL` |
+| 87 | `TFORCALL` | ABC | `A C` | `R[A+3], ..., R[A+2+C] := R[A](R[A+1], R[A+3])` |
+| 88 | `TFORLOOP` | ABx | `A Bx` | If `R[A+3]` isn't `nil`, jump back `Bx` |
 
 - A numeric `for` stops before its end, and a step of 0 raises an error
   ([`language.md`](language.md#indexes-and-ranges-adr-0023)). `FORPREP` computes an integer loop's
   number of passes before the first, so the variable never overflows.
+- The loops lay out their registers as PUC-Rio Lua 5.5.1's do, with one register of state fewer
+  than PUC-Rio Lua 5.4's, so a loop's registers and its locals are the ones `luac -l` shows, and
+  nested loops reach the limit of 200 local variables where PUC-Rio's do.
 - The compiler puts a numeric loop's start, stop, and step in `R[A]`, `R[A+1]`, and `R[A+2]`, as
-  the source gives them, and reads `R[A+3]` only as the loop's variable, which nothing writes but
-  `FORPREP` and `FORLOOP` (M2.7). Between passes, `R[A]` to `R[A+2]` hold the loop's state, as
-  PUC-Rio Lua 5.4's `forprep` keeps it: for an integer loop, the value of this pass, the number
-  of passes left after it, and the step; for a float loop, the value of this pass, the stop, and
-  the step. So a body that changes its variable through the debug library doesn't change the
-  passes. M2.8 builds both instructions on this layout.
-- A generic `for` keeps its iterator, state, control value, and closing value in `R[A]` to
-  `R[A+3]`, and its variables from `R[A+4]` on, as PUC-Rio Lua 5.4's does. `TFORCALL` may copy
-  the iterator, the state, and the control value to `R[A+4]` to `R[A+6]` to call the iterator, as
-  PUC-Rio Lua 5.4's does, so the compiler keeps those registers in the frame even for a loop with
-  one variable.
+  the source gives them, and reads `R[A+2]` as the loop's variable once `FORPREP` has run. A
+  loop's variable is read-only ([`language.md`](language.md#the-lua-55-baseline)), so only
+  `FORPREP` and `FORLOOP` write it. Between passes, `R[A]` and `R[A+1]` hold the loop's state, as
+  PUC-Rio Lua 5.5.1's `forprep` keeps it: for an integer loop, the number of passes left after
+  this one and the step; for a float loop, the stop and the step. So a body that changes its
+  variable through `debug.setlocal` changes the values of the passes after it, and for a float
+  loop their number too, as in PUC-Rio. M2.8 builds both instructions on this layout.
+- A generic `for`'s values are its iterator, its state, its control value, and its closing value,
+  in `R[A]` to `R[A+3]`. `TFORPREP` swaps the last two, as PUC-Rio Lua 5.5.1's does, so the
+  closing value sits in `R[A+2]` for the whole loop, and the loop's variables take `R[A+3]` on,
+  the first of them the control value. `TFORCALL` may copy the iterator, the state, and the control value to
+  `R[A+3]` to `R[A+5]` to call the iterator, as PUC-Rio's does, so the compiler keeps those
+  registers in the frame even for a loop with one variable.
 - A generic `for` over a list, a tuple, or a set visits its values, `nil` included
   ([`language.md`](language.md#lists-tuples-and-sets-adr-0025)), so it can't stop at the first
   `nil` as `TFORLOOP` does. M2.18 settles how such a loop runs, in these instructions or one of its

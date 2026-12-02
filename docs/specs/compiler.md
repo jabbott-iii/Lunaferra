@@ -200,12 +200,6 @@ registers, apart from these differences:
   the first to its end, is joined by walking both lists at once, so the 100,000 `and`s of
   `a and a and ...` take time in proportion to their number, not to its square. Every jump in a
   list is patched alike, so the order of the list doesn't matter.
-- A `for` loop keeps its state in one register more than PUC-Rio Lua 5.5.1's, as PUC-Rio Lua 5.4's
-  does, because the bytecode's loop instructions take that layout
-  ([`bytecode.md`](bytecode.md#loops)). So every register from a loop's variable on is one higher
-  than PUC-Rio's, and nested loops reach the limit of 255 registers sooner: 63 nested numeric loops
-  take 252 registers, where PUC-Rio's take 189, and 64 need register 255, an error where PUC-Rio's
-  limit on local variables stops at its 67th loop.
 - A label is found by its name in a map of the labels in scope, whose names differ, where PUC-Rio
   searches them all, so 100,000 labels and 100,000 `goto` statements take time in proportion to
   their number, not to its square.
@@ -235,9 +229,8 @@ the end of each statement. A function's registers start with:
 Block locals follow, each in the register after the locals in scope, from the instruction after
 its declaration's code. A `do` block whose locals a closure captures ends with a `CLOSE` of its
 first register, as PUC-Rio's `leaveblock` emits one. A function may use at most 255 registers, and
-its locals may hold at most 200 at once. The running closure's register isn't a local and doesn't
-count toward the 200, and neither does the first register of each `for` loop's state, which
-PUC-Rio's loop doesn't have, so the limit stops at the same local as PUC-Rio's.
+its locals may hold at most 200 at once; the running closure's register isn't a local and doesn't
+count toward the 200.
 
 A table constructor stores its positional values, and a list or a tuple literal appends its values,
 in batches whose size PUC-Rio's `maxtostore` picks from the registers left free: a fifth of them,
@@ -367,15 +360,17 @@ block of its variables, and its body's block.
 
 ### `for` loops
 
-A numeric `for` puts its start, its stop, and its step in three registers, a step of 1 when it has
-none, and its variable in the next, as [`bytecode.md`](bytecode.md#loops) lays them out. Its
-`FORPREP` jumps past its `FORLOOP` when the loop makes no pass, and its `FORLOOP` jumps back to the
-body's first instruction while the loop makes another. A generic `for` adjusts its values to four,
-as a `local` statement adjusts its values to its names: the iterator, its state, the control value,
-and the closing value, which is a `<close>` variable, so the loop's block ends with a `CLOSE` of
-the four and its body makes no tail call. Its variables follow. Its `TFORPREP` jumps to its
-`TFORCALL`, which calls the iterator in the three registers from its first variable's, so the frame
-holds them, and its `TFORLOOP` jumps back while the first variable isn't `nil`.
+The loops take PUC-Rio Lua 5.5.1's registers, as [`bytecode.md`](bytecode.md#loops) lays them
+out. A numeric `for` puts its start, its stop, and its step in three registers, a step of 1 when it
+has none, and its variable takes the register of the step once its `FORPREP` has run. Its `FORPREP`
+jumps past its `FORLOOP` when the loop makes no pass, and its `FORLOOP` jumps back to the body's
+first instruction while the loop makes another. A generic `for` adjusts its values to four, as a
+`local` statement adjusts its values to its names: the iterator, its state, the control value, and
+the closing value, which is a `<close>` variable, so the loop's block ends with a `CLOSE` of them
+and its body makes no tail call. Its `TFORPREP` swaps the last two and jumps to its `TFORCALL`, and
+its variables take the registers from the fourth on, the first of them the control value. Its
+`TFORCALL` calls the iterator in the three registers from its first variable's, so the frame holds
+them, and its `TFORLOOP` jumps back while the first variable isn't `nil`.
 
 The registers of a loop's state are locals named `(for state)` in the debug information, as in
 PUC-Rio. A loop's instructions jump with a 16-bit operand, so a numeric loop's body may be at most
