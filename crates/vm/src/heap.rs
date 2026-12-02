@@ -4,6 +4,7 @@
 
 use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
+use crate::number;
 use crate::string::Strings;
 use crate::table::{self, Context, KeyChange, Table};
 use crate::work::Work;
@@ -385,6 +386,72 @@ impl Heap {
     /// Returns [`Error::StaleHandle`] when `table` names no live table.
     pub fn table_entries(&self, table: Handle) -> Result<usize, Error> {
         self.tables.get(table).map(Table::entries)
+    }
+
+    /// Returns whether `value` is true when a condition tests it, by Python's rule (ADR-0025):
+    /// `nil`, `false`, a zero, `-0.0` included, the empty string, and a table with no entries are
+    /// false, and every other value is true, a NaN and every function included.
+    /// [`Value::Unassigned`], which no script sees, is false, as `nil` is.
+    ///
+    /// No value has a metatable yet, so a table with entries is true. M2.10 adds metatables, which
+    /// make an empty table true and let `__bool` decide (ADR-0047).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `value` refers to no live string or table.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(1);
+    /// assert!(!heap.truth(Value::Integer(0))?);
+    /// assert!(heap.truth(Value::Float(f64::NAN))?);
+    /// let empty = heap.create_string(b"")?;
+    /// assert!(!heap.truth(empty)?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn truth(&self, value: Value) -> Result<bool, Error> {
+        match value {
+            Value::Nil | Value::Unassigned => Ok(false),
+            Value::Boolean(value) => Ok(value),
+            Value::Integer(value) => Ok(value != 0),
+            Value::Float(value) => Ok(value != 0.0),
+            Value::String(handle) => self.string_bytes(handle).map(|bytes| !bytes.is_empty()),
+            Value::Table(handle) => self.table_entries(handle).map(|entries| entries > 0),
+            Value::Function(_) | Value::Native(_) => Ok(true),
+        }
+    }
+
+    /// Returns whether `a` and `b` are equal without metamethods, as `rawequal` and `is` compare
+    /// them: numbers by value, so `1` equals `1.0`, strings by their bytes, booleans and `nil` by
+    /// value, and tables and functions by identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `a` and `b` are both strings and either names no live
+    /// string.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let heap = Heap::with_seed(1);
+    /// assert!(heap.raw_equal(Value::Integer(1), Value::Float(1.0))?);
+    /// assert!(!heap.raw_equal(Value::Integer(1), Value::Boolean(true))?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn raw_equal(&self, a: Value, b: Value) -> Result<bool, Error> {
+        match (a, b) {
+            (Value::String(a), Value::String(b)) => self.strings_equal(a, b),
+            _ => Ok(number::equal(a, b).unwrap_or(a == b)),
+        }
     }
 
     /// Frees every object on a dying list, and each object whose count reaches 0 in turn.

@@ -104,6 +104,7 @@ version = "0.0.0"
 dependencies = [
  "lunaferra-bytecode",
  "lunaferra-compiler",
+ "lunaferra-math",
  "lunaferra-syntax",
  "lunaferra-testkit",
 ]

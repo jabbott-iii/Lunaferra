@@ -5,6 +5,8 @@
 
 mod for_loop;
 mod interpreter;
+mod operators;
+mod text;
 
 use std::iter;
 
@@ -26,10 +28,11 @@ const OPEN_CHARGE: u64 = 16;
 ///
 /// [`Vm::load`] puts a chunk's compiled [`Prototype`] in the heap and returns a function of it,
 /// and [`Vm::call`] calls a function with arguments and returns its results. The interpreter runs
-/// every instruction of the [bytecode spec] but the operators, the tests of truth, the
-/// instructions of f-strings, and those of lists and tuples, which M2.9 and M2.18 build: until
-/// then, each raises [`Error::NotRunYet`] (ADR-0046). Tables are read and written without
-/// metamethods, which M2.10 builds.
+/// every instruction of the [bytecode spec] but those of lists and tuples, which M2.18 builds, and
+/// an f-string field's format spec, which M3.4 builds: until then, each raises
+/// [`Error::NotRunYet`] (ADR-0046, ADR-0047), as does an f-string field that holds a table or a
+/// function, whose text M2.13 builds. Tables are read and written without metamethods, which M2.10
+/// builds, so the operators work on numbers, strings, and tables as they are.
 ///
 /// # Calls
 ///

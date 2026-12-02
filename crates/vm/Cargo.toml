@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 lunaferra-bytecode.workspace = true
+lunaferra-math.workspace = true
 
 [lints]
 workspace = true

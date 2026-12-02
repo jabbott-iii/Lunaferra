@@ -276,8 +276,9 @@ when it runs, as PUC-Rio's `constfolding` does, with the meanings of
   number or on any value it doesn't take.
 - A float result that is a NaN or a zero doesn't fold, as in PUC-Rio: a NaN's sign depends on the
   processor, and a zero's sign would be lost by the `LOADF` that loads it.
-- A float `**` whose result is infinite doesn't fold, because M2.9 decides which of those raise an
-  error, such as a power of zero with a negative exponent.
+- A float `**` folds like any other float operation, an infinite result included, because no pair
+  of numbers makes `**` raise an error (ADR-0047: `**` keeps the results of IEEE 754). So
+  `0 ** -1` folds to `inf`, as PUC-Rio's `constfolding` folds `0^-1`.
 - `+` on two strings folds when the result is 40 bytes or fewer, the length of a short string that
   the VM interns (ADR-0045), so folding costs at most 40 bytes for each `+`, however `<const>`
   locals combine.
@@ -441,8 +442,9 @@ Hints never change what the bytecode does.
   folds. An evaluator written in the test from [`language.md`](language.md#meanings), apart from
   the folder, runs both, which must give the same value or raise the same error, and the written
   form must fold to one constant exactly where the rules above say it does (ADR-0045). The test
-  also checks `math.mininteger // -1`, `1 // 0`, `2 ** 63`, `-1 >> 1`, and `1 << -1`. M2.9 runs
-  the same comparison through the VM's operators.
+  also checks `math.mininteger // -1`, `1 // 0`, `2 ** 63`, `-1 >> 1`, and `1 << -1`.
+  `crates/vm/tests/folding.rs` runs the same comparison through the VM's operators, on 5,000
+  generated expressions, folded and unfolded (M2.9).
 - Invariant 5: `tests/conformance/compile_errors.lua` loads each error case with `load` and prints
   the message (M2.14). Until then, `crates/compiler/tests/errors.rs` and
   `crates/compiler/tests/hostile_names.rs` check each message and line against the ones PUC-Rio

@@ -201,11 +201,14 @@ Built in M2.8 as `lunaferra_vm::Vm`, a state that holds a heap, the register sta
 the running Lua functions, and the table of globals. `Vm::load` puts a chunk's main prototype, and
 each prototype nested in it, in the heap's prototypes arena, and returns a Lua function of it whose
 first upvalue is the table of globals, its `_ENV`, and whose other upvalues are `nil`, as PUC-Rio's
-`lua_load` sets them. `Vm::call` calls a function with arguments and returns its results. The loop
-runs every instruction of [`bytecode.md`](bytecode.md) but the operators, the tests of truth, and
-the instructions of f-strings, lists, and tuples, each of which raises `Error::NotRunYet` until
-M2.9 or M2.18 builds it (ADR-0046: every instruction but the operators in M2.8, with native
-functions that can't call back). The code settled what the design left open:
+`lua_load` sets them. `Vm::call` calls a function with arguments and returns its results. M2.8
+built the loop with every instruction but the operators (ADR-0046: every instruction but the
+operators in M2.8, with native functions that can't call back), and M2.9 added the operators, the
+tests, and `JOIN` and `REPR`. The loop now runs every instruction of [`bytecode.md`](bytecode.md)
+but those of lists and tuples, which M2.18 builds, and `FORMAT`, an f-string field with a format
+spec, which M3.4 builds. Each of those raises `Error::NotRunYet` until then, as do `JOIN` and
+`REPR` of a table or a function, whose text M2.13 builds (ADR-0047: what M2.9 left to later tasks,
+`**` without errors, and the operators' messages). The code settled what the design left open:
 
 - **One stack, and no recursion in Rust.** Every frame's registers live in one register stack,
   each slot of which holds a counted reference. A call keeps the function in a slot and its
@@ -264,20 +267,107 @@ functions that can't call back). The code settled what the design left open:
   `Error::InvalidCode`, an internal error, and a register, constant, or upvalue past the last reads
   `nil`. No prototype panics the interpreter.
 
-Operators follow [`language.md`](language.md#meanings): integer operations wrap around on overflow,
-`//` and `%` round toward minus infinity, `**` of two integers gives an integer when the exponent
-isn't negative, `>>` keeps the sign, division by zero raises an error, and nothing converts between
-strings and numbers. A truth test follows [`language.md`](language.md#truth-adr-0025): it checks the
-value's type, then for a table its count of entries and its metatable's `__bool`. M2.9 records each
-operator's edge cases and error messages here. Number-to-string conversion prints floats with enough
-digits to read back the same value, as Lua 5.5 does, using PUC-Rio's exact rules, which M2.9 records
-here.
-
 The interpreter rewrites an instruction that keeps seeing the same kinds of operands into a form
 for them, such as an integer add, and rewrites it back when they change (ADR-0031: instructions
 specialized in place). Both forms give the same results and count the same work units, so limits
 stop a script at the same point, and specialized opcodes never leave the state: `string.dump`
 writes the generic ones (M5.10).
+
+### Operators
+
+Built in M2.9 as described here: `crates/vm/src/number.rs` holds the rules on numbers, and
+`crates/vm/src/vm/operators.rs` and `crates/vm/src/vm/text.rs` run the instructions. Operators
+follow [`language.md`](language.md#meanings) (ADR-0023: Python's operators and results on
+numbers). No value has a metatable until M2.10, so each operator works on the values below and
+raises its error for any other.
+
+- **Integers** wrap around on overflow with `+`, `-`, `*`, unary `-`, and `**`, so
+  `9223372036854775807 + 1` is `-9223372036854775808` and `2 ** 64` is 0. `//` and `%` round
+  toward minus infinity, as PUC-Rio's `luaV_idiv` and `luaV_mod` do: `-7 // 2` is -4 and `-7 % 3`
+  is 2. The smallest integer divided by -1 with `//` wraps around to itself, and `%` by -1 gives 0.
+- **An integer and a float** give a float, the integer converted to the nearest float, so
+  `9007199254740993 + 0.0` is `9007199254740992.0`. `/` always gives a float.
+- **Floats** keep the results of IEEE 754, the floating-point standard. `//` is the floor of `/`,
+  and `%` is C's `fmod` moved to the side of zero that its right operand is on, as PUC-Rio's
+  `luai_nummod` computes it, so `5.5 % -2` is -0.5 and `-6.0 % 3` is `-0.0`.
+- **`**`** of two integers, with an exponent that isn't negative, multiplies by repeated squaring
+  and wraps around as `*` does. Any other pair gives `lunaferra_math::pow` of two floats, which is
+  `x * x` for an exponent of 2, as PUC-Rio's `luai_numpow` is. No pair of numbers raises an error:
+  `0 ** -1` is `inf`, `(-0.0) ** -1` is `-inf`, and `10.0 ** 400` is `inf` (ADR-0047).
+- **Division by zero** raises an error with `/`, `//`, and `%`, whether the zero is `0`, `0.0`, or
+  `-0.0`.
+- **`+` on two strings** makes a new string of the bytes of both. Appending in place, which
+  ADR-0032 decided, comes in M4.9.
+- **Bitwise operators** take two integers. `<<` by 64 or more gives 0, and `>>` keeps the sign:
+  `-8 >> 1` is -4, and `>>` by 64 or more gives 0, or -1 for a negative number. A negative count
+  raises an error.
+- **`==` and `is`** compare without metamethods, as `rawequal` does: numbers by value, so `1` equals
+  `1.0`, strings by their bytes, booleans and `nil` by value, and tables and functions by identity.
+  `Heap::raw_equal` gives the result.
+- **`<` and `<=`** compare two numbers exactly, even an integer with a float when no float holds the
+  integer, as PUC-Rio's `LTintfloat` does, so `9007199254740993 > 9007199254740992.0` is true. They
+  compare two strings byte by byte, as C's `strcmp` orders them in the C locale, a shorter string
+  before a longer one that starts with it. A NaN compares false with every value. `a > b` and
+  `a >= b` run as `b < a` and `b <= a`.
+- **`in`** looks up a key in a table without metamethods, so `nil in t` is false, and a float key
+  with an integer value finds the integer's entry. For two strings it searches the text with the
+  Knuth–Morris–Pratt algorithm, which takes time linear in the two lengths, so no pair of strings
+  makes one `in` run long.
+- **`#`** gives a string's length in bytes and a table's border, as [Borders](#borders) describes.
+- **Truth:** `Heap::truth` follows Python's rule (ADR-0025): `nil`, `false`, `0`, `0.0`, `-0.0`,
+  `""`, and a table with no entries are false, and every other value is true, a NaN included.
+  M2.10 adds metatables, which make an empty table with one true, and `__bool` (ADR-0047).
+
+Each error has PUC-Rio Lua 5.5.1's message where Lua 5.5 raises the same error, and a message in
+its style where only Lunaferra raises one (ADR-0047). The table gives each `Error` variant, an
+expression that raises it, and its message. M2.11 adds `chunk:line:` before each message and the
+variable's name after it, such as `(local 'x')`.
+
+| Expression | `Error` | Message |
+| :- | :- | :- |
+| `nil + 1`, `-{}`, `+"a"` | `Arithmetic` | `attempt to perform arithmetic on a nil value`, naming the type of the first operand that isn't a number |
+| `"10" + 1`, `1 - "a"`, `-"a"` | `StringArithmetic` | `attempt to add a 'string' with a 'number'`: the event, the name of the metamethod without `__`, then the types of both operands, as PUC-Rio's string library words it; `-"a"` names `unm` and the string twice |
+| `{} \| 1`, `"a" \| 1` | `Bitwise` | `attempt to perform bitwise operation on a table value`, naming the type of the first operand that isn't a number |
+| `3.5 \| 1`, `~1e309` | `NoIntegerRepresentation` | `number has no integer representation`, when either float has no integer equal to it |
+| `3.0 \| 1`, `~2.0` | `BitwiseOnFloat` | `attempt to perform bitwise operation on a float value` |
+| `1 / 0`, `1 // 0`, `1.0 // -0.0` | `DivideByZero` | `attempt to divide by zero` |
+| `1 % 0`, `1.0 % 0.0` | `ModuloByZero` | `attempt to perform 'n%0'` |
+| `1 << -1`, `1 >> -1` | `NegativeShift` | `attempt to shift by a negative count` |
+| `1 < "x"`, `{} <= {}` | `Compare` | `attempt to compare number with string`, or `attempt to compare two table values` for two of one type. `x > 1` for a `nil` `x` gives `attempt to compare number with nil`, because it runs as `1 < x` |
+| `#nil` | `Length` | `attempt to get length of a nil value` |
+| `1 in 2` | `Membership` | `attempt to test membership in a number value` |
+| `1 in "abc"` | `MembershipInString` | `attempt to test membership of a number value in a string` |
+
+### Number to string
+
+`Value::to_number_text` gives the text that `tostring` gives for a number, by the rules of PUC-Rio
+Lua 5.5.1's `tostringbuffFloat`:
+
+- An integer is written in decimal.
+- A float is written with C's `%.15g` or, when that text doesn't read back as the same float, with
+  `%.17g`, so every float reads back as itself. When the text then holds only digits and a `-`,
+  `.0` follows it: `100.0`, `-0.0`, and `9007199254740992.0`, while `1e+15` and `0.1` stay as
+  they are.
+- `%g` rounds the float to that many significant digits, ties to even. It writes the result in
+  fixed notation when its decimal exponent is from -4 to one less than the number of digits, and
+  in scientific notation otherwise, with at least two digits in the exponent, and leaves out the
+  zeros at the end of the fraction. So `1 / 3` is `0.33333333333333331`, `1e-5` is `1e-05`, and
+  2^63 is `9.2233720368547758e+18`.
+- The infinities are `inf` and `-inf`, and every NaN is `nan`, whatever its sign (ADR-0028).
+  PUC-Rio prints `-nan` for a NaN whose sign bit is set, so conformance scripts print no NaN.
+
+Rust's `{:e}` formatting writes the exact digits, rounded ties to even as glibc's `printf` rounds
+them, so the code builds `%g` from it, and reads the text back with `str::parse`, which rounds as
+`strtod` does.
+
+### f-string instructions
+
+`JOIN` joins the text that `tostring` gives for each part. `REPR` writes a string in double quotes,
+as `string.format("%q")` does: with a backslash before `"`, `\`, and a line feed, which stays in
+the text, and each other control byte, 0 to 31 and 127, as `\` and its value in decimal, with
+three digits when a digit follows it. For any other value, `REPR` writes its `tostring` text.
+Until M2.13 assigns object IDs, `JOIN` and `REPR` raise `Error::NotRunYet` for a table or a
+function, and `FORMAT` raises it until M3.4 (ADR-0047).
 
 ## Metamethods
 
@@ -358,13 +448,18 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
     keys in the same order.
 12. Each probe step past the first, in a table's hash part or in the intern table, counts exactly
     one work unit, for keys crafted to collide as for any others.
+13. The text `tostring` gives for every float reads back as the same float, and is the text
+    PUC-Rio Lua 5.5.1 gives, apart from a NaN's sign.
 
 ## Tests
 
 - Invariants 1, 4, and 5: the conformance scripts, which print error messages caught with `pcall`
   and lengths of tables with holes. Until the conformance runner of M2.14,
   `crates/vm/tests/tables.rs` builds the tables of `tests/conformance/length.lua` through the
-  heap's API and compares each `#` with the twin's recorded output, under four seeds. Unit tests in
+  heap's API and compares each `#` with the twin's recorded output, under four seeds, and
+  `crates/vm/tests/scripts.rs` runs `tests/conformance/arithmetic.lua` and
+  `tests/conformance/tostring.lua` through the VM, with a `print` of its own, and compares what
+  each prints with its twin's recorded output (ADR-0047). Unit tests in
   `crates/vm/src/table.rs` check node layouts, sizes after a rehash, each path of `#`, and the
   float hash against the values PUC-Rio Lua 5.5.1's code gives.
 - Invariant 2: the `interpreter` fuzz target runs generated programs under instruction and memory
@@ -394,6 +489,17 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 - Invariant 11: `crates/vm/tests/tables.rs` builds a table with strings, tables, integers, floats,
   booleans, and, since M2.8, Lua and native functions as keys in two states with one seed, and
   compares the orders `next` gives; another seed gives another order.
+- Invariant 13: `every_float_reads_back_from_its_text` in `crates/vm/src/number.rs` reads back the
+  text of 20,000 floats spread over every exponent, and `floats_print_as_puc_rio_prints_them`
+  compares 26 texts with those PUC-Rio Lua 5.5.1 printed; `tests/conformance/tostring.lua` prints
+  277 lines of numbers, compared with its twin's recorded output.
+- The operators: unit tests in `crates/vm/src/number.rs` check each edge case of the operators on
+  numbers above, `crates/vm/tests/operators.rs` runs each operator in the interpreter and checks
+  each error of the table above, and `tests/extensions/operators.lua` and
+  `tests/extensions/truth.lua`, which `crates/vm/tests/scripts.rs` runs, print their written
+  output. `crates/vm/tests/folding.rs` runs 5,000 generated constant expressions twice, folded by
+  the compiler and with every operation run by the VM, and compares the values or errors
+  (ADR-0045).
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

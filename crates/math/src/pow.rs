@@ -42,8 +42,8 @@ enum Parity {
 ///   integer `y > 0`, and `inf` for any other `y > 0`; `pow(inf, y)` is +0 for `y < 0` and `inf`
 ///   for `y > 0`.
 ///
-/// Any other NaN result is the NaN with bits `0x7ff8_0000_0000_0000`. Lunaferra's VM, not this
-/// function, decides which of these results raise an error instead.
+/// Any other NaN result is the NaN with bits `0x7ff8_0000_0000_0000`. Lunaferra's `**` raises no
+/// error for any of these results (ADR-0047), so `0 ** -1` is `inf`.
 ///
 /// # Examples
 ///

@@ -1111,6 +1111,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-math --locked`
 
 - [x] **M2.6 — compiler: expressions, registers, and constant folding**
+  - Note: 2026-12-02, the owner's choice: once M2.9 settled that no pair of numbers makes `**`
+    raise an error (ADR-0047), the folder folds a float `**` with an infinite result too, such as
+    `0 ** -1` to `inf`, as PUC-Rio's `constfolding` does. The evaluator's model in
+    `crates/compiler/tests/folding.rs` now expects that fold, and
+    `crates/compiler/tests/generate.rs` checks it.
   - Note: 2026-12-01, the owner's choices (ADR-0045: a partial `compile` in M2.6, folding checked by
     an evaluator in the test, and joins folded up to 40 bytes): this task ships a public `compile`
     that compiles every expression and the statements that only evaluate and store values, with an
@@ -1339,7 +1344,34 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       keys in the same order (moved from M2.4).
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.9 — vm: operators and number printing**
+- [x] **M2.9 — vm: operators and number printing**
+  - Note: Built on 2026-12-02 in `lunaferra-vm`, as [`specs/vm.md`](specs/vm.md#operators)
+    describes. `crates/vm/src/number.rs` holds the operators on numbers, exact comparisons of
+    integers and floats, and `Value::to_number_text`; `crates/vm/src/vm/operators.rs` runs the
+    operators, the tests, `in`, and `is`; and `crates/vm/src/vm/text.rs` runs `JOIN` and `REPR`.
+    `Heap::truth` and `Heap::raw_equal` give truth and raw equality, and `Error` gains a variant
+    for each error of ADR-0047's table. `in` on two strings searches with the Knuth–Morris–Pratt
+    algorithm, in time linear in their lengths. The VM now depends on `lunaferra-math`, for `**`.
+  - Note: `tests/conformance/arithmetic.out` and `tostring.out` were recorded on 2026-12-02 with
+    the PUC-Rio Lua 5.5.1 at `~/.local/share/lua/src/lua-5.5.1/src/lua`, through
+    `LUNAFERRA_PUC_LUA`, and a second `cargo xtask record` of each reported `unchanged`.
+    `tostring.lua` prints 277 lines of numbers, floats with exponents from -188 to 187
+    among them. `tests/extensions/operators.out` and `truth.out` were written from the spec before
+    the VM first ran the scripts.
+  - Note: `crates/vm/tests/folding.rs` ran 5,000 generated constant expressions, folded and with
+    every operation run by the VM, and found no value or error on which the folder and the VM
+    differ (ADR-0045). On 2026-12-02, the owner chose that the folder fold a float `**` with an
+    infinite result too, as the note on M2.6 records, and the comparison found no difference after
+    that change either.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 4,293 lines and 6,283 regions of
+    `lunaferra-vm`. The project has no mutation tool, so the tests were checked by hand: each of 17
+    edits, such as rounding `//` toward zero, flipping a zero's sign in `%`, swapping the operands
+    of `GTI`'s message, or printing floats with 16 digits, failed a test, once a case was added
+    for the one that didn't: a Knuth–Morris–Pratt search that falls back one step instead of as
+    many as it needs.
+  - Note: The 10,000,000 tail calls of `crates/vm/tests/interpreter.rs` took 2.8 s in a release
+    build after this task and 3.3 s before it, and 49.6 s and 48.4 s in a debug build, measured
+    back to back on the x86-64 Linux development machine while another project's tests ran.
   - Note (from M2.8): The operators, the tests from `EQ` to `TESTSET`, `NOT`, and `REPR`, `FORMAT`,
     and `JOIN` raise `Error::NotRunYet` from the last arm of `step` in
     `crates/vm/src/vm/interpreter.rs` (ADR-0046); this task runs them and takes them out of that
@@ -1361,6 +1393,14 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     [`specs/language.md`](specs/language.md#meanings) names no error for `**`, so this task settles
     which is meant. The function's NaN results all have the bits `0x7ff8_0000_0000_0000`; a NaN that
     the VM's own arithmetic makes, such as `inf - inf`, still takes the processor's sign.
+  - Note: 2026-12-02, the owner's choices (ADR-0047: M2.9's scripts checked in the VM's tests, and
+    the parts that need later tasks left to them). M2.14's runner and M2.13's `print` come after this
+    task, so `crates/vm/tests/scripts.rs` runs the four scripts through `Vm` with a `print` of its
+    own until the runner takes them over, and `Verify` runs the VM's tests instead of the runner.
+    `__bool` moves to M2.10, `FORMAT` to M3.4, and `JOIN` and `REPR` of any value but `nil`, a
+    boolean, a number, or a string to M2.13. `**` raises no error for any pair of numbers, so
+    `0 ** -1` and `10.0 ** 400` are both `inf`, and the operators' messages are those ADR-0047
+    lists.
   - Depends: M2.8, M2.19
   - Do:
     - Build the operators of [`specs/language.md`](specs/language.md#meanings) on numbers and
@@ -1376,7 +1416,7 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       their written output.
     - `"10" + 1`, `1 / 0`, `1 << -1`, and `3.0 | 1` raise their recorded errors, and `2 ** 10` is
       the integer 1024.
-  - Verify: `cargo test -p lunaferra --test conformance --locked`
+  - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.10 — vm: metatables, metamethods, finalizers, and weak tables**
   - Note (from M2.8): `index`, `set_into`, and `invoke` in `crates/vm/src/vm/interpreter.rs` read
@@ -1387,6 +1427,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note (from M2.2): An object whose count reaches 0 joins its arena's dying list in
     `Arena::decrement`, so that is where a marked object goes to the queue of pending finalizers
     instead.
+  - Note (from M2.9): 2026-12-02, the owner's choice (ADR-0047): `__bool` moves here from M2.9. A
+    truth test of a table or a userdata whose metatable has `__bool` calls it, and `__bool` must
+    return a boolean, as [`specs/language.md`](specs/language.md#truth-adr-0025) says; add its cases
+    to `tests/extensions/truth.lua`. `Heap::truth` in `crates/vm/src/heap.rs` reads only a table's
+    count of entries. This task's `Verify` line names M2.14's runner too, which comes after it;
+    M2.9 ran its scripts in `crates/vm/tests/scripts.rs` instead.
   - Depends: M2.9
   - Do:
     - Build every metamethod of [`specs/vm.md`](specs/vm.md#metamethods), finalizers at safe points,
@@ -1434,6 +1480,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note (from M2.1): `TFORLOOP` stops at the first `nil`, but a generic `for` over a list, a
     tuple, or a set visits `nil` values too, so this task settles how such a loop runs, in
     `TFORCALL` and `TFORLOOP` or with an opcode of its own from byte 93 on.
+  - Note (from M2.9): 2026-12-02, the owner's choice (ADR-0047): `FORMAT`, and `JOIN` and `REPR` of
+    a table or a function, raise `Error::NotRunYet` until M2.13 and M3.4, so this task runs
+    `NEWLIST`, `APPEND`, and `TUPLE` but leaves the kind for M3.4 to remove.
   - Depends: M2.10, M2.17
   - Do:
     - Build lists, tuples, and sets as [`specs/vm.md`](specs/vm.md#lists-tuples-and-sets) and
@@ -1499,6 +1548,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `fn(&mut NativeCall<'_>) -> Result<(), Error>`, which `Heap::create_native` makes. It reads its
     arguments, borrowed, from `NativeCall::arguments` and pushes its results, counted references, with
     `NativeCall::push`; it holds no captured values and can't call Lua yet (ADR-0046).
+  - Note (from M2.9): 2026-12-02, the owner's choice (ADR-0047): `JOIN` and `REPR` run on `nil`,
+    booleans, numbers, and strings, and raise `Error::NotRunYet` for every other value until this
+    task, which writes those values as `tostring` does, with object IDs. `Value::to_number_text`
+    in `crates/vm/src/value.rs` gives the text `tostring` gives for a number, with PUC-Rio's rules,
+    and `Heap::truth` the truth `assert` tests.
   - Depends: M2.11
   - Do:
     - Build the base library of [`specs/stdlib.md`](specs/stdlib.md#libraries), with the argument
@@ -1526,6 +1580,10 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note (from M1.8): `Lua::load` passes its source limit to `lex` as a `lunaferra_syntax::Limits`.
     For `ParseErrorKind::NestingTooDeep`, `load` returns `C stack overflow` with no chunk name or
     line before it, as PUC-Rio's `load` does for this error, which `lstate.c` raises.
+  - Note (from M2.9): Until this runner runs them, `crates/vm/tests/scripts.rs` runs
+    `tests/conformance/arithmetic.lua`, `tests/conformance/tostring.lua`,
+    `tests/extensions/operators.lua`, and `tests/extensions/truth.lua` through `Vm`, with a `print`
+    of its own that writes `nil`, booleans, numbers, and strings (ADR-0047).
   - Depends: M2.13, M2.17, M2.18
   - Note: 2026-11-24, the owner accepted ADR-0034 (handles with no lifetime, checked against their
     state), which sets the shape of every handle.
@@ -1712,6 +1770,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.4 — stdlib: `string.format` and number formatting**
+  - Note (from M2.9): 2026-12-02, the owner's choice (ADR-0047): `FORMAT` raises
+    `Error::NotRunYet` until this task, which runs it and then removes the kind, its message, and its
+    tests, in place of M2.18. `REPR` already quotes a string as `%q` does, in
+    `crates/vm/src/vm/text.rs`, so `%q` can share that code.
   - Depends: M3.3
   - Do:
     - Build float formatting and every `string.format` conversion, as

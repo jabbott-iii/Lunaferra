@@ -534,8 +534,7 @@ fn operations_on_constants_fold_with_python_s_results() {
 #[test]
 fn an_operation_that_would_raise_an_error_or_give_a_nan_or_a_zero_float_does_not_fold() {
     let p = prototype(
-        "return 1 // 0, 1 / 0, 1 % 0, 1.0 % 0.0, 3.0 | 1, 1 << -1, '10' + 1, 0 ** -1, 1.5 - 1.5, \
-         -0.0",
+        "return 1 // 0, 1 / 0, 1 % 0, 1.0 % 0.0, 3.0 | 1, 1 << -1, '10' + 1, 1.5 - 1.5, -0.0",
     );
     assert_eq!(
         listing(&p),
@@ -554,13 +553,11 @@ fn an_operation_that_would_raise_an_error_or_give_a_nan_or_a_zero_float_does_not
             "ShlK 5 5 3",
             "LoadK 6 4",
             "AddI 6 6 1",
-            "LoadI 7 0",
-            "PowK 7 7 3",
-            "LoadK 8 5",
-            "SubK 8 8 5",
-            "LoadF 9 0",
-            "Unm 9 9",
-            "Return 0 11",
+            "LoadK 7 5",
+            "SubK 7 7 5",
+            "LoadF 8 0",
+            "Unm 8 8",
+            "Return 0 10",
             "Return0"
         ]
     );
@@ -574,6 +571,29 @@ fn an_operation_that_would_raise_an_error_or_give_a_nan_or_a_zero_float_does_not
             string("10"),
             Constant::Float(1.5)
         ]
+    );
+}
+
+#[test]
+fn a_float_power_with_an_infinite_result_folds_but_one_of_a_negative_zero_runs() {
+    // `**` raises no error for any pair of numbers (ADR-0047), so an infinite power folds, as
+    // PUC-Rio's `constfolding` folds `0^-1`. `-0.0` never folds, so its power runs, as in PUC-Rio.
+    let p = prototype("return 0 ** -1, 10.0 ** 400, (-0.0) ** -1");
+    assert_eq!(
+        listing(&p),
+        [
+            "LoadK 0 0",
+            "LoadK 1 0",
+            "LoadF 2 0",
+            "Unm 2 2",
+            "PowK 2 2 1",
+            "Return 0 4",
+            "Return0"
+        ]
+    );
+    assert_eq!(
+        p.constants,
+        [Constant::Float(f64::INFINITY), Constant::Integer(-1)]
     );
 }
 

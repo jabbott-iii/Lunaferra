@@ -57,9 +57,8 @@ each of them exactly, so the VM and the library compute them directly.
 - Trigonometric functions reduce large arguments exactly, so `math.sin(1e300)` is as accurate as
   `math.sin(1)`.
 - Special values follow Annex F of the C standard, as the C library PUC-Rio uses does: for
-  example, `pow(1, nan)` is 1, and `exp(-inf)` is 0. The VM decides which of these results raise an
-  error instead, such as a power of zero with a negative exponent, as
-  [`language.md`](language.md#meanings) says (M2.9).
+  example, `pow(1, nan)` is 1, and `exp(-inf)` is 0. The VM's `**` raises no error for any of
+  these results, so `0 ** -1` is `inf` (ADR-0047: `**` keeps the results of IEEE 754).
 - Every NaN result is the quiet NaN with bits `0x7ff8_0000_0000_0000`, whatever NaN came in.
   Processors give a NaN made by arithmetic different signs, and IEEE 754 lets an operation pass on
   any NaN it was given, so returning one constant is what keeps a NaN result's bits the same on

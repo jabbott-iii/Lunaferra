@@ -181,7 +181,9 @@ defines `FString`.
   Python.
 - **`**`** gives an integer when both operands are integers and the exponent is not negative,
   wrapping around on overflow as `*` does: `2 ** 10` is 1024. Any other pair gives a float, so
-  `2 ** -1` is 0.5 and `2.0 ** 2` is 4.0. Its metamethod is `__pow`.
+  `2 ** -1` is 0.5 and `2.0 ** 2` is 4.0. No pair of numbers raises an error: a float `**` keeps
+  the result of IEEE 754, so `0 ** -1` and `10.0 ** 400` are both `inf`, as in Lua 5.5 (ADR-0047:
+  `**` keeps the results of IEEE 754). Its metamethod is `__pow`.
 - **Division by zero** raises an error, with `/`, `//`, or `%`, for integers and floats alike:
   `1 / 0` and `1.0 % 0.0` both do. Other float operations keep the results of IEEE 754, the
   floating-point standard, so `math.huge - math.huge` is `nan`.
@@ -215,7 +217,7 @@ defines `FString`.
 - **`__concat`** is no longer a metamethod, because `..` is gone. `__contains`, `__bool`, and
   `__format` are new.
 
-M2.9 records each operator's edge cases and error messages in [`vm.md`](vm.md#the-interpreter).
+[`vm.md`](vm.md#operators) records each operator's edge cases and error messages (ADR-0047).
 
 ### Conditional expressions
 
@@ -751,9 +753,9 @@ return { load = function(text) return rules.check(json.decode(text)) end }
   separate precedence-climbing function in the test gives.
 - Invariant 2: a property test in `lunaferra-compiler` compiles generated typed programs with and
   without their annotations and compares the bytecode (M4.3).
-- Invariant 3: `tests/extensions/compound_assignment.lua` (M4.2) and
-  `tests/extensions/operators.lua` (M2.9) count calls through metamethods and functions with side
-  effects.
+- Invariant 3: `tests/extensions/operators.lua` counts the calls of a function that a chained
+  comparison and a conditional expression make, and `tests/extensions/compound_assignment.lua`
+  (M4.2) counts calls through metamethods and functions with side effects.
 - Invariant 4: a property test in `lunaferra-stdlib` compares `string.sub` with a slice function
   written in the test from Python's rules (M3.3), and one in `lunaferra` runs generated numeric
   `for` loops and compares their iterations with a `range` function written the same way (M2.14).
@@ -767,8 +769,9 @@ return { load = function(text) return rules.check(json.decode(text)) end }
   nested functions that assign names, declare locals, and declare names `global`, `nonlocal`, or
   `global *`, and checks that only names under a `global` declaration resolve to global writes,
   each as a model of the rules above, written apart from the compiler, expects.
-- Invariant 9: `tests/extensions/truth.lua` tests every kind of value in each place that tests
-  truth (M2.9).
+- Invariant 9: `tests/extensions/truth.lua` tests each kind of value in each place that tests
+  truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression. M2.10 adds
+  `__bool` and its cases, and M2.18 those of lists, tuples, and sets (ADR-0047).
 - Invariant 10: a property test in `lunaferra-vm` builds equal tuples separately and checks that a
   table and a set each hold one entry for them (M2.18).
 - Each grammar rule has a parser test for the accepted form and for each nearby error, with the

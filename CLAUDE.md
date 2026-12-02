@@ -37,9 +37,12 @@ state's hash seed, which keys a SipHash-1-3 of Lunaferra's own (M2.3), and the t
 array part for keys 0 to n − 1, a hash part laid out as PUC-Rio Lua 5.5.1's, `#` and `next` as
 PUC-Rio's, and a work unit for each probe step past the first (M2.4), and the interpreter, with
 frames, calls, returns, multiple results, varargs, named vararg tables, proper tail calls,
-closures that share the cells of the locals they capture, both `for` loops, and native functions,
-which runs every instruction but the operators, the tests of truth, and the instructions of
-f-strings, lists, and tuples, each of which raises an error until M2.9 or M2.18 (M2.8);
+closures that share the cells of the locals they capture, both `for` loops, and native functions
+(M2.8), and the operators, with Python's results on numbers and PUC-Rio's messages for the errors
+Lua 5.5 shares, the tests of truth by Python's rule, `in`, `is`, numbers written as PUC-Rio writes
+them, and f-strings whose fields hold `nil`, booleans, numbers, and strings; the instructions of
+lists and tuples, a field's format spec, and a field that holds a table or a function raise an
+error until M2.18, M3.4, or M2.13 (M2.9);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -57,10 +60,13 @@ targets (M0.4) and the `lexer` and `parser` targets, which also run generated pr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds four scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, and
-`length.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files. `.github/workflows/ci.yml` runs a CI job
+`tests/conformance/` holds six scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, and `tostring.lua`, and their Lua 5.5 twins with the twins'
+recorded `.out` files, and `tests/extensions/` holds `operators.lua` and `truth.lua` with their
+written `.out` files. `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.9, which builds the operators and number printing.
+merge to `main` (M0.6). The next task is M2.10, which builds metatables, metamethods, finalizers,
+and weak tables.
 
 ## Read before working
 

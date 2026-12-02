@@ -784,19 +784,14 @@ fn jumps_run_without_tests() {
 }
 
 #[test]
-fn operators_and_tests_of_truth_are_not_run_yet() {
+fn the_instructions_later_tasks_build_are_not_run_yet() {
+    // Lists and tuples come in M2.18, a field's format spec in M3.4, and the text of a table or a
+    // function in M2.13 (ADR-0046, ADR-0047).
     for (source, opcode) in [
-        ("local a = 1 return a + a", Opcode::Add),
-        ("local a = 1 return a + 1", Opcode::AddI),
-        ("local a = 1 return a == 1", Opcode::EqI),
-        // Loading the chunk makes a value of each constant, a boolean and `nil` among them.
-        ("local a return a == true", Opcode::EqK),
-        ("local a return a != nil", Opcode::EqK),
-        ("local a if a then return 1 end", Opcode::Test),
-        ("local a return not a", Opcode::Not),
-        ("local a = {} return #a", Opcode::Len),
         ("return [1]", Opcode::NewList),
-        (r#"local a = 1 return f"{a}""#, Opcode::Join),
+        (r#"local a = 1 return f"{a:>3}""#, Opcode::Format),
+        (r#"local t = {} return f"{t}""#, Opcode::Join),
+        (r#"local function g() end return f"{g!r}""#, Opcode::Repr),
     ] {
         raises(source, Error::NotRunYet(opcode));
     }

@@ -142,7 +142,8 @@ formats floats itself, with exact decimal conversion so rounding matches in ever
 subnormal numbers, `inf`, and `-inf`. Every NaN prints as `nan`, whatever its sign, because
 processors give a new NaN different signs and the same script must print the same text on every
 target (ADR-0028). PUC-Rio prints `-nan` for a NaN whose sign is set, so conformance
-scripts don't print NaN.
+scripts don't print NaN. The VM gives the text `tostring` writes for a number, as
+[`vm.md`](vm.md#number-to-string) describes.
 
 ## Object IDs in output
 

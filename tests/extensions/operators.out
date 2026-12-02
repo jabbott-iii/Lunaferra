@@ -1,0 +1,19 @@
+1024	1	-8	-9223372036854775808	0	1000000000000000000	2401
+0.5	4.0	true	inf	inf	-inf	inf
+nan	nan	nan	false	true	false	false	nan
+abcd	x	n = 3
+6	-1	-4	-1	-1	-16	-1	0
+3	-2.5	-4	9223372036854775807
+true	true	false	true	true	1
+false	2	true	true	true
+true	true	false	true	false	false	true	true
+true	true	true	false	false	true
+true	false	true	true	true	false	true
+false	true	true
+yes	no	nil	3
+once	3
+true	false	true	true
+Ada has 3 items at 2.5	nil true false -0.0 1e+100 7.5
+"Ada"	3	name="Ada"	"a\"b\\c"	"\0001"	"\13\9"
+"line\
+break"	{n} is 3	Ada	[]

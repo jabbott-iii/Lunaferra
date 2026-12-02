@@ -1,9 +1,9 @@
 //! `lunaferra-vm` runs Lunaferra's bytecode. It holds the heap: the arenas of counted slots that
 //! hold objects, the handles that name them, the counts of references to them, the count of the
 //! bytes they take, and the values that refer to them, with the heap's strings, tables, and
-//! functions. It holds the interpreter, which runs the prototypes the compiler emits. Later tasks
-//! of the [roadmap] add the operators, metamethods, coroutines, limits, and debug hooks, as the
-//! [VM spec] and the [memory spec] describe.
+//! functions. It holds the interpreter, which runs the prototypes the compiler emits, with the
+//! operators on numbers and strings. Later tasks of the [roadmap] add metamethods, coroutines,
+//! limits, and debug hooks, as the [VM spec] and the [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and contains no
 //! `unsafe` code (ADR-0011: the heap is safe Rust, with generational handles). The `lunaferra`
@@ -13,9 +13,10 @@
 //!
 //! - [`Vm`] is a state that runs code: it loads a compiled [`Prototype`](lunaferra_bytecode::Prototype)
 //!   into its heap as a function, and calls functions with [`Vm::call`]. Its interpreter runs every
-//!   instruction but the operators, the tests of truth, and the instructions of f-strings, lists,
-//!   and tuples, which later tasks build (ADR-0046); until then, each raises
-//!   [`Error::NotRunYet`].
+//!   instruction but those of lists and tuples and an f-string field's format spec, which later
+//!   tasks build (ADR-0046, ADR-0047); until then, each raises [`Error::NotRunYet`]. Its operators
+//!   give Python's results on numbers, `+` joins strings, and nothing converts between strings and
+//!   numbers (ADR-0023).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
@@ -23,7 +24,8 @@
 //!   counts a work unit for each probe step past the first in a hash table. It holds functions:
 //!   the prototypes of compiled code, Lua closures of them, and native functions. [`Value`] is
 //!   what a register or a table holds: a number, a boolean, `nil`, or a counted reference to an
-//!   object in a heap.
+//!   object in a heap. [`Heap::truth`] tests a value's truth by Python's rule (ADR-0025), and
+//!   [`Value::to_number_text`] writes a number as `tostring` does.
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
 //!   arguments, the heap, and the place for its results.
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
@@ -102,6 +104,7 @@ mod function;
 mod hash;
 mod heap;
 mod meter;
+mod number;
 mod stack;
 mod string;
 mod table;

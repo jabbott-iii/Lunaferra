@@ -9,9 +9,10 @@ use std::mem;
 
 use lunaferra_bytecode::{Instruction, UpvalueDesc};
 
-use super::{FRAME_CHARGE, Frame, Vm, for_loop};
+use super::{FRAME_CHARGE, Frame, Vm, for_loop, operators};
 use crate::function::Cell;
 use crate::meter;
+use crate::number::{self, Arithmetic, Bitwise};
 use crate::stack::MAX_SLOTS;
 use crate::{Arenas, Error, Handle, Value};
 
@@ -24,12 +25,12 @@ const fn running((): ()) -> Option<usize> {
 }
 
 /// Returns the stack slot of `register` in `frame`.
-fn slot(frame: &Frame, register: u8) -> usize {
+pub(super) fn slot(frame: &Frame, register: u8) -> usize {
     frame.base + usize::from(register)
 }
 
 /// Returns `count` as an integer value.
-fn integer(count: usize) -> Value {
+pub(super) fn integer(count: usize) -> Value {
     Value::Integer(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
@@ -40,6 +41,34 @@ fn jump(pc: usize, offset: i32) -> usize {
         .ok()
         .and_then(|offset| pc.checked_add_signed(offset))
         .unwrap_or(usize::MAX)
+}
+
+/// The right operand of a binary operator: a register, a constant, or a small integer in the
+/// instruction itself.
+#[derive(Clone, Copy, Debug)]
+enum Operand {
+    Register(u8),
+    Constant(u8),
+    Integer(i8),
+}
+
+/// A binary operator: arithmetic or bitwise.
+#[derive(Clone, Copy, Debug)]
+enum Binary {
+    Arithmetic(Arithmetic),
+    Bitwise(Bitwise),
+}
+
+impl From<Arithmetic> for Binary {
+    fn from(op: Arithmetic) -> Self {
+        Self::Arithmetic(op)
+    }
+}
+
+impl From<Bitwise> for Binary {
+    fn from(op: Bitwise) -> Self {
+        Self::Bitwise(op)
+    }
 }
 
 /// Returns the index of the instruction `count` instructions before `pc`, or one past every
@@ -241,56 +270,273 @@ impl Vm {
             Instruction::Close { first } => self.close(slot(frame, first)).map(running),
             Instruction::Tbc { src } => self.check_closable(frame, usize::from(src)).map(running),
             Instruction::Extra { .. } => Err(Error::InvalidCode),
-            Instruction::Add { .. }
-            | Instruction::Sub { .. }
-            | Instruction::Mul { .. }
-            | Instruction::Mod { .. }
-            | Instruction::Pow { .. }
-            | Instruction::Div { .. }
-            | Instruction::IDiv { .. }
-            | Instruction::BAnd { .. }
-            | Instruction::BOr { .. }
-            | Instruction::BXor { .. }
-            | Instruction::Shl { .. }
-            | Instruction::Shr { .. }
-            | Instruction::AddK { .. }
-            | Instruction::SubK { .. }
-            | Instruction::MulK { .. }
-            | Instruction::ModK { .. }
-            | Instruction::PowK { .. }
-            | Instruction::DivK { .. }
-            | Instruction::IDivK { .. }
-            | Instruction::BAndK { .. }
-            | Instruction::BOrK { .. }
-            | Instruction::BXorK { .. }
-            | Instruction::ShlK { .. }
-            | Instruction::ShrK { .. }
-            | Instruction::AddI { .. }
-            | Instruction::Unm { .. }
-            | Instruction::Plus { .. }
-            | Instruction::BNot { .. }
-            | Instruction::Not { .. }
-            | Instruction::Len { .. }
-            | Instruction::Repr { .. }
-            | Instruction::Format { .. }
-            | Instruction::Join { .. }
-            | Instruction::Eq { .. }
-            | Instruction::Lt { .. }
-            | Instruction::Le { .. }
-            | Instruction::EqK { .. }
-            | Instruction::EqI { .. }
-            | Instruction::LtI { .. }
-            | Instruction::LeI { .. }
-            | Instruction::GtI { .. }
-            | Instruction::GeI { .. }
-            | Instruction::In { .. }
-            | Instruction::Is { .. }
-            | Instruction::Test { .. }
-            | Instruction::TestSet { .. }
+            Instruction::Add { dst, lhs, rhs } => {
+                self.binary(frame, dst, Arithmetic::Add, lhs, Operand::Register(rhs))
+            }
+            Instruction::Sub { dst, lhs, rhs } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Subtract,
+                lhs,
+                Operand::Register(rhs),
+            ),
+            Instruction::Mul { dst, lhs, rhs } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Multiply,
+                lhs,
+                Operand::Register(rhs),
+            ),
+            Instruction::Mod { dst, lhs, rhs } => {
+                self.binary(frame, dst, Arithmetic::Modulo, lhs, Operand::Register(rhs))
+            }
+            Instruction::Pow { dst, lhs, rhs } => {
+                self.binary(frame, dst, Arithmetic::Power, lhs, Operand::Register(rhs))
+            }
+            Instruction::Div { dst, lhs, rhs } => {
+                self.binary(frame, dst, Arithmetic::Divide, lhs, Operand::Register(rhs))
+            }
+            Instruction::IDiv { dst, lhs, rhs } => self.binary(
+                frame,
+                dst,
+                Arithmetic::FloorDivide,
+                lhs,
+                Operand::Register(rhs),
+            ),
+            Instruction::BAnd { dst, lhs, rhs } => {
+                self.binary(frame, dst, Bitwise::And, lhs, Operand::Register(rhs))
+            }
+            Instruction::BOr { dst, lhs, rhs } => {
+                self.binary(frame, dst, Bitwise::Or, lhs, Operand::Register(rhs))
+            }
+            Instruction::BXor { dst, lhs, rhs } => {
+                self.binary(frame, dst, Bitwise::Xor, lhs, Operand::Register(rhs))
+            }
+            Instruction::Shl { dst, lhs, rhs } => {
+                self.binary(frame, dst, Bitwise::ShiftLeft, lhs, Operand::Register(rhs))
+            }
+            Instruction::Shr { dst, lhs, rhs } => {
+                self.binary(frame, dst, Bitwise::ShiftRight, lhs, Operand::Register(rhs))
+            }
+            Instruction::AddK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Add,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::SubK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Subtract,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::MulK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Multiply,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::ModK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Modulo,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::PowK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Power,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::DivK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Arithmetic::Divide,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::IDivK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Arithmetic::FloorDivide,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::BAndK { dst, lhs, constant } => {
+                self.binary(frame, dst, Bitwise::And, lhs, Operand::Constant(constant))
+            }
+            Instruction::BOrK { dst, lhs, constant } => {
+                self.binary(frame, dst, Bitwise::Or, lhs, Operand::Constant(constant))
+            }
+            Instruction::BXorK { dst, lhs, constant } => {
+                self.binary(frame, dst, Bitwise::Xor, lhs, Operand::Constant(constant))
+            }
+            Instruction::ShlK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Bitwise::ShiftLeft,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::ShrK { dst, lhs, constant } => self.binary(
+                frame,
+                dst,
+                Bitwise::ShiftRight,
+                lhs,
+                Operand::Constant(constant),
+            ),
+            Instruction::AddI { dst, lhs, value } => {
+                self.binary(frame, dst, Arithmetic::Add, lhs, Operand::Integer(value))
+            }
+            Instruction::Unm { dst, src } => {
+                self.unary(frame, dst, src, number::negate).map(running)
+            }
+            Instruction::Plus { dst, src } => {
+                self.unary(frame, dst, src, number::plus).map(running)
+            }
+            Instruction::BNot { dst, src } => {
+                self.unary(frame, dst, src, number::bit_not).map(running)
+            }
+            Instruction::Not { dst, src } => self.not(frame, dst, src).map(running),
+            Instruction::Len { dst, src } => self.length(frame, dst, src).map(running),
+            Instruction::Repr { dst, src } => self.repr(frame, dst, src).map(running),
+            Instruction::Join { first, count } => self.join(frame, first, count).map(running),
+            Instruction::Eq { lhs, rhs, jump_if } | Instruction::Is { lhs, rhs, jump_if } => self
+                .heap
+                .raw_equal(self.register(frame, lhs), self.register(frame, rhs))
+                .map(|equal| operators::branch(frame, equal, jump_if)),
+            Instruction::EqK {
+                lhs,
+                constant,
+                jump_if,
+            } => self
+                .heap
+                .raw_equal(
+                    self.register(frame, lhs),
+                    self.constant(frame, usize::from(constant)),
+                )
+                .map(|equal| operators::branch(frame, equal, jump_if)),
+            Instruction::EqI {
+                lhs,
+                value,
+                jump_if,
+            } => {
+                let equal = number::equal(self.register(frame, lhs), Value::Integer(value.into()));
+                Ok(operators::branch(frame, equal == Some(true), jump_if))
+            }
+            Instruction::Lt { lhs, rhs, jump_if } => self.compare(
+                frame,
+                self.register(frame, lhs),
+                self.register(frame, rhs),
+                false,
+                jump_if,
+            ),
+            Instruction::Le { lhs, rhs, jump_if } => self.compare(
+                frame,
+                self.register(frame, lhs),
+                self.register(frame, rhs),
+                true,
+                jump_if,
+            ),
+            Instruction::LtI {
+                lhs,
+                value,
+                jump_if,
+            } => self.compare(
+                frame,
+                self.register(frame, lhs),
+                Value::Integer(value.into()),
+                false,
+                jump_if,
+            ),
+            Instruction::LeI {
+                lhs,
+                value,
+                jump_if,
+            } => self.compare(
+                frame,
+                self.register(frame, lhs),
+                Value::Integer(value.into()),
+                true,
+                jump_if,
+            ),
+            Instruction::GtI {
+                lhs,
+                value,
+                jump_if,
+            } => self.compare(
+                frame,
+                Value::Integer(value.into()),
+                self.register(frame, lhs),
+                false,
+                jump_if,
+            ),
+            Instruction::GeI {
+                lhs,
+                value,
+                jump_if,
+            } => self.compare(
+                frame,
+                Value::Integer(value.into()),
+                self.register(frame, lhs),
+                true,
+                jump_if,
+            ),
+            Instruction::In { lhs, rhs, jump_if } => self
+                .contains(self.register(frame, lhs), self.register(frame, rhs))
+                .map(|found| operators::branch(frame, found, jump_if)),
+            Instruction::Test { src, jump_if } => self
+                .heap
+                .truth(self.register(frame, src))
+                .map(|truth| operators::branch(frame, truth, jump_if)),
+            Instruction::TestSet { dst, src, jump_if } => self.test_set(frame, dst, src, jump_if),
+            Instruction::Format { .. }
             | Instruction::NewList { .. }
             | Instruction::Append { .. }
             | Instruction::Tuple { .. } => Err(Error::NotRunYet(instruction.opcode())),
         }
+    }
+
+    /// Puts `R[lhs] op rhs` in register `dst`, for a binary operator whose right operand is
+    /// `rhs`.
+    fn binary(
+        &mut self,
+        frame: &Frame,
+        dst: u8,
+        op: impl Into<Binary>,
+        lhs: u8,
+        rhs: Operand,
+    ) -> Result<Option<usize>, Error> {
+        let a = self.register(frame, lhs);
+        let b = match rhs {
+            Operand::Register(register) => self.register(frame, register),
+            Operand::Constant(index) => self.constant(frame, usize::from(index)),
+            Operand::Integer(value) => Value::Integer(value.into()),
+        };
+        match op.into() {
+            Binary::Arithmetic(op) => self.arithmetic(frame, dst, op, a, b),
+            Binary::Bitwise(op) => self.bitwise(frame, dst, op, a, b),
+        }
+        .map(running)
+    }
+
+    /// Runs an ordering test: `a < b`, or `a <= b` when `or_equal` is set, skipping the next
+    /// instruction unless its result is `jump_if`.
+    fn compare(
+        &self,
+        frame: &mut Frame,
+        a: Value,
+        b: Value,
+        or_equal: bool,
+        jump_if: bool,
+    ) -> Result<Option<usize>, Error> {
+        self.order(a, b, or_equal)
+            .map(|result| operators::branch(frame, result, jump_if))
     }
 
     /// Returns the running frame's next instruction, and moves past it.
@@ -315,13 +561,13 @@ impl Vm {
     }
 
     /// Returns the value of `register` in `frame`, without a reference of its own.
-    fn register(&self, frame: &Frame, register: u8) -> Value {
+    pub(super) fn register(&self, frame: &Frame, register: u8) -> Value {
         self.stack.get(slot(frame, register))
     }
 
     /// Returns the running function's constant `index`, without a reference of its own: `nil`
     /// past the last.
-    fn constant(&self, frame: &Frame, index: usize) -> Value {
+    pub(super) fn constant(&self, frame: &Frame, index: usize) -> Value {
         self.heap
             .prototypes
             .get(frame.proto)
@@ -340,12 +586,12 @@ impl Vm {
     }
 
     /// Puts `value`, a counted reference, in `slot`.
-    fn put(&mut self, slot: usize, value: Value) -> Result<(), Error> {
+    pub(super) fn put(&mut self, slot: usize, value: Value) -> Result<(), Error> {
         self.stack.put(slot, value, &mut self.heap)
     }
 
     /// Puts a copy of `value` in `slot`, with a counted reference of its own.
-    fn copy_to(&mut self, slot: usize, value: Value) -> Result<(), Error> {
+    pub(super) fn copy_to(&mut self, slot: usize, value: Value) -> Result<(), Error> {
         self.heap
             .increment(value)
             .and_then(|()| self.put(slot, value))

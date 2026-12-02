@@ -316,10 +316,7 @@ fn model(expr: &Expr) -> Option<Value> {
                     .and_then(|_| model(right)),
                 op => {
                     let value = arithmetic(op, &left?, &model(right)?).ok()?;
-                    let infinite_power =
-                        op == "**" && matches!(value, Value::Float(float) if float.is_infinite());
-                    let long_string = matches!(&value, Value::String(bytes) if bytes.len() > 40);
-                    if infinite_power || long_string {
+                    if matches!(&value, Value::String(bytes) if bytes.len() > 40) {
                         return None;
                     }
                     kept(value)
@@ -610,7 +607,7 @@ fn the_compiler_spec_s_cases_fold_or_raise_as_they_run() {
         ("'10' + 1", None),
         ("2 ** 10", Some(Value::Integer(1024))),
         ("2 ** -1", Some(Value::Float(0.5))),
-        ("0 ** -1", None),
+        ("0 ** -1", Some(Value::Float(f64::INFINITY))),
         ("1e309 - 1e309", None),
         ("9223372036854775807 + 1", Some(Value::Integer(i64::MIN))),
         ("0x8000000000000000 % -1", Some(Value::Integer(0))),

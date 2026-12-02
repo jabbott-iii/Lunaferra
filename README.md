@@ -41,9 +41,12 @@ length operator `#` gives PUC-Rio's answer for a table with holes; each probe of
 the first counts as a unit of work, which the instruction limit will count. The VM also runs
 compiled code: calls, returns, functions that take any number of arguments and return any number
 of results, tail calls that run a loop of any length in the space of one call, closures that share
-the locals they capture, tables, both kinds of `for` loop, and functions written in Rust. It runs
-every instruction but the operators and the tests of truth, which the next task builds, and those
-of f-strings, lists, and tuples. The compiler's crate
+the locals they capture, tables, both kinds of `for` loop, and functions written in Rust. Its
+operators give Python's results on numbers: integers wrap around, `//` and `%` round toward minus
+infinity, and division by zero is an error. `+` joins strings, nothing converts between strings
+and numbers, and truth follows Python's rule, so `0` and `""` are false. Numbers print as PUC-Rio
+Lua 5.5.1 prints them, and f-strings run when their fields hold `nil`, booleans, numbers, or
+strings. Lists, tuples, and an f-string field's format spec don't run yet. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -60,11 +63,13 @@ runs its targets on mutated and generated inputs and saves each input that makes
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
 prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
 lexer and the parser, whose target also resolves and compiles each valid input, and two test the
-fuzzer itself. The four conformance scripts, `hello.lua`,
-`lexer.lua`, `syntax_errors.lua`, and `length.lua`, have their twins' output recorded, and wait
-for the conformance runner that M2.14 builds. The continuous integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.9 in the
-[roadmap](docs/roadmap.md), which builds the operators and number printing.
+fuzzer itself. The six conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, and `tostring.lua`, have their twins' output recorded, and wait
+for the conformance runner that M2.14 builds; until then, the VM's tests run `arithmetic.lua`,
+`tostring.lua`, and the extension scripts `operators.lua` and `truth.lua`. The continuous
+integration (CI) workflow runs every check on
+each pull request, and each of its jobs must pass before a merge. The next task is M2.10 in the
+[roadmap](docs/roadmap.md), which builds metatables, metamethods, finalizers, and weak tables.
 
 ## What is planned
 

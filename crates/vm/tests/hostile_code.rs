@@ -325,3 +325,67 @@ fn a_stale_argument_from_the_host_is_the_internal_error_and_changes_nothing() {
     assert_eq!(vm.heap().bytes(), before);
     assert_eq!(vm.call(function, &[]), Ok(Vec::new()));
 }
+
+#[test]
+fn a_join_past_the_frame_writes_nil_for_each_missing_part() {
+    let code = [
+        Instruction::Join {
+            first: 0,
+            count: 255,
+        },
+        Instruction::Return1 { src: 0 },
+    ];
+    let mut vm = Vm::with_seed(0).expect("a state");
+    let function = vm
+        .load(prototype(&code, Vec::new(), 1))
+        .expect("the prototype loads");
+    let results = vm.call(function, &[]).expect("the join runs");
+    let Value::String(joined) = results[0] else {
+        panic!("{results:?} isn't a string");
+    };
+    assert_eq!(
+        vm.heap().string_bytes(joined),
+        Ok("nil".repeat(255).as_bytes())
+    );
+}
+
+#[test]
+fn operators_and_tests_on_registers_and_constants_past_the_last_read_nil() {
+    let code = [
+        Instruction::EqK {
+            lhs: 200,
+            constant: 9,
+            jump_if: true,
+        },
+        Instruction::LoadTrue { dst: 0 },
+        Instruction::Repr { dst: 1, src: 250 },
+        Instruction::Return {
+            first: 0,
+            values: 3,
+        },
+    ];
+    let mut vm = Vm::with_seed(0).expect("a state");
+    let function = vm
+        .load(prototype(&code, Vec::new(), 2))
+        .expect("the prototype loads");
+    let results = vm.call(function, &[]).expect("the code runs");
+    // `nil == nil` is the `k` of the test, so the `LOADTRUE` after it runs; `REPR` writes the
+    // `nil` it reads.
+    assert_eq!(results[0], Value::Boolean(true));
+    let Value::String(text) = results[1] else {
+        panic!("{results:?} has no string");
+    };
+    assert_eq!(vm.heap().string_bytes(text), Ok(&b"nil"[..]));
+    let add = [
+        Instruction::AddK {
+            dst: 0,
+            lhs: 200,
+            constant: 9,
+        },
+        Instruction::Return1 { src: 0 },
+    ];
+    assert_eq!(
+        run(prototype(&add, Vec::new(), 1)),
+        Err(Error::Arithmetic("nil"))
+    );
+}

@@ -2404,3 +2404,100 @@ it is `Proposed`, and no code may depend on it.
     the operators of M2.9.
 - **Revisit when:** M2.11's `pcall` or M2.12's coroutines need a native function to call Lua in a
   way that `NativeCall` can't grow to allow.
+
+## ADR-0047 — Check M2.9's scripts in the VM's tests, leave what needs later tasks to them, keep `**`'s IEEE results, and record the operators' messages
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Context:**
+  - M2.9 builds the operators, truth, `in`, `is`, and number-to-string conversion
+    ([`specs/language.md`](specs/language.md#meanings), [`specs/vm.md`](specs/vm.md#the-interpreter)).
+    Its `Verify` line runs `cargo test -p lunaferra --test conformance`, the runner that M2.14
+    builds, and its scripts print with `print`, which M2.13 builds. M2.14 depends on M2.13, and
+    M2.13 on M2.11, M2.10, and M2.9, so M2.9 can't run its own `Verify` line. M1.6 and M2.4 met the
+    same problem by checking their scripts in their own crate's tests until M2.14.
+  - Three of M2.9's parts need later tasks. Truth calls `__bool` (ADR-0026: the details of truth),
+    which needs metatables, which M2.10 builds. The f-string instruction `FORMAT` needs Python's
+    format-spec language, which M3.4 builds with `format` and `__format`. `JOIN` writes `tostring` of
+    each part and `REPR` a string quoted as `string.format("%q")` quotes it; `tostring` of a table,
+    a function, or a native function prints an object ID (ADR-0019: objects print as IDs, never
+    addresses), which M2.13 assigns, or calls `__tostring`, which M2.10 builds.
+  - [`specs/math.md`](specs/math.md#accuracy-and-method) says the VM decides which of
+    `lunaferra_math::pow`'s results raise an error, such as zero raised to a negative power, while
+    [`specs/language.md`](specs/language.md#meanings) names division-by-zero errors only for `/`,
+    `//`, and `%`. Python raises an error for `0.0 ** -1` and for a finite `**` whose result
+    overflows; PUC-Rio Lua 5.5.1 gives `inf` for both.
+  - ADR-0023 (Python's operators) asks M2.9 to record the operators' messages. On 2026-12-01, PUC-Rio
+    Lua 5.5.1 gave these for errors that Lunaferra shares with it: `attempt to perform arithmetic on
+    a nil value`; `attempt to add a 'string' with a 'number'` for `"abc" + 1`, from its string
+    library; `attempt to divide by zero` for an integer `1 // 0`; `attempt to perform 'n%0'` for an
+    integer `1 % 0`; `number has no integer representation` for `3.5 | 1`; and `attempt to compare
+    number with nil` for `x > 1` when `x` is `nil`.
+  - On 2026-12-01 the agent asked the owner four questions: how M2.9 checks its scripts, where the
+    parts that need later tasks go, whether `**` raises errors, and which messages the operators
+    give.
+- **Decision** (the owner chose the first answer to each of the four questions on 2026-12-02):
+  - **The scripts run in the VM's tests.** M2.9 adds `tests/conformance/arithmetic.lua` and
+    `tests/conformance/tostring.lua`, with their twins and the twins' output recorded by PUC-Rio
+    Lua 5.5.1, and `tests/extensions/operators.lua` and `tests/extensions/truth.lua`, with output
+    written from the spec. A test in `crates/vm/tests/` compiles each script and runs it through
+    `Vm`, with a `print` of the test's own that writes `nil`, booleans, numbers, and strings, and
+    compares what it prints with the `.out` file byte for byte. M2.9's `Verify` line becomes
+    `cargo test -p lunaferra-vm --locked`, and M2.14's runner takes the scripts over.
+  - **Each part that needs a later task moves to it.** M2.9 builds truth for every value without a
+    metatable, which is every value until M2.10, and `JOIN` and `REPR` for `nil`, booleans,
+    numbers, and strings. `__bool` moves to M2.10, `FORMAT` to M3.4, and `JOIN` and `REPR` of every
+    other value to M2.13. Until then each raises `Error::NotRunYet`, so M3.4, not M2.18, removes
+    that kind. The question offered M2.13 as the task that removes it, but `FORMAT` moves to M3.4,
+    which comes after M2.13.
+  - **`**` keeps the results of IEEE 754.** No pair of numbers makes `**` raise an error: `0 ** -1`
+    and `10.0 ** 400` are both `inf`, as `lunaferra_math::pow` gives them by Annex F of the C
+    standard, and as PUC-Rio Lua 5.5.1 gives them.
+  - **The operators' messages.** An error that Lua 5.5 also raises keeps PUC-Rio Lua 5.5.1's
+    message, and the errors Lunaferra adds follow its style:
+
+    | Expression | Message |
+    | :- | :- |
+    | `nil + 1`, `-{}` | `attempt to perform arithmetic on a nil value`, naming the first operand that isn't a number |
+    | `"10" + 1`, `1 - "a"`, `-"a"` | `attempt to add a 'string' with a 'number'`, with the event and both operands' types, as PUC-Rio's string library words it |
+    | `{} \| 1`, `"a" \| 1` | `attempt to perform bitwise operation on a table value`, naming the first operand that isn't a number |
+    | `3.5 \| 1` | `number has no integer representation` |
+    | `3.0 \| 1`, `~2.0` | `attempt to perform bitwise operation on a float value` |
+    | `1 / 0`, `1 // 0`, `1.0 // 0.0` | `attempt to divide by zero` |
+    | `1 % 0`, `1.0 % 0.0` | `attempt to perform 'n%0'` |
+    | `1 << -1` | `attempt to shift by a negative count` |
+    | `+"a"`, `+nil` | `attempt to perform arithmetic on a string value` |
+    | `1 < "x"`, `{} < {}` | `attempt to compare number with string`, `attempt to compare two table values` |
+    | `#nil` | `attempt to get length of a nil value` |
+    | `1 in 2` | `attempt to test membership in a number value` |
+    | `1 in "abc"` | `attempt to test membership of a number value in a string` |
+
+- **Consequences:**
+  - Good: M2.9 is checked and ticked in its own milestone's order, and M2.10 is unblocked.
+  - Good: each part is built once, by the task that has what it needs, instead of as a stand-in
+    that a later task replaces.
+  - Good: `**` agrees with PUC-Rio Lua 5.5.1, so the twin of `arithmetic.lua` checks it, and a
+    script never needs to guard a power against an error.
+  - Good: a script that matches on a message Lua 5.5 shares gets PUC-Rio's text.
+  - Bad: until M2.14, the scripts run with a `print` written in the test rather than the base
+    library's, so a difference between the two shows up only then.
+  - Bad: until M2.10, `__bool` has no effect, because no value has a metatable; until M2.13, an
+    f-string field that holds a table or a function raises `Error::NotRunYet`; and until M3.4, so
+    does a field with a spec.
+  - Bad: `0 ** -1` gives `inf` where Python raises an error, so a Python programmer can miss a
+    power of zero.
+  - Bad: the message for `"10" + 1` names an addition, where the script may have meant to join
+    strings.
+  - Follow-up: M2.10 adds `__bool` and its cases to `tests/extensions/truth.lua`; M2.13 runs `JOIN`
+    and `REPR` on every value; M3.4 runs `FORMAT` and removes `Error::NotRunYet`; M2.14's runner runs
+    the four scripts; M2.11 adds the variable's name, such as `(local 'x')`, to each message.
+- **Alternatives considered:**
+  - For the checks, leaving M2.9 unticked until M2.14's runner runs its scripts, which blocks every
+    later task of M2.
+  - For the scope, moving every f-string instruction to M3.4, so that no f-string runs until then.
+  - For `**`, Python's errors: zero raised to a negative power raises the division-by-zero error,
+    and a finite power that overflows raises an overflow error.
+  - For the messages, Python's wording for the errors Lua lacks, such as
+    `unsupported operand type(s) for |: 'float' and 'int'` and `negative shift count`.
+- **Revisit when:** a user reports a bug that Python's error for `0 ** -1` would have caught, or
+  M2.14's runner prints something different from what the VM's tests printed for the same script.

@@ -7,8 +7,8 @@
 //!
 //! - Division by zero, with `/`, `//`, or `%`, raises an error, so it never folds. Nor does a
 //!   bitwise operation on a float, a negative shift count, or an operator on a string and a number.
-//! - A float `**` whose result is infinite doesn't fold: M2.9 decides which of those raise an
-//!   error, such as a power of zero with a negative exponent.
+//! - A float `**` folds like any other float operation, an infinite result included, because no
+//!   pair of numbers makes `**` raise an error (ADR-0047), as PUC-Rio folds `0^-1` to `inf`.
 //! - A float result that is a NaN or a zero doesn't fold, as in PUC-Rio Lua 5.5.1's
 //!   `constfolding`: a NaN's sign depends on the processor, and a zero's sign would be lost by a
 //!   `LOADF`. Keeping PUC-Rio's rule also keeps the same `<const>` locals compile-time constants
@@ -118,7 +118,7 @@ fn float_operation(operator: BinaryOp, a: f64, b: f64) -> Option<f64> {
         BinaryOp::Divide => (b != 0.0).then(|| a / b),
         BinaryOp::FloorDivide => (b != 0.0).then(|| (a / b).floor()),
         BinaryOp::Modulo => (b != 0.0).then(|| float_modulo(a, b)),
-        BinaryOp::Power => Some(lunaferra_math::pow(a, b)).filter(|value| !value.is_infinite()),
+        BinaryOp::Power => Some(lunaferra_math::pow(a, b)),
         BinaryOp::Or
         | BinaryOp::And
         | BinaryOp::BitOr
@@ -496,11 +496,22 @@ mod tests {
     }
 
     #[test]
-    fn float_powers_fold_unless_infinite() {
+    fn float_powers_fold_infinite_results_too() {
         assert_eq!(binary(BinaryOp::Power, &int(2), &int(-1)), Some(flt(0.5)));
         assert_eq!(binary(BinaryOp::Power, &flt(2.0), &int(2)), Some(flt(4.0)));
-        assert_eq!(binary(BinaryOp::Power, &int(0), &int(-1)), None);
-        assert_eq!(binary(BinaryOp::Power, &flt(10.0), &int(400)), None);
+        assert_eq!(
+            binary(BinaryOp::Power, &int(0), &int(-1)),
+            Some(flt(f64::INFINITY))
+        );
+        assert_eq!(
+            binary(BinaryOp::Power, &flt(10.0), &int(400)),
+            Some(flt(f64::INFINITY))
+        );
+        assert_eq!(
+            binary(BinaryOp::Power, &flt(-10.0), &int(401)),
+            Some(flt(f64::NEG_INFINITY))
+        );
+        // A NaN still doesn't fold, whatever operator makes it.
         assert_eq!(binary(BinaryOp::Power, &int(-2), &flt(0.5)), None);
     }
 

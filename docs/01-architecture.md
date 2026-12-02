@@ -137,7 +137,7 @@ flowchart TB
   compiler --> syntax
   compiler --> bytecode
   compiler --> math
-  vm -.-> math
+  vm --> math
   stdlib -.-> math
   jit -.-> math
   lint -.-> types

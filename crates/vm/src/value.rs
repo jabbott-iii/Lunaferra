@@ -2,6 +2,7 @@
 //! whole, such as a number, or a counted reference to an object in the heap, such as a string.
 
 use crate::Handle;
+use crate::number;
 
 /// A value of Lunaferra's language.
 ///
@@ -80,6 +81,31 @@ impl Value {
             Self::Function(_) | Self::Native(_) => "function",
             Self::Unassigned => "no value",
         }
+    }
+
+    /// Returns the text `tostring` gives for a number, or `None` for a value that isn't one.
+    ///
+    /// An integer is written in decimal. A float is written as PUC-Rio Lua 5.5.1 writes it: with
+    /// C's `%.15g`, or with `%.17g` when 15 significant digits don't read back as the same float,
+    /// and with `.0` after it when the text would look like an integer. So every float reads back
+    /// as itself. Every NaN is `nan`, whatever its sign (ADR-0028), and the infinities are `inf`
+    /// and `-inf`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lunaferra_vm::Value;
+    ///
+    /// assert_eq!(Value::Integer(-7).to_number_text().as_deref(), Some("-7"));
+    /// assert_eq!(Value::Float(100.0).to_number_text().as_deref(), Some("100.0"));
+    /// assert_eq!(Value::Float(0.1).to_number_text().as_deref(), Some("0.1"));
+    /// assert_eq!(Value::Float(1.0 / 3.0).to_number_text().as_deref(), Some("0.33333333333333331"));
+    /// assert_eq!(Value::Float(1e100).to_number_text().as_deref(), Some("1e+100"));
+    /// assert_eq!(Value::Nil.to_number_text(), None);
+    /// ```
+    #[must_use]
+    pub fn to_number_text(self) -> Option<String> {
+        number::text(self)
     }
 }
 

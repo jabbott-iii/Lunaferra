@@ -32,8 +32,10 @@ pub enum Error {
     /// A table was asked for an array part of more than 2^31 slots, or a hash part of more than
     /// 2^30 nodes. Its message is PUC-Rio Lua 5.5.1's.
     TableOverflow,
-    /// The interpreter met an instruction that a later task builds: an operator, a test of truth,
-    /// an f-string's, or a list's or a tuple's (ADR-0046). M2.9 and M2.18 remove this kind.
+    /// The interpreter met an instruction that a later task builds: a list's or a tuple's, which
+    /// M2.18 builds (ADR-0046); an f-string field's with a format spec, which M3.4 builds; or an
+    /// f-string's `JOIN` or `REPR` of a value other than `nil`, a boolean, a number, or a string,
+    /// which M2.13 builds (ADR-0047). M3.4 removes this kind.
     NotRunYet(Opcode),
     /// The interpreter met code that breaks a rule the bytecode verifier checks, such as a word
     /// that decodes to no instruction, a jump past the code's end, or an index past a prototype's
@@ -71,6 +73,56 @@ pub enum Error {
     /// A call that would need more than 1,000,000 slots of the register stack, PUC-Rio Lua 5.5.1's
     /// `LUAI_MAXSTACK`. Its message is PUC-Rio Lua 5.5.1's.
     StackOverflow,
+    /// An arithmetic operator, unary `-`, or unary `+` given a value it can't take, none of them a
+    /// string, whose type the error names: the first operand that isn't a number. Its message is
+    /// PUC-Rio Lua 5.5.1's.
+    Arithmetic(&'static str),
+    /// An arithmetic operator or unary `-` given a string and a value it can't take with it, such
+    /// as `"10" + 1`, since nothing converts between strings and numbers (ADR-0023). Its message is
+    /// the one PUC-Rio Lua 5.5.1's string library gives for a string that isn't a numeral.
+    StringArithmetic {
+        /// The operator's event, the name of its metamethod without `__`, such as `add`.
+        event: &'static str,
+        /// The type of the left operand, or of the only one.
+        left: &'static str,
+        /// The type of the right operand, or of the only one again.
+        right: &'static str,
+    },
+    /// A bitwise operator given a value that isn't a number, whose type the error names: the first
+    /// operand that isn't one. Its message is PUC-Rio Lua 5.5.1's.
+    Bitwise(&'static str),
+    /// A bitwise operator given a float with no integer equal to it, such as `3.5`, an infinity,
+    /// or a NaN. Its message is PUC-Rio Lua 5.5.1's.
+    NoIntegerRepresentation,
+    /// A bitwise operator given a float that has an integer value, such as `3.0`, which Lunaferra
+    /// rejects as Python does (ADR-0024).
+    BitwiseOnFloat,
+    /// `/` or `//` with a divisor of zero, an integer or a float (ADR-0023). Its message is the
+    /// one PUC-Rio Lua 5.5.1 gives for an integer `//`.
+    DivideByZero,
+    /// `%` with a divisor of zero, an integer or a float (ADR-0023). Its message is the one PUC-Rio
+    /// Lua 5.5.1 gives for an integer `%`.
+    ModuloByZero,
+    /// A shift by a negative count (ADR-0023).
+    NegativeShift,
+    /// An ordering, `<`, `<=`, `>`, or `>=`, of two values that aren't two numbers or two strings.
+    /// Its message is PUC-Rio Lua 5.5.1's, with the types in the order the instruction compares
+    /// them.
+    Compare {
+        /// The type of the value on the left of the instruction's `<` or `<=`.
+        left: &'static str,
+        /// The type of the value on its right.
+        right: &'static str,
+    },
+    /// `#` of a value that isn't a string or a table, whose type the error names. Its message is
+    /// PUC-Rio Lua 5.5.1's.
+    Length(&'static str),
+    /// `in` looking in a value that isn't a table or a string, whose type the error names
+    /// (ADR-0024).
+    Membership(&'static str),
+    /// `in` looking for a value that isn't a string, whose type the error names, in a string
+    /// (ADR-0024).
+    MembershipInString(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -103,6 +155,32 @@ impl fmt::Display for Error {
             Self::NonClosable(name) => write!(f, "variable '{name}' got a non-closable value"),
             Self::VarargCount => f.write_str("vararg table has no proper 'n'"),
             Self::StackOverflow => f.write_str("stack overflow"),
+            Self::Arithmetic(name) => write!(f, "attempt to perform arithmetic on a {name} value"),
+            Self::StringArithmetic { event, left, right } => {
+                write!(f, "attempt to {event} a '{left}' with a '{right}'")
+            }
+            Self::Bitwise(name) => {
+                write!(f, "attempt to perform bitwise operation on a {name} value")
+            }
+            Self::NoIntegerRepresentation => f.write_str("number has no integer representation"),
+            Self::BitwiseOnFloat => {
+                f.write_str("attempt to perform bitwise operation on a float value")
+            }
+            Self::DivideByZero => f.write_str("attempt to divide by zero"),
+            Self::ModuloByZero => f.write_str("attempt to perform 'n%0'"),
+            Self::NegativeShift => f.write_str("attempt to shift by a negative count"),
+            Self::Compare { left, right } if left == right => {
+                write!(f, "attempt to compare two {left} values")
+            }
+            Self::Compare { left, right } => write!(f, "attempt to compare {left} with {right}"),
+            Self::Length(name) => write!(f, "attempt to get length of a {name} value"),
+            Self::Membership(name) => write!(f, "attempt to test membership in a {name} value"),
+            Self::MembershipInString(name) => {
+                write!(
+                    f,
+                    "attempt to test membership of a {name} value in a string"
+                )
+            }
         }
     }
 }
@@ -179,6 +257,66 @@ mod tests {
                 "variable 'f' got a non-closable value",
                 "vararg table has no proper 'n'",
                 "stack overflow",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_operators_errors_have_the_messages_lua_gives() {
+        let messages = [
+            Error::Arithmetic("nil"),
+            Error::StringArithmetic {
+                event: "add",
+                left: "string",
+                right: "number",
+            },
+            Error::Bitwise("table"),
+            Error::NoIntegerRepresentation,
+            Error::DivideByZero,
+            Error::ModuloByZero,
+            Error::Compare {
+                left: "number",
+                right: "string",
+            },
+            Error::Compare {
+                left: "table",
+                right: "table",
+            },
+            Error::Length("nil"),
+        ]
+        .map(|error| error.to_string());
+        assert_eq!(
+            messages,
+            [
+                "attempt to perform arithmetic on a nil value",
+                "attempt to add a 'string' with a 'number'",
+                "attempt to perform bitwise operation on a table value",
+                "number has no integer representation",
+                "attempt to divide by zero",
+                "attempt to perform 'n%0'",
+                "attempt to compare number with string",
+                "attempt to compare two table values",
+                "attempt to get length of a nil value",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_operators_own_errors_follow_lua_s_wording() {
+        let messages = [
+            Error::BitwiseOnFloat,
+            Error::NegativeShift,
+            Error::Membership("number"),
+            Error::MembershipInString("number"),
+        ]
+        .map(|error| error.to_string());
+        assert_eq!(
+            messages,
+            [
+                "attempt to perform bitwise operation on a float value",
+                "attempt to shift by a negative count",
+                "attempt to test membership in a number value",
+                "attempt to test membership of a number value in a string",
             ]
         );
     }
