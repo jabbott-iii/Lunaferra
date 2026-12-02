@@ -321,7 +321,13 @@ fn a_stale_argument_from_the_host_is_the_internal_error_and_changes_nothing() {
         vm.call(function, &[string]),
         Err(Error::StaleHandle(handle))
     );
-    // The copy of the function pushed before the argument failed is released again.
+    // The copy of the function pushed before the argument failed is released again. That
+    // release leaves the function's count above 0, so it records the function as a candidate for
+    // the loop collector, whose list counts 16 bytes for each of the 4 entries it first has room
+    // for (ADR-0049); the collection that the first call's allocations ran had emptied it.
+    assert_eq!(vm.heap().bytes(), before + 4 * 16);
+    // A collection frees nothing the host holds, and frees the list.
+    vm.collect().expect("a collection");
     assert_eq!(vm.heap().bytes(), before);
     assert_eq!(vm.call(function, &[]), Ok(Vec::new()));
 }

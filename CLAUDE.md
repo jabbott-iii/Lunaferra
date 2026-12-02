@@ -45,7 +45,11 @@ lists and tuples, a field's format spec, and a field that holds a table or a fun
 error until M2.18, M3.4, or M2.13 (M2.9), and metatables, a table's own or its type's, the
 metamethods the VM reads, each Lua one called in a frame of its own, `__contains` and `__bool`
 among them, finalizers at safe points and when a state is dropped, whose errors go as warnings to
-the host's sink, and weak tables, whose `__mode` takes effect at `setmetatable` (M2.10);
+the host's sink, and weak tables, whose `__mode` takes effect at `setmetatable` (M2.10), and the
+deterministic loop collector: candidates recorded when a decrement leaves a count above 0, trial
+deletion with the ephemeron rule, weak tables swept at each collection, the finalizers a collection
+queues, §2.5.4's rule for finalized objects in weak tables, the schedule by allocation count, the
+operations behind `collectgarbage`'s options, and the collection log (M2.17);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -63,13 +67,15 @@ targets (M0.4) and the `lexer` and `parser` targets, which also run generated pr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds seven scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, and `metamethods.lua`, and their Lua 5.5 twins with
-the twins' recorded `.out` files, and `tests/extensions/` holds `operators.lua`, `truth.lua`,
-`metamethods.lua`, `gc/finalizers.lua`, and `gc/weak.lua` with their written `.out` files.
+`tests/conformance/` holds eight scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and `gc.lua`, and their Lua 5.5
+twins with the twins' recorded `.out` files, and the stored collection logs of four of them in
+`tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`, `truth.lua`,
+`metamethods.lua`, `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua`
+with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.17, which builds the deterministic loop collector.
+merge to `main` (M0.6). The next task is M2.18, which builds lists, tuples, and sets.
 
 ## Read before working
 

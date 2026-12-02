@@ -134,7 +134,7 @@ impl Mode {
 
 /// Returns whether `value` names an object that a weak table holds weakly: a table or a function.
 /// A string is a value, not an object, for a weak table, as in Lua.
-const fn collectable(value: Value) -> bool {
+pub(crate) const fn collectable(value: Value) -> bool {
     matches!(
         value,
         Value::Table(_) | Value::Function(_) | Value::Native(_)
@@ -475,7 +475,7 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`Error::OutOfMemory`] when `cx.dropped` can't grow, and changes nothing then.
-    fn remove_dead(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
+    pub(crate) fn remove_dead(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
         let mode = self.mode();
         let end = self.array.len() + self.hash.nodes.len();
         let is_dead = |table: &Self, cx: &Context<'_>, position| {
@@ -583,6 +583,57 @@ impl Table {
                 .chain(nodes)
                 .filter_map(|(part, counted)| counted.then_some(part)),
         )
+    }
+
+    /// Returns the references the table holds counted, as the loop collector sees them: its
+    /// metatable, and the key and the value of every entry that isn't deleted, apart from the weak
+    /// ones. A table with weak keys and strong values is an ephemeron table, whose value of an
+    /// object key the collector takes as referenced by the key instead (see
+    /// [`Table::ephemerons`]), so those values are left out here.
+    pub(crate) fn edges(&self) -> impl Iterator<Item = Value> + Clone + '_ {
+        let mode = self.mode();
+        let metatable = self.meta.map(|meta| Value::Table(meta.table));
+        let array = self
+            .array
+            .iter()
+            .copied()
+            .filter(move |&value| mode.counts_value(value));
+        let nodes = self
+            .hash
+            .nodes
+            .iter()
+            .filter(|node| node.value != Value::Nil)
+            .flat_map(move |node| {
+                let by_key = mode == Mode::Keys && collectable(node.key);
+                let value = mode.counts_value(node.value) && !by_key;
+                [(node.key, mode.counts_key(node.key)), (node.value, value)]
+            })
+            .filter_map(|(part, counted)| counted.then_some(part));
+        metatable.into_iter().chain(array).chain(nodes)
+    }
+
+    /// Returns the entries of an ephemeron table whose key is an object, as pairs of the key and
+    /// the value, which the loop collector takes as referenced by the key, not by the table
+    /// (§2.5.4 of the Lua 5.5 manual). A table of any other mode has none. An entry whose key was
+    /// freed stays until the table removes it; its key matches no live object.
+    pub(crate) fn ephemerons(&self) -> impl Iterator<Item = (Value, Value)> + Clone + '_ {
+        let ephemeral = self.mode() == Mode::Keys;
+        self.hash
+            .nodes
+            .iter()
+            .filter(move |node| ephemeral && node.value != Value::Nil && collectable(node.key))
+            .map(|node| (node.key, node.value))
+    }
+
+    /// Returns the key and the value of every entry that holds a value and isn't dead, in the order
+    /// `next` visits them.
+    pub(crate) fn present<'a>(
+        &'a self,
+        live: &'a Live<'a>,
+    ) -> impl Iterator<Item = (Value, Value)> + 'a {
+        (0..self.array.len() + self.hash.nodes.len())
+            .map(|position| self.entry(position))
+            .filter(move |&(key, value)| self.is_present(key, value, Some(live)))
     }
 
     /// Returns the value of `key`, `nil` when the table has none, as PUC-Rio's `luaH_get` finds it.

@@ -274,6 +274,8 @@ fn settled(seed: u64) -> u64 {
     for function in lua_functions(&mut vm, 6) {
         vm.heap_mut().release(function).expect("a release");
     }
+    // A collection frees the list of candidates, whose size depends on what each state dropped.
+    vm.heap_mut().collect().expect("a collection");
     vm.heap().bytes()
 }
 
@@ -308,6 +310,7 @@ fn order(seed: u64) -> Vec<String> {
     }
     let visited = keys_of(heap, t);
     heap.release(Value::Table(t)).expect("a release");
+    heap.collect().expect("a collection");
     assert_eq!(heap.bytes(), settled(seed));
     visited
 }
@@ -558,19 +561,26 @@ fn freeing_a_table_frees_what_only_it_held_without_recursion() {
     heap.release(name).expect("a release");
     assert!(heap.bytes() > 0);
     heap.release(Value::Table(first)).expect("a release");
-    assert_eq!(heap.bytes(), 0);
+    // Only the list of candidates is left: each table was recorded when its creator's reference
+    // went, and the list grew to 131,072 entries of 16 bytes (ADR-0049). A collection frees it.
+    assert_eq!(heap.bytes(), 131_072 * 16);
     assert_eq!(heap.table_entries(last), Err(Error::StaleHandle(last)));
+    heap.collect().expect("a collection");
+    assert_eq!(heap.bytes(), 0);
 }
 
 #[test]
-fn a_table_that_holds_itself_stays_until_its_heap_is_dropped() {
+fn a_table_that_holds_itself_stays_until_a_loop_collection() {
     let mut heap = Heap::with_seed(1);
     let t = table(&mut heap, 0, 0);
     set(&mut heap, t, Value::Table(t), Value::Table(t));
     heap.release(Value::Table(t)).expect("a release");
-    // The loop collector of M2.17 frees such loops; until then the table keeps itself alive.
+    // Counting alone keeps the table alive; only a loop collection frees it.
     assert_eq!(heap.table_entries(t), Ok(1));
     assert_eq!(get(&mut heap, t, Value::Table(t)), Value::Table(t));
+    heap.collect().expect("a collection");
+    assert_eq!(heap.table_entries(t), Err(Error::StaleHandle(t)));
+    assert_eq!(heap.bytes(), 0);
 }
 
 #[test]

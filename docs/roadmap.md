@@ -1479,7 +1479,55 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       output.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.17 — vm: the deterministic loop collector**
+- [x] **M2.17 — vm: the deterministic loop collector**
+  - Note: 2026-12-02, the owner's choices (ADR-0049: M2.17's scripts and logs checked in the VM's
+    tests, §2.5.4 for every finalized object, and the collector's lists counted). M2.14's runner
+    depends on this task, so `crates/vm/tests/scripts.rs` runs its scripts with a test-written
+    `collectgarbage` over the VM's operations, stores the collection logs of the conformance scripts
+    it runs in `tests/conformance/logs/`, and `Verify` runs the VM's tests instead of the runner.
+    M2.13 builds the library's `collectgarbage`.
+  - Note: Built on 2026-12-02 in `lunaferra-vm` as `Heap::collect` and `Vm::collect`, in
+    `crates/vm/src/collector.rs`, as [`specs/memory.md`](specs/memory.md#the-loop-collector)
+    describes: candidates recorded at each decrement that leaves a count above 0, trial deletion
+    with its table of trial counts named through a new `collector` field of the slot, the
+    ephemeron rule, weak tables swept before and after each collection, finalizers queued in the
+    reverse of the order their tables were marked, the schedule by allocation count checked after
+    each instruction, the `collectgarbage` options as operations on `Heap`, and the collection log,
+    `Heap::record_collections` and `lunaferra_vm::Collection`. The slot's field took the padding
+    every object's slot had, so no object's charge changed; the list of candidates counts 16 bytes
+    an entry and the list of weak tables 8 (ADR-0049).
+  - Note: The property test of the memory spec found that an ephemeron entry must keep its value
+    alive only while both its table and its key are alive, not its key alone, as the first design
+    had it; [`specs/memory.md`](specs/memory.md#weak-tables) records the rule. It runs 256 cases;
+    8,192 ran once on 2026-12-02 and found nothing more. It found too that a table of weak values
+    can let go of a strong key one collection earlier than PUC-Rio Lua 5.5.1, when counting freed
+    the key's value earlier, which the memory spec records as allowed.
+  - Note: `tests/conformance/reference/gc.out` was recorded on 2026-12-02 with the PUC-Rio Lua 5.5.1
+    at `~/.local/share/lua/src/lua-5.5.1/src/lua`, through `LUNAFERRA_PUC_LUA`, and a second
+    `cargo xtask record` reported `unchanged`. That `lua` starts in generational mode, as `lua.c`
+    switches to it, where PUC-Rio's library starts in incremental mode, as a Lunaferra heap does, so
+    `gc.lua` sets a mode before it prints one. `tests/extensions/gc/order.out` and
+    `resurrected.out` were written from the spec before the VM first ran the scripts.
+  - Note: The logs in `tests/conformance/logs/` were recorded on 2026-12-02 with
+    `LUNAFERRA_RECORD_LOGS=1` for `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and
+    `gc.lua`. Each first collection runs at instruction 1, because the test's own setup allocates
+    past the schedule's first threshold, the bytes of a new state's table of globals.
+  - Note: The loop of the memory spec's stack test is 1,000,000 tables, not the 10,000,000 links of
+    the freeing test: a loop of tables that long would take about 3 GB while it is built, and the
+    development machine had about 1 GB free on 2026-12-02. On that x86-64 Linux machine the test,
+    which builds the loop and collects it on a 256 KiB stack, took 3.6 s in a debug build.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 6,104 lines and 8,551 regions of
+    `lunaferra-vm`, up from 5,269 and 7,540.
+  - Note: The tests whose expected bytes changed, each because the list of candidates now counts
+    (ADR-0049): `a_stale_argument_from_the_host_is_the_internal_error_and_changes_nothing` in
+    `crates/vm/tests/hostile_code.rs` now expects the list's 64 bytes, then the same bytes after a
+    collection; `two_heaps_with_the_same_seed_visit_a_tables_keys_in_the_same_order` in
+    `crates/vm/tests/tables.rs` compares the two states after a collection in each; and
+    `freeing_a_table_frees_what_only_it_held_without_recursion` expects the list's 2,097,152 bytes,
+    then 0 after a collection. The slot's new field grew the slots of two test objects:
+    `Thing`'s charge in `crates/vm/src/arena.rs` went from 16 to 20, and `Point`'s in `Arena`'s
+    example from 24 to 32. `a_table_that_holds_itself_stays_until_its_heap_is_dropped` became
+    `a_table_that_holds_itself_stays_until_a_loop_collection`, which also collects.
   - Note: added on 2026-11-24, when the owner chose a deterministic loop collector on top of
     reference counting (ADR-0018). It is listed where it is to be done, after M2.10.
   - Note (from M2.2): A decrement that leaves a count above 0, which records a candidate, is the
@@ -1516,9 +1564,14 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - Two runs of every conformance script with a fixed hash seed give the same collection log,
       which matches the log stored for the script.
     - `gc.lua` prints its recorded output.
-  - Verify: `cargo test -p lunaferra-vm --locked`; `cargo test -p lunaferra --test conformance --locked`
+  - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.18 — vm: lists, tuples, and sets**
+  - Note (from M2.17): A list, a tuple, or a set joins the loop collector as a variant of
+    `Collectable` in `crates/vm/src/collector.rs`, in the order of the memory spec's table of
+    arenas, after tables, with an arm in `slot_field`, `set_field`, `count`, `children`, and
+    `free_object`, and its values as its references; `Heap::decrement_value` records it as a
+    candidate. A weak table holds it weakly once `collectable` in `crates/vm/src/table.rs` names it.
   - Note (from M2.8): `NEWLIST`, `APPEND`, and `TUPLE` raise `Error::NotRunYet` (ADR-0046); this task
     runs them and removes the kind, its message, and its tests.
   - Note: added on 2026-11-24, when the owner chose lists, tuples, and sets beside tables
@@ -1587,6 +1640,10 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm -p lunaferra --locked`
 
 - [ ] **M2.12 — vm: coroutines**
+  - Note (from M2.17): A thread joins the loop collector as a variant of `Collectable` in
+    `crates/vm/src/collector.rs`, whose references are its stack's values, its frames' closures,
+    and its open cells' slots, so that a coroutine whose function refers to the coroutine is freed
+    by a collection.
   - Depends: M2.11
   - Do:
     - Build threads, `resume`, `yield`, and `close` inside the VM, and the yield rules for native
@@ -1598,6 +1655,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.13 — stdlib: the base library**
+  - Note (from M2.17): `collectgarbage`'s options are operations on `Heap`: `collect` (which
+    returns `false`, and so `collectgarbage` `fail`, inside a finalizer), `bytes` divided by 1,024
+    for `"count"`, `set_automatic` and `is_automatic`, `set_collector_mode`, and
+    `collector_param` and `set_collector_param` with `CollectorParam`; the finalizers a collection
+    queues run at the safe point after the call. `crates/vm/tests/scripts.rs` has a test-written
+    `collectgarbage` over them, without argument checks.
   - Note (from M2.10): 2026-12-02, the owner's choice (ADR-0048): `__tostring`, `__name`,
     `__metatable`, and `__pairs` move here, with `tostring`, `getmetatable`, `setmetatable`, and
     `pairs`. `Heap::set_metatable` and `Heap::metatable` do what `lua_setmetatable` and
@@ -1633,6 +1696,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+  - Note (from M2.17): `crates/vm/tests/scripts.rs` also runs `tests/conformance/gc.lua`,
+    `tests/extensions/gc/order.lua`, and `tests/extensions/gc/resurrected.lua`, each twice with
+    seed 0, and compares each conformance script's collection log with the one stored in
+    `tests/conformance/logs/`, written again with `LUNAFERRA_RECORD_LOGS=1` (ADR-0049). The stored
+    logs hold the instructions of that test's own setup, so the runner records every conformance
+    script's log again, as [`04-quality.md`](04-quality.md#collection-logs) describes.
   - Note (from M2.8): `Vm::load` takes a main prototype, puts it in the heap, and gives the chunk the
     state's table of globals as its first upvalue, `_ENV`. `Vm::call` returns each result as a
     counted reference that the caller releases.
@@ -1731,6 +1800,10 @@ originals.
 scripts within limits, and gets every standard library it grants.
 
 - [ ] **M3.1 — lunaferra: the full embedding API**
+  - Note (from M2.17): `Lua::collect` is `Vm::collect`, which runs the finalizers that wait, a
+    collection, and the finalizers it queued. `Options`' `pause` is
+    `Heap::set_collector_param(CollectorParam::Pause, ..)` and its `automatic`
+    `Heap::set_automatic`. A userdata joins the loop collector as a variant of `Collectable`.
   - Note (from M2.10): `Vm::set_warning_sink` takes the host's warning sink (ADR-0048), which
     `lunaferra` gives hosts. A userdata takes `__gc` and `__bool` as a table does, so
     `Heap::set_metatable` marks one and `Heap::decide` tests one.
@@ -1791,6 +1864,12 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra-syntax --locked`
 
 - [ ] **M3.2 — vm: limits**
+  - Note (from M2.17): `Heap::collect` runs a collection anywhere but inside a finalizer, and
+    every value a running instruction holds is counted, so the collection before a memory error
+    can call it from inside an allocation. Recording a candidate can grow its list, so a release
+    returns `not enough memory` when that growth fails; the limit's check has to cover that growth
+    too. A collection's own table of trial counts isn't counted, since it lives only while the
+    collection runs.
   - Note (from M2.8): The register stack stops at PUC-Rio's `LUAI_MAXSTACK` of 1,000,000 slots,
     `MAX_SLOTS` in `crates/vm/src/stack.rs`, with `stack overflow`. A Lua call doesn't recurse in
     Rust, and a native function can't call Lua, so no limit on nested native calls exists yet.
@@ -2439,6 +2518,10 @@ its output against the spec.
 output with the JIT on or forced, and the agreed budgets are checked.
 
 - [ ] **M5.1 — xtask: benchmarks and the benchmark machine**
+  - Note (from M2.17): ADR-0018 asks to revisit the loop collector if counting and recording
+    candidates together take more than a third of the interpreter's run time. A candidate is
+    recorded at each decrement that leaves a count above 0 on an object not yet in the list, and the
+    interpreter counts each instruction and checks the schedule after it.
   - ⏳ needs PUC-Rio Lua 5.5.1: running the comparison
   - Note (from M2.19): `lunaferra-math`'s functions take about 2–6 times as long as glibc's on the
     development machine. Its trigonometric functions reduce even small arguments with 192-bit

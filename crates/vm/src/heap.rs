@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::mem;
 
+use crate::collector::Collector;
 use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
 use crate::meta::{EVENTS, Event};
@@ -31,6 +32,15 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 /// [`Vm`](crate::Vm) to run its finalizer, instead of being freed. A table whose metatable's
 /// `__mode` holds `k` or `v` is weak: it holds no count on the tables and functions of its weak keys
 /// or values, so an entry goes when nothing else holds its weak part.
+///
+/// # The loop collector
+///
+/// Counting can't free objects that refer to each other in a loop, so a decrement that leaves an
+/// object's count above 0 records it as a candidate, and [`Heap::collect`] frees whatever only loops
+/// keep alive, by trial deletion from the candidates. A [`Vm`](crate::Vm) runs a collection at a
+/// safe point once the bytes allocated since the last one pass the pause that
+/// [`Heap::set_collector_param`] sets, unless [`Heap::set_automatic`] turned that off, and on
+/// request. [`Heap::record_collections`] logs each [`Collection`](crate::Collection).
 ///
 /// # Strings
 ///
@@ -127,6 +137,11 @@ pub struct Heap {
     pub(crate) finalizers: VecDeque<Value>,
     /// Whether the state is being dropped, when `setmetatable` marks no object.
     pub(crate) closing: bool,
+    /// Whether a finalizer is running, when the finalizers that wait don't start and no loop
+    /// collection runs until it returns.
+    pub(crate) finalizing: bool,
+    /// The loop collector's candidates, weak tables, schedule, and log.
+    pub(crate) collector: Collector,
 }
 
 /// Which objects of a heap are live, for the operations on a weak table, which hold no count on
@@ -188,6 +203,8 @@ impl Heap {
             marked: 0,
             finalizers: VecDeque::new(),
             closing: false,
+            finalizing: false,
+            collector: Collector::new(),
         }
     }
 
@@ -406,12 +423,13 @@ impl Heap {
     ///
     /// Returns [`Error::StaleHandle`] when `value` refers to no live object.
     fn hold(&mut self, value: Value, counted: bool) -> Result<(), Error> {
-        // Counting the reference checks the handle; a weak part then gives the count back.
+        // Counting the reference checks the handle; a weak part then gives the count back, which
+        // leaves the object as it was, so it records no candidate.
         self.increment(value).and_then(|()| {
             if counted {
                 Ok(())
             } else {
-                self.decrement(value)
+                self.decrement_value(value, false)
             }
         })
     }
@@ -471,7 +489,7 @@ impl Heap {
 
     /// Returns the tables' arena, and what a table needs from the rest of the heap to be read,
     /// with a view of which objects are live, and the meter, borrowed apart.
-    fn reading(&mut self) -> (&Arena<Table>, Context<'_>, &mut Meter) {
+    pub(crate) fn reading(&mut self) -> (&Arena<Table>, Context<'_>, &mut Meter) {
         (
             &self.tables,
             Context {
@@ -698,29 +716,11 @@ impl Arenas for Heap {
 
     /// Drops a counted reference to the object `reference` refers to, if any. A short string whose
     /// last reference goes leaves the intern table at once, so that making a string with its
-    /// bytes makes a new one, and it waits on its arena's dying list to be freed.
+    /// bytes makes a new one, and it waits on its arena's dying list to be freed. A table marked
+    /// for finalization goes to the queue of pending finalizers instead. An object that can be in
+    /// a loop, whose count stays above 0, becomes a candidate for the loop collector.
     fn decrement(&mut self, reference: Value) -> Result<(), Error> {
-        match reference {
-            Value::Nil
-            | Value::Boolean(_)
-            | Value::Integer(_)
-            | Value::Float(_)
-            | Value::Unassigned => Ok(()),
-            Value::String(handle) => {
-                self.strings
-                    .decrement(handle, &mut self.meter, &mut self.work)
-            }
-            Value::Table(handle) => self.tables.decrement_or_unmark(handle).map(|queued| {
-                if queued {
-                    // The queue takes over the last reference, and has room for every object
-                    // marked, so this doesn't allocate.
-                    self.marked -= 1;
-                    self.finalizers.push_back(reference);
-                }
-            }),
-            Value::Function(handle) => self.closures.decrement(handle),
-            Value::Native(handle) => self.natives.decrement(handle),
-        }
+        self.decrement_value(reference, true)
     }
 
     /// Frees one dying object, taking from the arenas in the order of the memory spec's table of
@@ -757,7 +757,7 @@ impl Arenas for Heap {
             self.meter.refund(closure.parts_charge());
             dropped = self.prototypes.decrement(closure.proto);
             for cell in closure.cells {
-                dropped = dropped.and(self.cells.decrement(cell));
+                dropped = dropped.and(self.decrement_cell(cell, true));
             }
             return dropped.map(|()| true);
         }

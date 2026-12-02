@@ -40,7 +40,9 @@ const MAX_SLOTS: usize = u32::MAX as usize;
 ///
 /// - live: `object` holds an object, and `count` is its number of references, 1 or more. `link`
 ///   is `None`, unless the object is marked for finalization: then it is the position plus one of
-///   the object's entry in its heap's list of marks;
+///   the object's entry in its heap's list of marks. `collector` is the loop collector's: 0, or
+///   1 when the object is in its heap's list of candidates, or during a collection the position
+///   plus one of the object's entry in the collector's table;
 /// - dying: `object` holds an object whose count reached 0, `count` is 0, and `link` is the next
 ///   slot of the arena's dying list;
 /// - free: `object` is `None`, `count` is 0, and `link` is the next slot of the free list, unless
@@ -50,7 +52,24 @@ struct Slot<T> {
     generation: u32,
     count: u32,
     link: Option<NonZeroU32>,
+    collector: u32,
     object: Option<T>,
+}
+
+/// What a decrement left of an object, for its heap to settle: [`Arena::decrement_counted`]
+/// returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// The count reached 0, and the object joined its arena's dying list.
+    Dying,
+    /// The object was marked for finalization and this was its last reference: it lost its mark
+    /// and kept its count, which the heap's queue of pending finalizers takes over.
+    Queued,
+    /// The count is still above 0, and the object isn't in its heap's list of candidates yet.
+    Candidate,
+    /// The count is still above 0, and the object is in the list of candidates already, or its
+    /// count stays at `u32::MAX`.
+    Held,
 }
 
 /// A growable array of slots that holds objects of one kind, each with a count of the references to
@@ -76,14 +95,14 @@ struct Slot<T> {
 /// struct Point(i32, i32);
 ///
 /// impl Object for Point {
-///     const CHARGE: u64 = 24;
+///     const CHARGE: u64 = 32;
 /// }
 ///
 /// let mut meter = Meter::new();
 /// let mut points = Arena::new();
 /// let point = points.insert(Point(3, 4), &mut meter)?;
 /// assert_eq!(points.get(point)?.0, 3);
-/// assert_eq!(meter.bytes(), 24);
+/// assert_eq!(meter.bytes(), 32);
 ///
 /// // A second reference, then both dropped: the point is freed, and its handle goes stale.
 /// points.increment(point)?;
@@ -242,20 +261,77 @@ impl<T: Object> Arena<T> {
     }
 
     /// Takes one from the count of the live object `handle` names, as [`Arena::decrement`] does,
-    /// unless the object is marked for finalization and this is its last reference. Then the
-    /// object loses its mark and keeps its count, which the heap's queue of pending finalizers
-    /// takes over, and this returns `true`.
+    /// and returns what that left. An object marked for finalization whose last reference this is
+    /// loses its mark and keeps its count instead, which the heap's queue of pending finalizers
+    /// takes over. An object whose count stays above 0 may now be part of a loop that nothing else
+    /// reaches, so the heap records it as a candidate for the loop collector, unless it is one
+    /// already.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleHandle`] when `handle` names no live object.
-    pub(crate) fn decrement_or_unmark(&mut self, handle: Handle) -> Result<bool, Error> {
+    pub(crate) fn decrement_counted(&mut self, handle: Handle) -> Result<Left, Error> {
         let slot = live_mut(&mut self.slots, handle)?;
-        if slot.count == 1 && slot.link.is_some() {
-            slot.link = None;
-            return Ok(true);
+        Ok(match (slot.count, slot.link) {
+            (u32::MAX, _) => Left::Held,
+            (1, Some(_)) => {
+                slot.link = None;
+                Left::Queued
+            }
+            (1, None) => {
+                slot.count = 0;
+                slot.link = self.dying;
+                self.dying = link_to(handle.index);
+                Left::Dying
+            }
+            (count, _) => {
+                slot.count = count - 1;
+                if slot.collector == 0 {
+                    Left::Candidate
+                } else {
+                    Left::Held
+                }
+            }
+        })
+    }
+
+    /// Returns the loop collector's field of the live object `handle` names, as [`Slot`] describes
+    /// it, or `None` when `handle` names no live object.
+    pub(crate) fn collector(&self, handle: Handle) -> Option<u32> {
+        live(&self.slots, handle).ok().map(|slot| slot.collector)
+    }
+
+    /// Sets the loop collector's field of the live object `handle` names to `value`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub(crate) fn set_collector(&mut self, handle: Handle, value: u32) -> Result<(), Error> {
+        live_mut(&mut self.slots, handle).map(|slot| slot.collector = value)
+    }
+
+    /// Frees the live object `handle` names at once, whatever its count, as the loop collector
+    /// frees an object that only loops keep alive: refunds its [`Object::CHARGE`] to `meter`, and
+    /// returns it, so the caller can release the references it held. Its slot goes to the free
+    /// list as [`Arena::take_dying`] sends one, and every handle to it goes stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub(crate) fn take_live(&mut self, handle: Handle, meter: &mut Meter) -> Result<T, Error> {
+        live_mut(&mut self.slots, handle)?;
+        let slot = &mut self.slots[slot_index(handle.index)];
+        slot.count = 0;
+        slot.link = None;
+        slot.collector = 0;
+        if let Some(generation) = slot.generation.checked_add(1) {
+            slot.generation = generation;
+            slot.link = self.free;
+            self.free = link_to(handle.index);
         }
-        self.decrement(handle).map(|()| false)
+        meter.refund(T::CHARGE);
+        self.len -= 1;
+        slot.object.take().ok_or(Error::StaleHandle(handle))
     }
 
     /// Marks the live object `handle` names for finalization, with its entry at `position` in its
@@ -303,6 +379,7 @@ impl<T: Object> Arena<T> {
         let slot = &mut self.slots[index_of(link)];
         self.dying = slot.link;
         slot.link = None;
+        slot.collector = 0;
         if let Some(generation) = slot.generation.checked_add(1) {
             slot.generation = generation;
             slot.link = self.free;
@@ -334,6 +411,7 @@ impl<T: Object> Arena<T> {
                 generation: 0,
                 count: 1,
                 link: None,
+                collector: 0,
                 object: Some(object),
             });
             Handle {
@@ -409,7 +487,7 @@ mod tests {
     struct Thing(u8);
 
     impl Object for Thing {
-        const CHARGE: u64 = 16;
+        const CHARGE: u64 = 20;
     }
 
     /// Inserts `Thing(value)` and returns its handle.
@@ -425,7 +503,7 @@ mod tests {
 
     #[test]
     fn the_charge_covers_the_slot() {
-        assert_eq!(size_of::<Slot<Thing>>(), 16);
+        assert_eq!(size_of::<Slot<Thing>>(), 20);
         assert!(size_of::<Slot<Thing>>() as u64 <= Thing::CHARGE);
     }
 
@@ -552,17 +630,17 @@ mod tests {
         arena.increment(handle).unwrap();
         arena.mark(handle, 7).unwrap();
         assert_eq!(arena.mark_of(handle), Some(7));
-        assert_eq!(arena.decrement_or_unmark(handle), Ok(false));
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Candidate));
         assert_eq!(arena.mark_of(handle), Some(7));
-        assert_eq!(arena.decrement_or_unmark(handle), Ok(true));
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Queued));
         assert_eq!((arena.count(handle), arena.mark_of(handle)), (Ok(1), None));
         // Unmarked now, its last reference frees it.
-        assert_eq!(arena.decrement_or_unmark(handle), Ok(false));
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Dying));
         assert_eq!(arena.take_dying(&mut meter), Some(Thing(0)));
         assert!(!arena.is_live(handle));
         assert_eq!(arena.mark_of(handle), None);
         assert_eq!(
-            arena.decrement_or_unmark(handle),
+            arena.decrement_counted(handle),
             Err(Error::StaleHandle(handle))
         );
         assert_eq!(arena.mark(handle, 0), Err(Error::StaleHandle(handle)));
@@ -576,8 +654,65 @@ mod tests {
         arena.mark(handle, 0).unwrap();
         arena.unmark(handle).unwrap();
         assert!(arena.is_live(handle));
-        assert_eq!(arena.decrement_or_unmark(handle), Ok(false));
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Dying));
         assert_eq!(arena.take_dying(&mut meter), Some(Thing(1)));
+    }
+
+    #[test]
+    fn a_decrement_that_leaves_a_count_says_whether_the_object_is_a_candidate() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handle = insert(&mut arena, &mut meter, 2);
+        for _ in 0..3 {
+            arena.increment(handle).unwrap();
+        }
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Candidate));
+        arena.set_collector(handle, 1).unwrap();
+        assert_eq!(arena.collector(handle), Some(1));
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Held));
+        // A count at the maximum never changes, so the object is never a candidate.
+        arena.slots[0].count = u32::MAX;
+        arena.set_collector(handle, 0).unwrap();
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Held));
+        assert_eq!(arena.count(handle), Ok(u32::MAX));
+    }
+
+    #[test]
+    fn taking_a_live_object_frees_its_slot_whatever_its_count() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handle = insert(&mut arena, &mut meter, 3);
+        arena.increment(handle).unwrap();
+        arena.set_collector(handle, 5).unwrap();
+        assert_eq!(arena.take_live(handle, &mut meter), Ok(Thing(3)));
+        assert_eq!((arena.len(), meter.bytes()), (0, 0));
+        assert_eq!(arena.collector(handle), None);
+        assert_eq!(
+            arena.take_live(handle, &mut meter),
+            Err(Error::StaleHandle(handle))
+        );
+        assert_eq!(
+            arena.set_collector(handle, 1),
+            Err(Error::StaleHandle(handle))
+        );
+        // The slot is free, its field cleared, and the next object reuses it.
+        let next = insert(&mut arena, &mut meter, 4);
+        assert_eq!(
+            (next, arena.collector(next)),
+            (
+                Handle {
+                    index: 0,
+                    generation: 1
+                },
+                Some(0)
+            )
+        );
+        // A slot at the last generation is retired instead.
+        arena.slots[0].generation = u32::MAX;
+        let last = Handle {
+            index: 0,
+            generation: u32::MAX,
+        };
+        assert_eq!(arena.take_live(last, &mut meter), Ok(Thing(4)));
+        assert_eq!(arena.free, None);
     }
 
     #[test]

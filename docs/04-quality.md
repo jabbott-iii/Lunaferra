@@ -64,10 +64,37 @@ repeat:
 - when a value outside a loop is freed, which is earlier on Lunaferra by design (ADR-0018:
   reference counting plus a deterministic loop collector). A script that observes freeing only
   after calling `collectgarbage()` behaves as on PUC-Rio and stays in `tests/conformance/`;
-  one that observes it earlier goes in `tests/extensions/`.
+  one that observes it earlier goes in `tests/extensions/`;
+- which register a statement leaves a value in after it ends: PUC-Rio and Lunaferra both keep such
+  a value until the register is used again, so a script that drops a loop builds it inside a
+  function that returns, as `gc.lua` does.
 
 Never edit a `.out` file by hand. Record it again with `cargo xtask record`, and read the
 difference before committing it.
+
+#### Collection logs
+
+Each conformance script also has a stored collection log, `tests/conformance/logs/<name>.log`: one
+line for each loop collection the script ran with hash seed 0, with the number of instructions run
+before it, the bytes the heap counted before and after it, and the objects it freed, in order
+([`specs/memory.md`](specs/memory.md#determinism); ADR-0021: bytes count alike on every target). A
+script with no collection has an empty log. The runner runs each script twice and fails when the two
+logs differ, or differ from the stored one, so a change in what a script allocates, frees, or
+counts shows in review. Until M2.14's runner exists, `crates/vm/tests/scripts.rs` does this for the
+conformance scripts it runs, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and `gc.lua`
+(ADR-0049: M2.17's scripts and logs checked in the VM's tests), and the logs include the
+instructions of that test's own setup, so the runner records them again.
+
+Never edit a log by hand. When a change is meant to alter one, record the logs again and read the
+difference before committing it:
+
+```bash
+LUNAFERRA_RECORD_LOGS=1 cargo test -p lunaferra-vm --test scripts --locked
+```
+
+```bash
+git diff tests/conformance/logs/
+```
 
 ## The project's own test tools
 

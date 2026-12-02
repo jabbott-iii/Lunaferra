@@ -14,49 +14,54 @@ impl Vm {
     /// return, as PUC-Rio Lua 5.5.1 runs no finalizer inside another. The registers' top is kept,
     /// so the instruction that follows sees what it would have seen.
     pub(super) fn run_finalizers(&mut self) {
-        if self.finalizing {
+        if self.heap.finalizing {
             return;
         }
-        self.finalizing = true;
+        self.heap.finalizing = true;
         let top = self.top;
         while let Some(object) = self.heap.next_finalizer() {
             self.finalize(object);
         }
         self.top = top;
-        self.finalizing = false;
+        self.heap.finalizing = false;
     }
 
     /// Calls the `__gc` metamethod of `object`, which the queue held a counted reference to, as
-    /// PUC-Rio's `GCTM` does: looked up now, and not called when it is `nil`. An error stops the
-    /// finalizer and becomes the warning `error in __gc (` and its message and `)`.
+    /// PUC-Rio's `GCTM` does: looked up now, and not called when it is `nil`. First the object, and
+    /// what only it and the other objects waiting for their finalizers reach, leave every table of
+    /// weak values, as §2.5.4 of the Lua 5.5 manual says. An error stops the finalizer and becomes
+    /// the warning `error in __gc (` and its message and `)`.
     fn finalize(&mut self, object: Value) {
         let (func, frames, nested) = (self.stack.len(), self.frames.len(), self.nested);
-        let ran = self.heap.metamethod(object, Event::Gc).and_then(|gc| {
-            if gc == Value::Nil {
-                return self.heap.release(object);
-            }
-            if self.nested >= MAX_NESTED {
-                return self.heap.release(object).and(Err(Error::CStackOverflow));
-            }
-            self.nested += 1;
-            // The object goes first, taking the queue's reference, so that a failure to grow the
-            // stack releases it; then the function goes in front of it.
-            self.stack
-                .push(object, &mut self.heap)
-                .and_then(|()| self.heap.increment(gc))
-                .and_then(|()| self.stack.push(gc, &mut self.heap))
-                .and_then(|()| {
-                    let argument = self.stack.take(func);
-                    let function = self.stack.take(func + 1);
-                    self.put(func, function).and(self.put(func + 1, argument))
-                })
-                .and_then(|()| self.run(func, 1))
-                .and_then(|results| {
-                    results
-                        .into_iter()
-                        .try_for_each(|result| self.heap.release(result))
-                })
-        });
+        let left = self.heap.leave_weak_values(object);
+        let ran = left
+            .and_then(|()| self.heap.metamethod(object, Event::Gc))
+            .and_then(|gc| {
+                if gc == Value::Nil {
+                    return self.heap.release(object);
+                }
+                if self.nested >= MAX_NESTED {
+                    return self.heap.release(object).and(Err(Error::CStackOverflow));
+                }
+                self.nested += 1;
+                // The object goes first, taking the queue's reference, so that a failure to grow the
+                // stack releases it; then the function goes in front of it.
+                self.stack
+                    .push(object, &mut self.heap)
+                    .and_then(|()| self.heap.increment(gc))
+                    .and_then(|()| self.stack.push(gc, &mut self.heap))
+                    .and_then(|()| {
+                        let argument = self.stack.take(func);
+                        let function = self.stack.take(func + 1);
+                        self.put(func, function).and(self.put(func + 1, argument))
+                    })
+                    .and_then(|()| self.run(func, 1))
+                    .and_then(|results| {
+                        results
+                            .into_iter()
+                            .try_for_each(|result| self.heap.release(result))
+                    })
+            });
         if let Err(error) = ran {
             // The error is the finalizer's to report, as a warning; unwinding its frames releases
             // what they held, and its own errors would come from the same broken state.

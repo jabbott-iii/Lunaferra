@@ -50,7 +50,12 @@ strings. Lists, tuples, and an f-string field's format spec don't run yet. Value
 metatables, and the VM calls their metamethods, including `__contains` for `in` and `__bool` for
 truth. A table marked for finalization runs its `__gc` once its last reference goes, an error in
 one becomes a warning for the host, and a weak table lets go of the tables and functions that only
-it holds. The compiler's crate
+it holds. A deterministic loop collector frees the tables, functions, and captured locals that
+only loops of references keep alive, on request or once the bytes allocated since the last
+collection pass a set share of those in use. It runs the finalizers of the tables it finds, and
+lets an entry of a table with weak keys keep its value only while its key lives too. Two runs with
+the same hash seed collect after the same instructions and free the same objects in the same
+order. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -67,13 +72,15 @@ runs its targets on mutated and generated inputs and saves each input that makes
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
 prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
 lexer and the parser, whose target also resolves and compiles each valid input, and two test the
-fuzzer itself. The seven conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, and `metamethods.lua`, have their twins' output
-recorded, and wait for the conformance runner that M2.14 builds; until then, the VM's tests run
-`arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and the extension scripts. The continuous
+fuzzer itself. The eight conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and `gc.lua`, have their twins'
+output recorded, and wait for the conformance runner that M2.14 builds; until then, the VM's tests
+run `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, and the extension scripts, and
+compare the collection log of each of those four conformance scripts with the one stored for
+it. The continuous
 integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.17 in the
-[roadmap](docs/roadmap.md), which builds the deterministic loop collector.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.18 in the
+[roadmap](docs/roadmap.md), which builds lists, tuples, and sets.
 
 ## What is planned
 

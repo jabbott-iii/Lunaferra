@@ -1,10 +1,11 @@
 //! `lunaferra-vm` runs Lunaferra's bytecode. It holds the heap: the arenas of counted slots that
 //! hold objects, the handles that name them, the counts of references to them, the count of the
 //! bytes they take, and the values that refer to them, with the heap's strings, tables, and
-//! functions, with their metatables. It holds the interpreter, which runs the prototypes the
+//! functions, with their metatables, and the deterministic loop collector, which frees the objects
+//! only loops of references keep alive. It holds the interpreter, which runs the prototypes the
 //! compiler emits, with the operators on numbers and strings, metamethods, and finalizers. Later
-//! tasks of the [roadmap] add the loop collector, coroutines, limits, and debug hooks, as the [VM
-//! spec] and the [memory spec] describe.
+//! tasks of the [roadmap] add coroutines, limits, and debug hooks, as the [VM spec] and the
+//! [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and contains no
 //! `unsafe` code (ADR-0011: the heap is safe Rust, with generational handles). The `lunaferra`
@@ -26,9 +27,13 @@
 //!   counts a work unit for each probe step past the first in a hash table. It holds functions:
 //!   the prototypes of compiled code, Lua closures of them, and native functions. It gives values
 //!   metatables with [`Heap::set_metatable`], which also makes a table weak or marks it for
-//!   finalization. [`Value`] is what a register or a table holds: a number, a boolean, `nil`, or a
-//!   counted reference to an object in a heap. [`Heap::truth`] tests a value's truth by Python's
-//!   rule (ADR-0025), and [`Value::to_number_text`] writes a number as `tostring` does.
+//!   finalization. [`Heap::collect`] runs the loop collector, by trial deletion from the
+//!   [`Collectable`] objects whose counts a decrement left above 0, and logs each [`Collection`]
+//!   when [`Heap::record_collections`] asks; [`CollectorMode`] and [`CollectorParam`] are what
+//!   `collectgarbage` sets. [`Value`] is what a register or a table holds: a number, a boolean,
+//!   `nil`, or a counted reference to an object in a heap. [`Heap::truth`] tests a value's truth
+//!   by Python's rule (ADR-0025), and [`Value::to_number_text`] writes a number as `tostring`
+//!   does.
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
 //!   arguments, the heap, and the place for its results.
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
@@ -85,6 +90,10 @@
 //!   entry's key, and drops them when the entry is deleted or the table freed, apart from a weak
 //!   table's weak keys or values, which it doesn't count.
 //! - Dropping an arena drops every object it holds, whatever their counts.
+//! - A loop collection frees every object that only loops keep alive, and none that a register,
+//!   the host, or the heap's own references reach, following references with lists of its own
+//!   instead of recursion. It frees the same objects in the same order on every target, given the
+//!   same seed and the same operations.
 //! - Each kind's [`Object::CHARGE`] is no smaller than the slot that holds it, which
 //!   [`Arena::new`] checks at compile time.
 //!
@@ -99,7 +108,10 @@
 //! - A metamethod that is a Lua function runs in a frame of its own, so metamethods nest without
 //!   using the native stack; more than 200 waiting at once raise [`Error::CStackOverflow`].
 //! - Finalizers run only at safe points, one at a time, in the order their tables were queued, and
-//!   an error in one becomes a warning instead of stopping the script.
+//!   an error in one becomes a warning instead of stopping the script. A loop collection queues the
+//!   finalizers of the marked tables it finds in the reverse of the order they were marked.
+//! - A loop collection runs at a safe point, after the instruction whose allocations pass the
+//!   schedule's pause, or when a script or the host asks for one, never inside a finalizer.
 //!
 //! [VM spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/vm.md
 //! [memory spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/memory.md
@@ -107,6 +119,7 @@
 
 mod arena;
 mod arenas;
+mod collector;
 mod error;
 mod function;
 mod hash;
@@ -123,6 +136,7 @@ mod work;
 
 pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
+pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::Error;
 pub use function::{NativeCall, NativeFunction};
 pub use heap::Heap;

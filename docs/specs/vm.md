@@ -393,7 +393,9 @@ or a return closes a variable, `__contains`, `__bool`, `__gc`, and `__mode`, as
 `crates/vm/src/meta.rs`, `crates/vm/src/vm/metamethods.rs`, and `crates/vm/src/vm/finalizers.rs`
 hold them. `__tostring`, `__name`, `__metatable`, and `__pairs` come with the functions that read
 them in M2.13, `__format` in M3.4, and `__close` when an error closes a variable in M2.11.
-[`memory.md`](memory.md) describes `__gc` and `__mode`. The code settled what the design left open:
+[`memory.md`](memory.md) describes `__gc` and `__mode`, and the loop collector, which M2.17 built in
+`crates/vm/src/collector.rs` and which runs at the same safe points as finalizers, after the
+instruction whose allocations call for it. The code settled what the design left open:
 
 - **Which metatable.** A table has its own. Every other value shares its type's: one each for `nil`,
   booleans, numbers, strings, and functions, as PUC-Rio's `G(L)->mt` keeps them, which the string

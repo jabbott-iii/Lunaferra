@@ -12,18 +12,25 @@ use crate::Error;
 /// charges an object's [`Object::CHARGE`] when it inserts the object and refunds it when it frees
 /// it, and a buffer charges its capacity times the charge of each element.
 ///
+/// It also keeps the total of every charge since it was made, refunds left out, which the loop
+/// collector's schedule reads to tell how much a state has allocated since its last collection.
+///
 /// [`Arena`]: crate::Arena
 /// [`Object::CHARGE`]: crate::Object::CHARGE
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Meter {
     bytes: u64,
+    allocated: u64,
 }
 
 impl Meter {
     /// Returns a meter that counts no bytes.
     #[must_use]
     pub const fn new() -> Self {
-        Self { bytes: 0 }
+        Self {
+            bytes: 0,
+            allocated: 0,
+        }
     }
 
     /// Returns the bytes the meter counts.
@@ -32,11 +39,19 @@ impl Meter {
         self.bytes
     }
 
-    /// Adds `bytes` to the count.
+    /// Returns the total of every charge since the meter was made, without its refunds: the bytes
+    /// a state has allocated over its life. The total stops at `u64::MAX`.
+    #[must_use]
+    pub const fn allocated(&self) -> u64 {
+        self.allocated
+    }
+
+    /// Adds `bytes` to the count, and to the total of charges.
     ///
     /// The count stops at `u64::MAX` bytes, 16 EiB, far more memory than any machine holds.
     pub const fn charge(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
+        self.allocated = self.allocated.saturating_add(bytes);
     }
 
     /// Takes `bytes` off the count, which stops at 0.
@@ -140,6 +155,8 @@ mod tests {
         meter.charge(24);
         meter.refund(40);
         assert_eq!(meter.bytes(), 24);
+        // The total of charges leaves the refund out.
+        assert_eq!(meter.allocated(), 64);
     }
 
     #[test]
@@ -149,7 +166,7 @@ mod tests {
         assert_eq!(meter.bytes(), 0);
         meter.charge(u64::MAX);
         meter.charge(1);
-        assert_eq!(meter.bytes(), u64::MAX);
+        assert_eq!((meter.bytes(), meter.allocated()), (u64::MAX, u64::MAX));
     }
 
     #[test]

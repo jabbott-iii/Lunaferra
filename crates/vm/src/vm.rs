@@ -69,8 +69,18 @@ const CLOSE_CHARGE: u64 = 8;
 /// `__gc` runs at the next safe point: after the running instruction, or before [`Vm::call`]
 /// returns. A finalizer runs to its end before the next one starts, and one that raises an error
 /// is stopped there and gives the warning `error in __gc (` and the error's message and `)`, which
-/// goes to the sink [`Vm::set_warning_sink`] set. Dropping the state runs the finalizers still
-/// waiting, then those of every table still marked, in the reverse of the order they were marked.
+/// goes to the sink [`Vm::set_warning_sink`] set. Before a finalizer runs, its table, and what only
+/// the tables waiting for finalizers reach, leave every table of weak values, as §2.5.4 of the Lua
+/// 5.5 manual says. Dropping the state runs the finalizers still waiting, then those of every table
+/// still marked, in the reverse of the order they were marked.
+///
+/// # The loop collector
+///
+/// After an instruction whose allocations pass the schedule's pause, the safe point runs a loop
+/// collection ([`Heap::collect`]) before the finalizers that wait, so the finalizers of the marked
+/// tables it finds run there too, in the reverse of the order the tables were marked.
+/// [`Vm::collect`] runs one on request, as `collectgarbage()` will. No collection runs while a
+/// finalizer runs.
 ///
 /// # Errors
 ///
@@ -119,8 +129,6 @@ pub struct Vm {
     globals: Handle,
     /// The metamethods and finalizers called and not yet returned.
     nested: usize,
-    /// Whether a finalizer runs, when the finalizers that wait don't start until it returns.
-    finalizing: bool,
     /// Where warnings go.
     warnings: Sink,
 }
@@ -217,18 +225,23 @@ impl Vm {
     }
 
     /// Returns a state over `heap`, with a new table of globals.
+    ///
+    /// The schedule by allocation count starts from the bytes the heap counts then, as if a
+    /// collection had just ended.
     fn with_heap(mut heap: Heap) -> Result<Self, Error> {
-        heap.new_table(0, 0).map(|globals| Self {
-            heap,
-            stack: Stack::new(),
-            frames: Vec::new(),
-            open: Vec::new(),
-            to_close: Vec::new(),
-            top: 0,
-            globals,
-            nested: 0,
-            finalizing: false,
-            warnings: Sink::default(),
+        heap.new_table(0, 0).map(|globals| {
+            heap.restart_schedule();
+            Self {
+                heap,
+                stack: Stack::new(),
+                frames: Vec::new(),
+                open: Vec::new(),
+                to_close: Vec::new(),
+                top: 0,
+                globals,
+                nested: 0,
+                warnings: Sink::default(),
+            }
         })
     }
 
@@ -328,6 +341,20 @@ impl Vm {
         self.nested = nested;
         self.run_finalizers();
         results
+    }
+
+    /// Runs the finalizers that wait, one loop collection, and the finalizers it queued, as
+    /// `collectgarbage()` and the host's `Lua::collect` do (ADR-0021: a collection's finalizers run
+    /// in the call that ran it). [`Heap::collect`] describes the collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`Heap::collect`]. A finalizer's error becomes a warning instead.
+    pub fn collect(&mut self) -> Result<(), Error> {
+        self.run_finalizers();
+        let collected = self.heap.collect();
+        self.run_finalizers();
+        collected.map(drop)
     }
 
     /// Calls the function in slot `func` with the `count` arguments after it, and returns its

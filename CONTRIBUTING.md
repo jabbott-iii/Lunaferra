@@ -45,7 +45,8 @@ format tools, as [`dependencies.md`](.claude/rules/dependencies.md) describes.
   - integration tests that use only the public API in each crate's `tests/`
   - Lunaferra conformance scripts in `tests/conformance/`, each with a Lua 5.5 twin in
     `tests/conformance/reference/` and a `.out` file beside the twin that holds the output PUC-Rio
-    Lua 5.5.1 printed for it
+    Lua 5.5.1 printed for it, and a collection log in `tests/conformance/logs/`, which
+    [`04-quality.md`](docs/04-quality.md#collection-logs) says how to record again
   - scripts for behavior with no Lua 5.5 counterpart in `tests/extensions/`, each with a `.out`
     file written from the spec section it tests
   - fuzz targets in `fuzz/`, with every input that ever crashed one in `fuzz/regressions/`

@@ -44,16 +44,20 @@ list of dying ones, whose objects' counts have reached zero and wait to be freed
 | Threads | A coroutine's stack and frames | Yes |
 | Classes and instances | A class's methods and field layout, and an instance's fields (ADR-0007) | Yes |
 
-Built in M2.2 as `lunaferra_vm::Arena`, with this slot and handle. The loop collector's
-`candidate` flag joins the slot in M2.17, and the flag for an object ID in M2.13. M2.10 keeps the
-mark for finalization in `link`, which a live slot doesn't otherwise use: while an object is
-marked, its `link` is the position, plus one, of its entry in the heap's list of marks.
+Built in M2.2 as `lunaferra_vm::Arena`, with this slot and handle, and the flag for an object ID
+joins the slot in M2.13. M2.10 keeps the mark for finalization in `link`, which a live slot doesn't
+otherwise use: while an object is marked, its `link` is the position, plus one, of its entry in the
+heap's list of marks. M2.17 added the loop collector's field, `collector`, which takes the 4 bytes
+of padding that every kind of object's slot had on a 64-bit target, so no object's charge changed:
+it is 0, or 1 while the object is in the list of candidates, or, during a collection, the position
+plus 2 of the object's entry in the collector's table.
 
 ```rust
 struct Slot<T> {
     generation: u32,
     count: u32,                 // the references to a live object; 0 when dying or free
     link: Option<NonZeroU32>,   // the next dying or free slot's index plus one, so it takes 4 bytes
+    collector: u32,             // the loop collector's: 0, 1 for a candidate, or an entry plus 2
     object: Option<T>,          // None when free
 }
 
@@ -202,8 +206,12 @@ Two more rules hold for every finalizer:
   `lua` drops warnings until a script calls `warn("@on")` (ADR-0048: warnings go to a sink the host
   sets). PUC-Rio's `luaE_warnerror` sends the same text in pieces.
 
-Built in M2.10 as described here, for objects freed by counting; M2.17 adds the objects a loop
-collection queues. The code settled what the design left open:
+Built in M2.10 as described here, for objects freed by counting, and in M2.17 for the objects a
+loop collection queues, which wait for the next safe point of the call that ran the collection: the
+safe point after the instruction that called `collectgarbage`, or after the instruction whose safe
+point ran the schedule, or before `Vm::collect` returns. No instruction limit exists yet, so
+nothing stops a call between a collection and its finalizers; M3.2 keeps those a limit leaves for
+the next collection. The code settled what the design left open:
 
 - **Marking.** `Heap::set_metatable` marks a table when the metatable's `__gc` isn't `nil` at that
   moment, unless the table is marked already or the state is being dropped. The heap keeps a list of
@@ -224,6 +232,17 @@ collection queues. The code settled what the design left open:
   counts as one of the 200 nested calls of [`vm.md`](vm.md#metamethods), so one that a safe point
   meets at that limit gives the warning `error in __gc (C stack overflow)`. An error stops it,
   releases what its frames held, and becomes a warning; the script goes on.
+- **No collection inside a finalizer.** While a finalizer runs, the schedule runs no collection and
+  `Heap::collect` returns `false` without running one, as PUC-Rio Lua 5.5.1 runs no collector step
+  and makes `collectgarbage` return `fail` there (M2.17).
+- **Weak values first.** Before a finalizer runs, its object, the other objects waiting in the queue
+  behind it, and every object that only those reach leave every table of weak values, as §2.5.4 of
+  the manual says; they leave tables of weak keys only when they are freed (ADR-0049: §2.5.4 for
+  every finalized object). The VM finds what only they reach by the same trial deletion a
+  collection makes, with the queue's reference to each taken away, and the queue remembers which of
+  its objects have left, so a batch of finalizers takes one look. A state with no table of weak
+  values skips the look. The finalizers that run when the state is dropped take nothing out, as
+  `lua_close` takes nothing out.
 
 ### Recursion without a loop
 
@@ -286,6 +305,37 @@ counts in a table of its own, so the real counts never change during a collectio
 The collector needs no list of roots, because every place that holds a value holds a count. A value
 the host holds through the embedding API keeps its count, so the collector never frees it.
 
+Built in M2.17 as `Heap::collect` in `crates/vm/src/collector.rs`, as described here. The code
+settled what the design left open:
+
+- **Which objects.** Tables, Lua functions, native functions, and the cells of captured locals can
+  be in a loop, as `lunaferra_vm::Collectable` names them; a native function holds nothing yet,
+  but can be an ephemeron key. Strings and prototypes are never visited. Lists, tuples, sets, userdata,
+  and threads join when M2.18, M3.1, and M2.12 build them.
+- **The list of candidates.** A decrement that leaves an object's count above 0 records it, unless
+  its `collector` field says it is already in the list, or its count stays at `u32::MAX`. A full
+  list first drops the entries whose objects were freed, and grows by the memory spec's rule only
+  when more than half of it is left. A collection takes the whole list and frees its memory. A
+  weak table's store, which counts a weak part and gives the count back at once to check its handle,
+  records nothing.
+- **The table of trial counts.** Each visited object gets an entry: its count, less one for each
+  reference from a visited object, and its state. Its `collector` field names the entry while the
+  collection runs, so finding an object's entry takes no search, and a collection's working lists
+  live only while it runs, so they aren't counted. The collector follows references with lists of
+  its own, never recursion, so a loop of any length takes the same stack.
+- **Ephemerons.** An ephemeron entry's reference to its value counts once, when the first of its
+  table and its key is visited, and the value survives through the entry only once its table and
+  its key both do.
+- **Freeing.** The garbage is freed in the order of the memory spec's table of arenas, tables, Lua
+  functions, native functions, then cells, and by slot within each. Then the references it held to
+  objects that live on are released without recording them as candidates, because something
+  outside reaches each of them; the strings and prototypes it held are freed by counting.
+- **Finalizers.** The tables marked for finalization among the garbage, and every garbage object
+  they reach, through ephemeron entries too, are kept; the marked ones lose their marks and go to the
+  queue of pending finalizers, each with a counted reference, in the reverse of the order they were
+  marked. Once their finalizers have run, the next collection frees the loop, without a finalizer
+  unless `setmetatable` marked a table again.
+
 ### Schedule
 
 The collector runs only at safe points, and only in these cases:
@@ -301,7 +351,17 @@ The collector runs only at safe points, and only in these cases:
   counted, so none is freed; the finalizers this collection queues wait for the next safe point.
 
 `collectgarbage("stop")` turns off the runs by allocation count, and `collectgarbage("restart")`
-turns them back on. A collection with no candidates does nothing.
+turns them back on. A collection with no candidates frees nothing.
+
+Built in M2.17 for the first two cases; M3.2 builds the run before a memory error. The meter keeps
+the total of every charge since the heap was made, refunds left out, and the schedule compares it
+with the total and the bytes in use when the last collection ended. A new `Vm` starts the schedule
+from the bytes it counts once it has made its table of globals, and the interpreter checks it after
+each instruction, before it runs the finalizers that wait, so a scheduled collection's finalizers
+run at the same safe point. No scheduled collection runs while a finalizer does.
+`Heap::set_automatic`, `Heap::set_collector_param` with `CollectorParam::Pause`, and `Vm::collect`
+are the operations behind the first two cases, which M2.13's `collectgarbage` and M3.1's
+`lunaferra::Options` and `Lua::collect` give scripts and hosts.
 
 ### Determinism
 
@@ -323,7 +383,12 @@ freed and finalized in the same order.
   `Options::hash_seed`. Tables, functions, threads, and userdata used as keys hash by their
   handles, which slots reused in a fixed order make the same in every run (ADR-0020).
 - In tests, the VM can record a collection log: each collection's position in the instruction
-  count, the counted bytes before and after it, and the handles it freed, in order.
+  count, the counted bytes before and after it, and the handles it freed, in order. Built in M2.17:
+  `Heap::record_collections` starts it, `Heap::collections` returns each `lunaferra_vm::Collection`,
+  and a collection's text is one line, such as
+  `instruction 152: 9400 -> 8200 bytes, freed table 12.0 table 13.0`, where each object is its
+  kind, its slot, and its generation. The position is the number of instructions the interpreter
+  has run, the one that called `collectgarbage` included.
 
 ## Weak tables
 
@@ -332,14 +397,15 @@ handles. When the object a weak entry names is freed, its generation changes, an
 the entry as absent from then on. As in Lua, strings, numbers, and booleans are never removed from
 a weak table, so those entries stay counted.
 
-A table with weak keys and strong values is an ephemeron table. For the loop collector, Lunaferra
-treats each entry's value as referenced by the entry's key, not by the table. A value that refers
-back to its own key therefore doesn't keep the pair alive, as §2.5.4 of the manual requires. When a
-weak key is freed, its entry is removed and its value released at the next collection, or when the
-table next resizes, whichever comes first.
+A table with weak keys and strong values is an ephemeron table. For the loop collector, an entry
+whose key is an object keeps its value alive only while both the table and the key are alive, as
+§2.5.4 of the manual requires. A value that refers back to its own key therefore doesn't keep the
+pair alive, and neither does a table that only the values it holds reach. When a weak key is freed,
+its entry is removed and its value released at the next collection, or when the table next resizes,
+whichever comes first.
 
-Built in M2.10 as described here, apart from the collection, which M2.17 builds. The code settled
-what the design left open:
+Built in M2.10 as described here, and the collection in M2.17. The code settled what the design
+left open:
 
 - **When `__mode` counts.** A table's weak mode is read from its metatable's `__mode` when
   `Heap::set_metatable` gives it the metatable, as an object is marked for finalization then
@@ -356,11 +422,20 @@ what the design left open:
 - **Removal.** A dead entry is deleted when the table rehashes, before it counts its keys, so the new
   sizes are those PUC-Rio gives after its collector cleared the entry, and the counted part of the
   entry, a string key or a strong value, is released then.
-- **Objects being finalized.** An object that counting queued for finalization stays live, so it
-  stays in weak tables while its finalizer runs, and leaves them when it is freed. PUC-Rio removes it
-  from weak values before its finalizer runs, and from weak keys only after, as §2.5.4 of the manual
-  says, so a finalizer that reads a weak table of values can see its object there on Lunaferra and
-  not on PUC-Rio. M2.17 builds the §2.5.4 rules for the collector, and settles this case.
+- **Objects being finalized.** Until M2.17, an object that counting queued for finalization stayed
+  in weak tables while its finalizer ran. Since M2.17 it leaves the tables of weak values first,
+  whatever queued it, as "Finalizers" above says (ADR-0049).
+- **The list of weak tables.** The heap keeps a list of its weak tables, whose entries hold no
+  counts: `setmetatable`
+  adds a table whose mode becomes weak, making room first so that a refused allocation changes
+  nothing, and takes out one whose mode becomes strong. The collector reads it for the ephemeron
+  rule, and sweeps every table in it before and after each collection: it deletes their dead
+  entries and releases what those held. The sweep after a collection skips a part that names an
+  object the collection itself freed, since freeing it already let go of it. A table of weak values
+  therefore lets go of a strong key at the collection after its value went; when counting freed the
+  value earlier, that collection is the next one, so the key, and what only it reaches, can go one
+  collection earlier than on PUC-Rio Lua 5.5.1, which keeps a strong key through the collection that
+  clears its value.
 
 ## Memory accounting
 
@@ -425,6 +500,8 @@ Each task that builds a kind of object or a buffer records its charges here:
 | The queue of pending finalizers | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The list of open `<close>` variables | 8 bytes for each entry of its capacity: a slot | M2.10 |
 | The name of each metamethod event the heap looks up, such as `__index` | A string's charges, from the first lookup of the event until the heap is dropped | M2.10 |
+| The list of candidates for the loop collector | 16 bytes for each entry of its capacity, a value's charge for an object's kind and handle, until a collection frees the list (ADR-0049) | M2.17 |
+| The list of weak tables | 8 bytes for each entry of its capacity: a handle (ADR-0049) | M2.17 |
 
 The intern table's buckets grow by the rule above, before an entry would fill more than 3/4 of
 them, and never shrink. Like an arena's free slots, its empty buckets count nothing beyond the
@@ -454,7 +531,20 @@ of two of nodes, and every node counts, free or not.
 
 A script that calls `collectgarbage()` and then checks what was freed sees what it sees on PUC-Rio.
 A script that observes freeing without calling it can differ, because counting frees values earlier
-than PUC-Rio's collector does.
+than PUC-Rio's collector does, and so can a script whose weak table of values held a strong key
+whose value counting freed (see "Weak tables" above).
+
+Built in M2.17 as operations on the heap, which M2.13's `collectgarbage` calls with its argument
+checks: `Heap::collect`, `Heap::bytes`, `Heap::set_automatic` and `Heap::is_automatic`,
+`Heap::set_collector_mode`, and `Heap::collector_param` and `Heap::set_collector_param`. Inside a
+finalizer, `Heap::collect` runs nothing and returns `false`, so that `collectgarbage` can return
+`fail` there, as PUC-Rio Lua 5.5.1's does. A
+heap starts in the `"incremental"` mode, as PUC-Rio's library does; the standalone `lua` switches
+to `"generational"` when it starts. The parameters start at PUC-Rio Lua 5.5.1's values, 20 for
+`"minormul"`, 50 for `"majorminor"`, 70 for `"minormajor"`, and 200 for `"stepmul"`, apart from
+`"pause"`, which is 100, and `"stepsize"`, which is 20,800, 200 tables of Lunaferra's charge,
+where PUC-Rio's is 200 of its own `Table`, whose size depends on the target. Each is stored as
+given, where PUC-Rio rounds it to a byte of its own floating-point encoding.
 
 ## Dropping a state
 
@@ -505,24 +595,38 @@ under what limit these finalizers run.
   100,000 recursive local functions.
 - Invariant 3: tests build loops of each kind in the arena table, drop them, call
   `collectgarbage()`, and expect the heap back at its size before; `tests/conformance/gc.lua` does
-  the same through weak tables, with output recorded from PUC-Rio.
+  the same through weak tables, with output recorded from PUC-Rio. Built in M2.17:
+  `crates/vm/tests/collector.rs` frees 100,000 tables that each refer to themselves with one
+  collection and finds the heap at its size before, and frees loops of tables, Lua functions,
+  native functions, open and closed cells, and ephemerons.
 - Invariant 4: a property test builds random graphs of tables, holds random parts from registers,
   the registry, and the host, collects, and checks that exactly the unreachable objects are gone.
+  Built in M2.17 in `crates/vm/tests/collector.rs`, with tables of every weak mode: one collection
+  frees every table the roots never reached, and once more collections change nothing, the live
+  tables are exactly those that the roots reach in the heap as it is then, which a walk with `next`
+  finds without a reference to a freed table. A host-held table stands in for the registry, which
+  M3.1 builds.
 - Invariant 5: `crates/vm/tests/heap.rs` frees an object, reuses its slot, and reads, changes,
   counts, and releases through the old handle, expecting the internal error each time. A unit test
   in `crates/vm/src/arena.rs` retires a slot at the last generation.
 - Invariant 6: `crates/vm/tests/heap.rs` releases a chain of 10,000,000 objects, and drops an arena
   that holds one, each on a thread with 256 KiB of stack, which freeing would overflow if it
-  recursed. M2.17 adds a loop of the same length, for the collector.
+  recursed. M2.17 added `crates/vm/tests/collector.rs`'s collection of a loop of 1,000,000 tables
+  on the same stack, which a recursion a few thousand levels deep would overflow; a loop of
+  10,000,000 tables would take about 3 GB of memory while it is built, where each link of the chain
+  above is an object of 32 bytes, a sixth of a table with its array part.
 - Invariant 7: hostile-input tests allocate past limits of 0 bytes, 1 byte, and 1 MB, with and
   without garbage loops the emergency collection can free.
 - Invariant 8: the conformance runner records the collection log of each script twice with a fixed
   seed, and once with the JIT forced on, and compares them; the `differential` fuzz target does the
-  same on generated programs (M5.8).
+  same on generated programs (M5.8). Until M2.14, `crates/vm/tests/scripts.rs` runs each script it
+  runs twice with seed 0 and compares the two logs (ADR-0049).
 - Invariant 9: `tests/extensions/gc/` covers resurrection, re-marking, errors in finalizers, the
   order within a collection, and the order at state drop. Built in M2.10:
   `tests/extensions/gc/finalizers.lua` covers each of them but the order within a collection, which
-  M2.17 adds, and `crates/vm/tests/metamethods.rs` checks finalizers of each kind, their errors
+  M2.17 added in `tests/extensions/gc/order.lua`, with §2.5.4 for objects that counting queues in
+  `tests/extensions/gc/resurrected.lua`, and `crates/vm/tests/metamethods.rs` checks finalizers of
+  each kind, their errors
   and warnings, a table marked twice, the list of marks that drops what it no longer needs, and the
   order at state drop. `tests/extensions/gc/weak.lua` and `crates/vm/tests/metatables.rs` check
   weak tables of each mode, a mode set after `setmetatable`, and the removal of dead entries.
@@ -531,8 +635,9 @@ under what limit these finalizers run.
   checks that every ID it saw is distinct.
 - Invariant 13: `crates/vm/tests/heap.rs` checks that a fixed sequence of insertions and frees
   counts exactly the bytes its charges add up to. The conformance runner compares each script's
-  collection log with the log stored for it (M2.17), on every target in
-  [`../03-platforms.md`](../03-platforms.md).
+  collection log with the log stored for it in `tests/conformance/logs/`, on every target in
+  [`../03-platforms.md`](../03-platforms.md); until M2.14 builds it, `crates/vm/tests/scripts.rs`
+  compares the logs of the conformance scripts it runs (ADR-0049).
 - Invariant 14: `Arena::new` checks each object's charge against its slot at compile time, and the
   `compile_fail` example in its docs shows a charge that is too small failing to build. A unit test
   in `lunaferra-vm` compares each buffer element's charge with `size_of` of its type.

@@ -5,7 +5,7 @@
 -- reference/metamethods.out, which PUC-Rio Lua 5.5.1 printed for its twin,
 -- reference/metamethods.lua. Until then, `crates/vm/tests/scripts.rs` runs it through the VM, with
 -- test-written `setmetatable`, `getmetatable`, `rawget`, `rawset`, `rawequal`, `rawlen`, `next`,
--- `type`, and a `collectgarbage` that only lets the finalizers that wait run (ADR-0048).
+-- `type`, and a `collectgarbage` over the VM's loop collector (ADR-0048, ADR-0049).
 
 -- `__index`: a table, a chain of tables, and a function; `rawget` skips them.
 local Base = {kind = "base"}

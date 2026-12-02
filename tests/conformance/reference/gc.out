@@ -1,0 +1,18 @@
+true
+nil
+nil	nil	nil	nil
+nil	nil
+instance
+nil	nil
+true	true
+2
+1	nil	true
+before the collection
+finalize	marked second	false	nil
+finalize	marked first	false	a weak key
+after the collection	1
+after the next	0
+true	0	false
+0	true	number
+generational	incremental
+0	0

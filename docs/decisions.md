@@ -2584,3 +2584,74 @@ it is `Proposed`, and no code may depend on it.
     the state is dropped; or dropping them until M2.13.
 - **Revisit when:** a user reports a script that sets `__mode` after `setmetatable` and expects a
   weak table, or a host needs warnings in a form a closure can't give.
+
+## ADR-0049 — Check M2.17's scripts and collection logs in the VM's tests, follow §2.5.4 for every finalized object, and count the collector's lists
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Context:**
+  - M2.17 builds the loop collector ([`specs/memory.md`](specs/memory.md#the-loop-collector)). Its
+    `Verify` line runs `cargo test -p lunaferra --test conformance`, the runner that M2.14 builds,
+    and M2.14 depends on M2.17, so the line can't pass before M2.17 is ticked. Its scripts need
+    `collectgarbage`, which M2.13 builds, and it asks the runner to compare each script's collection
+    log with a stored one. M2.9 and M2.10 met the same problem, and ADR-0047 and ADR-0048 (their
+    scripts checked in the VM's tests) ran their scripts in `crates/vm/tests/scripts.rs`.
+  - §2.5.4 of the Lua 5.5 manual says that resurrected objects, those being finalized and those
+    only they reach, leave weak values before their finalizers run, and leave weak keys only at the
+    next collection after. On 2026-12-02 a finalizer on PUC-Rio Lua 5.5.1 found its object gone from
+    a table of weak values and still in a table of weak keys, after `collectgarbage()`. M2.10's
+    counting kept a finalized object in both until it was freed, and left this case to M2.17.
+  - The collector records each candidate in a list, and needs a list of the state's weak tables:
+    the ephemeron rule of [`specs/memory.md`](specs/memory.md#weak-tables) keeps an entry's value
+    alive only while its table and its key both are, which only a look at every table with weak
+    keys finds, and a collection removes the dead entries of every weak table. The memory spec
+    counts every allocation a state makes, so that the memory limit bounds it, and the VM's tests
+    assert exact counts of bytes.
+  - On 2026-12-02 the agent asked the owner three questions: how M2.17 checks its scripts and logs,
+    which rule finalized objects follow in weak tables, and whether the collector's lists count.
+- **Decision** (the owner chose the first answer to each of the three questions on 2026-12-02):
+  - **The scripts and logs are checked in the VM's tests.** `crates/vm/tests/scripts.rs` runs
+    `tests/conformance/gc.lua` and the new scripts in `tests/extensions/gc/` through `Vm`, with a
+    test-written `collectgarbage` over the VM's operation for each option; M2.13 builds the library
+    function, with its argument checks. The VM records collection logs. The logs of the conformance
+    scripts the VM's tests run are stored in `tests/conformance/logs/`, each script runs twice with
+    seed 0, and both runs must match the stored log; running the tests with
+    `LUNAFERRA_RECORD_LOGS=1` writes the logs again. M2.17's `Verify` line becomes
+    `cargo test -p lunaferra-vm --locked`, and M2.14's runner takes the scripts and logs over and
+    stores the logs of the other conformance scripts.
+  - **Finalized objects follow §2.5.4, whatever queued them.** Before a finalizer runs, its object
+    and every object only finalized objects reach leave every table of weak values; they leave
+    tables of weak keys when they are freed. This holds for objects that counting queues and for
+    those a collection queues. The finalizers that run when a state is dropped remove nothing, as
+    `lua_close` removes nothing.
+  - **The collector's lists count.** The list of candidates counts 16 bytes for each entry of its
+    capacity, a value, and a collection frees it; the list of weak tables counts 8 bytes for each
+    entry, a handle. The tests whose expected bytes change are listed with the change that makes
+    them.
+- **Consequences:**
+  - Good: M2.17 is checked and ticked in its milestone's order, and M2.18 and M2.11 are unblocked.
+  - Good: a stored log catches a change in what a script allocates, frees, or counts, from M2.17 on.
+  - Good: a finalizer sees weak tables as it does on PUC-Rio Lua 5.5.1, so the intended difference
+    that M2.10 recorded is gone.
+  - Good: the memory limit bounds the lists that grow between collections.
+  - Bad: until M2.14, the scripts run with test-written functions, and the logs hold the
+    instructions of the test's own setup, so the runner records them again.
+  - Bad: before each batch of finalizers, the VM looks at every entry of every table of weak values,
+    and at what the finalized objects reach, which costs time when a state keeps large weak caches
+    and finalizes often. A state with no table of weak values pays nothing.
+  - Bad: a state's bytes include the list of candidates between collections, so a program that
+    drops copies of its references counts more than it did after M2.10.
+  - Follow-up: M2.13 builds `collectgarbage` on the VM's operations; M2.14's runner runs `gc.lua`
+    and the gc extension scripts, compares the stored logs, and records the logs of the rest; M3.1
+    gives hosts `Lua::collect` and the collector's options.
+- **Alternatives considered:**
+  - For the checks, moving the stored logs and their comparison to M2.14, which leaves the counted
+    bytes unguarded until then.
+  - For §2.5.4, keeping Lunaferra's rule, so a finalized object stays in weak keys and values until
+    it is freed, as a new intended difference; or PUC-Rio's rule only for the objects a collection
+    queues.
+  - For the lists, not counting them, as the compiler's working memory isn't counted, which leaves
+    them outside the memory limit.
+- **Revisit when:** a host measures more time in the look at weak tables before finalizers than in
+  the finalizers themselves, or M2.14's runner prints something different from what the VM's tests
+  printed for the same script.

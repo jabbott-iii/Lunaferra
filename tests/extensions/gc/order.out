@@ -1,0 +1,16 @@
+before the collection
+finalize	d
+finalize	c
+finalize	b
+finalize	a
+after the collection
+finalize	g
+back	g
+gone without a finalizer
+inside a finalizer	nil
+stopped	false
+finalize	f
+collected
+previous pause	100
+finalize	e
+after the scheduled collection

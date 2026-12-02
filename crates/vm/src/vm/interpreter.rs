@@ -81,11 +81,15 @@ fn back(pc: usize, count: u16) -> usize {
 
 impl Vm {
     /// Runs `frame`, and the frames it calls, until it returns, and returns the number of results
-    /// it left at its function's slot. After each instruction, a safe point, the finalizers that
+    /// it left at its function's slot. After each instruction, a safe point, a loop collection
+    /// runs when the schedule by allocation count calls for one, and then the finalizers that
     /// wait run.
     pub(super) fn execute(&mut self, mut frame: Frame) -> Result<usize, Error> {
         loop {
-            if let Some(results) = self.step(&mut frame)? {
+            let stepped = self
+                .step(&mut frame)
+                .and_then(|done| self.collect_if_due().map(|()| done));
+            if let Some(results) = stepped? {
                 return Ok(results);
             }
             if self.heap.has_finalizers() {
@@ -94,9 +98,19 @@ impl Vm {
         }
     }
 
+    /// Runs one loop collection when the schedule by allocation count calls for one.
+    fn collect_if_due(&mut self) -> Result<(), Error> {
+        if self.heap.collection_due() {
+            self.heap.collect().map(drop)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Runs the running frame's next instruction. Returns the number of results when it returned
     /// from the frame the host called.
     fn step(&mut self, frame: &mut Frame) -> Result<Option<usize>, Error> {
+        self.heap.collector.instructions = self.heap.collector.instructions.saturating_add(1);
         let instruction = self.fetch(frame)?;
         match instruction {
             Instruction::Move { dst, src } => self
@@ -995,7 +1009,7 @@ impl Vm {
             Err(error) => {
                 let mut released = Ok(());
                 for cell in cells {
-                    released = released.and(self.heap.cells.decrement(cell));
+                    released = released.and(self.heap.decrement_cell(cell, true));
                 }
                 // Releasing `nil` frees every object that reached a count of 0.
                 released.and(self.heap.release(Value::Nil)).and(Err(error))

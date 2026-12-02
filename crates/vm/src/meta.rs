@@ -207,7 +207,20 @@ impl Heap {
             })
         });
         fields.and_then(|(mode, gc)| {
-            self.with_table(table, |table, cx, _| table.reweigh(mode, cx))
+            // The list of weak tables gains the table when its mode becomes weak, and loses it
+            // when its mode becomes strong. Its room is made first, so that a refused allocation
+            // changes nothing.
+            let listed = self
+                .tables
+                .get(table)
+                .is_ok_and(|table| table.mode() != Mode::Strong);
+            let weak = mode != Mode::Strong;
+            let room = if weak && !listed {
+                self.reserve_weak()
+            } else {
+                Ok(())
+            };
+            room.and_then(|()| self.with_table(table, |table, cx, _| table.reweigh(mode, cx)))
                 .and_then(|(counted, uncounted)| {
                     let mut changed = counted
                         .into_iter()
@@ -218,6 +231,11 @@ impl Heap {
                             mode,
                         }))
                     });
+                    match (listed, weak) {
+                        (false, true) => self.list_weak(table),
+                        (true, false) => self.unlist_weak(table),
+                        (false, false) | (true, true) => {}
+                    }
                     for part in uncounted {
                         changed = changed.and(self.decrement(part));
                     }

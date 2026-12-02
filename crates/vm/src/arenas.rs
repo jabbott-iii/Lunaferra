@@ -98,8 +98,8 @@ pub trait Arenas {
 
     /// Drops the counted reference `reference`, and frees each object whose count then reaches 0,
     /// without recursion. Objects that refer to each other in a loop keep their counts above 0, so
-    /// they stay until their arena is dropped, or until the loop collector, which M2.17 builds,
-    /// frees them.
+    /// they stay until their arena is dropped, or, in a [`Heap`](crate::Heap), until a loop
+    /// collection frees them.
     ///
     /// # Errors
     ///

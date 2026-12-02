@@ -1,18 +1,24 @@
-//! Runs the conformance and extension scripts of the operators and the metamethods through the VM,
-//! until the conformance runner of M2.14 runs every script with the base library (ADR-0047 and
-//! ADR-0048: M2.9's and M2.10's scripts are checked in the VM's tests). Each test compiles a
-//! script, runs it in a state whose globals hold base functions of the test's own, drops the
-//! state, and compares what the script printed with its `.out` file, byte for byte: for a
-//! conformance script, the output PUC-Rio Lua 5.5.1 printed for its twin; for an extension script,
-//! the output written from the language spec.
+//! Runs the conformance and extension scripts of the operators, the metamethods, and the loop
+//! collector through the VM, until the conformance runner of M2.14 runs every script with the base
+//! library (ADR-0047, ADR-0048, and ADR-0049: M2.9's, M2.10's, and M2.17's scripts are checked in
+//! the VM's tests). Each test compiles a script, runs it in a state whose globals hold base
+//! functions of the test's own, drops the state, and compares what the script printed with its
+//! `.out` file, byte for byte: for a conformance script, the output PUC-Rio Lua 5.5.1 printed for
+//! its twin; for an extension script, the output written from the language spec.
+//!
+//! Each script runs twice, with hash seed 0, and both runs must give the same collection log. A
+//! conformance script's log must also match the one stored in `tests/conformance/logs/`, one line
+//! for each collection, as [`Collection`] writes it. Running the tests with
+//! `LUNAFERRA_RECORD_LOGS=1` writes the stored logs again instead; read the difference before
+//! committing them.
 //!
 //! The test's `print` writes its arguments as the base library's will, separated by tabs and
 //! ended by a line feed, and its `tostring` gives the same text. Both take only `nil`, booleans,
 //! numbers, and strings, whose text needs no object ID; the scripts print nothing else. Its
 //! `setmetatable`, `getmetatable`, `rawget`, `rawset`, `rawequal`, `rawlen`, `next`, and `type`
 //! do what the base library's do for the values the scripts give them, without checking their
-//! arguments, and its `collectgarbage` does nothing but return 0: the finalizers that wait run at
-//! the safe point after its call, and every other object is freed when its last reference goes. A
+//! arguments. Its `collectgarbage` runs each option on the VM's loop collector, as the memory spec's
+//! `collectgarbage` describes: a collection's finalizers run at the safe point after its call. A
 //! warning goes to the output as `lua` writes one to standard error, after `Lua warning: `.
 
 use std::cell::RefCell;
@@ -20,7 +26,10 @@ use std::path::PathBuf;
 
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
-use lunaferra_vm::{Arenas, Error, Handle, Heap, NativeCall, NativeFunction, Value, Vm};
+use lunaferra_vm::{
+    Arenas, Collection, CollectorMode, CollectorParam, Error, Handle, Heap, NativeCall,
+    NativeFunction, Value, Vm,
+};
 
 thread_local! {
     /// What the running script printed. Each test runs on a thread of its own.
@@ -150,10 +159,86 @@ fn type_of(call: &mut NativeCall<'_>) -> Result<(), Error> {
     call.push(string)
 }
 
-/// Returns 0, as `collectgarbage()` does. The finalizers that wait run at the safe point after
-/// the call.
+/// Returns the name of `mode`, as `collectgarbage` gives it.
+const fn mode_name(mode: CollectorMode) -> &'static [u8] {
+    match mode {
+        CollectorMode::Incremental => b"incremental",
+        CollectorMode::Generational => b"generational",
+    }
+}
+
+/// Returns the parameter that `name` names in `collectgarbage("param", name)`.
+fn param(name: &[u8]) -> Result<CollectorParam, Error> {
+    match name {
+        b"minormul" => Ok(CollectorParam::MinorMul),
+        b"majorminor" => Ok(CollectorParam::MajorMinor),
+        b"minormajor" => Ok(CollectorParam::MinorMajor),
+        b"pause" => Ok(CollectorParam::Pause),
+        b"stepmul" => Ok(CollectorParam::StepMul),
+        b"stepsize" => Ok(CollectorParam::StepSize),
+        _ => Err(Error::NotIndexable("an unknown parameter")),
+    }
+}
+
+/// Returns the bytes of the string at argument `index`, or `default` when it is `nil`.
+fn string_argument(
+    call: &mut NativeCall<'_>,
+    index: usize,
+    default: &[u8],
+) -> Result<Vec<u8>, Error> {
+    match argument(call, index) {
+        Value::String(handle) => call.heap().string_bytes(handle).map(<[u8]>::to_vec),
+        _ => Ok(default.to_vec()),
+    }
+}
+
+/// Runs the option its first argument names, `"collect"` by default, on the VM's loop collector,
+/// as the memory spec's `collectgarbage` describes. `"collect"` returns 0, or `nil` inside a
+/// finalizer, where no collection runs, as PUC-Rio Lua 5.5.1's returns `fail` there. The
+/// finalizers a collection queues run at the safe point after the call.
 fn collectgarbage(call: &mut NativeCall<'_>) -> Result<(), Error> {
-    call.push(Value::Integer(0))
+    let option = string_argument(call, 0, b"collect")?;
+    let result = match option.as_slice() {
+        b"collect" => {
+            if call.heap().collect()? {
+                Value::Integer(0)
+            } else {
+                Value::Nil
+            }
+        }
+        b"step" => Value::Boolean(call.heap().collect()?),
+        b"count" => {
+            let bytes = u32::try_from(call.heap().bytes()).expect("a script's heap is small");
+            Value::Float(f64::from(bytes) / 1024.0)
+        }
+        b"isrunning" => Value::Boolean(call.heap().is_automatic()),
+        b"stop" | b"restart" => {
+            call.heap().set_automatic(option == b"restart");
+            Value::Integer(0)
+        }
+        b"incremental" | b"generational" => {
+            let mode = if option == b"incremental" {
+                CollectorMode::Incremental
+            } else {
+                CollectorMode::Generational
+            };
+            let previous = call.heap().set_collector_mode(mode);
+            call.heap().create_string(mode_name(previous))?
+        }
+        b"param" => {
+            let param = param(&string_argument(call, 1, b"")?)?;
+            let previous = match argument(call, 2) {
+                Value::Integer(value) => {
+                    let value = u32::try_from(value).expect("a parameter fits");
+                    call.heap().set_collector_param(param, value)
+                }
+                _ => call.heap().collector_param(param),
+            };
+            Value::Integer(i64::from(previous))
+        }
+        _ => return Err(Error::NotIndexable("an unknown option")),
+    };
+    call.push(result)
 }
 
 /// The native functions the scripts call by name.
@@ -178,8 +263,8 @@ fn path(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// Compiles and runs the script `script`, and returns what it printed.
-fn run(script: &str) -> Vec<u8> {
+/// Compiles and runs the script `script`, and returns what it printed and its collection log.
+fn run(script: &str) -> (Vec<u8>, Vec<Collection>) {
     let source = std::fs::read(path(script)).expect("the script exists");
     let lexed = lex(
         &source,
@@ -193,6 +278,7 @@ fn run(script: &str) -> Vec<u8> {
     let prototype = compile(&source, &lexed, &tree).expect("the script compiles");
 
     let mut vm = Vm::with_seed(0).expect("a state");
+    vm.heap_mut().record_collections();
     let Value::Table(globals) = vm.globals() else {
         unreachable!("the globals are a table");
     };
@@ -216,46 +302,76 @@ fn run(script: &str) -> Vec<u8> {
     let results = vm.call(chunk, &[]).expect("the script runs to its end");
     assert_eq!(results, []);
     vm.heap_mut().release(chunk).expect("a release");
+    let log = vm.heap().collections().to_vec();
     // Dropping the state runs the finalizers of the tables still marked, which may print.
     drop(vm);
-    PRINTED.with_borrow_mut(std::mem::take)
+    (PRINTED.with_borrow_mut(std::mem::take), log)
 }
 
-/// Checks that `script` prints the bytes of `expected`, and shows both as text when they differ.
+/// Checks that `script` prints the bytes of `expected`, and shows both as text when they differ,
+/// in each of two runs, which must give the same collection log. Returns the log as text.
 #[track_caller]
-fn prints(script: &str, expected: &str) {
-    let printed = run(script);
+fn prints(script: &str, expected: &str) -> String {
     let expected = std::fs::read(path(expected)).expect("the output exists");
+    let runs = [run(script), run(script)];
+    for (printed, _) in &runs {
+        assert_eq!(
+            String::from_utf8_lossy(printed),
+            String::from_utf8_lossy(&expected),
+            "{script}"
+        );
+        assert_eq!(*printed, expected, "{script}");
+    }
     assert_eq!(
-        String::from_utf8_lossy(&printed),
-        String::from_utf8_lossy(&expected),
-        "{script}"
+        runs[0].1, runs[1].1,
+        "{script}: two runs gave different logs"
     );
-    assert_eq!(printed, expected, "{script}");
+    runs[0]
+        .1
+        .iter()
+        .map(|collection| format!("{collection}\n"))
+        .collect()
+}
+
+/// Checks that the conformance script `name` prints what PUC-Rio Lua 5.5.1 printed for its twin,
+/// and that its collection log matches the one stored for it, or stores it when
+/// `LUNAFERRA_RECORD_LOGS` is set.
+#[track_caller]
+fn conforms(name: &str) {
+    let log = prints(
+        &format!("conformance/{name}.lua"),
+        &format!("conformance/reference/{name}.out"),
+    );
+    let stored = path(&format!("conformance/logs/{name}.log"));
+    if std::env::var_os("LUNAFERRA_RECORD_LOGS").is_some() {
+        std::fs::write(&stored, &log).expect("the log is written");
+    }
+    let expected = std::fs::read_to_string(&stored).expect("the stored log exists");
+    assert_eq!(
+        log, expected,
+        "{name}: the collection log differs from the stored one; if the change is meant, record \
+         it again with LUNAFERRA_RECORD_LOGS=1 and read the difference"
+    );
 }
 
 #[test]
 fn arithmetic_prints_what_puc_rio_printed_for_its_twin() {
-    prints(
-        "conformance/arithmetic.lua",
-        "conformance/reference/arithmetic.out",
-    );
+    conforms("arithmetic");
 }
 
 #[test]
 fn tostring_prints_what_puc_rio_printed_for_its_twin() {
-    prints(
-        "conformance/tostring.lua",
-        "conformance/reference/tostring.out",
-    );
+    conforms("tostring");
 }
 
 #[test]
 fn metamethods_print_what_puc_rio_printed_for_their_twin() {
-    prints(
-        "conformance/metamethods.lua",
-        "conformance/reference/metamethods.out",
-    );
+    conforms("metamethods");
+}
+
+#[test]
+fn loops_are_collected_as_puc_rio_collected_their_twins() {
+    conforms("gc");
 }
 
 #[test]
@@ -268,6 +384,19 @@ fn the_finalizers_extension_prints_its_written_output() {
     prints(
         "extensions/gc/finalizers.lua",
         "extensions/gc/finalizers.out",
+    );
+}
+
+#[test]
+fn the_collection_order_extension_prints_its_written_output() {
+    prints("extensions/gc/order.lua", "extensions/gc/order.out");
+}
+
+#[test]
+fn the_resurrection_extension_prints_its_written_output() {
+    prints(
+        "extensions/gc/resurrected.lua",
+        "extensions/gc/resurrected.out",
     );
 }
 
