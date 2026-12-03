@@ -862,6 +862,18 @@ fn collecting_from_the_host_runs_the_waiting_finalizers_then_its_own() {
 }
 
 #[test]
+fn a_collection_asked_for_inside_a_finalizer_runs_nothing() {
+    let mut vm = state();
+    run(
+        &mut vm,
+        "local t = setmetatable({}, {__gc = function() say('inside', collect()) end}) \
+         t = nil \
+         say('outside', collect())",
+    );
+    assert_eq!(said(), ["inside false", "outside true"]);
+}
+
+#[test]
 fn the_schedule_collects_once_the_bytes_allocated_pass_the_pause() {
     let source = "local function loops()
                     for i = 0, 2000 do

@@ -2,8 +2,8 @@
 -- arguments from position i on, and from the end for a negative i, and `ipairs` visits t[0],
 -- t[1], and so on, to the first nil. A position is an integer: a numeric string, which PUC-Rio Lua
 -- would convert, raises the wrong-type error, and so does a float, even one with an integer value
--- (ADR-0024). The expected output, positions.out, is written from the standard library spec.
--- Until the conformance runner of M2.14 runs it, `crates/stdlib/tests/scripts.rs` does (ADR-0054).
+-- (ADR-0024). The expected output, positions.out, is written from the standard library spec, and
+-- the conformance runner compares it with what this script prints (ADR-0054).
 
 -- select from the start, and past the end.
 print(select(0, "a", "b", "c"))

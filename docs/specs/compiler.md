@@ -425,9 +425,10 @@ Hints never change what the bytecode does.
 
 ## Tests
 
-- Invariants 1 and 2: the conformance runner verifies and compiles each script twice. Until it
-  runs (M2.14), and until M3.12 builds the verifier, `crates/compiler/tests/generate.rs` compiles
-  each of its sources, and each script in `tests/conformance/`, twice, compares the prototypes,
+- Invariants 1 and 2: once M3.12 builds the verifier, the conformance runner, which runs each
+  script twice since M2.14, verifies each script too. Until then,
+  `crates/compiler/tests/generate.rs` compiles each of its sources, and each script in
+  `tests/conformance/`, twice, compares the prototypes,
   and checks each against the verifier's rules: every register within the frame, every constant,
   upvalue, and child there, every `EXTRA` word after the instruction that takes it, every jump
   within the code and never onto an `EXTRA` word, each loop's instructions jumping to each other,
@@ -445,8 +446,9 @@ Hints never change what the bytecode does.
   also checks `math.mininteger // -1`, `1 // 0`, `2 ** 63`, `-1 >> 1`, and `1 << -1`.
   `crates/vm/tests/folding.rs` runs the same comparison through the VM's operators, on 5,000
   generated expressions, folded and unfolded (M2.9).
-- Invariant 5: `tests/conformance/compile_errors.lua` loads each error case with `load` and prints
-  the message (M2.14). Until then, `crates/compiler/tests/errors.rs` and
+- Invariant 5: `tests/conformance/compile_errors.lua`, which no task has written yet, will load each
+  error case with `load` and print the message, and the conformance runner of M2.14 will run it.
+  Until then, `crates/compiler/tests/errors.rs` and
   `crates/compiler/tests/hostile_names.rs` check each message and line against the ones PUC-Rio
   Lua 5.5.1 printed for the same sources on 2026-11-30, and `crates/compiler/tests/generate.rs`
   checks those of the limits on registers, local variables, returns, and multiple results, in

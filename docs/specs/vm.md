@@ -332,7 +332,7 @@ settled what the design left open:
   as `Vm::load` does, with a chosen `_ENV`, or returns `Error::Syntax` with PUC-Rio Lua 5.5.1's
   message for its first error: `input:1: unexpected symbol near '='`, the chunk named as
   `luaO_chunkid` writes it, or `C stack overflow` alone for nesting too deep. The VM depends on the
-  two crates for this; base `load` uses it, and M2.14's `Lua::load` will (ADR-0054). It reads a
+  two crates for this; base `load` and the embedding API's `Lua::load` use it (ADR-0054). It reads a
   source with the default limits until M3.2 gives the state its own.
 - **The registry and the sinks.** `Vm::registry` makes a table the first time it is asked for and
   holds it until the state is dropped, as PUC-Rio's registry holds the standard library's own
@@ -786,21 +786,21 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 ## Tests
 
 - Invariants 1, 4, and 5: the conformance scripts, which print error messages caught with `pcall`
-  and lengths of tables with holes. Until the conformance runner of M2.14,
-  `crates/vm/tests/tables.rs` builds the tables of `tests/conformance/length.lua` through the
-  heap's API and compares each `#` with the twin's recorded output, under four seeds, and
-  `crates/vm/tests/scripts.rs` runs `tests/conformance/arithmetic.lua`,
-  `tests/conformance/tostring.lua`, and, since M2.11, `tests/conformance/errors.lua` through the VM,
-  with a `print` of its own, and compares what each prints with its twin's recorded output
-  (ADR-0047, ADR-0051). Unit tests in
+  and lengths of tables with holes. The conformance runner, `crates/lunaferra/tests/conformance.rs`,
+  runs `tests/conformance/length.lua`, `tests/conformance/arithmetic.lua`,
+  `tests/conformance/tostring.lua`, and `tests/conformance/errors.lua` with the base library and
+  compares what each prints with its twin's recorded output (ADR-0055: every script runs through
+  the embedding API). `crates/vm/tests/tables.rs` also builds the tables of `length.lua` through
+  the heap's API and compares each `#` with the twin's recorded output, under four seeds. Unit
+  tests in
   `crates/vm/src/table.rs` check node layouts, sizes after a rehash, each path of `#`, and the
   float hash against the values PUC-Rio Lua 5.5.1's code gives.
 - Invariant 2: the `interpreter` fuzz target runs generated programs under instruction and memory
   limits (M2.16). `crates/vm/tests/hostile_code.rs` runs prototypes built by hand that break each
   rule of the verifier that the interpreter meets, and checks that each raises
   `Error::InvalidCode` or reads `nil`.
-- Invariant 3: `tests/conformance/tail_calls.lua`, once the conformance runner of M2.14 runs it,
-  and a unit test that measures the frame count. Built in M2.8:
+- Invariant 3: `tests/conformance/tail_calls.lua`, once a task writes it for the conformance
+  runner, and a unit test that measures the frame count. Built in M2.8:
   `a_chain_of_tail_calls_suspends_no_frame` in `crates/vm/src/vm.rs` runs a chain of 150 tail
   calls and checks that no frame waits, and
   `ten_million_tail_calls_in_a_loop_use_the_stack_of_one` in `crates/vm/tests/interpreter.rs`
@@ -830,14 +830,14 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   gives, `__gc` and `__mode` after `collectgarbage()` included, compared with its twin's recorded
   output, and `tests/extensions/metamethods.lua`, `tests/extensions/truth.lua`, and the scripts in
   `tests/extensions/gc/` print their written output for `__contains`, `__bool`, finalizers, and weak
-  tables, all run by `crates/vm/tests/scripts.rs` (ADR-0048). `crates/vm/tests/metamethods.rs`
+  tables, all run by the conformance runner (ADR-0048). `crates/vm/tests/metamethods.rs`
   checks native metamethods, each error and limit above, `__close` on every exit, and finalizers'
   errors and order, and `crates/vm/tests/metatables.rs` checks the heap's metatables of each type
   and its weak tables.
 - The operators: unit tests in `crates/vm/src/number.rs` check each edge case of the operators on
   numbers above, `crates/vm/tests/operators.rs` runs each operator in the interpreter and checks
   each error of the table above, and `tests/extensions/operators.lua` and
-  `tests/extensions/truth.lua`, which `crates/vm/tests/scripts.rs` runs, print their written
+  `tests/extensions/truth.lua`, which the conformance runner runs, print their written
   output. `crates/vm/tests/folding.rs` runs 5,000 generated constant expressions twice, folded by
   the compiler and with every operation run by the VM, and compares the values or errors
   (ADR-0045).
@@ -848,12 +848,12 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   that raises an error, after which two more rounds end with the same bytes. It checks the charges,
   the collection log's names, the weak tables, and the limits of 2^31 values and 200 levels, and
   runs the property test of [`language.md`](language.md#tests)'s invariant 10.
-  `tests/extensions/collections.lua`, which `crates/vm/tests/scripts.rs` runs with a test-written
+  `tests/extensions/collections.lua`, which the conformance runner runs with the base library's
   `set`, prints its written output, and `crates/vm/tests/hostile_code.rs` runs `APPEND` and `TUPLE`
   of values that aren't lists, and `TUPLE` of a list another register holds.
 - Invariants 16 and 17, and the rest of [Errors](#errors): `tests/conformance/errors.lua` prints
   each message `pcall` and `xpcall` catch, `error`'s values and levels, handlers, and `__close` on
-  an error, which `crates/vm/tests/scripts.rs` compares with its twin's recorded output (ADR-0051).
+  an error, which the conformance runner compares with its twin's recorded output (ADR-0051).
   `crates/vm/tests/errors.rs` checks each error's kind, position, and variable, the names of
   Lunaferra's own errors and of each metamethod, errors from native functions, `position` at each
   kind of frame, protected calls the host makes, internal errors passing through, the limits of 200

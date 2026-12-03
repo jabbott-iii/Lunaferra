@@ -3,9 +3,9 @@
 -- The loops print floats over many exponents, made by multiplying and dividing, which give the
 -- same bits in both languages. No NaN is printed: PUC-Rio prints its sign, which depends on the
 -- processor, while Lunaferra writes every NaN as `nan` (ADR-0028), which
--- ../extensions/operators.lua checks. The conformance runner (M2.14) will compare what this script
--- prints with reference/tostring.out, which PUC-Rio Lua 5.5.1 printed for its twin,
--- reference/tostring.lua. Until then, `crates/vm/tests/scripts.rs` runs it through the VM.
+-- ../extensions/operators.lua checks. The conformance runner compares what this script prints
+-- with reference/tostring.out, which PUC-Rio Lua 5.5.1 printed for its twin,
+-- reference/tostring.lua.
 
 print(0, -1, 9223372036854775807, -9223372036854775807 - 1, 0x10, 0xff, 1e2 // 1)
 print(0.0, -0.0, 1.0, -1.5, 100.0, 1e15, 1e16, 123456789012.0, 9007199254740992.0)

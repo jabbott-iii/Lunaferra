@@ -4,8 +4,8 @@
 -- truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression, and prints what
 -- each decided. An empty list, tuple, or set is false too, and one that holds `nil` is true. Lua
 -- 5.5 has no counterpart to compare with, so truth.out holds the output written from the language
--- spec's "Truth". Until the conformance runner (M2.14) runs it, `crates/vm/tests/scripts.rs` runs
--- this script through the VM.
+-- spec's "Truth", which the conformance runner compares with what this script prints. `set` is the
+-- base library's (ADR-0055).
 
 local function places(name, v)
   local by_if = false

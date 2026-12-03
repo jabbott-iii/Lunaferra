@@ -2,9 +2,9 @@
 -- and indexes, `in`, `==`, the orderings, `+`, `*`, and the set operators, tuples as keys by value,
 -- the generic `for` over each, the metamethods of their elements, and the loop collector freeing a
 -- list that holds itself. Lua 5.5 has no counterpart to compare with, so collections.out holds the
--- output written from the language spec's "Lists, tuples, and sets". Until the conformance runner
--- (M2.14) runs it, `crates/vm/tests/scripts.rs` runs this script through the VM, with a `set` of its
--- own that builds a set from a list, as the base library's will (M3.15).
+-- output written from the language spec's "Lists, tuples, and sets", which the conformance runner
+-- compares with what this script prints. `set` is the base library's, built ahead of the
+-- collection libraries of M3.15 (ADR-0055).
 
 -- A list holds `nil` and has an exact length; a negative index counts from the end.
 local xs = [3, 1, 2, nil]

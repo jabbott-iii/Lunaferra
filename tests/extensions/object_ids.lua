@@ -2,8 +2,8 @@
 -- `print`, and f-strings write a table, a function, or a thread as its type, or its metatable's
 -- `__name`, then `: #` and its ID. An object gets the state's next ID the first time its text is
 -- asked for, and keeps it; IDs start at 1, and no ID is given twice, even after its object is
--- freed. The expected output, object_ids.out, is written from the standard library spec. Until
--- the conformance runner of M2.14 runs it, `crates/stdlib/tests/scripts.rs` does (ADR-0054).
+-- freed. The expected output, object_ids.out, is written from the standard library spec, and the
+-- conformance runner compares it with what this script prints (ADR-0054).
 
 local first = {}
 print(first)

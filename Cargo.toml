@@ -39,6 +39,7 @@ members = [
 lunaferra-bytecode = { path = "crates/bytecode", version = "0.1.0" }
 lunaferra-compiler = { path = "crates/compiler", version = "0.1.0" }
 lunaferra-math = { path = "crates/math", version = "0.1.0" }
+lunaferra-stdlib = { path = "crates/stdlib", version = "0.1.0" }
 lunaferra-syntax = { path = "crates/syntax", version = "0.1.0" }
 lunaferra-testkit = { path = "crates/testkit" }
 lunaferra-vm = { path = "crates/vm", version = "0.1.0" }

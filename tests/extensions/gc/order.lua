@@ -4,8 +4,8 @@
 -- later collection frees it without a finalizer; a collection inside a finalizer runs nothing; and
 -- the schedule by allocation count runs collections without `collectgarbage()`, until
 -- `collectgarbage("stop")`. The schedule's points differ from PUC-Rio Lua 5.5.1's, so order.out
--- holds the output written from the memory spec. Until the conformance runner (M2.14) runs it,
--- `crates/vm/tests/scripts.rs` runs it through the VM (ADR-0049).
+-- holds the output written from the memory spec, which the conformance runner compares with what
+-- this script prints (ADR-0049).
 
 local gc = {__gc = function(o) print("finalize", o.name) end}
 

@@ -1,7 +1,7 @@
 //! Tests of the base library that its scripts can't make: the cases where Lunaferra differs from
 //! PUC-Rio Lua 5.5.1 on purpose, such as Python's truth in `assert` and arguments that convert
-//! nothing, the values Lua code can't make, such as a set or a coroutine before their libraries,
-//! and the state a host sets up, such as the registry's `_LOADED`. Each runs Lunaferra source in a
+//! nothing, the values Lua code can't make, such as a coroutine before its library, `set`, which
+//! Lunaferra adds, and the state a host sets up, such as the registry's `_LOADED`. Each runs Lunaferra source in a
 //! state with the base library, through `Vm::load_text`, and checks what it printed or the error
 //! it raised.
 
@@ -11,18 +11,6 @@ use std::rc::Rc;
 use lunaferra_stdlib::open_base;
 use lunaferra_vm::{Arenas, Error, NativeCall, NativeFunction, Value, Vm};
 
-/// Returns a set of its arguments.
-fn set(call: &mut NativeCall<'_>) -> Result<(), Error> {
-    let members = call.arguments().to_vec();
-    let set = call.heap().create_set(members.len())?;
-    if let Value::Set(handle) = set {
-        for member in members {
-            call.heap().set_add(handle, member)?;
-        }
-    }
-    call.push(set)
-}
-
 /// Returns a coroutine of its argument.
 fn thread(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let function = call.arguments().first().copied().unwrap_or(Value::Nil);
@@ -31,7 +19,7 @@ fn thread(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// The native functions of the tests' own, which the libraries of later tasks will give.
-const NATIVES: [(&str, NativeFunction); 2] = [("set", set), ("thread", thread)];
+const NATIVES: [(&str, NativeFunction); 1] = [("thread", thread)];
 
 /// A state with the base library, and what it printed and warned.
 struct State {
@@ -148,7 +136,7 @@ fn assert_tests_truth_by_python_s_rule() {
 #[test]
 fn a_collection_and_a_coroutine_are_named_by_type() {
     prints(
-        "print(type([1]), type((1,)), type(set(1)), type(thread(print)))",
+        "print(type([1]), type((1,)), type(set([1])), type(thread(print)))",
         "list\ttuple\tset\tthread\n",
     );
     prints(
@@ -158,7 +146,7 @@ fn a_collection_and_a_coroutine_are_named_by_type() {
     for (source, what) in [
         ("print([1])", "list"),
         ("print(tostring((1,)))", "tuple"),
-        ("print(set(1))", "set"),
+        ("print(set([1]))", "set"),
     ] {
         assert_eq!(
             State::new().run(&format!("print(pcall(function() {source} end))")),
@@ -384,9 +372,78 @@ fn error_s_level_names_a_lua_function_or_nothing() {
 #[test]
 fn raw_access_refuses_an_unhashable_key() {
     prints(
-        "print(pcall(rawget, {}, [1])) print(pcall(rawset, {}, set(1), 1))",
+        "print(pcall(rawget, {}, [1])) print(pcall(rawset, {}, set([1]), 1))",
         "false\tunhashable type: 'list'\nfalse\tunhashable type: 'set'\n",
     );
+}
+
+#[test]
+fn set_builds_a_set_of_a_collection_s_values() {
+    prints(
+        "local s = set([1, 2, 2.0, 'a']) print(#s, 1 in s, 2 in s, 'a' in s, 3 in s) \
+         local t = set((true, (1, 2))) print(#t, true in t, (1, 2) in t) \
+         local copy = set(s) print(copy == s, copy is s, #copy)",
+        "3\ttrue\ttrue\ttrue\tfalse\n2\ttrue\ttrue\ntrue\tfalse\t3\n",
+    );
+}
+
+#[test]
+fn set_without_a_collection_builds_an_empty_set() {
+    prints(
+        "print(#set(), #set(nil), type(set()), set() == set([]))",
+        "0\t0\tset\ttrue\n",
+    );
+}
+
+#[test]
+fn set_reads_a_table_s_sequence_without_metamethods() {
+    prints(
+        "local t = {10, 20, 20, x = 1} \
+         print(#set(t), 10 in set(t), 20 in set(t), 'x' in set(t), 1 in set(t)) \
+         local proxy = setmetatable({}, \
+             {__index = function() return 1 end, __len = function() return 3 end}) \
+         print(#set(proxy))",
+        "2\ttrue\ttrue\tfalse\tfalse\n0\n",
+    );
+}
+
+#[test]
+fn set_refuses_a_value_that_is_neither_a_collection_nor_a_table() {
+    prints(
+        "print(pcall(set, 42)) print(pcall(set, 'abc')) print(pcall(function() set(print) end))",
+        "false\tbad argument #1 to 'set' (list, tuple, set, or table expected, got number)\n\
+         false\tbad argument #1 to 'set' (list, tuple, set, or table expected, got string)\n\
+         false\ttest:1: bad argument #1 to 'set' \
+         (list, tuple, set, or table expected, got function)\n",
+    );
+}
+
+#[test]
+fn set_refuses_an_element_that_can_t_be_a_member() {
+    prints(
+        "print(pcall(set, [1, [2]])) print(pcall(set, ((1, set()),))) \
+         print(pcall(set, [nil])) print(pcall(set, {1e309 - 1e309}))",
+        "false\tunhashable type: 'list'\nfalse\tunhashable type: 'set'\n\
+         false\ttable index is nil\nfalse\ttable index is NaN\n",
+    );
+}
+
+#[test]
+fn set_releases_every_value_it_counts() {
+    let mut state = State::new();
+    let source = "local list, sequence = [1, (2, 3), 'a'], {4, 5} \
+                  local built, copy = set(list), set(set(sequence)) \
+                  print(pcall(set, [1, [2]])) print(pcall(set, {6, set()}))";
+    let mut bytes = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(
+            state.run(source),
+            Ok("false\tunhashable type: 'list'\nfalse\tunhashable type: 'set'\n".to_owned())
+        );
+        state.vm.collect().expect("a collection");
+        bytes.push(state.vm.heap().bytes());
+    }
+    assert_eq!(bytes[0], bytes[1]);
 }
 
 #[test]

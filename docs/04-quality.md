@@ -41,14 +41,25 @@ numbers in messages agree, and print the same text. Where a value means somethin
 the two languages, the reference script prints it in Lunaferra's terms. A Lua position `i` prints as
 `i - 1`. The end `j` of a Lua range from `i` to `j` prints unchanged, because Lunaferra's range for
 the same elements stops before `j`. Both scripts run under their file name alone as the chunk name,
-such as `goto.lua`, so messages name the same chunk. A script without a twin, or a twin without a
-script, fails the runner.
+such as `goto.lua`, so messages name the same chunk. A script without a twin or recorded output,
+or a twin or output without a script, fails the runner.
 
-A Rust test in `crates/lunaferra/tests/conformance.rs` runs each Lunaferra script in a fresh state
-with the full standard library, captures what it prints, and compares the bytes with its twin's
-`.out` file. It runs each script twice: interpreted, and with the JIT compiling every function on
-its first call. The second run needs the `lunaferra` crate's `jit` feature, which is off by default
-(ADR-0022: the JIT is an optional feature), so CI runs the runner with the feature on.
+A feature only Lunaferra has, which Lua 5.5 has no twin for, gets an extension script in
+`tests/extensions/`, or a folder inside it, with its written output beside it, such as
+`tests/extensions/gc/weak.lua` and `weak.out`, written from the specs. An extension script without
+its output, or an output without a script, fails the runner too.
+
+The conformance runner, a Rust test in `crates/lunaferra/tests/conformance.rs` (M2.14), runs each
+script through the embedding API in a fresh state with hash seed 0 and the standard library, which
+is the base library until M3 builds the rest. It names the chunk `@` and the script's file name,
+captures what the script prints, drops the state so that the finalizers that run then print too,
+and compares the bytes with the expected output. It writes each warning into the output as
+`lua -W` writes one to standard error, `Lua warning: ` and the warning, with `@on` and `@off`
+turning warnings on and off, and fails when the output holds `0x` and 12 or more hexadecimal
+digits, a memory address (ADR-0055: every script runs through the embedding API). From M5, it also
+runs each script with the JIT compiling every function on its first call. That run needs the
+`lunaferra` crate's `jit` feature, which is off by default (ADR-0022: the JIT is an optional
+feature), so CI will run the runner with the feature on.
 
 A script's output must not depend on what Lua leaves unspecified, or the recorded output won't
 repeat:
@@ -80,19 +91,16 @@ before it, the bytes the heap counted before and after it, and the objects it fr
 ([`specs/memory.md`](specs/memory.md#determinism); ADR-0021: bytes count alike on every target). A
 script with no collection has an empty log. The runner runs each script twice and fails when the two
 logs differ, or differ from the stored one, so a change in what a script allocates, frees, or
-counts shows in review. Until M2.14's runner exists, `crates/vm/tests/scripts.rs` does this for the
-conformance scripts it runs, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, and
-`errors.lua` (ADR-0049: M2.17's scripts and logs checked in the VM's tests; ADR-0051), and
-`crates/stdlib/tests/scripts.rs` for `base.lua`, which it runs with the base library (ADR-0054:
-M2.13's scripts checked in the standard library's tests). Each names its chunks after their files
-as the runner will, and the logs include the instructions of that test's own setup, so the runner
-records them again.
+counts shows in review. The runner reads each log through the embedding API's
+`Lua::record_collections` and `Lua::collections`, and compares the logs of extension scripts only
+with each other (ADR-0049: collection logs; ADR-0055). Each log counts the base library's own
+setup, so a change to what the library allocates when it opens changes every log.
 
 Never edit a log by hand. When a change is meant to alter one, record the logs again and read the
 difference before committing it:
 
 ```bash
-LUNAFERRA_RECORD_LOGS=1 cargo test -p lunaferra-vm -p lunaferra-stdlib --test scripts --locked
+LUNAFERRA_RECORD_LOGS=1 cargo test -p lunaferra --test conformance --locked
 ```
 
 ```bash

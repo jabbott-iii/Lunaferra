@@ -73,7 +73,11 @@ PUC-Rio Lua 5.5.1's message for its first syntax error. The standard library's c
 library: Lua 5.5's base functions but `dofile` and `loadfile`, such as `print`, `pcall`, `error`,
 `assert`, `load`, `tonumber`, and `tostring`, with PUC-Rio Lua 5.5.1's results and argument errors,
 word for word, apart from `select` and `ipairs`, which count positions from 0, arguments that never
-convert between strings and numbers, and object IDs in place of addresses. The compiler's crate
+convert between strings and numbers, and object IDs in place of addresses, and `set`, which builds
+a set from a list, a tuple, a set, or a table's sequence. The embedding crate, `lunaferra`, makes a
+state with the base library, runs chunks of source text, sends what `print` writes and each warning
+to closures the host sets, returns a chunk's result as `nil`, a boolean, a number, or a string, and
+gives the state's log of loop collections. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -90,16 +94,14 @@ runs its targets on mutated and generated inputs and saves each input that makes
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
 prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
 lexer and the parser, whose target also resolves and compiles each valid input, and two test the
-fuzzer itself. The ten conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and
-`base.lua`, have their twins' output recorded, and wait for the conformance runner that M2.14
-builds; until then, the VM's tests run `arithmetic.lua`, `tostring.lua`, `metamethods.lua`,
-`gc.lua`, `errors.lua`, and their extension scripts, the standard library's tests run `base.lua`,
-`object_ids.lua`, and `positions.lua` with the base library, and each compares the collection log
-of its conformance scripts with the one stored for it. The continuous
-integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.14 in the
-[roadmap](docs/roadmap.md), which builds a minimal embedding API and the conformance runner.
+fuzzer itself. The conformance runner runs each of the ten conformance scripts, `hello.lua`,
+`lexer.lua`, `syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`,
+`metamethods.lua`, `gc.lua`, `errors.lua`, and `base.lua`, and the ten extension scripts through
+the embedding API, twice, compares what each prints with its twin's recorded output or its written
+output, and compares each conformance script's collection log with the one stored for it. The
+continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
+must pass before a merge. The next task is M2.20 in the [roadmap](docs/roadmap.md), which gives
+runtime errors the span of the expression that failed and a hint.
 
 ## What is planned
 

@@ -111,8 +111,9 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 
 Built in M2.13 as `lunaferra_stdlib::open_base`, which puts the base library in a state, with every
 base function but `dofile` and `loadfile`, which M3.9 builds under the file access policy, and
-`list`, `tuple`, `set`, and `format`, which M3.15 and M3.4 build (ADR-0054). The code settled what
-the design left open:
+`list`, `tuple`, `set`, and `format`, which M3.15 and M3.4 build (ADR-0054); M2.14 built `set`
+ahead of M3.15, as [Lists, tuples, and sets](#lists-tuples-and-sets) says (ADR-0055). The code
+settled what the design left open:
 
 - `load` compiles text with the VM's `Vm::load_text`. It reads no precompiled chunk until M3.12,
   which builds the chunk format: a chunk that starts with the byte 27, as a precompiled one does,
@@ -147,7 +148,13 @@ records it here.
 | `set` | `add`, `remove`, `discard`, `pop`, `clear`, `copy`, `union`, `intersection`, `difference`, `symmetric_difference`, `issubset`, `issuperset`, `isdisjoint` |
 
 - The base functions `list(c)`, `tuple(c)`, and `set(c)` build a collection from a list, a tuple, a
-  set, or a table's sequence 0 to `#t - 1`, and an empty one with no argument.
+  set, or a table's sequence 0 to `#t - 1`, and an empty one with no argument. Built in M2.14 for
+  `set` alone, ahead of M3.15, which builds `list` and `tuple` (ADR-0055: `set` built for the
+  scripts that need it): `nil` or no argument gives an empty set, and a table's values are read
+  without metamethods, as `rawlen` and `rawget` read them, which M3.15 settles for all three. Any
+  other value raises `bad argument #1 to 'set' (list, tuple, set, or table expected, got number)`,
+  and an element that can't be a member raises the error a set raises for it, such as
+  `unhashable type: 'list'` or `table index is nil`.
 - `pairs` and `ipairs` accept a list or a tuple and give its positions and values; `next`,
   `rawget`, and `rawset` take tables only. `#` and `rawlen` give a collection's length.
 - `tostring` of a collection writes its elements as an f-string's `!r` does, as in `[1, "a"]`,
@@ -237,8 +244,8 @@ The `#` keeps an ID from reading as a number or as an address.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
 - Invariant 5: `tests/extensions/object_ids.lua` prints the formats in the table above, and a
   test runs every conformance script and checks that no output contains `0x` followed by 12 or
-  more hexadecimal digits. Until M2.14's runner, `crates/stdlib/tests/scripts.rs` checks the
-  scripts it runs (ADR-0054).
+  more hexadecimal digits. Built in M2.14: the conformance runner checks every conformance and
+  extension script's output this way (ADR-0055).
 - Invariant 6: a test calls every library function with a numeric string where it takes a number,
   and with a number where it takes a string, and checks that each call raises the wrong-type error:
   `no_argument_converts_between_strings_and_numbers` in `crates/stdlib/tests/base.rs` for the base

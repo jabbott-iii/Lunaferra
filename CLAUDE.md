@@ -64,7 +64,12 @@ the load of source text through the parser and the compiler, the registry, the o
 the operations of a native function's call that the base library needs (M2.13);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
-counting from 0, and no argument converted between strings and numbers (M2.13);
+counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
+ahead of M3.15 (M2.14);
+`lunaferra`, which holds the minimal embedding API: `Lua`, its options, output and warning sinks,
+and collection log, chunks of source text that `exec` runs and `eval` converts the result of
+through `FromLua`, and its errors, and the conformance runner in its tests, which runs every
+conformance and extension script through it, and the numeric `for` property test (M2.14);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -85,7 +90,7 @@ which `parser` also resolves the names of each valid input (M2.5) and compiles i
 `tests/conformance/` holds ten scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and
 `base.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files, and the stored collection
-logs of six of them in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
+logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
 `truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`,
 `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written
 `.out` files.
@@ -93,8 +98,8 @@ logs of six of them in `tests/conformance/logs/`, and `tests/extensions/` holds 
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.14, which
-builds a minimal embedding API and the conformance runner.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.20, which
+gives runtime errors the span of the expression that failed and a hint.
 
 ## Read before working
 

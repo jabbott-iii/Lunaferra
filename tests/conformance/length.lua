@@ -2,10 +2,10 @@
 -- isn't nil and t[n] is, or 0 when t[0] is nil. A table with holes has several borders, and `#t`
 -- gives the one PUC-Rio Lua 5.5.1 gives for the same table with every integer key one higher, so
 -- each table here is built the way its twin's is: the same constructors, then the same assignments
--- in the same order. The conformance runner (M2.14) will compare what this script prints with
--- reference/length.out, which PUC-Rio Lua 5.5.1 printed for its twin, reference/length.lua. Until
--- then, `crates/vm/tests/tables.rs` builds the same tables through the VM's API. The script uses
--- only `print` and operators, so that it can run as soon as the base library does.
+-- in the same order. The conformance runner compares what this script prints with
+-- reference/length.out, which PUC-Rio Lua 5.5.1 printed for its twin, reference/length.lua, and
+-- `crates/vm/tests/tables.rs` builds the same tables through the VM's API, under four seeds. The
+-- script uses only `print` and operators.
 
 -- Constructors, whose positional fields fill the array part.
 print(#{}, #{10}, #{10, 20, 30}, #{nil}, #{10, nil}, #{nil, 20})

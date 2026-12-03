@@ -6,8 +6,8 @@ functions and Rust types for scripts to use; and exposes the debugger interface.
 compiler, the VM, and the standard library together, and the JIT too when its `jit` feature is on,
 which it is not by default (ADR-0022: the JIT is an optional feature of `lunaferra`, off by
 default). It adds no third-party crate to the host's build. Its API holds Rust's guarantees: a
-value can't outlive its state or be used with another state. A minimal API lands in M2.14, and the
-full one in M3.1.
+value can't outlive its state or be used with another state. M2.14 built a minimal API, which
+[The minimal API](#the-minimal-api) describes, and M3.1 builds the full one.
 
 ## Why handles with no lifetime, checked against their state
 
@@ -24,10 +24,38 @@ A handle kept inside a userdata's Rust data is a reference the loop collector ca
 through it lives until the state is dropped. A userdata holds Lua values in its user values
 instead, which the collector sees.
 
+## The minimal API
+
+Built in M2.14, with the base library in every state, as the crate's documentation describes
+(ADR-0055: every script runs through the embedding API):
+
+- `Lua::new(Options)` makes a state and opens the base library. `Options` is `#[non_exhaustive]`,
+  so a host starts from `Options::default()`; its one field, `hash_seed`, is `None` for a random
+  seed, and `Options::hash_seed(seed)` fixes it.
+- `Lua::set_output_sink` and `Lua::set_warning_sink` take closures that get what `print` writes,
+  in the pieces it writes, and each whole warning, control messages such as `@on` included, which
+  the host decides on. A state without a sink drops what would go to it.
+- `Lua::load(source)` gives a `Chunk`, which borrows the state and the source. `Chunk::name` sets
+  the chunk's name as `lua_load` takes one, such as `=input` or `@main.lua`; without one, a chunk is
+  named by its source, as `luaL_loadstring` names one, cut to the 60 bytes a message can show,
+  except a source that starts with `@`, whose message shows the end of its name.
+  `Chunk::exec` compiles and runs the chunk, and `Chunk::eval` returns its first result, or `nil`
+  for none, converted through `FromLua`.
+- `Value` holds `nil`, a boolean, an integer, a float, or a copy of a string's bytes, so the
+  minimal API has no handles; a result of any other type fails to convert. `FromLua` converts to
+  `Value`, `bool`, `i64`, `f64`, `String`, `Vec<u8>`, and `Option<T>`, and converts nothing between
+  strings and numbers, never a float to an integer, and an integer to the nearest float.
+- `Error` is `Syntax`, with PUC-Rio's message for a chunk's first error; `Runtime`, with the text
+  `lua` writes for an error that nothing caught, which releases the value of an error value; or
+  `FromLua`, which names the Lua type and the Rust type. M3.1 gives errors the VM's kinds.
+- `Lua::record_collections` starts the state's collection log and `Lua::collections` returns it,
+  as `lunaferra::Collection`s, each naming the `Collectable` objects it freed
+  ([`memory.md`](memory.md#determinism)).
+
 ## The API
 
-The sketch below shows the shape; M3.1 settles the names, and the crate's documentation on docs.rs
-becomes the reference.
+The sketch below shows the shape of the full API; M3.1 settles the names, and the crate's
+documentation on docs.rs becomes the reference.
 
 ```rust
 use lunaferra::{Gc, JitMode, Libraries, Limits, Lua, Options, Value};
@@ -148,6 +176,13 @@ assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
 
 ## Tests
 
+- The minimal API: `crates/lunaferra/tests/api.rs` checks each operation, output and warnings, the
+  name a chunk gets, each conversion of `FromLua` and each it refuses, each error, a state's drop,
+  and the collection log. `crates/lunaferra/tests/conformance.rs`, the conformance runner, runs every
+  script in `tests/conformance/` and `tests/extensions/` through it, as
+  [`04-quality.md`](../04-quality.md#conformance-scripts) describes, and
+  `crates/lunaferra/tests/numeric_for.rs` checks invariant 4 of
+  [`language.md`](language.md#invariants) for the numeric `for`.
 - Invariant 1: an integration test keeps a value, a table, a function, and a task, drops their
   state, and checks that each use returns `Error::StateDropped` and each drop does nothing.
 - Invariant 2: an integration test with two states.

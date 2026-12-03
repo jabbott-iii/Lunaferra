@@ -1,9 +1,9 @@
 -- The base library as Lua 5.5 has it: each function, and each error its arguments can raise,
 -- caught by `pcall` and printed, with the chunk and line where a Lua function called it, and the
--- function's name as its call names it. The conformance runner (M2.14) will compare what this
--- script prints with reference/base.out, which PUC-Rio Lua 5.5.1 printed for its twin,
--- reference/base.lua. Until then, the standard library's tests run it, in
--- `crates/stdlib/tests/scripts.rs` (ADR-0054). It prints no object, whose address PUC-Rio would
+-- function's name as its call names it. The conformance runner compares what this script prints
+-- with reference/base.out, which PUC-Rio Lua 5.5.1 printed for its twin, reference/base.lua. Its
+-- one warning, `@off`, is a control message, which neither `lua` nor the runner prints. It prints
+-- no object, whose address PUC-Rio would
 -- print, and passes no numeric string where a number goes, which PUC-Rio would convert.
 
 local function show(...) print(select("#", ...), ...) end

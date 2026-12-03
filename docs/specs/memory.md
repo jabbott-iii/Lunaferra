@@ -414,7 +414,9 @@ freed and finalized in the same order.
   and a collection's text is one line, such as
   `instruction 152: 9400 -> 8200 bytes, freed table 12.0 table 13.0`, where each object is its
   kind, its slot, and its generation. The position is the number of instructions the interpreter
-  has run, the one that called `collectgarbage` included.
+  has run, the one that called `collectgarbage` included. Hosts read the same log through the
+  embedding API's `Lua::record_collections` and `Lua::collections` (M2.14; ADR-0055: hosts can read
+  the collection log).
 
 ## Weak tables
 
@@ -659,8 +661,9 @@ under what limit these finalizers run.
   without garbage loops the emergency collection can free.
 - Invariant 8: the conformance runner records the collection log of each script twice with a fixed
   seed, and once with the JIT forced on, and compares them; the `differential` fuzz target does the
-  same on generated programs (M5.8). Until M2.14, `crates/vm/tests/scripts.rs` runs each script it
-  runs twice with seed 0 and compares the two logs (ADR-0049).
+  same on generated programs (M5.8). Built in M2.14 without the JIT's run, which M5 adds:
+  `crates/lunaferra/tests/conformance.rs` runs every script twice with seed 0 and compares the two
+  logs, which it reads through `Lua::collections` (ADR-0055).
 - Invariant 9: `tests/extensions/gc/` covers resurrection, re-marking, errors in finalizers, the
   order within a collection, and the order at state drop. Built in M2.10:
   `tests/extensions/gc/finalizers.lua` covers each of them but the order within a collection, which
@@ -676,8 +679,8 @@ under what limit these finalizers run.
 - Invariant 13: `crates/vm/tests/heap.rs` checks that a fixed sequence of insertions and frees
   counts exactly the bytes its charges add up to. The conformance runner compares each script's
   collection log with the log stored for it in `tests/conformance/logs/`, on every target in
-  [`../03-platforms.md`](../03-platforms.md); until M2.14 builds it, `crates/vm/tests/scripts.rs`
-  compares the logs of the conformance scripts it runs (ADR-0049).
+  [`../03-platforms.md`](../03-platforms.md) once M3.18 runs the tests there; M2.14 built the
+  comparison, which runs on x86-64 Linux (ADR-0049, ADR-0055).
 - Invariant 14: `Arena::new` checks each object's charge against its slot at compile time, and the
   `compile_fail` example in its docs shows a charge that is too small failing to build. A unit test
   in `lunaferra-vm` compares each buffer element's charge with `size_of` of its type.

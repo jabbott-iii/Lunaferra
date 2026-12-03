@@ -2,10 +2,10 @@
 -- line and the variable each names, as in `(global 'x')`, `(local 'x')`, `(field 'x')`,
 -- `(upvalue 'x')`, and `(method 'x')`; `error` with each kind of value and level; message handlers;
 -- `__close` when an error leaves its block; and the limits of the stack and of nested calls. The
--- conformance runner (M2.14) will compare what this script prints with reference/errors.out, which
--- PUC-Rio Lua 5.5.1 printed for its twin, reference/errors.lua. Until then, the VM's tests run it,
--- in `crates/vm/tests/scripts.rs`, with test-written `pcall`, `xpcall`, `error`, `select`, and the
--- base functions the other scripts use (ADR-0051).
+-- conformance runner compares what this script prints with reference/errors.out, which PUC-Rio
+-- Lua 5.5.1 printed for its twin, reference/errors.lua, and its collection log with
+-- logs/errors.log. `crates/vm/tests/errors.rs` checks the kinds, positions, and variables of the
+-- errors behind these messages (ADR-0051).
 
 local function show(...) print(select("#", ...), ...) end
 local function with(mt) return setmetatable({}, mt) end

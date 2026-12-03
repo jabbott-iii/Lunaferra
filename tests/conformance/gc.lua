@@ -2,10 +2,10 @@
 -- PUC-Rio Lua 5.5.1 frees them: a table that refers to itself, parents and children, a doubly
 -- linked list, a closure's upvalue, a class whose `__index` is itself, ephemerons, and finalizers.
 -- Every loop is built inside a function that returns, so no register of the main chunk holds it.
--- The conformance runner (M2.14) will compare what this script prints with reference/gc.out,
--- which PUC-Rio Lua 5.5.1 printed for its twin, reference/gc.lua. Until then,
--- `crates/vm/tests/scripts.rs` runs it through the VM with a test-written `collectgarbage`, and
--- compares its collection log with logs/gc.log (ADR-0049).
+-- The conformance runner compares what this script prints with reference/gc.out, which PUC-Rio
+-- Lua 5.5.1 printed for its twin, reference/gc.lua, and its collection log with logs/gc.log, which
+-- lists each collection's instruction, the bytes before and after it, and the objects it freed
+-- (ADR-0049).
 
 local seen = setmetatable({}, {__mode = "v"})
 

@@ -3163,3 +3163,105 @@ it is `Proposed`, and no code may depend on it.
     which allocates on every call, and makes `pairs({}) == next` false.
 - **Revisit when:** a host reports a `__pairs` that needs to yield, a host needs a state without the
   compiler, or M3.4's `%p` needs IDs for objects whose slots can't hold the flag.
+
+## ADR-0055 — Run every script through the embedding API with the real base library, build `set` ahead of M3.15, give hosts the collection log, and write warnings into the runner's output as `lua -W` does
+
+- **Status:** Accepted
+- **Date:** 2026-12-03
+- **Context:**
+  - M2.14 builds a minimal embedding API and the conformance runner,
+    `crates/lunaferra/tests/conformance.rs`, as [`04-quality.md`](04-quality.md#conformance-scripts)
+    describes. Until it existed, ADR-0047 to ADR-0051 (M2.9's to M2.11's scripts checked in the VM's
+    tests) ran their scripts in `crates/vm/tests/scripts.rs`, with base functions written in the
+    test, and ADR-0054 ran M2.13's in `crates/stdlib/tests/scripts.rs`, with the base library. The
+    two files store the collection logs of six conformance scripts, and each log counts the bytes
+    of its own test's setup, so only one setup can match a stored log.
+  - On 2026-12-03 every script in `tests/conformance/` and `tests/extensions/`, run with the base
+    library, printed its recorded or written output but two: `tests/extensions/collections.lua`
+    and `tests/extensions/truth.lua` call `set`, a base function that M3.15 builds, and stopped
+    with `attempt to call a nil value (global 'set')`. Lunaferra has no literal for a set, so
+    `set` is the only way to make one
+    ([`specs/language.md`](specs/language.md#lists-tuples-and-sets-adr-0025)).
+  - The runner compares each script's collection log, which only the VM records
+    (`Heap::record_collections`), and the embedding API had no way to reach it.
+  - PUC-Rio's `lua`, as `cargo xtask record` runs it, starts with warnings off and writes them to
+    standard error, which the `.out` files don't hold. `tests/extensions/gc/finalizers.out` holds
+    two `Lua warning: ` lines, and `tests/conformance/base.lua` calls `warn("@off")`, which
+    `base.out` doesn't show. M2.10 left where the runner sends warnings to M2.14 (ADR-0048:
+    warnings go to a sink the host sets).
+  - On 2026-12-03 the agent asked the owner four questions: how M2.14 runs the two scripts that
+    call `set`, what happens to the two files of script tests, how the runner reads the log, and
+    where the runner sends warnings.
+- **Decision** (the owner chose the first answer to each of the four questions on 2026-12-03):
+  - **`set` is built now.** The base function `set(c)` moves from M3.15 to M2.14: `set()` and
+    `set(c)` from a list, a tuple, a set, or a table's sequence 0 to `#t - 1`, as
+    [`specs/stdlib.md`](specs/stdlib.md#lists-tuples-and-sets) defines it, with its tests. M3.15
+    keeps `list`, `tuple`, the methods of the collection libraries, and `tostring` of a collection.
+  - **The runner takes over every script.** `crates/vm/tests/scripts.rs` and
+    `crates/stdlib/tests/scripts.rs` are removed. The runner runs every script with the real base
+    library and records the logs of all ten conformance scripts again, so the six stored logs change
+    once, by the bytes of the base library's setup and the collections those bytes move.
+  - **Hosts can read the collection log.** `Lua::record_collections` starts it and
+    `Lua::collections` returns it, and `lunaferra` re-exports `lunaferra_vm::Collection` and
+    `lunaferra_vm::Collectable`, so a host can check that its scripts run deterministically too.
+  - **Warnings go into the runner's output as `lua -W` writes them,** to standard error there:
+    `Lua warning: `, the warning, and a line feed. A warning of `@on` or `@off` turns them on or
+    off, any other that starts with `@` is ignored, and they start on. Every `.out` file keeps its
+    bytes.
+  - The agent chose the rest, as PUC-Rio Lua 5.5.1 does it where Lua 5.5 has the same behavior:
+  - **`set(c)`.** `nil` or no argument gives an empty set. A list or a tuple gives a set of its
+    elements, a set a copy, and a table its values at the keys 0 to `#t - 1`, read without
+    metamethods, as `rawlen` and `rawget` read them; M3.15 settles whether `list`, `tuple`, and
+    `set` read `__index` and `__len`. Any other value raises
+    `bad argument #1 to 'set' (list, tuple, set, or table expected, got number)`, as
+    `luaL_typeerror` writes it, and an element that can't be a member raises the error a set raises
+    for it, such as `unhashable type: 'list'`.
+  - **The minimal API.** `Lua::new(Options)` makes a state with the base library, and
+    `Options::hash_seed` fixes its seed. `Lua::set_output_sink` and `Lua::set_warning_sink` take
+    where `print` and warnings go, control messages included, which the host decides on (ADR-0054).
+    `Lua::load(source)` gives a `Chunk`, whose `name` sets the chunk's name, as `lua_load` takes
+    one; its default is the source itself, as `luaL_loadstring` names a chunk. `exec` runs the chunk
+    and `eval` returns its first result, or `nil` for none, through the `FromLua` trait, which
+    converts to `Value`, `bool`, `i64`, `f64`, `String`, `Vec<u8>`, and `Option<T>`, and converts
+    nothing between strings and numbers (ADR-0023), never a float to an integer (ADR-0024), and an
+    integer to a float as Lua does. `Value` holds `nil`, a boolean, a number, or a string's bytes,
+    owned, so the minimal API has no handles; M3.1 builds the first, as ADR-0034 (handles with no
+    lifetime) says. `Error` has `Syntax` and `Runtime`, each with the message as `lua` writes it,
+    and `FromLua`, for a result the Rust type can't hold; M3.1 gives errors their kinds.
+  - **The runner.** Each script runs twice, each time in a fresh state with hash seed 0 and the
+    base library, under the chunk name `@` and its file name alone, as `lua` names a script it
+    runs from the script's folder. After it ends, the state is dropped, so the finalizers that run
+    then print too. Both runs must print the expected bytes, hold no address (`0x` and 12 or more
+    hexadecimal digits), and give the same collection log, and a conformance script's log must
+    match the one stored for it. A conformance script without a twin or recorded output, a twin
+    without a script, an extension script without written output, and an output without a script
+    each fail the runner.
+- **Consequences:**
+  - Good: M2.14 is checked with every script run through the API that hosts use, with the real
+    base library and no base function written in a test.
+  - Good: one runner stores and checks every conformance script's log, so the logs count what a
+    host's state counts.
+  - Good: a host can see where each collection ran and what it freed.
+  - Bad: `set` comes before the library of its methods, so M3.15 must keep what it does, or change
+    it with a record of its own.
+  - Bad: the API carries a log that exists mostly for tests, and its memory isn't counted.
+  - Bad: a conformance script whose twin raises a warning prints it on Lunaferra but not on `lua`
+    without `-W`. None does today; such a script would call `warn("@off")` first.
+  - Bad: deleting the two files of script tests removes the test-written base functions that had
+    checked the VM apart from the library, so a bug shared by the VM and the library shows only as
+    a script's wrong output. One line of the VM, `Heap::collect` inside a finalizer, which only the
+    test-written `collectgarbage` reached, needed a test of its own in
+    `crates/vm/tests/collector.rs`.
+  - Follow-up: M3.15 builds `list`, `tuple`, the collection libraries, and `tostring` of a
+    collection; M3.1 builds handles, `IntoLua`, more of `FromLua`, and errors with their kinds;
+    M2.15's `lunaferra run` writes warnings to standard error, as `lua` does.
+- **Alternatives considered:**
+  - For `set`, leaving the two scripts in `crates/vm/tests/scripts.rs`, with its own `set`, until
+    M3.15, and having the runner skip them by name.
+  - For the two files of script tests, keeping both without their stored logs, which runs every
+    script three times on each test run.
+  - For the log, a method hidden from the documentation, which hosts can still call.
+  - For warnings, starting them off, as `lua` without `-W` does, which needs a `warn("@on")` in
+    `finalizers.lua` and moves its line numbers.
+- **Revisit when:** M3.15 needs `set` to behave differently, a host measures the collection log's
+  memory, or a conformance script's twin raises a warning.

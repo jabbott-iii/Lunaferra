@@ -2,14 +2,15 @@
 //! `print`, `pcall`, and `select`, as the [standard library spec] describes them. Each returns what
 //! PUC-Rio Lua 5.5.1's returns and raises the errors it raises, apart from the positions that
 //! count from 0, the arguments that convert nothing, and the object IDs in place of addresses.
-//! `dofile` and `loadfile` come in M3.9, and `list`, `tuple`, `set`, and `format` in M3.15 and
-//! M3.4 (ADR-0054).
+//! `set`, which Lunaferra adds, builds a set from a collection or a table's sequence (ADR-0055).
+//! `dofile` and `loadfile` come in M3.9, and `list`, `tuple`, and `format` in M3.15 and M3.4
+//! (ADR-0054).
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md#libraries
 
 use lunaferra_vm::{
-    Arenas, CollectorMode, CollectorParam, Error, Event, Heap, NativeCall, NativeFunction, Value,
-    Vm,
+    Arenas, CollectorMode, CollectorParam, Error, Event, Handle, Heap, NativeCall, NativeFunction,
+    Value, Vm,
 };
 
 use crate::arguments::{
@@ -23,8 +24,9 @@ const NEXT: &[u8] = b"_NEXT";
 /// The registry's key for the iteration function that `ipairs` returns.
 const IPAIRS: &[u8] = b"_IPAIRS";
 
-/// The base functions, by name, in the order of PUC-Rio Lua 5.5.1's `base_funcs`.
-const FUNCTIONS: [(&[u8], NativeFunction); 21] = [
+/// The base functions, by name, in the order of PUC-Rio Lua 5.5.1's `base_funcs`, then the one
+/// Lunaferra adds.
+const FUNCTIONS: [(&[u8], NativeFunction); 22] = [
     (b"assert", assert),
     (b"collectgarbage", collectgarbage),
     (b"error", error),
@@ -46,6 +48,7 @@ const FUNCTIONS: [(&[u8], NativeFunction); 21] = [
     (b"tostring", tostring),
     (b"type", type_of),
     (b"xpcall", xpcall),
+    (b"set", set_of),
 ];
 
 /// The options of `collectgarbage`, in the order of PUC-Rio's `opts`.
@@ -616,6 +619,91 @@ fn select(call: &mut NativeCall<'_>) -> Result<(), Error> {
         return Err(argument_error(call, 1, b"index out of range"));
     }
     push_arguments(call, usize::try_from(start).unwrap_or(count) + 2)
+}
+
+/// `set([c])`: returns a new set of the values of `c`: a list's or a tuple's elements, a set's
+/// members, or a table's values at the keys 0 to `#t - 1`, read without metamethods, as `rawlen`
+/// and `rawget` read them; an empty set when `c` is `nil` or absent (ADR-0055).
+fn set_of(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let source = value(call, 1);
+    values_of(call, source)
+        .and_then(|values| {
+            let heap = call.heap();
+            let built = heap.create_set(values.len()).and_then(|set| {
+                let filled = set_handle(set).map_or(Ok(()), |handle| {
+                    values
+                        .iter()
+                        .try_for_each(|&value| heap.set_add(handle, value))
+                });
+                filled
+                    .map(|()| set)
+                    .or_else(|error| heap.release(set).and(Err(error)))
+            });
+            values
+                .iter()
+                .try_for_each(|&value| heap.release(value))
+                .and(built)
+        })
+        .and_then(|set| call.push(set))
+}
+
+/// Returns the values `set(c)` takes from `source`, each a counted reference that the caller owns,
+/// or raises `list, tuple, set, or table expected` for a value of any other type.
+fn values_of(call: &mut NativeCall<'_>, source: Value) -> Result<Vec<Value>, Error> {
+    match source {
+        Value::Nil => Ok(Vec::new()),
+        Value::List(handle) | Value::Tuple(handle) => {
+            let heap = call.heap();
+            heap.elements(handle)
+                .map(<[Value]>::to_vec)
+                .and_then(|values| {
+                    values
+                        .iter()
+                        .try_for_each(|&value| heap.increment(value))
+                        .map(|()| values)
+                })
+        }
+        Value::Table(handle) => sequence(call.heap(), handle),
+        other => match set_handle(other) {
+            Some(handle) => members(call.heap(), handle),
+            None => Err(type_error(call, 1, "list, tuple, set, or table")),
+        },
+    }
+}
+
+/// Returns the handle of `value` when it is a set.
+const fn set_handle(value: Value) -> Option<Handle> {
+    match value {
+        Value::Set(handle) => Some(handle),
+        _ => None,
+    }
+}
+
+/// Returns the values of the table `table` names at the keys 0 to `#t - 1`, without metamethods,
+/// each a counted reference that the caller owns. The table holds every one of them already, so
+/// the list is no longer than the table.
+fn sequence(heap: &mut Heap, table: Handle) -> Result<Vec<Value>, Error> {
+    heap.table_length(table).and_then(|length| {
+        (0..length)
+            .map(|key| heap.table_get(table, Value::Integer(key)))
+            .collect()
+    })
+}
+
+/// Returns the members of the set `set` names, each a counted reference that the caller owns, in
+/// the order `next` visits them.
+fn members(heap: &mut Heap, set: Handle) -> Result<Vec<Value>, Error> {
+    let mut members = Vec::new();
+    let mut member = Value::Nil;
+    loop {
+        match heap.set_next(set, member) {
+            Ok(Some(next)) => {
+                members.push(next);
+                member = next;
+            }
+            other => return other.map(|_| members),
+        }
+    }
 }
 
 /// `setmetatable(table, metatable)`: gives `table` the metatable `metatable`, or none for `nil`,

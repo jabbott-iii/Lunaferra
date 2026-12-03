@@ -3,16 +3,17 @@
 //! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
 //! writes, and the `lunaferra` crate, which hosts depend on, will put its libraries in each state.
 //!
-//! The base library is built (M2.13); the other libraries come in M3 of the [roadmap].
+//! The base library is built (M2.13), with `set` (M2.14); the other libraries come in M3 of the
+//! [roadmap].
 //!
 //! # The parts
 //!
 //! - [`open_base`] puts the base library in a [`Vm`](lunaferra_vm::Vm): `assert`,
 //!   `collectgarbage`, `error`, `getmetatable`, `ipairs`, `load`, `next`, `pairs`, `pcall`,
 //!   `print`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`,
-//!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`. `dofile` and `loadfile` come in
-//!   M3.9, with the file access policy, and `list`, `tuple`, `set`, and `format` in M3.15 and M3.4
-//!   (ADR-0054).
+//!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`, and `set`, which Lunaferra adds
+//!   (ADR-0055). `dofile` and `loadfile` come in M3.9, with the file access policy, and `list`,
+//!   `tuple`, and `format` in M3.15 and M3.4 (ADR-0054).
 //!
 //! # Example
 //!

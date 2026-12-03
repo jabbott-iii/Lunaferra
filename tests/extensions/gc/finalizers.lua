@@ -4,8 +4,8 @@
 -- the order of finalizers, a finalizer that brings its table back, a table marked again, an error
 -- in a finalizer, which becomes a warning, and the finalizers that run when the state is dropped,
 -- in the reverse of the order their tables were marked. Lua 5.5 has no counterpart to compare
--- with, so finalizers.out holds the output written from the memory spec. Until the conformance
--- runner (M2.14) runs it, `crates/vm/tests/scripts.rs` runs it through the VM (ADR-0048).
+-- with, so finalizers.out holds the output written from the memory spec. The conformance runner
+-- writes each warning into the output as `lua -W` writes it to standard error (ADR-0055).
 
 local gc = {__gc = function(o) print("finalize", o.name) end}
 

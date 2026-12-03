@@ -3,8 +3,8 @@
 -- `__add` reached from a string, since `+` joins only two strings (ADR-0023), and the results of
 -- `__eq`, `__lt`, `__le`, and `__contains`, which a test of truth decides, `__bool` included
 -- (ADR-0026). Lua 5.5 has no counterpart to compare with, so metamethods.out holds the output
--- written from the language spec. Until the conformance runner (M2.14) runs it,
--- `crates/vm/tests/scripts.rs` runs it through the VM (ADR-0048).
+-- written from the language spec, which the conformance runner compares with what this script
+-- prints (ADR-0048).
 
 -- `__contains` gets the container, then the key, and its result's truth is the answer.
 local seen = {}

@@ -1,7 +1,8 @@
 //! `cargo xtask record`: runs PUC-Rio Lua 5.5.1 on the reference scripts, the Lua 5.5 twins of
 //! the conformance scripts in `tests/conformance/reference/`, and saves what each one prints to a
-//! `.out` file beside it, as the [quality document] describes. The conformance runner (M2.14) will
-//! compare what each Lunaferra script prints with its twin's `.out` file.
+//! `.out` file beside it, as the [quality document] describes. The conformance runner, in
+//! `crates/lunaferra/tests/conformance.rs`, compares what each Lunaferra script prints with its
+//! twin's `.out` file.
 //!
 //! The steps:
 //!

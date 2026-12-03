@@ -3,8 +3,8 @@
 -- of weak values, as §2.5.4 of the Lua 5.5 manual says; they stay weak keys until they are freed.
 -- PUC-Rio Lua 5.5.1 finds such a table only at a collection, where Lunaferra's counting finds it at
 -- once, so resurrected.out holds the output written from the memory spec. The finalizers that run
--- when the state is dropped take nothing out, as `lua_close` does. Until the conformance runner
--- (M2.14) runs it, `crates/vm/tests/scripts.rs` runs it through the VM (ADR-0049).
+-- when the state is dropped take nothing out, as `lua_close` does. The conformance runner compares
+-- what this script prints with resurrected.out (ADR-0049).
 
 local function count(t)
   local n = 0

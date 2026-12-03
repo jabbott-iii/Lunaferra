@@ -830,8 +830,8 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   of 100,000 additions, 100,000 fields, and 100,000 nested parentheses, built and dropped without
   recursion.
 - Invariant 4: `tests/conformance/syntax_errors.lua` loads broken chunks with `load` and prints each
-  message, recorded from its Lua 5.5 twin on PUC-Rio Lua 5.5.1; it runs once the conformance runner
-  does (M2.14), and invariant 11's test checks its messages until then. For the lexer's errors,
+  message, recorded from its Lua 5.5 twin on PUC-Rio Lua 5.5.1, which the conformance runner
+  compares since M2.14, as invariant 11's test does too. For the lexer's errors,
   `crates/syntax/tests/lexer.rs` compares the first error of each of 54 broken chunks with the
   message that `load` gave for it on PUC-Rio Lua 5.5.1 on 2026-11-25. For the parser's errors,
   `crates/syntax/tests/parser.rs` compares the first error of each of 188 broken chunks, with
@@ -876,8 +876,8 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   near the limits and ties of rounding with the bits PUC-Rio Lua 5.5.1 gave them, read back 2,000
   floats written exactly in hexadecimal, and compare 2,000 more of 65 to 128 bits, half of them
   ties, with a model that rounds in a `u128`. `tests/conformance/lexer.lua` prints numerals of each
-  form, recorded from its twin on PUC-Rio Lua 5.5.1, and runs once the conformance runner does
-  (M2.14).
+  form, recorded from its twin on PUC-Rio Lua 5.5.1, which the conformance runner compares since
+  M2.14.
 - Invariant 9: a property test in `crates/syntax/tests/tree.rs` gives `SyntaxTree::build` 3,000
   lists of events, many of them changed by one edit that may break the tree, such as an event
   removed or two swapped, and compares its answer with a second working-out of the rule. For each

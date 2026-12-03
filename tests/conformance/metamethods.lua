@@ -1,11 +1,11 @@
 -- Metamethods, as far as Lunaferra shares them with Lua 5.5: `__index` and `__newindex` through
 -- tables and functions, `__call`, the arithmetic and bitwise events, `__unm`, `__bnot`, `__len`,
 -- `__eq`, `__lt`, `__le`, `__close`, and `__gc` and `__mode` observed after `collectgarbage()`.
--- The conformance runner (M2.14) will compare what this script prints with
--- reference/metamethods.out, which PUC-Rio Lua 5.5.1 printed for its twin,
--- reference/metamethods.lua. Until then, `crates/vm/tests/scripts.rs` runs it through the VM, with
--- test-written `setmetatable`, `getmetatable`, `rawget`, `rawset`, `rawequal`, `rawlen`, `next`,
--- `type`, and a `collectgarbage` over the VM's loop collector (ADR-0048, ADR-0049).
+-- The conformance runner compares what this script prints with reference/metamethods.out, which
+-- PUC-Rio Lua 5.5.1 printed for its twin, reference/metamethods.lua, and its collection log with
+-- logs/metamethods.log (ADR-0048, ADR-0049). The metamethods only Lunaferra has are in
+-- ../extensions/metamethods.lua, and `crates/vm/tests/metamethods.rs` checks native metamethods
+-- and each event's errors.
 
 -- `__index`: a table, a chain of tables, and a function; `rawget` skips them.
 local Base = {kind = "base"}

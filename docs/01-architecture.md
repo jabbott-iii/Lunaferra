@@ -42,7 +42,7 @@ describes; the `lunaferra` crate's scope is `lunaferra`.
 | `lunaferra-vm` | Heap and loop collector, values, tables, interpreter, metamethods, coroutines, loading source text, limits, debug hooks | bytecode, compiler, syntax, math | Yes | [vm](specs/vm.md) | M2.2 |
 | `lunaferra-jit` | x86-64 and AArch64 encoders, executable memory, baseline and optimizing tiers | vm, bytecode, math | Yes | [jit](specs/jit.md) | M5 |
 | `lunaferra-stdlib` | The standard libraries, Lua 5.5's with positions from 0 | vm, math | Yes | [stdlib](specs/stdlib.md) | M2.13 |
-| `lunaferra` | The embedding API that hosts depend on | vm, compiler, stdlib; jit with its `jit` feature | Yes | [lunaferra](specs/lunaferra.md) | M2.14 |
+| `lunaferra` | The embedding API that hosts depend on | vm, stdlib; jit with its `jit` feature | Yes | [lunaferra](specs/lunaferra.md) | M2.14 |
 | `lunaferra-analysis` | Semantic model: scopes, symbols, control flow, data flow, modules | syntax | Yes | [analysis](specs/analysis.md) | M6.1 |
 | `lunaferra-types` | Gradual type checker | analysis, syntax | Yes | [types](specs/types.md) | M6.4 |
 | `lunaferra-lint` | Lint rules | analysis, types | Yes | [lint](specs/lint.md) | M7.1 |
@@ -96,7 +96,7 @@ flowchart TB
   cli["lunaferra-cli<br/>(M1.10)"]
   lsp["lunaferra-lsp<br/>(M9)"]:::planned
   dap["lunaferra-dap<br/>(M10)"]:::planned
-  api["lunaferra<br/>(M2.14)"]:::planned
+  api["lunaferra<br/>(M2.14)"]
   lint["lunaferra-lint<br/>(M7.1)"]:::planned
   sast["lunaferra-sast<br/>(M8.1)"]:::planned
   fmt["lunaferra-fmt<br/>(M7.4)"]:::planned
@@ -128,8 +128,8 @@ flowchart TB
   dap -.-> api
   dap -.-> json
   api -. jit feature .-> jit
-  api -.-> stdlib
-  api -.-> compiler
+  api --> stdlib
+  api --> vm
   jit -.-> vm
   stdlib --> vm
   vm --> compiler

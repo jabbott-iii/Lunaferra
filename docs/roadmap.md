@@ -1705,6 +1705,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.20 — vm: spans and hints for runtime errors**
+  - Note (from M2.14): `lunaferra::Error::Runtime` holds only the error's text, from
+    `Heap::error_text`, and `convert` in `crates/lunaferra/src/error.rs` is the one place a VM
+    error becomes the API's, so the span and the hint join it there (ADR-0055).
   - Note (from M2.11): An error an instruction raises is `Error::Runtime`, whose `RuntimeError`
     holds the kind, a `Position` with the chunk's name and the line, and the `Variable` the message
     names; both structs are `#[non_exhaustive]`, so the span goes in `Position` and the hint can go
@@ -1864,7 +1867,45 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - `object_ids.lua` prints its written output, and no `tostring` result contains an address.
   - Verify: `cargo test -p lunaferra-vm -p lunaferra-stdlib --locked`
 
-- [ ] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+- [x] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+  - Note: 2026-12-03, the owner's choices (ADR-0055: every script runs through the embedding API
+    with the real base library, `set` is built ahead of M3.15, hosts can read the collection log,
+    and the runner writes warnings into the output as `lua -W` writes them). The base function
+    `set` moved here from M3.15, and `crates/vm/tests/scripts.rs` and
+    `crates/stdlib/tests/scripts.rs` were removed, the owner's choices, since the runner runs every
+    script they ran and only one setup can match a stored log.
+  - Note: Built on 2026-12-03 in `crates/lunaferra/src/`, as
+    [`specs/lunaferra.md`](specs/lunaferra.md#the-minimal-api) describes: `Lua::new` with
+    `Options::hash_seed`, `Lua::set_output_sink`, `Lua::set_warning_sink`,
+    `Lua::record_collections`, `Lua::collections`, `Lua::load`, `Chunk::name`, `Chunk::exec`,
+    `Chunk::eval`, `Value`, `FromLua`, and `Error`, and `set` in `crates/stdlib/src/base.rs`.
+    `crates/lunaferra/tests/` holds the runner, `conformance.rs`, with 11 tests; `api.rs`, with 21;
+    and `numeric_for.rs`, with 4.
+    Each of the 10 conformance and 10 extension scripts runs twice; the 10 extension scripts were
+    checked through the base library first on 2026-12-03, and all but `collections.lua` and
+    `truth.lua`, which needed `set`, printed their written output.
+  - Note: The logs of all ten conformance scripts were recorded on 2026-12-03, four of them for the
+    first time. In the six stored before, every collection a script asks for runs at the same
+    instruction and frees the same objects; the bytes are the base library's more, the registry and
+    `_LOADED` take two more table slots, so `gc.lua`'s tables are two slots higher, and the
+    collections the schedule runs by allocation count move with the bytes. The real `print` makes a
+    string of each argument, which the test-written one didn't, so `tostring.log` holds 8 such
+    collections where it held 1. Every log starts with a collection at instruction 1, because a
+    `Vm` starts its schedule before `open_base` allocates the library.
+  - Note: The tests whose code changed, each with what it expects unchanged:
+    `assert_tests_truth_by_python_s_rule`, `a_collection_and_a_coroutine_are_named_by_type`, and
+    `raw_access_refuses_an_unhashable_key` in `crates/stdlib/tests/base.rs` call the base
+    library's `set` with a list, `set([1])`, where the test's own `set` took its members as
+    arguments, `set(1)`, and the test's own `set` is gone (ADR-0055).
+  - Note: `cargo xtask coverage` reports 100% of lines and regions: 162 lines and 164 regions of
+    `lunaferra`, 681 and 998 of `lunaferra-stdlib`, from 625 and 927 after M2.13, and 9,090 and
+    12,053 of `lunaferra-vm`, as after M2.13. Only the deleted `crates/vm/tests/scripts.rs` had
+    reached `Heap::collect` inside a finalizer, which the base library's `collectgarbage` never
+    calls there, so `a_collection_asked_for_inside_a_finalizer_runs_nothing` in
+    `crates/vm/tests/collector.rs` is new.
+  - Note: ADR-0044's follow-up names `tests/conformance/compile_errors.lua` and the extension
+    scripts of the scoping rules for this runner, but no task writes them yet; the runner runs
+    them once they exist.
   - Note (from M2.13): `lunaferra_stdlib::open_base` puts the base library in a `Vm`, and
     `Vm::load_text(source, chunk, env)` compiles text with PUC-Rio's message for the first error in
     `Error::Syntax`, so `Lua::load` builds on it (ADR-0054). `print` writes to the sink of
@@ -1931,6 +1972,10 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `cargo test -p lunaferra --locked`
 
 - [ ] **M2.15 — cli: `lunaferra run`**
+  - Note (from M2.14): `Lua::new`, `Lua::load(source).name(format!("@{file}")).exec()`, and
+    `Lua::set_output_sink` and `Lua::set_warning_sink` give `run` what it needs. The conformance
+    runner writes warnings into the output, starting on, but `lua` writes them to standard error and
+    starts with them off unless `-W` turns them on, which `run` should follow (ADR-0055).
   - Note (from M1.10): `args::parse` in `crates/cli/src/args.rs` reads the command line into a
     `Command` enum, which the `run` command joins as a new variant. The arguments after its script
     go to the script, so the rule of `parse` that reads any argument after `--` as the file doesn't
@@ -1985,6 +2030,15 @@ originals.
 scripts within limits, and gets every standard library it grants.
 
 - [ ] **M3.1 — lunaferra: the full embedding API**
+  - Note (from M2.14): The minimal API owns its `Vm` in `Lua` and takes `&mut self`, and its
+    `Value` holds a copy of a string's bytes, so it has no handles: ADR-0034's handles start here.
+    `FromLua::from_lua` takes a `Value` alone; `Chunk::eval` fails with `to: "Value"` for a table, a
+    function, a collection, or a thread. `Error` has `Syntax`, `Runtime`, and `FromLua`, each
+    `Runtime` holding only the text of the VM's error, so an internal error or `not enough memory`
+    reaches the host as a runtime error until this task gives errors their kinds (ADR-0055).
+    `Lua::new` opens the base library after `Vm::new` starts the loop collector's schedule, so the
+    first instruction of every state's first chunk runs a collection that frees nothing;
+    `Options::gc` could restart the schedule after the libraries open.
   - Note (from M2.11): `lunaferra::Error` carries the VM's `Error::kind` and, for a runtime error,
     its `Position` and `Variable`; an `Error::Value` holds a counted Lua value, which the API turns
     into a handle the host owns. `Heap::error_text` gives any error's text as `lua` writes it
@@ -2024,6 +2078,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --locked`
 
 - [ ] **M3.24 — syntax: charge the memory of reading a source to a budget**
+  - Note (from M2.14): `Lua::load` compiles through `Vm::load_text`, as base `load` does, so the
+    budget goes to that function with the source limit, and `Lua::load` needs nothing of its own
+    (ADR-0055).
   - Note (from M2.13): base `load` with a reader function joins the pieces in a buffer of its own,
     in `read` of `crates/stdlib/src/base.rs`, before `Vm::load_text` reads them, so neither the
     meter nor the source limit sees them until the reader returns `nil`; this task's budget should
@@ -2057,6 +2114,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra-syntax --locked`
 
 - [ ] **M3.2 — vm: limits**
+  - Note (from M2.14): `Lua::load` compiles through `Vm::load_text`, which reads every source with
+    `Limits::default()`, so the state's own source limit goes there, and `Options` gains its limits
+    (ADR-0055).
   - Note (from M2.17): `Heap::collect` runs a collection anywhere but inside a finalizer, and
     every value a running instruction holds is counted, so the collection before a memory error
     can call it from inside an allocation. Recording a candidate can grow its list, so a release
@@ -2174,6 +2234,13 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.15 — stdlib: the `list`, `tuple`, and `set` libraries**
+  - Note (from M2.14): 2026-12-03, the owner's choice (ADR-0055): the base function `set` moved
+    to M2.14, which built it as `set_of` in `crates/stdlib/src/base.rs`, with its tests in
+    `crates/stdlib/tests/base.rs`. It reads a table's values without metamethods, as `rawlen` and
+    `rawget` do, which this task settles for `list`, `tuple`, and `set` alike, and its argument
+    error is `list, tuple, set, or table expected`. The conformance runner, not
+    `crates/vm/tests/scripts.rs`, runs `tests/extensions/collections.lua`, with the base library's
+    `set`.
   - Note (from M2.13): `pairs`, `ipairs`, `rawlen`, and `tostring` of a list, a tuple, or a set
     stay with this task (ADR-0054): `tostring`, `print`, and f-strings raise
     `Error::NotRunYet("tostring of a list")` and the like until it writes their elements, in

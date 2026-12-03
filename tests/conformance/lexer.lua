@@ -1,7 +1,7 @@
--- Numbers, escapes, and long strings, as the lexer reads them. The conformance runner
--- (M2.14) will compare what this script prints with reference/lexer.out, which PUC-Rio Lua
--- 5.5.1 printed for its twin, reference/lexer.lua. It uses only `print` and operators, so that
--- it can run as soon as the base library does.
+-- Numbers, escapes, and long strings, as the lexer reads them. The conformance runner compares
+-- what this script prints with reference/lexer.out, which PUC-Rio Lua 5.5.1 printed for its
+-- twin, reference/lexer.lua. It uses only `print` and operators, so it needs nothing past the
+-- base library.
 
 -- Integers, in decimal and in hexadecimal, which wraps around past 64 bits.
 print(0, 007, 1234567890, 9223372036854775807)

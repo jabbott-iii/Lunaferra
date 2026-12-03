@@ -771,7 +771,8 @@ return { load = function(text) return rules.check(json.decode(text)) end }
   (M4.2) counts calls through metamethods and functions with side effects.
 - Invariant 4: a property test in `lunaferra-stdlib` compares `string.sub` with a slice function
   written in the test from Python's rules (M3.3), and one in `lunaferra` runs generated numeric
-  `for` loops and compares their iterations with a `range` function written the same way (M2.14).
+  `for` loops and compares their iterations with a `range` function written the same way, built in
+  M2.14 as `crates/lunaferra/tests/numeric_for.rs`.
 - Invariant 5: the strict-mode tests run every script in `tests/extensions/strict/` in both modes
   and compare the output of those that finish (M4.6, M4.7).
 - Invariant 6: a test in `lunaferra-vm` records the heap's size, creates and drops 100,000 instances

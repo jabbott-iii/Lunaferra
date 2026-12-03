@@ -5,6 +5,11 @@ version = 4
 [[package]]
 name = "lunaferra"
 version = "0.1.0"
+dependencies = [
+ "lunaferra-stdlib",
+ "lunaferra-testkit",
+ "lunaferra-vm",
+]
 
 [[package]]
 name = "lunaferra-analysis"

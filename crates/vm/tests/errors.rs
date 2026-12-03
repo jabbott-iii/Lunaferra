@@ -1,9 +1,9 @@
 //! Errors as values and protected calls (ADR-0051): the kind, position, and variable of each
 //! runtime error, the values `error` raises, what `pcall` and `xpcall` catch and what passes
 //! through them, message handlers, `__close` when an error leaves a block, and the limits on
-//! nested protected calls and handlers. `tests/conformance/errors.lua`, which `tests/scripts.rs`
-//! runs, compares the messages with PUC-Rio Lua 5.5.1's; these tests check the API and the edges
-//! a script can't print.
+//! nested protected calls and handlers. `tests/conformance/errors.lua`, which the conformance
+//! runner in `crates/lunaferra/tests/conformance.rs` runs, compares the messages with PUC-Rio
+//! Lua 5.5.1's; these tests check the API and the edges a script can't print.
 
 use std::cell::Cell;
 

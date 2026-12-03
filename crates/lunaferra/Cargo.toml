@@ -7,5 +7,12 @@ license.workspace = true
 repository.workspace = true
 description = "The embedding API of Lunaferra, a VM with a JIT compiler for a scripting language derived from Lua 5.5, with no third-party code."
 
+[dependencies]
+lunaferra-stdlib.workspace = true
+lunaferra-vm.workspace = true
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+lunaferra-testkit.workspace = true

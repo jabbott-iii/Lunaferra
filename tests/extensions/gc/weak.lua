@@ -3,8 +3,8 @@
 -- part, with no `collectgarbage()`, where PUC-Rio Lua 5.5.1 waits for its collector. Strings and
 -- numbers are never weak. A table's `__mode` takes effect when `setmetatable` gives it the
 -- metatable, so a later change waits for the next `setmetatable` (ADR-0048). Lua 5.5 has no
--- counterpart to compare with, so weak.out holds the output written from the memory spec. Until
--- the conformance runner (M2.14) runs it, `crates/vm/tests/scripts.rs` runs it through the VM.
+-- counterpart to compare with, so weak.out holds the output written from the memory spec, which
+-- the conformance runner compares with what this script prints.
 
 local function count(t)
   local n = 0
