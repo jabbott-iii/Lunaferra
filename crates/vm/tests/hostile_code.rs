@@ -430,3 +430,60 @@ fn a_tail_call_while_a_close_variable_is_open_is_invalid() {
         .expect("the prototype loads");
     assert_eq!(vm.call(function, &[]), Err(Error::InvalidCode));
 }
+
+#[test]
+fn append_or_tuple_on_a_value_that_isnt_a_list_is_invalid() {
+    for code in [
+        [
+            Instruction::NewTable {
+                dst: 0,
+                array: 0,
+                hash: 0,
+            },
+            Instruction::Append { list: 0, count: 1 },
+            Instruction::Return0,
+        ],
+        [
+            Instruction::LoadNil { first: 0, count: 2 },
+            Instruction::Tuple { list: 0 },
+            Instruction::Return0,
+        ],
+    ] {
+        assert_eq!(
+            run(prototype(&code, Vec::new(), 2)),
+            Err(Error::InvalidCode)
+        );
+    }
+}
+
+#[test]
+fn a_tuple_of_a_list_another_register_holds_copies_its_values() {
+    let code = [
+        Instruction::NewList {
+            dst: 0,
+            capacity: 1,
+        },
+        Instruction::LoadI { dst: 1, value: 7 },
+        Instruction::Append { list: 0, count: 1 },
+        Instruction::Move { dst: 1, src: 0 },
+        Instruction::Tuple { list: 0 },
+        Instruction::Return {
+            first: 0,
+            values: 3,
+        },
+    ];
+    let mut vm = Vm::with_seed(0).expect("a state");
+    let function = vm
+        .load(prototype(&code, Vec::new(), 2))
+        .expect("the prototype loads");
+    let results = vm.call(function, &[]).expect("the code runs");
+    let [Value::Tuple(tuple), Value::List(list)] = results[..] else {
+        panic!("{results:?}");
+    };
+    let heap = vm.heap_mut();
+    assert_eq!(heap.elements(tuple), Ok(&[Value::Integer(7)][..]));
+    assert_eq!(heap.elements(list), Ok(&[Value::Integer(7)][..]));
+    for value in results {
+        heap.release(value).expect("a release");
+    }
+}

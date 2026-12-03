@@ -23,6 +23,8 @@
 use std::mem;
 use std::num::NonZeroU32;
 
+use crate::arena::Arena;
+use crate::collection::{self, Sequence};
 use crate::hash::Key;
 use crate::heap::Live;
 use crate::meter::Meter;
@@ -132,12 +134,14 @@ impl Mode {
     }
 }
 
-/// Returns whether `value` names an object that a weak table holds weakly: a table or a function.
-/// A string is a value, not an object, for a weak table, as in Lua.
+/// Returns whether `value` names an object that a weak table holds weakly: a table, a list, a set,
+/// or a function. A string is a value, not an object, for a weak table, as in Lua, and so is a
+/// tuple, which a table finds by its value: a node must read its key's hash for as long as it holds
+/// the key, which a freed tuple no longer has (ADR-0050).
 pub(crate) const fn collectable(value: Value) -> bool {
     matches!(
         value,
-        Value::Table(_) | Value::Function(_) | Value::Native(_)
+        Value::Table(_) | Value::List(_) | Value::Set(_) | Value::Function(_) | Value::Native(_)
     )
 }
 
@@ -162,14 +166,17 @@ pub(crate) enum KeyChange {
 }
 
 /// What a table needs from the rest of its heap: the strings, to hash and compare string keys; the
-/// hash key, for reference keys; the bits `#` searches a hash part with; and the count of work
-/// units, to which each probe step past the first adds one (ADR-0020: probe steps bounded).
+/// lists and tuples, to compare tuple keys by value, with the hash each tuple key keeps; the hash
+/// key, for reference keys; the bits `#` searches a hash part with; and the count of work units, to
+/// which each probe step past the first adds one (ADR-0020: probe steps bounded), as does each pair
+/// of elements a comparison of tuple keys looks at.
 ///
 /// For a weak table, `live` tells whether a weak key or value still names a live object, and
 /// `dropped` collects the counted references of the dead entries an operation removes, which the
 /// heap then releases.
 pub(crate) struct Context<'a> {
     pub(crate) strings: &'a mut Strings,
+    pub(crate) sequences: &'a Arena<Sequence>,
     pub(crate) key: Key,
     pub(crate) border: u32,
     pub(crate) work: &'a mut Work,
@@ -181,7 +188,8 @@ impl Context<'_> {
     /// Returns the main position of `key` among `size` nodes, a power of two. A number or a
     /// boolean has PUC-Rio's, with an integer key at the position PUC-Rio gives its Lua index, so
     /// that a table of numbers and booleans fills the nodes its twin's does. A string has the low
-    /// bits of its hash, and a table or a function those of its handle's hash, both under the
+    /// bits of its hash, a tuple those of the hash of its values, which the heap worked out before
+    /// the tuple became a key, and a table or a function those of its handle's hash, all under the
     /// heap's seed.
     fn main_position(&mut self, key: Value, size: usize) -> usize {
         let mask = size - 1;
@@ -197,23 +205,46 @@ impl Context<'_> {
             Value::String(handle) => {
                 low_bits(self.strings.hash(handle, self.key).unwrap_or(0), mask)
             }
-            Value::Table(handle) | Value::Function(handle) | Value::Native(handle) => {
-                low_bits(self.key.hash_handle(handle), mask)
-            }
+            // A tuple that names no live tuple, or has no hash yet, which only a bug in Lunaferra
+            // makes, hashes as 0.
+            Value::Tuple(handle) => low_bits(
+                self.sequences
+                    .get(handle)
+                    .ok()
+                    .and_then(|tuple| tuple.hashed())
+                    .map_or(0, |(hash, _)| hash),
+                mask,
+            ),
+            // A list or a set is never a key: the heap refuses one first. They hash by handle so
+            // that the match needs no arm of its own.
+            Value::Table(handle)
+            | Value::List(handle)
+            | Value::Set(handle)
+            | Value::Function(handle)
+            | Value::Native(handle) => low_bits(self.key.hash_handle(handle), mask),
         }
     }
 
     /// Returns whether `node` holds `key`: the same value, or, while the entry isn't deleted, a
-    /// long string with the same bytes. A deleted entry's key holds no reference, so its object
-    /// may be gone, and it matches only the same value, as PUC-Rio's dead keys do.
-    fn has_key(&self, node: &Node, key: Value) -> bool {
+    /// long string with the same bytes or a tuple with equal values. A deleted entry's key holds no
+    /// reference, so its object may be gone, and it matches only the same value, as PUC-Rio's dead
+    /// keys do.
+    fn has_key(&mut self, node: &Node, key: Value) -> bool {
         node.key == key
-            || match (node.key, key) {
-                (Value::String(held), Value::String(wanted)) => {
-                    node.value != Value::Nil && self.strings.equal(held, wanted).unwrap_or(false)
+            || node.value != Value::Nil
+                && match (node.key, key) {
+                    (Value::String(held), Value::String(wanted)) => {
+                        self.strings.equal(held, wanted).unwrap_or(false)
+                    }
+                    (Value::Tuple(held), Value::Tuple(wanted)) => collection::tuples_equal(
+                        self.sequences,
+                        self.strings,
+                        self.work,
+                        held,
+                        wanted,
+                    ),
+                    _ => false,
                 }
-                _ => false,
-            }
     }
 }
 
@@ -623,6 +654,15 @@ impl Table {
             .iter()
             .filter(move |node| ephemeral && node.value != Value::Nil && collectable(node.key))
             .map(|node| (node.key, node.value))
+    }
+
+    /// Returns the key of every entry that holds a value, in the order `next` visits them, for a
+    /// table that holds no weak part, such as a set's members.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = Value> + '_ {
+        (0..self.array.len() + self.hash.nodes.len())
+            .map(|position| self.entry(position))
+            .filter(|&(_, value)| value != Value::Nil)
+            .map(|(key, _)| key)
     }
 
     /// Returns the key and the value of every entry that holds a value and isn't dead, in the order
@@ -1052,7 +1092,7 @@ fn gather(values: impl Iterator<Item = Value>, len: usize) -> Result<Vec<Value>,
 /// # Errors
 ///
 /// Returns [`Error::IndexIsNil`] for `nil` and [`Error::IndexIsNan`] for NaN, the errors PUC-Rio
-/// raises for them whatever the value.
+/// raises for them whatever the value. The heap refuses a list or a set before it gets here.
 pub(crate) fn key(key: Value) -> Result<Value, Error> {
     match key {
         Value::Nil => Err(Error::IndexIsNil),
@@ -1218,6 +1258,7 @@ mod tests {
     /// the bits `#` searches a hash part with.
     struct Parts {
         strings: Strings,
+        sequences: Arena<Sequence>,
         meter: Meter,
         work: Work,
         border: u32,
@@ -1228,6 +1269,7 @@ mod tests {
         fn new(border: u32) -> Self {
             Self {
                 strings: Strings::new(),
+                sequences: Arena::new(),
                 meter: Meter::new(),
                 work: Work::new(),
                 border,
@@ -1238,6 +1280,7 @@ mod tests {
         fn cx(&mut self) -> Context<'_> {
             Context {
                 strings: &mut self.strings,
+                sequences: &self.sequences,
                 key: Key::from_seed(1),
                 border: self.border,
                 work: &mut self.work,
@@ -1250,6 +1293,7 @@ mod tests {
         fn set(&mut self, table: &mut Table, key: Value, value: Value) -> Stored {
             let mut cx = Context {
                 strings: &mut self.strings,
+                sequences: &self.sequences,
                 key: Key::from_seed(1),
                 border: self.border,
                 work: &mut self.work,

@@ -40,16 +40,20 @@ frames, calls, returns, multiple results, varargs, named vararg tables, proper t
 closures that share the cells of the locals they capture, both `for` loops, and native functions
 (M2.8), and the operators, with Python's results on numbers and PUC-Rio's messages for the errors
 Lua 5.5 shares, the tests of truth by Python's rule, `in`, `is`, numbers written as PUC-Rio writes
-them, and f-strings whose fields hold `nil`, booleans, numbers, and strings; the instructions of
-lists and tuples, a field's format spec, and a field that holds a table or a function raise an
-error until M2.18, M3.4, or M2.13 (M2.9), and metatables, a table's own or its type's, the
+them, and f-strings whose fields hold `nil`, booleans, numbers, and strings; a field's format
+spec, and a field that holds a table, a collection, or a function raise an error until M3.4 or
+M2.13 (M2.9), and metatables, a table's own or its type's, the
 metamethods the VM reads, each Lua one called in a frame of its own, `__contains` and `__bool`
 among them, finalizers at safe points and when a state is dropped, whose errors go as warnings to
 the host's sink, and weak tables, whose `__mode` takes effect at `setmetatable` (M2.10), and the
 deterministic loop collector: candidates recorded when a decrement leaves a count above 0, trial
 deletion with the ephemeron rule, weak tables swept at each collection, the finalizers a collection
 queues, §2.5.4's rule for finalized objects in weak tables, the schedule by allocation count, the
-operations behind `collectgarbage`'s options, and the collection log (M2.17);
+operations behind `collectgarbage`'s options, and the collection log (M2.17), and lists, tuples,
+and sets: their arenas and charges, indexes from `-#c` to `#c - 1`, `#`, `in`, `==`, and the
+orderings, which call the metamethods of their elements, `+`, `*`, the set operators, tuples
+hashed by value as keys, the types' shared metatables, the generic `for` over their values, and
+their place in the loop collector and weak tables (M2.18);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -71,11 +75,12 @@ which `parser` also resolves the names of each valid input (M2.5) and compiles i
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and `gc.lua`, and their Lua 5.5
 twins with the twins' recorded `.out` files, and the stored collection logs of four of them in
 `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`, `truth.lua`,
-`metamethods.lua`, `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua`
-with their written `.out` files.
+`metamethods.lua`, `collections.lua`, `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and
+`gc/resurrected.lua` with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.18, which builds lists, tuples, and sets.
+merge to `main` (M0.6). The next task is M2.11, which builds errors as values and protected
+calls.
 
 ## Read before working
 

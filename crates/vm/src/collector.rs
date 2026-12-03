@@ -45,9 +45,9 @@ const FIRST_ENTRY: u32 = 2;
 /// the target.
 const PARAMS: [u32; 6] = [20, 50, 70, 100, 200, 200 * 104];
 
-/// An object of a kind that can be in a loop: a table, a Lua function, a native function, or the
-/// cell of a captured local. The loop collector looks only at these; strings and prototypes refer
-/// to nothing that refers back to them, so they are never in a loop.
+/// An object of a kind that can be in a loop: a table, a list, a tuple, a set, a Lua function, a
+/// native function, or the cell of a captured local. The loop collector looks only at these;
+/// strings and prototypes refer to nothing that refers back to them, so they are never in a loop.
 ///
 /// Its text, which the collection log writes, is the kind and the handle's slot and generation,
 /// such as `table 3.0`.
@@ -56,6 +56,12 @@ const PARAMS: [u32; 6] = [20, 50, 70, 100, 200, 200 * 104];
 pub enum Collectable {
     /// A table.
     Table(Handle),
+    /// A list.
+    List(Handle),
+    /// A tuple, which can't change but can hold a list that holds it.
+    Tuple(Handle),
+    /// A set.
+    Set(Handle),
     /// A Lua function.
     Function(Handle),
     /// A native function.
@@ -69,6 +75,9 @@ impl Collectable {
     pub(crate) const fn of(value: Value) -> Option<Self> {
         match value {
             Value::Table(handle) => Some(Self::Table(handle)),
+            Value::List(handle) => Some(Self::List(handle)),
+            Value::Tuple(handle) => Some(Self::Tuple(handle)),
+            Value::Set(handle) => Some(Self::Set(handle)),
             Value::Function(handle) => Some(Self::Function(handle)),
             Value::Native(handle) => Some(Self::Native(handle)),
             Value::Nil
@@ -80,24 +89,32 @@ impl Collectable {
         }
     }
 
-    /// Returns the object's kind, in the order of the memory spec's table of arenas, and its slot
+    /// Returns the name of the object's kind, the position of its arena in the memory spec's table
+    /// of arenas, and its handle. Lists and tuples share an arena.
+    const fn kind(self) -> (&'static str, u8, Handle) {
+        match self {
+            Self::Table(handle) => ("table", 0, handle),
+            Self::List(handle) => ("list", 1, handle),
+            Self::Tuple(handle) => ("tuple", 1, handle),
+            Self::Set(handle) => ("set", 2, handle),
+            Self::Function(handle) => ("function", 3, handle),
+            Self::Native(handle) => ("native", 4, handle),
+            Self::Cell(handle) => ("cell", 5, handle),
+        }
+    }
+
+    /// Returns the position of the object's arena in the memory spec's table of arenas, and its slot
     /// and generation, by which the collector sorts the objects it frees.
     const fn order(self) -> (u8, u32, u32) {
-        let (kind, handle) = match self {
-            Self::Table(handle) => (0, handle),
-            Self::Function(handle) => (1, handle),
-            Self::Native(handle) => (2, handle),
-            Self::Cell(handle) => (3, handle),
-        };
-        (kind, handle.index, handle.generation)
+        let (_, arena, handle) = self.kind();
+        (arena, handle.index, handle.generation)
     }
 }
 
 impl fmt::Display for Collectable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (kind, index, generation) = self.order();
-        let name = ["table", "function", "native", "cell"][usize::from(kind)];
-        write!(f, "{name} {index}.{generation}")
+        let (name, _, handle) = self.kind();
+        write!(f, "{name} {}.{}", handle.index, handle.generation)
     }
 }
 
@@ -509,6 +526,11 @@ impl Heap {
             Value::Table(handle) => {
                 self.decrement_object(Collectable::Table(handle), value, record)
             }
+            Value::List(handle) => self.decrement_object(Collectable::List(handle), value, record),
+            Value::Tuple(handle) => {
+                self.decrement_object(Collectable::Tuple(handle), value, record)
+            }
+            Value::Set(handle) => self.decrement_object(Collectable::Set(handle), value, record),
             Value::Function(handle) => {
                 self.decrement_object(Collectable::Function(handle), value, record)
             }
@@ -534,6 +556,10 @@ impl Heap {
     ) -> Result<(), Error> {
         let left = match object {
             Collectable::Table(handle) => self.tables.decrement_counted(handle),
+            Collectable::List(handle) | Collectable::Tuple(handle) => {
+                self.sequences.decrement_counted(handle)
+            }
+            Collectable::Set(handle) => self.sets.decrement_counted(handle),
             Collectable::Function(handle) => self.closures.decrement_counted(handle),
             Collectable::Native(handle) => self.natives.decrement_counted(handle),
             Collectable::Cell(handle) => self.cells.decrement_counted(handle),
@@ -556,6 +582,10 @@ impl Heap {
     fn slot_field(&self, object: Collectable) -> Option<u32> {
         match object {
             Collectable::Table(handle) => self.tables.collector(handle),
+            Collectable::List(handle) | Collectable::Tuple(handle) => {
+                self.sequences.collector(handle)
+            }
+            Collectable::Set(handle) => self.sets.collector(handle),
             Collectable::Function(handle) => self.closures.collector(handle),
             Collectable::Native(handle) => self.natives.collector(handle),
             Collectable::Cell(handle) => self.cells.collector(handle),
@@ -566,6 +596,10 @@ impl Heap {
     fn set_field(&mut self, object: Collectable, value: u32) -> Result<(), Error> {
         match object {
             Collectable::Table(handle) => self.tables.set_collector(handle, value),
+            Collectable::List(handle) | Collectable::Tuple(handle) => {
+                self.sequences.set_collector(handle, value)
+            }
+            Collectable::Set(handle) => self.sets.set_collector(handle, value),
             Collectable::Function(handle) => self.closures.set_collector(handle, value),
             Collectable::Native(handle) => self.natives.set_collector(handle, value),
             Collectable::Cell(handle) => self.cells.set_collector(handle, value),
@@ -576,6 +610,8 @@ impl Heap {
     fn count(&self, object: Collectable) -> Result<u32, Error> {
         match object {
             Collectable::Table(handle) => self.tables.count(handle),
+            Collectable::List(handle) | Collectable::Tuple(handle) => self.sequences.count(handle),
+            Collectable::Set(handle) => self.sets.count(handle),
             Collectable::Function(handle) => self.closures.count(handle),
             Collectable::Native(handle) => self.natives.count(handle),
             Collectable::Cell(handle) => self.cells.count(handle),
@@ -911,8 +947,8 @@ impl Heap {
 
     /// Puts the objects `object` refers to with a counted reference, and that can be in a loop,
     /// in `analysis.children`: a table's metatable, keys, and values, as [`Table::edges`] gives
-    /// them, which leaves out an ephemeron table's values of object keys; a Lua function's cells;
-    /// and a closed cell's value.
+    /// them, which leaves out an ephemeron table's values of object keys; a list's or a tuple's
+    /// values; a set's members; a Lua function's cells; and a closed cell's value.
     fn children(&self, object: Collectable, analysis: &mut Analysis) -> Result<(), Error> {
         let children = &mut analysis.children;
         children.clear();
@@ -921,6 +957,18 @@ impl Heap {
                 .tables
                 .get(handle)
                 .and_then(|table| push_all(children, table.edges().filter_map(Collectable::of))),
+            Collectable::List(handle) | Collectable::Tuple(handle) => {
+                self.sequences.get(handle).and_then(|sequence| {
+                    push_all(
+                        children,
+                        sequence.values.iter().copied().filter_map(Collectable::of),
+                    )
+                })
+            }
+            Collectable::Set(handle) => self
+                .sets
+                .get(handle)
+                .and_then(|set| push_all(children, set.edges().filter_map(Collectable::of))),
             Collectable::Function(handle) => self.closures.get(handle).and_then(|closure| {
                 push_all(
                     children,
@@ -967,9 +1015,12 @@ impl Heap {
                         .tables
                         .mark_of(table)
                         .map(|mark| (mark, position, table)),
-                    Collectable::Function(_) | Collectable::Native(_) | Collectable::Cell(_) => {
-                        None
-                    }
+                    Collectable::List(_)
+                    | Collectable::Tuple(_)
+                    | Collectable::Set(_)
+                    | Collectable::Function(_)
+                    | Collectable::Native(_)
+                    | Collectable::Cell(_) => None,
                 }),
         );
         marked
@@ -1051,6 +1102,21 @@ impl Heap {
                     .and_then(|table| {
                         self.meter.refund(table.parts_charge());
                         push_all(dropped, table.into_references().map(Reference::Value))
+                    })
+            }
+            Collectable::List(handle) | Collectable::Tuple(handle) => self
+                .sequences
+                .take_live(handle, &mut self.meter)
+                .and_then(|sequence| {
+                    self.meter.refund(sequence.parts_charge());
+                    push_all(dropped, sequence.values.into_iter().map(Reference::Value))
+                }),
+            Collectable::Set(handle) => {
+                self.sets
+                    .take_live(handle, &mut self.meter)
+                    .and_then(|set| {
+                        self.meter.refund(set.parts_charge());
+                        push_all(dropped, set.into_references().map(Reference::Value))
                     })
             }
             Collectable::Function(handle) => self
@@ -1180,6 +1246,9 @@ mod tests {
         };
         let texts = [
             Collectable::Table(handle),
+            Collectable::List(handle),
+            Collectable::Tuple(handle),
+            Collectable::Set(handle),
             Collectable::Function(handle),
             Collectable::Native(handle),
             Collectable::Cell(handle),
@@ -1187,7 +1256,15 @@ mod tests {
         .map(|object| object.to_string());
         assert_eq!(
             texts,
-            ["table 3.1", "function 3.1", "native 3.1", "cell 3.1"]
+            [
+                "table 3.1",
+                "list 3.1",
+                "tuple 3.1",
+                "set 3.1",
+                "function 3.1",
+                "native 3.1",
+                "cell 3.1"
+            ]
         );
     }
 

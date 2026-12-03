@@ -6,14 +6,13 @@ use crate::number;
 
 /// A value of Lunaferra's language.
 ///
-/// A number, a boolean, or `nil` is held whole. A string, a table, or a function is an object in a
-/// [`Heap`], and the value holds its [`Handle`]. Each place that holds a value that refers to an
+/// A number, a boolean, or `nil` is held whole. A string, a table, a list, a tuple, a set, or a
+/// function is an object in a [`Heap`], and the value holds its [`Handle`]. Each place that holds a value that refers to an
 /// object holds one counted reference to it: copying the value into another place calls
 /// [`Heap::increment`], and dropping it calls [`Arenas::release`] (see the [memory spec]).
 ///
-/// The lists, tuples, sets, userdata, and threads of the memory spec join as variants when the
-/// tasks that build their objects land, from M2.12 on, so the enum is `#[non_exhaustive]` until
-/// then. A `Value` takes 16 bytes, as PUC-Rio Lua's does.
+/// The userdata and threads of the memory spec join as variants when the tasks that build their
+/// objects land, M2.12 and M3.1, so the enum is `#[non_exhaustive]` until then. A `Value` takes 16 bytes, as PUC-Rio Lua's does.
 ///
 /// `==` on two `Value`s compares their variants and what they hold, so it isn't the language's
 /// equality: `Integer(1)` and `Float(1.0)` differ, and so do two long strings with the same
@@ -40,6 +39,14 @@ pub enum Value {
     String(Handle),
     /// A table in the heap.
     Table(Handle),
+    /// A list in the heap: a sequence of values, `nil` included, that can grow and change
+    /// (ADR-0025: lists, tuples, and sets beside tables).
+    List(Handle),
+    /// A tuple in the heap: a sequence of values, `nil` included, that never changes, and that a
+    /// table or a set finds by value.
+    Tuple(Handle),
+    /// A set in the heap: distinct values, in an order the hash seed fixes.
+    Set(Handle),
     /// A Lua function: a closure of a prototype's code, with the cells of its upvalues.
     Function(Handle),
     /// A native function: a Rust function that scripts call as they call a Lua function.
@@ -78,6 +85,9 @@ impl Value {
             Self::Integer(_) | Self::Float(_) => "number",
             Self::String(_) => "string",
             Self::Table(_) => "table",
+            Self::List(_) => "list",
+            Self::Tuple(_) => "tuple",
+            Self::Set(_) => "set",
             Self::Function(_) | Self::Native(_) => "function",
             Self::Unassigned => "no value",
         }
@@ -138,6 +148,9 @@ mod tests {
             Value::Float(1.0),
             Value::String(handle),
             Value::Table(handle),
+            Value::List(handle),
+            Value::Tuple(handle),
+            Value::Set(handle),
             Value::Function(handle),
             Value::Native(handle),
             Value::Unassigned,
@@ -146,8 +159,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "nil", "boolean", "number", "number", "string", "table", "function", "function",
-                "no value"
+                "nil", "boolean", "number", "number", "string", "table", "list", "tuple", "set",
+                "function", "function", "no value"
             ]
         );
     }

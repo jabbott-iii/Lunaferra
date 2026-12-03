@@ -11,6 +11,7 @@ use lunaferra_bytecode::{Instruction, UpvalueDesc};
 
 use super::metamethods::{Callee, Then, is_number};
 use super::{FRAME_CHARGE, Frame, Kind, Vm, for_loop, operators};
+use crate::collection;
 use crate::function::Cell;
 use crate::meta::Event;
 use crate::meter;
@@ -277,7 +278,14 @@ impl Vm {
                 self.tfor_call(frame, base, results).map(running)
             }
             Instruction::TForLoop { base, back: count } => {
-                if self.stack.get(slot(frame, base) + 3) != Value::Nil {
+                let at = slot(frame, base);
+                // A loop over a list or a tuple goes on while its position is set, since its
+                // values may be `nil` (ADR-0050); any other loop while its control value is set.
+                let going = match self.stack.get(at) {
+                    Value::List(_) | Value::Tuple(_) => self.stack.get(at + 1),
+                    _ => self.stack.get(at + 3),
+                };
+                if going != Value::Nil {
                     frame.pc = back(frame.pc, count);
                 }
                 Ok(None)
@@ -522,10 +530,24 @@ impl Vm {
                 self.truth_then(frame, value, Then::TestSet { dst, src, jump_if })
                     .map(running)
             }
-            Instruction::Format { .. }
-            | Instruction::NewList { .. }
-            | Instruction::Append { .. }
-            | Instruction::Tuple { .. } => Err(Error::NotRunYet(instruction.opcode())),
+            Instruction::NewList { dst, capacity } => self
+                .heap
+                .create_list(usize::from(capacity))
+                .and_then(|list| self.put(slot(frame, dst), list))
+                .map(running),
+            Instruction::Append { list, count } => self.append(frame, list, count).map(running),
+            Instruction::Tuple { list } => {
+                let at = slot(frame, list);
+                match self.stack.get(at) {
+                    Value::List(handle) => self
+                        .heap
+                        .tuple_of_list(handle)
+                        .and_then(|tuple| self.put(at, tuple))
+                        .map(running),
+                    _ => Err(Error::InvalidCode),
+                }
+            }
+            Instruction::Format { .. } => Err(Error::NotRunYet(instruction.opcode())),
         }
     }
 
@@ -705,6 +727,26 @@ impl Vm {
                     .and_then(|()| self.stack.truncate(extent, &mut self.heap)),
                 _ => Err(Error::InvalidCode),
             })
+    }
+
+    /// Runs `APPEND`: adds the `count` values after the list in `list` to its end, or every value
+    /// up to the top for 0.
+    fn append(&mut self, frame: &Frame, list: u8, count: u8) -> Result<(), Error> {
+        let at = slot(frame, list);
+        let count = match count {
+            0 => self.top.saturating_sub(at + 1),
+            count => usize::from(count),
+        };
+        match self.stack.get(at) {
+            Value::List(handle) => (0..count)
+                .try_for_each(|index| {
+                    self.heap
+                        .list_append(handle, self.stack.get(at + 1 + index))
+                })
+                // Values up to the top past the frame's registers are no longer needed.
+                .and_then(|()| self.stack.truncate(frame.extent, &mut self.heap)),
+            _ => Err(Error::InvalidCode),
+        }
     }
 
     /// Calls the value in slot `func` with the `count` arguments after it, through `__call`
@@ -942,7 +984,8 @@ impl Vm {
     }
 
     /// Runs `TFORPREP`: swaps the loop's control value and closing value, checks that the closing
-    /// value can be closed, and jumps `skip` instructions, to the loop's `TFORCALL`.
+    /// value can be closed, and jumps `skip` instructions, to the loop's `TFORCALL`. A loop over a
+    /// list or a tuple starts its position, in the state's register, at 0 (ADR-0050).
     fn tfor_prep(&mut self, frame: &mut Frame, base: u8, skip: u16) -> Result<(), Error> {
         let at = slot(frame, base);
         let control = self.stack.take(at + 2);
@@ -950,18 +993,73 @@ impl Vm {
         self.put(at + 2, closing)
             .and(self.put(at + 3, control))
             .and_then(|()| self.mark_closable(frame, usize::from(base) + 2))
+            .and_then(|()| match self.stack.get(at) {
+                Value::List(_) | Value::Tuple(_) => self.put(at + 1, Value::Integer(0)),
+                _ => Ok(()),
+            })
             .map(|()| frame.pc = frame.pc.saturating_add(usize::from(skip)))
     }
 
     /// Runs `TFORCALL`: calls the iterator in `base` with the state in `base + 1` and the control
     /// value in `base + 3`, from a copy of the three in `base + 3` to `base + 5`, keeping `results`
-    /// results from `base + 3`.
+    /// results from `base + 3`. A list, a tuple, or a set in place of the iterator gives its next
+    /// value instead, without a call.
     fn tfor_call(&mut self, frame: &mut Frame, base: u8, results: u8) -> Result<(), Error> {
         let at = slot(frame, base);
-        self.copy_to(at + 5, self.stack.get(at + 3))
-            .and_then(|()| self.copy_to(at + 4, self.stack.get(at + 1)))
-            .and_then(|()| self.copy_to(at + 3, self.stack.get(at)))
-            .and_then(|()| self.invoke(frame, at + 3, 2, Kind::Lua(Some(results))))
+        match self.stack.get(at) {
+            Value::List(handle) | Value::Tuple(handle) => {
+                self.next_element(at, handle, usize::from(results))
+            }
+            Value::Set(handle) => self.next_member(at, handle, usize::from(results)),
+            _ => self
+                .copy_to(at + 5, self.stack.get(at + 3))
+                .and_then(|()| self.copy_to(at + 4, self.stack.get(at + 1)))
+                .and_then(|()| self.copy_to(at + 3, self.stack.get(at)))
+                .and_then(|()| self.invoke(frame, at + 3, 2, Kind::Lua(Some(results)))),
+        }
+    }
+
+    /// Puts the element of the list or the tuple `sequence` at the position in slot `at + 1` in
+    /// slot `at + 3`, `nil` in the other `results - 1` variables of the loop, and the next
+    /// position in slot `at + 1`; or, past the last element, `nil` in slot `at + 1`, which ends the
+    /// loop. The elements are read as they are at each pass, so a list that grows in the loop is
+    /// visited to its new end, as Python visits it.
+    fn next_element(&mut self, at: usize, sequence: Handle, results: usize) -> Result<(), Error> {
+        // The position is an integer that `TFORPREP` and this instruction put there.
+        let position = collection::integer_index(self.stack.get(at + 1))
+            .ok()
+            .and_then(|position| usize::try_from(position).ok());
+        let element = position.and_then(|position| {
+            self.heap
+                .elements(sequence)
+                .ok()
+                .and_then(|values| values.get(position).copied())
+                .map(|value| (position, value))
+        });
+        match element {
+            Some((position, value)) => self
+                .copy_to(at + 3, value)
+                .and_then(|()| self.clear_variables(at, results))
+                .and_then(|()| self.put(at + 1, integer(position + 1))),
+            None => self.put(at + 1, Value::Nil),
+        }
+    }
+
+    /// Puts the member of the set `set` after the one in slot `at + 3`, the loop's control value,
+    /// or its first after `nil`, in that slot, as `next` steps through a table's keys, and `nil` in
+    /// the other `results - 1` variables of the loop. Past the last member it puts `nil` there,
+    /// which ends the loop: a set never holds `nil`.
+    fn next_member(&mut self, at: usize, set: Handle, results: usize) -> Result<(), Error> {
+        self.heap
+            .set_next(set, self.stack.get(at + 3))
+            .and_then(|member| self.put(at + 3, member.unwrap_or(Value::Nil)))
+            .and_then(|()| self.clear_variables(at, results))
+    }
+
+    /// Puts `nil` in the variables of the generic `for` loop at slot `at` after its first, up to
+    /// `results` variables in all.
+    fn clear_variables(&mut self, at: usize, results: usize) -> Result<(), Error> {
+        (1..results).try_for_each(|index| self.put(at + 3 + index, Value::Nil))
     }
 
     /// Runs `CLOSURE`: puts a new closure of the running function's child `child` in `dst`, with a

@@ -56,6 +56,9 @@ pub(super) enum Then {
     /// `TESTSET`: copies register `src` to register `dst` when the truth is `jump_if`, and skips
     /// the next instruction otherwise.
     TestSet { dst: u8, src: u8, jump_if: bool },
+    /// Gives the truth to the comparison of collections that waits for it, and runs the
+    /// instruction that compares again, to go on with the comparison (ADR-0050).
+    Element,
 }
 
 /// A function a call reaches, once the `__call` metamethods of the values in its way have been put
@@ -185,6 +188,7 @@ impl Vm {
                     Ok(())
                 }
             }
+            Then::Element => self.decide_element(frame, truth),
         }
     }
 
@@ -273,7 +277,9 @@ impl Vm {
     /// # Errors
     ///
     /// Returns [`Error::NotIndexable`] for a value along the way that isn't a table and has no
-    /// `__index`, and [`Error::IndexChain`] after 2,000 `__index` values that aren't functions.
+    /// `__index`, [`Error::IndexChain`] after 2,000 `__index` values that aren't functions, and, for
+    /// a list or a tuple indexed by a number, [`Error::IndexOutOfRange`] or
+    /// [`Error::NoIntegerRepresentation`].
     pub(super) fn get_into(
         &mut self,
         frame: &mut Frame,
@@ -296,9 +302,14 @@ impl Vm {
         Err(Error::IndexChain)
     }
 
-    /// Returns what indexing `object` with `key` does next.
+    /// Returns what indexing `object` with `key` does next. A list or a tuple indexed by a number
+    /// gives its element, and by any other key goes to its type's `__index`, as a string does.
     fn index_step(&mut self, object: Value, key: Value) -> Result<Step, Error> {
         match object {
+            Value::List(handle) | Value::Tuple(handle) if is_number(key) => self
+                .heap
+                .element(handle, object.type_name(), key)
+                .map(Step::Done),
             Value::Table(table) => self.heap.peek(table, key).and_then(|value| {
                 if value == Value::Nil {
                     self.heap
@@ -325,8 +336,10 @@ impl Vm {
     /// # Errors
     ///
     /// Returns [`Error::NotIndexable`] for a value along the way that isn't a table and has no
-    /// `__newindex`, [`Error::NewIndexChain`] after 2,000 `__newindex` values that aren't
-    /// functions, and the errors of [`Heap::table_set`](crate::Heap::table_set).
+    /// `__newindex`, a tuple or a set among them, [`Error::NewIndexChain`] after 2,000 `__newindex`
+    /// values that aren't functions, the errors of [`Heap::table_set`](crate::Heap::table_set), and,
+    /// for a list indexed by a number, [`Error::IndexOutOfRange`] or
+    /// [`Error::NoIntegerRepresentation`].
     pub(super) fn set_into(
         &mut self,
         frame: &mut Frame,
@@ -340,6 +353,9 @@ impl Vm {
                 Ok(Step::Done(Value::Table(table))) => {
                     return self.heap.table_set(table, key, value);
                 }
+                Ok(Step::Done(Value::List(list))) => {
+                    return self.heap.list_store(list, key, value);
+                }
                 Ok(Step::Call(handler)) => {
                     let at = self.stack.len();
                     return self.call_meta(
@@ -350,8 +366,8 @@ impl Vm {
                         Finish::Discard,
                     );
                 }
-                // A step that finds a table to store into is the arm above, so `Done` here never
-                // happens; it shares the arm that goes on, which has no branch of its own.
+                // A step that finds a table or a list to store into is an arm above, so `Done` here
+                // never happens; it shares the arm that goes on, which has no branch of its own.
                 Ok(Step::Done(next) | Step::Next(next)) => object = next,
                 Err(error) => return Err(error),
             }
@@ -360,9 +376,11 @@ impl Vm {
     }
 
     /// Returns what assigning to `object[key]` does next: [`Step::Done`] with the table to store
-    /// into.
+    /// into, or with a list indexed by a number. A tuple, which never changes, and a list indexed by
+    /// any other key go to their type's `__newindex`, as a string does.
     fn new_index_step(&mut self, object: Value, key: Value) -> Result<Step, Error> {
         match object {
+            Value::List(_) if is_number(key) => Ok(Step::Done(object)),
             Value::Table(table) => self.heap.peek(table, key).and_then(|value| {
                 if value == Value::Nil {
                     self.heap

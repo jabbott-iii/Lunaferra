@@ -1,9 +1,10 @@
 //! `lunaferra-vm` runs Lunaferra's bytecode. It holds the heap: the arenas of counted slots that
 //! hold objects, the handles that name them, the counts of references to them, the count of the
-//! bytes they take, and the values that refer to them, with the heap's strings, tables, and
-//! functions, with their metatables, and the deterministic loop collector, which frees the objects
-//! only loops of references keep alive. It holds the interpreter, which runs the prototypes the
-//! compiler emits, with the operators on numbers and strings, metamethods, and finalizers. Later
+//! bytes they take, and the values that refer to them, with the heap's strings, tables, lists,
+//! tuples, sets, and functions, with their metatables, and the deterministic loop collector, which
+//! frees the objects only loops of references keep alive. It holds the interpreter, which runs the
+//! prototypes the compiler emits, with the operators on numbers, strings, and collections,
+//! metamethods, and finalizers. Later
 //! tasks of the [roadmap] add coroutines, limits, and debug hooks, as the [VM spec] and the
 //! [memory spec] describe.
 //!
@@ -15,16 +16,19 @@
 //!
 //! - [`Vm`] is a state that runs code: it loads a compiled [`Prototype`](lunaferra_bytecode::Prototype)
 //!   into its heap as a function, and calls functions with [`Vm::call`]. Its interpreter runs every
-//!   instruction but those of lists and tuples and an f-string field's format spec, which later
-//!   tasks build (ADR-0046, ADR-0047); until then, each raises [`Error::NotRunYet`]. Its operators
-//!   give Python's results on numbers, `+` joins strings, and nothing converts between strings and
-//!   numbers (ADR-0023). It calls the metamethods the VM reads, runs finalizers at its safe points
-//!   and when it is dropped, and sends their errors as warnings to the host's sink (ADR-0048).
+//!   instruction but an f-string field's format spec, which M3.4 builds (ADR-0047); until then, it
+//!   raises [`Error::NotRunYet`]. Its operators give Python's results on numbers, `+` joins strings,
+//!   and nothing converts between strings and numbers (ADR-0023). Lists and tuples compare element
+//!   by element, calling their elements' metamethods (ADR-0050). It calls the metamethods the VM
+//!   reads, runs finalizers at its safe points and when it is dropped, and sends their errors as
+//!   warnings to the host's sink (ADR-0048).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
 //!   hash part is laid out as PUC-Rio Lua 5.5.1's, so that `#` gives PUC-Rio's border, and it
-//!   counts a work unit for each probe step past the first in a hash table. It holds functions:
+//!   counts a work unit for each probe step past the first in a hash table. It holds lists and
+//!   tuples, which index from 0 with an exact length, and sets, which keep their members as a
+//!   table keeps its keys; a tuple used as a key is found by its values. It holds functions:
 //!   the prototypes of compiled code, Lua closures of them, and native functions. It gives values
 //!   metatables with [`Heap::set_metatable`], which also makes a table weak or marks it for
 //!   finalization. [`Heap::collect`] runs the loop collector, by trial deletion from the
@@ -119,6 +123,7 @@
 
 mod arena;
 mod arenas;
+mod collection;
 mod collector;
 mod error;
 mod function;

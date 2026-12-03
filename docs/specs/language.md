@@ -446,21 +446,34 @@ Tables stay, as dictionaries, records, modules, and metatables. Most of what fol
 ADR-0026.
 
 - `#` gives a collection's exact length. A list or a tuple is indexed by an integer from `-#c` to
-  `#c - 1`, a negative index counting from the end; any other index raises an error, as Python's
-  `IndexError` does. `xs[i] = v` replaces an element, and `xs:append(v)` adds one. A tuple and a
-  set can't be assigned into.
+  `#c - 1`, a negative index counting from the end; any other index raises
+  `list index out of range` or `tuple index out of range`, as Python's `IndexError` does
+  (ADR-0050: Python's messages). A float with an integer value indexes as that integer.
+  `xs[i] = v` replaces an element, and `xs:append(v)` adds one. A tuple and a set can't be assigned
+  into.
 - `in` tests a list's or a tuple's values with `==`, and a set's members.
 - `==` compares lists, tuples, and sets by value. `<`, `<=`, `>`, and `>=` compare lists and tuples
   element by element, and sets as subsets, as in Python. `is` still tests identity.
+- Elements compare as `==` and the orderings do, so a pair of tables calls `__eq`, `__lt`, or
+  `__le`, as Python calls `__eq__`, and a pair that is the same object is equal without a call
+  (ADR-0050: element metamethods). Collections nested more than 200 deep in one comparison raise
+  `C stack overflow`, as Python's recursion limit stops one, so two lists that each hold themselves
+  can't be compared.
 - `+` joins two lists or two tuples into a new one, and `*` with an integer repeats one. `|`, `&`,
   `-`, and `^` give the union, intersection, difference, and symmetric difference of two sets.
-- A tuple whose elements can all be keys hashes by value, so `t[(1, 2)]` finds any equal tuple. A
-  list or a set used as a table key or a set element raises an error. Tables, functions, threads,
-  and userdata still hash by handle (ADR-0020).
+- A tuple that holds no list or set, at any depth, hashes by value, so `t[(1, 2)]` finds any equal
+  tuple; `nil` and NaN may be elements, and a NaN element equals nothing, so a tuple that holds one
+  finds only itself, as in Python (ADR-0050: tuples that hold `nil` as keys). A list or a set used as
+  a table key or a set element, alone or in a tuple, raises `unhashable type: 'list'` or
+  `unhashable type: 'set'`, and so does looking one up. A tuple used as a key may have at most 200
+  levels of tuples, and a deeper one raises `C stack overflow`. Tables, functions, threads, and
+  userdata still hash by handle (ADR-0020).
 - Each type has one metatable, shared the way strings share theirs, whose `__index` is the type's
   library, so `xs:append(v)` calls `list.append`. `setmetatable` on a collection raises an error.
   [`stdlib.md`](stdlib.md#lists-tuples-and-sets) lists the functions.
-- A generic `for` over a list, tuple, or set visits its values: `for v in xs do`. `ipairs(xs)` gives
+- A generic `for` over a list, tuple, or set visits its values: `for v in xs do`, `nil` included,
+  and gives `nil` to any other variable of the loop. Each pass reads the element at its position as
+  it is then, so a loop over a list that changes sees the change, as in Python. `ipairs(xs)` gives
   positions too. A set visits its members in an order the hash seed fixes, as a table's keys are.
 - `list(c)`, `tuple(c)`, and `set(c)` build a collection from another one or from a table's
   sequence, and an empty one with no argument.
@@ -771,8 +784,9 @@ return { load = function(text) return rules.check(json.decode(text)) end }
   each as a model of the rules above, written apart from the compiler, expects.
 - Invariant 9: `tests/extensions/truth.lua` tests each kind of value in each place that tests
   truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression, `__bool`
-  included since M2.10, and M2.18 adds those of lists, tuples, and sets (ADR-0047).
-- Invariant 10: a property test in `lunaferra-vm` builds equal tuples separately and checks that a
-  table and a set each hold one entry for them (M2.18).
+  included since M2.10, and lists, tuples, and sets since M2.18 (ADR-0047).
+- Invariant 10: a property test in `crates/vm/tests/collections.rs` builds 256 tuples of numbers,
+  strings, `nil`, booleans, and tuples nested three deep, each twice, the second with its integers
+  as floats, and checks that a table and a set each hold one entry for both copies.
 - Each grammar rule has a parser test for the accepted form and for each nearby error, with the
   exact message.

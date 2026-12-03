@@ -5,10 +5,11 @@
 use std::collections::VecDeque;
 use std::mem;
 
+use crate::collection::Sequence;
 use crate::collector::Collector;
 use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
-use crate::meta::{EVENTS, Event};
+use crate::meta::{EVENTS, Event, SHARED_METATABLES};
 use crate::number;
 use crate::string::Strings;
 use crate::table::{self, Context, KeyChange, Mode, Table};
@@ -18,11 +19,11 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 /// The heap of one state: the objects its [`Value`]s refer to, the count of their bytes, the count
 /// of the work units its hash tables' probes take, and the seed that its hashes use.
 ///
-/// A heap holds strings, tables, and functions: the prototypes that hold compiled code, the Lua
-/// closures of them, native functions, and the cells of captured locals. The memory spec's other
-/// kinds of object join it from M2.12 on, each in an arena of its own. It implements [`Arenas`]
-/// with [`Value`] as its counted reference, so [`Arenas::release`] drops a value, and frees what
-/// only that value kept alive.
+/// A heap holds strings, tables, lists, tuples, sets, and functions: the prototypes that hold
+/// compiled code, the Lua closures of them, native functions, and the cells of captured locals.
+/// The memory spec's other kinds of object join it from M2.12 on, each in an arena of its own. It
+/// implements [`Arenas`] with [`Value`] as its counted reference, so [`Arenas::release`] drops a
+/// value, and frees what only that value kept alive.
 ///
 /// # Metatables
 ///
@@ -62,6 +63,15 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 ///
 /// A table holds a counted reference to each value it holds, and to the key of each entry. Setting
 /// an entry's value to `nil` deletes the entry and drops both.
+///
+/// # Lists, tuples, and sets
+///
+/// [`Heap::create_list`] makes a list, which [`Heap::list_append`] grows, and [`Heap::create_tuple`]
+/// a tuple; [`Heap::elements`] reads either one's values. A tuple used as a table key, or as a
+/// set's member, is found by its values, so two tuples built apart with equal values are one key
+/// (ADR-0026). [`Heap::create_set`] makes a set, [`Heap::set_add`] adds a member to it, and
+/// [`Heap::set_contains`] and [`Heap::set_len`] read it. A list or a set used as a key, or as a
+/// member, raises [`Error::Unhashable`] (ADR-0050).
 ///
 /// # Functions
 ///
@@ -111,6 +121,10 @@ pub struct Heap {
     pub(crate) strings: Strings,
     pub(crate) prototypes: Arena<Proto>,
     pub(crate) tables: Arena<Table>,
+    /// The lists and the tuples, which share one arena, as the memory spec's table of arenas has it.
+    pub(crate) sequences: Arena<Sequence>,
+    /// The sets, each a table whose keys are its members.
+    pub(crate) sets: Arena<Table>,
     pub(crate) closures: Arena<Closure>,
     pub(crate) natives: Arena<Native>,
     pub(crate) cells: Arena<Cell>,
@@ -118,13 +132,13 @@ pub struct Heap {
     pub(crate) work: Work,
     seed: u64,
     pub(crate) key: Key,
-    border: u32,
+    pub(crate) border: u32,
     /// The name of each metamethod event, such as `__index`, a counted reference made the first
     /// time a lookup needs it.
     pub(crate) events: [Option<Handle>; EVENTS],
     /// The metatable of every value of a type other than a table, a counted reference: one each
-    /// for `nil`, booleans, numbers, strings, and functions.
-    pub(crate) type_metatables: [Option<Handle>; 5],
+    /// for `nil`, booleans, numbers, strings, functions, lists, tuples, and sets.
+    pub(crate) type_metatables: [Option<Handle>; SHARED_METATABLES],
     /// The objects marked for finalization, in the order they were marked. An entry whose object
     /// was since queued or freed stays until the list is next compacted; an object's entry is the
     /// one whose position its arena's slot names.
@@ -150,15 +164,20 @@ pub struct Heap {
 #[derive(Clone, Copy)]
 pub(crate) struct Live<'a> {
     tables: &'a Arena<Table>,
+    sequences: &'a Arena<Sequence>,
+    sets: &'a Arena<Table>,
     closures: &'a Arena<Closure>,
     natives: &'a Arena<Native>,
 }
 
 impl Live<'_> {
-    /// Returns whether `value` names a live object, or is a value that names no table or function.
+    /// Returns whether `value` names a live object, or is a value that names no object but a
+    /// string.
     pub(crate) fn holds(&self, value: Value) -> bool {
         match value {
             Value::Table(handle) => self.tables.is_live(handle),
+            Value::List(handle) | Value::Tuple(handle) => self.sequences.is_live(handle),
+            Value::Set(handle) => self.sets.is_live(handle),
             Value::Function(handle) => self.closures.is_live(handle),
             Value::Native(handle) => self.natives.is_live(handle),
             Value::Nil
@@ -189,6 +208,8 @@ impl Heap {
             strings: Strings::new(),
             prototypes: Arena::new(),
             tables: Arena::new(),
+            sequences: Arena::new(),
+            sets: Arena::new(),
             closures: Arena::new(),
             natives: Arena::new(),
             cells: Arena::new(),
@@ -198,7 +219,7 @@ impl Heap {
             key: Key::from_seed(seed),
             border: hash::border_bits(seed),
             events: [None; EVENTS],
-            type_metatables: [None; 5],
+            type_metatables: [None; SHARED_METATABLES],
             marks: Vec::new(),
             marked: 0,
             finalizers: VecDeque::new(),
@@ -293,6 +314,8 @@ impl Heap {
             | Value::Unassigned => Ok(()),
             Value::String(handle) => self.strings.increment(handle),
             Value::Table(handle) => self.tables.increment(handle),
+            Value::List(handle) | Value::Tuple(handle) => self.sequences.increment(handle),
+            Value::Set(handle) => self.sets.increment(handle),
             Value::Function(handle) => self.closures.increment(handle),
             Value::Native(handle) => self.natives.increment(handle),
         }
@@ -351,11 +374,14 @@ impl Heap {
     /// reference that the caller owns; `nil` when the table has none. A float with an integer
     /// value, such as `2.0`, reads the integer's entry, and `nil` and NaN read `nil`.
     ///
-    /// A key that names no live object is in no table, so it reads `nil`.
+    /// A key that names no live object is in no table, so it reads `nil`. A tuple finds the entry
+    /// of any tuple with equal values (ADR-0026).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `table` names no live table.
+    /// Returns [`Error::StaleHandle`] when `table` names no live table, [`Error::Unhashable`] when
+    /// `key` is a list or a set, or a tuple that holds one, and [`Error::CStackOverflow`] when it is
+    /// a tuple with more than 200 levels of tuples.
     pub fn table_get(&mut self, table: Handle, key: Value) -> Result<Value, Error> {
         self.peek(table, key)
             .and_then(|value| self.increment(value).map(|()| value))
@@ -366,10 +392,12 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `table` names no live table.
+    /// Returns the errors of [`Heap::table_get`].
     pub(crate) fn peek(&mut self, table: Handle, key: Value) -> Result<Value, Error> {
-        let (tables, mut cx, _) = self.reading();
-        tables.get(table).map(|table| table.get(key, &mut cx))
+        self.hashable(key).and_then(|()| {
+            let (tables, mut cx, _) = self.reading();
+            tables.get(table).map(|table| table.get(key, &mut cx))
+        })
     }
 
     /// Sets the value of `key` in the table `table` names to `value`, without metamethods. The
@@ -382,10 +410,12 @@ impl Heap {
     /// # Errors
     ///
     /// Returns [`Error::IndexIsNil`] when `key` is `nil`, and [`Error::IndexIsNan`] when it is
-    /// NaN, whatever `value` is. Returns [`Error::StaleHandle`] when `table` names no live table,
+    /// NaN, whatever `value` is, and [`Error::Unhashable`] or [`Error::CStackOverflow`] for a key
+    /// [`Heap::table_get`] refuses. Returns [`Error::StaleHandle`] when `table` names no live table,
     /// or `key` or `value` refers to no live object, and [`Error::OutOfMemory`] when a rehash
     /// can't allocate. The table is unchanged after an error.
     pub fn table_set(&mut self, table: Handle, key: Value, value: Value) -> Result<(), Error> {
+        self.hashable(key)?;
         let key = table::key(key)?;
         // A table that names no live table counts as strong here; the store below then fails, and
         // its references are given back.
@@ -422,7 +452,7 @@ impl Heap {
     /// # Errors
     ///
     /// Returns [`Error::StaleHandle`] when `value` refers to no live object.
-    fn hold(&mut self, value: Value, counted: bool) -> Result<(), Error> {
+    pub(crate) fn hold(&mut self, value: Value, counted: bool) -> Result<(), Error> {
         // Counting the reference checks the handle; a weak part then gives the count back, which
         // leaves the object as it was, so it records no candidate.
         self.increment(value).and_then(|()| {
@@ -443,6 +473,8 @@ impl Heap {
     pub(crate) const fn live(&self) -> Live<'_> {
         Live {
             tables: &self.tables,
+            sequences: &self.sequences,
+            sets: &self.sets,
             closures: &self.closures,
             natives: &self.natives,
         }
@@ -494,11 +526,14 @@ impl Heap {
             &self.tables,
             Context {
                 strings: &mut self.strings,
+                sequences: &self.sequences,
                 key: self.key,
                 border: self.border,
                 work: &mut self.work,
                 live: Some(Live {
                     tables: &self.tables,
+                    sequences: &self.sequences,
+                    sets: &self.sets,
                     closures: &self.closures,
                     natives: &self.natives,
                 }),
@@ -531,13 +566,14 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidKeyToNext`] when the table doesn't hold `key`, and
-    /// [`Error::StaleHandle`] when `table` names no live table.
+    /// Returns [`Error::InvalidKeyToNext`] when the table doesn't hold `key`, the errors of a key
+    /// [`Heap::table_get`] refuses, and [`Error::StaleHandle`] when `table` names no live table.
     pub fn table_next(
         &mut self,
         table: Handle,
         key: Value,
     ) -> Result<Option<(Value, Value)>, Error> {
+        self.hashable(key)?;
         let (tables, mut cx, _) = self.reading();
         match tables
             .get(table)
@@ -581,16 +617,16 @@ impl Heap {
     /// Returns whether `value` is true when a condition tests it, by Python's rule (ADR-0025), or
     /// `None` when a call of its `__bool` metamethod decides, which only the interpreter makes.
     ///
-    /// `nil`, `false`, a zero, `-0.0` included, the empty string, and a table with no entries and
-    /// no metatable are false. A table whose metatable has `__bool` is false when `__bool` returns
-    /// `false` (ADR-0026: the details of truth), and every other value is true, a NaN, every
-    /// function, and a table with a metatable but no `__bool` included. [`Value::Unassigned`],
-    /// which no script sees, is false, as `nil` is.
+    /// `nil`, `false`, a zero, `-0.0` included, the empty string, an empty list, tuple, or set, and
+    /// a table with no entries and no metatable are false. A table whose metatable has `__bool` is
+    /// false when `__bool` returns `false` (ADR-0026: the details of truth), and every other value
+    /// is true, a NaN, every function, and a table with a metatable but no `__bool` included.
+    /// [`Value::Unassigned`], which no script sees, is false, as `nil` is.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `value` refers to no live string or table, or a table
-    /// whose metatable names none, and [`Error::OutOfMemory`] when the name `__bool` can't be made.
+    /// Returns [`Error::StaleHandle`] when `value` refers to no live object, or a table whose
+    /// metatable names none, and [`Error::OutOfMemory`] when the name `__bool` can't be made.
     ///
     /// # Example
     ///
@@ -634,13 +670,17 @@ impl Heap {
                     bool => Err(bool),
                 }),
             },
+            Value::List(handle) | Value::Tuple(handle) => {
+                self.elements(handle).map(|values| Ok(!values.is_empty()))
+            }
+            Value::Set(handle) => self.set_len(handle).map(|members| Ok(members > 0)),
             Value::Function(_) | Value::Native(_) => Ok(Ok(true)),
         }
     }
 
     /// Returns whether `a` and `b` are equal without metamethods, as `rawequal` and `is` compare
     /// them: numbers by value, so `1` equals `1.0`, strings by their bytes, booleans and `nil` by
-    /// value, and tables and functions by identity.
+    /// value, and tables, lists, tuples, sets, and functions by identity.
     ///
     /// # Errors
     ///
@@ -679,6 +719,7 @@ impl Heap {
             &mut self.tables,
             Context {
                 strings: &mut self.strings,
+                sequences: &self.sequences,
                 key: self.key,
                 border: self.border,
                 work: &mut self.work,
@@ -724,10 +765,11 @@ impl Arenas for Heap {
     }
 
     /// Frees one dying object, taking from the arenas in the order of the memory spec's table of
-    /// them: strings, prototypes, tables, closures, native functions, then cells. A string and a
-    /// native function hold no references. A prototype drops its references to its constants and
-    /// its children; a table to every key and value it holds; a closure to its prototype and its
-    /// cells; and a closed cell to its value. Those whose count reaches 0 join their dying lists.
+    /// them: strings, prototypes, tables, lists and tuples, sets, closures, native functions, then
+    /// cells. A string and a native function hold no references. A prototype drops its references
+    /// to its constants and its children; a table to every key and value it holds; a list or a
+    /// tuple to its values; a set to its members; a closure to its prototype and its cells; and a
+    /// closed cell to its value. Those whose count reaches 0 join their dying lists.
     ///
     /// Every reference an object held is dropped, even after one fails, so that no count is left
     /// high.
@@ -750,6 +792,20 @@ impl Arenas for Heap {
             self.meter.refund(table.parts_charge());
             for value in table.into_references() {
                 dropped = dropped.and(self.decrement(value));
+            }
+            return dropped.map(|()| true);
+        }
+        if let Some(sequence) = self.sequences.take_dying(&mut self.meter) {
+            self.meter.refund(sequence.parts_charge());
+            for value in sequence.values {
+                dropped = dropped.and(self.decrement(value));
+            }
+            return dropped.map(|()| true);
+        }
+        if let Some(set) = self.sets.take_dying(&mut self.meter) {
+            self.meter.refund(set.parts_charge());
+            for member in set.into_references() {
+                dropped = dropped.and(self.decrement(member));
             }
             return dropped.map(|()| true);
         }

@@ -2655,3 +2655,89 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** a host measures more time in the look at weak tables before finalizers than in
   the finalizers themselves, or M2.14's runner prints something different from what the VM's tests
   printed for the same script.
+
+## ADR-0050 — Compare collections' elements with their metamethods, loop over collections in the `TFOR` instructions, hash tuples that hold `nil`, and use Python's messages
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Context:**
+  - M2.18 builds lists, tuples, and sets (ADR-0025: lists, tuples, and sets beside tables; ADR-0026:
+    the details of collections). The language spec says `in` tests a list's values with `==`, and
+    that `==` and the orderings compare lists and tuples element by element. `==` of two different
+    tables calls `__eq`, and an ordering of two tables calls `__lt` or `__le`, so a comparison of
+    two lists whose elements are tables may call a metamethod for each pair. The interpreter runs a
+    metamethod that is a Lua function in a frame of its own, never by recursion in Rust, so an
+    instruction that needs several calls must keep its progress while each one runs.
+  - `TFORLOOP` ends a generic `for` at the first `nil`, but a list or a tuple may hold `nil`, and the
+    roadmap left M2.18 to settle how such a loop runs, in the `TFOR` instructions or in an
+    instruction of its own (M2.1).
+  - ADR-0026 says a tuple "whose elements can all be keys" hashes by value. `nil` and NaN can't be
+    keys, so read literally, `(1, nil)` couldn't be a key, where Python's `(1, None)` can.
+  - ADR-0026 says a bad index raises an error "as Python's `IndexError` does" and a list used as a
+    key one "as Python's `unhashable type` does", without the messages.
+  - On 2026-12-02 the agent asked the owner four questions, one for each point above, and named
+    its defaults for the rest: lists and tuples share one arena, as the memory spec's table of
+    arenas has it, and a set keeps its members in a table's hash structure; a float index with an
+    integer value is accepted; a key that isn't a number goes through the collection's shared
+    metatable, as a string's key does; `#` of a collection never calls `__len`; and
+    `tests/extensions/collections.lua` runs in `crates/vm/tests/scripts.rs`, as ADR-0047 to
+    ADR-0049 ran M2.9's, M2.10's, and M2.17's scripts. The owner kept those defaults. The agent
+    had also named weak tables holding tuples weakly, and found afterward that it can't work: a
+    table finds a tuple key by its value, so a hash part must read a key's hash to place a node,
+    and a freed tuple's value is gone. Tuples are held strongly in weak tables instead, as strings
+    are.
+- **Decision** (the owner chose the first answer to each of the four questions on 2026-12-02):
+  - **Elements compare with their metamethods.** `==`, `<`, `<=`, and `in` on lists and tuples
+    compare each pair of elements as `==` and the orderings do, calling `__eq`, `__lt`, or `__le`
+    for a pair of tables, as Python calls `__eq__`. A pair that is the same object is equal without
+    a call. While a metamethod runs, the VM keeps the comparison's progress, and the instruction
+    runs again when it returns, as a return runs again after a `__close`. Collections nested more
+    than 200 deep in one comparison raise `C stack overflow`, which also stops a comparison of two
+    lists that each hold themselves, as Python's recursion limit stops it.
+  - **The `TFOR` instructions loop over collections.** For a list or a tuple, `TFORPREP` puts the
+    position 0 in the loop's state register; `TFORCALL` puts the next element, `nil` included, in
+    the first variable and `nil` in the others, and moves the position on, or puts `nil` there at
+    the end; and `TFORLOOP` jumps back while the position isn't `nil`. A set steps as `next` steps
+    through a table, from its first variable, since a set never holds `nil`. No opcode is added,
+    and neither the compiler nor the chunk format changes.
+  - **A tuple hashes by value unless it holds a list or a set.** `nil`, NaN, and every other value
+    may be an element of a tuple used as a key or as a set member. A NaN element equals nothing, so
+    a tuple that holds one finds only its own entry, as in Python. A tuple that holds a list or a
+    set, at any depth, is unhashable. A set's members themselves still can't be `nil` or NaN.
+  - **Python's messages.** A list's or a tuple's index outside `-#c` to `#c - 1` raises
+    `list index out of range` or `tuple index out of range`, for a read and an assignment alike. A
+    list, a set, or a tuple that holds one, used as a key or a set member, raises
+    `unhashable type: 'list'` or `unhashable type: 'set'`, naming the type found. An assignment into
+    a tuple or a set raises `attempt to index a tuple value` or `attempt to index a set value`, as
+    any value with no `__newindex` does, and a float index without an integer value raises
+    `number has no integer representation`.
+- **Consequences:**
+  - Good: `obj in xs` and `xs == ys` give what a Python programmer expects for objects with `__eq`,
+    and no later task changes what they return.
+  - Good: a loop over a collection costs no new instruction, no compiler change, and no new
+    format, and a chunk compiled before M2.18 runs the same loops.
+  - Good: argument tuples that hold `nil` can key a memo table.
+  - Bad: the interpreter keeps a list of comparisons waiting for a metamethod, which an error must
+    clean up as it unwinds frames, and a comparison whose elements have no metamethods pays a
+    check of that list on each `==`, `<`, `<=`, and `in` of two collections.
+  - Bad: `TFORCALL` and `TFORLOOP` look at the iterator's type on every pass, so a loop over a
+    function pays for one more check each pass.
+  - Bad: a weak table keeps a tuple alive as it keeps a string, so a tuple of objects in a weak
+    table keeps those objects too.
+  - Follow-up: M2.13 builds `type`, which names the three types, and the error of `setmetatable` on
+    a collection; M2.11 makes the waiting comparisons unwind with `pcall`; M2.20 adds a hint with
+    the length to the index error (ADR-0029); M3.15 builds the base functions `list`, `tuple`, and
+    `set`, and the libraries the shared metatables name, whose `index`, `count`, and `remove`
+    compare elements as `==` does.
+- **Alternatives considered:**
+  - For elements, comparing them without metamethods in M2.18 and calling them in a later task,
+    which would change what scripts with `__eq` elements print when that task lands.
+  - For loops, an opcode of its own from byte 93 on, which the compiler would have to emit for
+    every generic `for`, since it can't know which values are collections.
+  - For tuples, reading ADR-0026 literally, so a tuple that holds `nil` or NaN raises the
+    unhashable error, as Python's never does for `None`.
+  - For messages, wording in PUC-Rio's style, such as `table index is a list`.
+  - For weak tables, holding tuples weakly, which needs each node to keep its key's hash after
+    the key is freed, and a node has no room for it.
+- **Revisit when:** a host measures the check of waiting comparisons in a profile of `==` or `in`,
+  or a script needs a weak table to let go of a tuple key.

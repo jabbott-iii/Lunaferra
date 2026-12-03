@@ -5,6 +5,7 @@
 //! inside this one, runs the instructions, and the metamethods and finalizers it calls are in
 //! modules of their own.
 
+mod compare;
 mod finalizers;
 mod for_loop;
 mod interpreter;
@@ -38,10 +39,9 @@ const CLOSE_CHARGE: u64 = 8;
 ///
 /// [`Vm::load`] puts a chunk's compiled [`Prototype`] in the heap and returns a function of it,
 /// and [`Vm::call`] calls a function with arguments and returns its results. The interpreter runs
-/// every instruction of the [bytecode spec] but those of lists and tuples, which M2.18 builds, and
-/// an f-string field's format spec, which M3.4 builds: until then, each raises
-/// [`Error::NotRunYet`] (ADR-0046, ADR-0047), as does an f-string field that holds a table or a
-/// function, whose text M2.13 builds.
+/// every instruction of the [bytecode spec] but an f-string field's format spec, which M3.4 builds:
+/// until then, it raises [`Error::NotRunYet`] (ADR-0047), as does an f-string field that holds a
+/// table, a collection, or a function, whose text M2.13 builds.
 ///
 /// # Calls
 ///
@@ -62,6 +62,11 @@ const CLOSE_CHARGE: u64 = 8;
 /// does, and its result finishes the instruction that called it when it returns, so metamethods
 /// nest without using the native stack. More than 200 of them waiting at once raise
 /// [`Error::CStackOverflow`], as PUC-Rio Lua 5.5.1's limit on nested C calls does.
+///
+/// `==`, `<`, `<=`, and `in` of lists and tuples compare their elements as those operators do,
+/// calling `__eq`, `__lt`, or `__le` for a pair of tables (ADR-0050). Such a comparison waits while
+/// each metamethod that is a Lua function runs, and goes on when it returns; collections nested more
+/// than 200 deep in one comparison raise [`Error::CStackOverflow`].
 ///
 /// # Finalizers
 ///
@@ -129,6 +134,10 @@ pub struct Vm {
     globals: Handle,
     /// The metamethods and finalizers called and not yet returned.
     nested: usize,
+    /// The levels of the comparisons of lists and tuples in progress, the latest last.
+    levels: Vec<compare::Level>,
+    /// The comparisons that wait for a metamethod's result, the latest last.
+    waiting: Vec<compare::Waiting>,
     /// Where warnings go.
     warnings: Sink,
 }
@@ -240,6 +249,8 @@ impl Vm {
                 top: 0,
                 globals,
                 nested: 0,
+                levels: Vec::new(),
+                waiting: Vec::new(),
                 warnings: Sink::default(),
             }
         })
@@ -379,12 +390,14 @@ impl Vm {
 
     /// Abandons every frame of the call whose function is in slot `func`, all but the first
     /// `frames` of the list of suspended frames: closes the cells of the locals they captured,
-    /// forgets their `<close>` variables, and releases every value from `func` on.
+    /// forgets their `<close>` variables and the comparisons of collections they were running, and
+    /// releases every value from `func` on.
     fn unwind(&mut self, func: usize, frames: usize) -> Result<(), Error> {
         self.frames.truncate(frames);
         let open = self.to_close.partition_point(|&slot| slot < func);
         self.to_close.truncate(open);
-        self.close(func)
+        self.abandon_comparisons(func)
+            .and(self.close(func))
             .and(self.stack.truncate(func, &mut self.heap))
     }
 

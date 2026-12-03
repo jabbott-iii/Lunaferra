@@ -5,8 +5,9 @@
 //! "Metamethods" rather than to any one kind of object.
 //!
 //! A table has a metatable of its own. Every value of another type shares its type's metatable,
-//! one each for `nil`, booleans, numbers, strings, and functions, which the string library and
-//! `debug.setmetatable` set, as PUC-Rio Lua 5.5.1's `G(L)->mt` does.
+//! one each for `nil`, booleans, numbers, strings, functions, lists, tuples, and sets, which the
+//! string library, the collections' libraries, and `debug.setmetatable` set, as PUC-Rio Lua
+//! 5.5.1's `G(L)->mt` does.
 
 use crate::meter;
 use crate::table::{Meta, Mode};
@@ -90,8 +91,12 @@ impl Event {
     }
 }
 
+/// The number of types whose values share a metatable: [`type_index`] gives each its position.
+pub(crate) const SHARED_METATABLES: usize = 8;
+
 /// Returns the position of the metatable that `value`'s type shares, for a value that isn't a
-/// table: `nil`, booleans, numbers, strings, then functions. [`Value::Unassigned`] has none.
+/// table: `nil`, booleans, numbers, strings, functions, lists, tuples, then sets.
+/// [`Value::Unassigned`] has none.
 const fn type_index(value: Value) -> Option<usize> {
     match value {
         Value::Nil => Some(0),
@@ -99,6 +104,9 @@ const fn type_index(value: Value) -> Option<usize> {
         Value::Integer(_) | Value::Float(_) => Some(2),
         Value::String(_) => Some(3),
         Value::Function(_) | Value::Native(_) => Some(4),
+        Value::List(_) => Some(5),
+        Value::Tuple(_) => Some(6),
+        Value::Set(_) => Some(7),
         Value::Table(_) | Value::Unassigned => None,
     }
 }

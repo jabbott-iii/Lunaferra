@@ -2,7 +2,7 @@
 -- entries and no metatable are false, and every other value is true, a NaN included, unless a
 -- table's `__bool` says otherwise (ADR-0026). `places` tests a value in each place that tests
 -- truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression, and prints what
--- each decided. Lists, tuples, and sets come in M2.18, which adds their cases here (ADR-0047). Lua
+-- each decided. An empty list, tuple, or set is false too, and one that holds `nil` is true. Lua
 -- 5.5 has no counterpart to compare with, so truth.out holds the output written from the language
 -- spec's "Truth". Until the conformance runner (M2.14) runs it, `crates/vm/tests/scripts.rs` runs
 -- this script through the VM.
@@ -50,6 +50,12 @@ places("table of nil", {nil})
 places("emptied table", emptied)
 places("function", places)
 places("native function", print)
+places("empty list", [])
+places("list of nil", [nil])
+places("empty tuple", ())
+places("tuple of a zero", (0,))
+places("empty set", set())
+places("set of false", set([false]))
 
 -- A metatable makes an empty table an object, which is true, unless its `__bool` returns `false`;
 -- `__bool` decides for a table with entries too, and runs once for each test.

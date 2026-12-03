@@ -19,6 +19,12 @@ table of nil	false	false	false	true	false	false	false
 emptied table	false	false	false	true	false	false	false
 function	true	true	true	false	true	true	true
 native function	true	true	true	false	true	true	true
+empty list	false	false	false	true	false	false	false
+list of nil	true	true	true	false	true	true	true
+empty tuple	false	false	false	true	false	false	false
+tuple of a zero	true	true	true	false	true	true	true
+empty set	false	false	false	true	false	false	false
+set of false	true	true	true	false	true	true	true
 empty table with a metatable	true	true	true	false	true	true	true
 table whose __bool is false	false	false	false	true	false	false	false
 table whose __bool is true	true	true	true	false	true	true	true

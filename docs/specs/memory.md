@@ -111,8 +111,9 @@ which has an arena of its own, so a handle alone doesn't say which arena it name
 `Unassigned`, the mark that `UNASSIGN` puts in the register of a function-wide local that no
 assignment has reached yet. No script sees `Unassigned`: `CHECKASSIGNED` raises an error when it
 reads one ([`bytecode.md`](bytecode.md#function-wide-locals-and-global-declarations)), and it holds
-no object. Each later task adds the variant of the object it builds, so the enum is
-`#[non_exhaustive]` until the last one joins. `lunaferra_vm::Heap` implements `Arenas` with
+no object. M2.18 added `List`, `Tuple`, and `Set`; a list and a tuple name slots of the same arena.
+Each later task adds the variant of the object it builds, so the enum is `#[non_exhaustive]` until
+the last one joins. `lunaferra_vm::Heap` implements `Arenas` with
 `Value` as its counted reference.
 
 ## Object IDs
@@ -308,10 +309,12 @@ the host holds through the embedding API keeps its count, so the collector never
 Built in M2.17 as `Heap::collect` in `crates/vm/src/collector.rs`, as described here. The code
 settled what the design left open:
 
-- **Which objects.** Tables, Lua functions, native functions, and the cells of captured locals can
-  be in a loop, as `lunaferra_vm::Collectable` names them; a native function holds nothing yet,
-  but can be an ephemeron key. Strings and prototypes are never visited. Lists, tuples, sets, userdata,
-  and threads join when M2.18, M3.1, and M2.12 build them.
+- **Which objects.** Tables, lists, tuples, sets, Lua functions, native functions, and the cells of
+  captured locals can be in a loop, as `lunaferra_vm::Collectable` names them; a native function
+  holds nothing yet, but can be an ephemeron key. A list or a tuple refers to its values, and a set
+  to its members, and a tuple, which never changes, is in a loop only through a list or a table
+  that holds it. Strings and prototypes are never visited. Userdata and threads join when M3.1 and
+  M2.12 build them.
 - **The list of candidates.** A decrement that leaves an object's count above 0 records it, unless
   its `collector` field says it is already in the list, or its count stays at `u32::MAX`. A full
   list first drops the entries whose objects were freed, and grows by the memory spec's rule only
@@ -326,8 +329,8 @@ settled what the design left open:
 - **Ephemerons.** An ephemeron entry's reference to its value counts once, when the first of its
   table and its key is visited, and the value survives through the entry only once its table and
   its key both do.
-- **Freeing.** The garbage is freed in the order of the memory spec's table of arenas, tables, Lua
-  functions, native functions, then cells, and by slot within each. Then the references it held to
+- **Freeing.** The garbage is freed in the order of the memory spec's table of arenas, tables,
+  lists and tuples, sets, Lua functions, native functions, then cells, and by slot within each. Then the references it held to
   objects that live on are released without recording them as candidates, because something
   outside reaches each of them; the strings and prototypes it held are freed by counting.
 - **Finalizers.** The tables marked for finalization among the garbage, and every garbage object
@@ -416,8 +419,10 @@ left open:
 - **Changing the mode.** A `setmetatable` that changes a table's mode first deletes its dead
   entries, then counts the parts that become strong and stops counting those that become weak, so
   an object that only the table held is freed at once.
-- **What counts as weak.** Tables and functions, Lua and native, are weak in a weak part, and every
-  later kind of object will be. Each operation of a weak table checks the handles of its weak parts,
+- **What counts as weak.** Tables, lists, sets, and functions, Lua and native, are weak in a weak
+  part, and every later kind of object will be. A tuple isn't: a table finds a tuple key by its
+  value, so a node must read its key's hash for as long as it holds it, and a freed tuple's is gone.
+  A weak table holds a tuple as it holds a string, counted (ADR-0050). Each operation of a weak table checks the handles of its weak parts,
   so `next`, `#`, a lookup, and the count of entries skip a dead entry.
 - **Removal.** A dead entry is deleted when the table rehashes, before it counts its keys, so the new
   sizes are those PUC-Rio gives after its collector cleared the entry, and the counted part of the
@@ -489,6 +494,10 @@ Each task that builds a kind of object or a buffer records its charges here:
 | A string | 48 bytes for its object, and 1 for each of its bytes | M2.3 |
 | An entry of the string intern table | 32 bytes for each short string the table holds: four thirds of a bucket of 24 bytes, the buckets each entry takes when the table is fullest, at 3/4 | M2.3 |
 | A table | 104 bytes for its object, 88 until M2.10 gave it its metatable; 16 for each slot of its array part, and 40 for each node of its hash part: two values and a link | M2.4, M2.10 |
+| A list or a tuple | 56 bytes for its object, and 16 for each slot of its buffer's capacity: a list's grows by the rule above, and a tuple's holds exactly its values | M2.18 |
+| A set | What a table with its members as keys counts: 104 bytes for its object, and its parts' slots and nodes | M2.18 |
+| The list of levels of the comparisons of collections in progress | 56 bytes for each entry of its capacity: the goal, the two values, the position, and the frame | M2.18 |
+| The list of comparisons that wait for a metamethod | 32 bytes for each entry of its capacity: the frame, the instruction, the first level, and the result | M2.18 |
 | A prototype | 232 bytes for its object; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, and 16 and its bytes for each upvalue's name | M2.8 |
 | A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
 | A native function | 24 bytes for its object | M2.8 |
@@ -508,9 +517,9 @@ them, and never shrink. Like an arena's free slots, its empty buckets count noth
 entries' charges.
 
 A prototype's parts count by their lengths, as the compiler made them: a prototype never grows, so
-the same chunk counts the same bytes on every target. The register stack and the lists of frames
-and open cells keep their capacity once they have grown, so a state's bytes show the deepest its
-calls went.
+the same chunk counts the same bytes on every target. The register stack and the lists of frames,
+open cells, levels, and waiting comparisons keep their capacity once they have grown, so a state's
+bytes show the deepest its calls and comparisons went.
 
 A table's parts don't follow the rule above: they take the sizes PUC-Rio Lua 5.5.1 gives them, so
 that `#` gives PUC-Rio's border ([`vm.md`](vm.md#sizes)). A constructor asks for the slots and the
@@ -598,7 +607,10 @@ under what limit these finalizers run.
   the same through weak tables, with output recorded from PUC-Rio. Built in M2.17:
   `crates/vm/tests/collector.rs` frees 100,000 tables that each refer to themselves with one
   collection and finds the heap at its size before, and frees loops of tables, Lua functions,
-  native functions, open and closed cells, and ephemerons.
+  native functions, open and closed cells, and ephemerons. Since M2.18,
+  `crates/vm/tests/collections.rs` frees a list that holds itself with one collection, and loops
+  through tuples and sets, checks the collection log's names for each kind, and checks that a weak
+  table lets go of lists and sets but keeps tuples.
 - Invariant 4: a property test builds random graphs of tables, holds random parts from registers,
   the registry, and the host, collects, and checks that exactly the unreachable objects are gone.
   Built in M2.17 in `crates/vm/tests/collector.rs`, with tables of every weak mode: one collection

@@ -785,10 +785,9 @@ fn jumps_run_without_tests() {
 
 #[test]
 fn the_instructions_later_tasks_build_are_not_run_yet() {
-    // Lists and tuples come in M2.18, a field's format spec in M3.4, and the text of a table or a
-    // function in M2.13 (ADR-0046, ADR-0047).
+    // A field's format spec comes in M3.4, and the text of a table or a function in M2.13
+    // (ADR-0047). M2.18 runs the instructions of lists and tuples.
     for (source, opcode) in [
-        ("return [1]", Opcode::NewList),
         (r#"local a = 1 return f"{a:>3}""#, Opcode::Format),
         (r#"local t = {} return f"{t}""#, Opcode::Join),
         (r#"local function g() end return f"{g!r}""#, Opcode::Repr),

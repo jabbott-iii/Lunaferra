@@ -190,6 +190,78 @@ and sets beside tables).
   element they visit or produce, as library calls count their work
   ([`sandbox.md`](sandbox.md#limits)).
 
+Built in M2.18 as described here, in `crates/vm/src/collection.rs`, with the comparisons in
+`crates/vm/src/vm/compare.rs` (ADR-0050: element metamethods, loops in the `TFOR` instructions,
+tuples that hold `nil` as keys, and Python's messages). `Value::List`, `Value::Tuple`, and
+`Value::Set` hold their handles; `Heap::create_list`, `Heap::list_append`, `Heap::create_tuple`,
+and `Heap::elements` make and read lists and tuples, and `Heap::create_set`, `Heap::set_add`,
+`Heap::set_contains`, `Heap::set_len`, and `Heap::set_next` make and read sets. The code settled
+what the design left open:
+
+- **One arena for lists and tuples.** A list and a tuple are the same kind of object, a sequence,
+  in one arena, as the memory spec's table of arenas has it. A list's buffer grows by the memory
+  spec's rule, and a tuple's holds exactly its values. A list or a tuple holds at most 2^31 values,
+  as a table's array part does, and one that would hold more raises `not enough memory`.
+- **A set is a table's keys.** A set keeps its members as the keys of a table, each with the value
+  `true`, so a member is found, compared, and counted as a key is, and the members follow the
+  table's layout: a set visits them in the order `next` visits a table's keys. Its members can't
+  be `nil` or NaN, which raise `table index is nil` and `table index is NaN`, as a key does.
+- **Indexes.** `GETTABLE`, `GETI`, and `GETFIELD` on a list or a tuple with a number read its
+  element: an integer, or a float with an integer value, from `-#c` to `#c - 1`, a negative one
+  counting from the end. Any other integer raises `list index out of range` or
+  `tuple index out of range`, and any other float `number has no integer representation`. A key
+  that isn't a number goes to the type's shared metatable's `__index`, as a string's does, which
+  is how `xs:append(v)` reaches the list library (M3.15). `SETTABLE`, `SETI`, and `SETFIELD`
+  replace a list's element by the same rules; a tuple, a set, and a list given a key that isn't a
+  number go to their type's `__newindex`, so without one they raise `attempt to index a tuple
+  value`.
+- **Tuples as keys.** A tuple used as a table key or a set member hashes by value: SipHash-1-3,
+  under the heap's key, of a tag and a word for each element, a number with an integer value as
+  that integer, so that `(1,)` and `(1.0,)` hash alike, a string as its hash, a tuple as its own,
+  and any other object as its handle's. The tuple keeps its hash, and two tuples are the same key
+  when their hashes match and each pair of elements is equal without metamethods, so a NaN element
+  makes a tuple equal only to itself. A list or a set, alone or inside a tuple, raises
+  `unhashable type: 'list'` or `unhashable type: 'set'`, in a lookup as in a store. A tuple with
+  more than 200 levels of tuples raises `C stack overflow`, which bounds the comparison of two keys.
+- **Comparisons.** `==`, `<`, `<=`, and `in` of two lists or two tuples compare their elements one
+  pair at a time: `==` as the `EQ` instruction does, the same object equal at once, and the
+  orderings as `LT` and `LE` do, at the first pair that isn't equal, or by length when one is a
+  prefix of the other. A pair of tables calls `__eq`, `__lt`, or `__le`, a pair of collections is
+  compared in turn, and a pair with no order raises the compare error, such as `attempt to compare
+  number with string`. A comparison keeps its progress in the state's list of levels, one for each
+  pair of collections being compared. While a metamethod that is a Lua function runs, the
+  comparison waits in the state's list of waiting comparisons, and the instruction runs again when
+  the metamethod returns, so a metamethod may compare collections in turn. Collections nested more
+  than 200 deep in one comparison raise `C stack overflow`, which stops a comparison of two lists
+  that each hold themselves. An error that leaves a frame drops its levels and its waiting
+  comparison. Two sets compare by their members, without metamethods: `==` by having the same
+  ones, `<=` as a subset, and `<` as a proper one.
+- **Operators.** `+` joins two lists or two tuples; `*` repeats a list or a tuple a number of times
+  with an integer value, in either order, giving an empty one for 0 or less; `-` gives two sets'
+  difference; and `|`, `&`, and `^` their union, intersection, and symmetric difference. These take
+  no metamethod, and any other pair of values with a collection among them follows the rules of
+  [Operators](#operators), so `[1] + (1,)` raises `attempt to perform arithmetic on a list value`.
+  A set operator adds the members it keeps from the first set to a new set in the order the first
+  set visits them, then those from the second, so the same sets under the same seed give a result
+  whose members are visited in the same order.
+- **`#` and truth.** `#` gives a collection's exact length and never calls `__len`, as a string's
+  doesn't. An empty list, tuple, or set is false.
+- **Work units.** `+` and `*` count one work unit for each value of the result; a comparison one
+  for each pair of elements it looks at, and a comparison of tuple keys one for each pair too; the
+  set operators one for each member of either set; and a set's subset test one for each member it
+  looks up.
+- **The generic `for`.** For a list or a tuple, `TFORPREP` puts the position 0 in the loop's state
+  register, `TFORCALL` puts the element at the position in the first variable and `nil` in the
+  others, and moves the position on, or puts `nil` in it past the last element, and `TFORLOOP`
+  jumps back while the position isn't `nil`. Each pass reads the element as it is then, so a list
+  that changes in the loop is visited as it is. For a set, `TFORCALL` steps from the first variable
+  as `next` does, and `TFORLOOP`'s test of the first variable ends the loop, since a set holds no
+  `nil`.
+- **The list instructions.** `NEWLIST` makes a list with room for exactly its operand's values,
+  `APPEND` adds values to it, and `TUPLE` makes a tuple of it, taking its buffer when nothing else
+  holds the list, and copying it otherwise. `APPEND` and `TUPLE` of a value that isn't a list raise
+  `Error::InvalidCode`.
+
 ## The interpreter
 
 The interpreter is a loop that decodes one instruction and runs it, with a `match` on the opcode.
@@ -205,11 +277,11 @@ first upvalue is the table of globals, its `_ENV`, and whose other upvalues are 
 built the loop with every instruction but the operators (ADR-0046: every instruction but the
 operators in M2.8, with native functions that can't call back), and M2.9 added the operators, the
 tests, and `JOIN` and `REPR`, and M2.10 the metamethods. The loop now runs every instruction of
-[`bytecode.md`](bytecode.md) but those of lists and tuples, which M2.18 builds, and `FORMAT`, an
-f-string field with a format spec, which M3.4 builds. Each of those raises `Error::NotRunYet` until
-then, as do `JOIN` and `REPR` of a table or a function, whose text M2.13 builds (ADR-0047: what M2.9
-left to later tasks, `**` without errors, and the operators' messages). The code settled what the
-design left open:
+[`bytecode.md`](bytecode.md) but `FORMAT`, an f-string field with a format spec, which M3.4
+builds. It raises `Error::NotRunYet` until then, as do `JOIN` and `REPR` of a table, a collection,
+or a function, whose text M2.13 builds (ADR-0047: what M2.9 left to later tasks, `**` without
+errors, and the operators' messages). M2.18 added the instructions of lists and tuples. The code
+settled what the design left open:
 
 - **One stack, and no recursion in Rust.** Every frame's registers live in one register stack,
   each slot of which holds a counted reference. A call keeps the function in a slot and its
@@ -303,20 +375,26 @@ operand has one.
   `-8 >> 1` is -4, and `>>` by 64 or more gives 0, or -1 for a negative number. A negative count
   raises an error.
 - **`==` and `is`** compare as `rawequal` does: numbers by value, so `1` equals `1.0`, strings by
-  their bytes, booleans and `nil` by value, and tables and functions by identity.
-  `Heap::raw_equal` gives the result. `==` of two different tables calls `__eq`; `is` never does.
+  their bytes, booleans and `nil` by value, and tables, collections, and functions by identity.
+  `Heap::raw_equal` gives the result. `==` of two different tables calls `__eq`, and `==` of two
+  lists, tuples, or sets compares their values, as [Lists, tuples, and
+  sets](#lists-tuples-and-sets) describes; `is` never does either.
 - **`<` and `<=`** compare two numbers exactly, even an integer with a float when no float holds the
   integer, as PUC-Rio's `LTintfloat` does, so `9007199254740993 > 9007199254740992.0` is true. They
   compare two strings byte by byte, as C's `strcmp` orders them in the C locale, a shorter string
-  before a longer one that starts with it. A NaN compares false with every value. `a > b` and
-  `a >= b` run as `b < a` and `b <= a`.
+  before a longer one that starts with it. A NaN compares false with every value. Two lists, two
+  tuples, or two sets compare as [Lists, tuples, and sets](#lists-tuples-and-sets) describes.
+  `a > b` and `a >= b` run as `b < a` and `b <= a`.
 - **`in`** looks up a key in a table without `__index`, so `nil in t` is false, and a float key
-  with an integer value finds the integer's entry, unless the container has `__contains`. For two strings it searches the text with the
-  Knuth–Morris–Pratt algorithm, which takes time linear in the two lengths, so no pair of strings
-  makes one `in` run long.
-- **`#`** gives a string's length in bytes and a table's border, as [Borders](#borders) describes.
+  with an integer value finds the integer's entry, unless the container has `__contains`. For two
+  strings it searches the text with the Knuth–Morris–Pratt algorithm, which takes time linear in
+  the two lengths, so no pair of strings makes one `in` run long. In a list or a tuple it looks for
+  an element `==` the key, and in a set for a member equal to it as a key.
+- **`#`** gives a string's length in bytes, a collection's length, and a table's border, as
+  [Borders](#borders) describes.
 - **Truth:** `Heap::truth` follows Python's rule (ADR-0025): `nil`, `false`, `0`, `0.0`, `-0.0`,
-  `""`, and a table with no entries and no metatable are false, and every other value is true, a
+  `""`, an empty list, tuple, or set, and a table with no entries and no metatable are false, and
+  every other value is true, a
   NaN and an empty table with a metatable included, unless a table's `__bool` decides
   (ADR-0026: the details of truth). `Heap::truth` returns `None` for such a table, whose `__bool`
   only the interpreter calls.
@@ -339,6 +417,8 @@ variable's name after it, such as `(local 'x')`.
 | `1 < "x"`, `{} <= {}` | `Compare` | `attempt to compare number with string`, or `attempt to compare two table values` for two of one type. `x > 1` for a `nil` `x` gives `attempt to compare number with nil`, because it runs as `1 < x` |
 | `#nil` | `Length` | `attempt to get length of a nil value` |
 | `1 in 2` | `Membership` | `attempt to test membership in a number value` |
+| `xs[3]` for a list of 3 values | `IndexOutOfRange` | `list index out of range`, or `tuple index out of range` (ADR-0050) |
+| `t[[1]]`, `t[([1],)]` | `Unhashable` | `unhashable type: 'list'`, naming the list or the set found (ADR-0050) |
 | `1 in "abc"` | `MembershipInString` | `attempt to test membership of a number value in a string` |
 | `t.x`, for a `t` whose `__index` is `t` | `IndexChain` | `'__index' chain too long; possible loop` |
 | `t.x = 1`, for a `t` whose `__newindex` is `t` | `NewIndexChain` | `'__newindex' chain too long; possible loop` |
@@ -374,8 +454,8 @@ them, so the code builds `%g` from it, and reads the text back with `str::parse`
 as `string.format("%q")` does: with a backslash before `"`, `\`, and a line feed, which stays in
 the text, and each other control byte, 0 to 31 and 127, as `\` and its value in decimal, with
 three digits when a digit follows it. For any other value, `REPR` writes its `tostring` text.
-Until M2.13 assigns object IDs, `JOIN` and `REPR` raise `Error::NotRunYet` for a table or a
-function, and `FORMAT` raises it until M3.4 (ADR-0047).
+Until M2.13 assigns object IDs, `JOIN` and `REPR` raise `Error::NotRunYet` for a table, a list, a
+tuple, a set, or a function, and `FORMAT` raises it until M3.4 (ADR-0047).
 
 ## Metamethods
 
@@ -517,6 +597,10 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
     one work unit, for keys crafted to collide as for any others.
 13. The text `tostring` gives for every float reads back as the same float, and is the text
     PUC-Rio Lua 5.5.1 gives, apart from a NaN's sign.
+14. A list or a tuple indexed outside `-#c` to `#c - 1`, in a read or a store, raises the index
+    error, and no index reads or writes past its end.
+15. A comparison of collections that an error stops, in a metamethod of its elements or of its own,
+    leaves no level, no waiting comparison, and no counted reference behind.
 
 ## Tests
 
@@ -575,6 +659,16 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   output. `crates/vm/tests/folding.rs` runs 5,000 generated constant expressions twice, folded by
   the compiler and with every operation run by the VM, and compares the values or errors
   (ADR-0045).
+- Invariants 14 and 15, and the rest of [Lists, tuples, and sets](#lists-tuples-and-sets):
+  `crates/vm/tests/collections.rs` runs scripts that build, index, compare, join, repeat, and loop
+  over each kind of collection, with each error of the index, the hash, and the orderings, element
+  metamethods that are Lua and native functions, ones that compare collections in turn, and one
+  that raises an error, after which two more rounds end with the same bytes. It checks the charges,
+  the collection log's names, the weak tables, and the limits of 2^31 values and 200 levels, and
+  runs the property test of [`language.md`](language.md#tests)'s invariant 10.
+  `tests/extensions/collections.lua`, which `crates/vm/tests/scripts.rs` runs with a test-written
+  `set`, prints its written output, and `crates/vm/tests/hostile_code.rs` runs `APPEND` and `TUPLE`
+  of values that aren't lists, and `TUPLE` of a list another register holds.
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

@@ -1566,7 +1566,30 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - `gc.lua` prints its recorded output.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.18 — vm: lists, tuples, and sets**
+- [x] **M2.18 — vm: lists, tuples, and sets**
+  - Note: 2026-12-02, the owner's choices (ADR-0050: element metamethods, loops in the `TFOR`
+    instructions, tuples that hold `nil` as keys, and Python's messages): `==`, `<`, `<=`, and `in`
+    on lists and tuples call the metamethods of their elements; a generic `for` over a collection
+    runs in `TFORPREP`, `TFORCALL`, and `TFORLOOP`, with no new opcode; a tuple that holds `nil` or
+    NaN can be a key; and the errors are `list index out of range`, `tuple index out of range`, and
+    `unhashable type: 'list'`. As for M2.9 to M2.17, `crates/vm/tests/scripts.rs` runs
+    `tests/extensions/collections.lua`, with a test-written `set`, so its `Accept` line holds before
+    M2.14.
+  - Note: Built on 2026-12-02 in `lunaferra-vm`, in `crates/vm/src/collection.rs` and
+    `crates/vm/src/vm/compare.rs`, as [`specs/vm.md`](specs/vm.md#lists-tuples-and-sets) describes.
+    A list or a tuple counts 56 bytes and 16 for each slot of its buffer, and a set what a table
+    with its members as keys counts. Weak tables hold lists and sets weakly but tuples strongly, as
+    strings, because a table must read a tuple key's hash for as long as it holds the key (ADR-0050).
+    The agent chose two limits: a tuple used as a key may have at most 200 levels of tuples, the
+    ADR's limit for one comparison, so comparing two keys never recurses deeper, and a list or a
+    tuple holds at most 2^31 values, as a table's array part does.
+  - Note: `the_instructions_later_tasks_build_are_not_run_yet` in `crates/vm/tests/interpreter.rs`
+    lost its `NEWLIST` case, which this task runs; `Error::NotRunYet` stays for `FORMAT`, and for
+    `JOIN` and `REPR` of a value with no text yet, until M3.4 and M2.13 (ADR-0047).
+    `tests/extensions/truth.lua` gained the cases of lists, tuples, and sets that ADR-0047 left to
+    this task. The stored collection logs are unchanged: only the scripts that call `set` get it.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 7,114 lines and 9,812 regions of
+    `lunaferra-vm`, up from 6,104 and 8,551.
   - Note (from M2.17): A list, a tuple, or a set joins the loop collector as a variant of
     `Collectable` in `crates/vm/src/collector.rs`, in the order of the memory spec's table of
     arenas, after tables, with an arm in `slot_field`, `set_field`, `count`, `children`, and
@@ -1601,6 +1624,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.11 — vm: errors and protected calls**
+  - Note (from M2.18): A comparison of lists or tuples that waits for an element's metamethod is in
+    `Vm::waiting`, with its levels in `Vm::levels`, each naming its frame's base. `unwind` drops
+    those of the frames it leaves (`abandon_comparisons` in `crates/vm/src/vm/compare.rs`), so a
+    `pcall` that catches an error inside such a metamethod keeps the comparisons of the frames below
+    it, and goes on with them when they return (ADR-0050).
   - Note (from M2.10): 2026-12-02, the owner's choice (ADR-0048): `__close` when an error closes a
     variable moves here. `unwind` in `crates/vm/src/vm.rs` forgets the open `<close>` variables of
     the frames it leaves, in `Vm::to_close`, without calling them; PUC-Rio Lua 5.5.1 calls each with
@@ -1655,6 +1683,13 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.13 — stdlib: the base library**
+  - Note (from M2.18): `Value::type_name` gives `"list"`, `"tuple"`, and `"set"`. `setmetatable` on
+    a collection raises an error (ADR-0026), while `Heap::set_metatable` on one sets its type's
+    shared metatable, which M3.15's libraries use. `JOIN` and `REPR` of a list, a tuple, or a set
+    raise `Error::NotRunYet` until `tostring` writes them (M3.15). The base functions `list`,
+    `tuple`, and `set` come in M3.15; `crates/vm/tests/scripts.rs` and
+    `crates/vm/tests/collections.rs` have a test-written `set` over `Heap::create_set` and
+    `Heap::set_add`.
   - Note (from M2.17): `collectgarbage`'s options are operations on `Heap`: `collect` (which
     returns `false`, and so `collectgarbage` `fail`, inside a finalizer), `bytes` divided by 1,024
     for `"count"`, `set_automatic` and `is_automatic`, `set_collector_mode`, and
@@ -1696,6 +1731,9 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+  - Note (from M2.18): `crates/vm/tests/scripts.rs` runs `tests/extensions/collections.lua`, and the
+    cases of lists, tuples, and sets in `tests/extensions/truth.lua`, with a test-written `set` that
+    only those two scripts get, so the stored logs keep their bytes (ADR-0050).
   - Note (from M2.17): `crates/vm/tests/scripts.rs` also runs `tests/conformance/gc.lua`,
     `tests/extensions/gc/order.lua`, and `tests/extensions/gc/resurrected.lua`, each twice with
     seed 0, and compares each conformance script's collection log with the one stored in
@@ -1964,6 +2002,13 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.15 — stdlib: the `list`, `tuple`, and `set` libraries**
+  - Note (from M2.18): A library goes in its type's shared metatable, through
+    `Heap::set_metatable(Value::List(_), ..)` and the like, whose `__index` the interpreter follows
+    for any key that isn't a number. A list grows only through `Heap::list_append`, a set through
+    `Heap::set_add`, and `Heap::set_next` walks a set's members. `index`, `count`, and `remove`
+    compare elements as `==` does, calling `__eq`, which a native function can't call yet
+    (ADR-0046); `crates/vm/src/vm/compare.rs` runs such comparisons for the instructions
+    (ADR-0050). `tests/extensions/collections.lua` exists, run by `crates/vm/tests/scripts.rs`.
   - Note: added on 2026-11-24, when the owner chose lists, tuples, and sets beside tables
     (ADR-0025). It is listed where it is to be done, after M3.6.
   - Depends: M2.18, M3.6

@@ -46,12 +46,15 @@ operators give Python's results on numbers: integers wrap around, `//` and `%` r
 infinity, and division by zero is an error. `+` joins strings, nothing converts between strings
 and numbers, and truth follows Python's rule, so `0` and `""` are false. Numbers print as PUC-Rio
 Lua 5.5.1 prints them, and f-strings run when their fields hold `nil`, booleans, numbers, or
-strings. Lists, tuples, and an f-string field's format spec don't run yet. Values take
+strings; an f-string field's format spec doesn't run yet. Lists, tuples, and sets run: a list
+holds `nil` and has an exact length, an index outside it is an error, `in`, `==`, and the orderings
+compare elements as Python does, calling their metamethods, a tuple is a key by its values, and a
+`for` loop visits a collection's values. Values take
 metatables, and the VM calls their metamethods, including `__contains` for `in` and `__bool` for
 truth. A table marked for finalization runs its `__gc` once its last reference goes, an error in
 one becomes a warning for the host, and a weak table lets go of the tables and functions that only
-it holds. A deterministic loop collector frees the tables, functions, and captured locals that
-only loops of references keep alive, on request or once the bytes allocated since the last
+it holds. A deterministic loop collector frees the tables, collections, functions, and captured
+locals that only loops of references keep alive, on request or once the bytes allocated since the last
 collection pass a set share of those in use. It runs the finalizers of the tables it finds, and
 lets an entry of a table with weak keys keep its value only while its key lives too. Two runs with
 the same hash seed collect after the same instructions and free the same objects in the same
@@ -79,8 +82,8 @@ run `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, and the exten
 compare the collection log of each of those four conformance scripts with the one stored for
 it. The continuous
 integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.18 in the
-[roadmap](docs/roadmap.md), which builds lists, tuples, and sets.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.11 in the
+[roadmap](docs/roadmap.md), which builds errors as values and protected calls.
 
 ## What is planned
 

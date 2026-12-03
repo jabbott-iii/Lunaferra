@@ -292,8 +292,14 @@ register, which the next batch starts from ([`compiler.md`](compiler.md#register
   registers in the frame even for a loop with one variable.
 - A generic `for` over a list, a tuple, or a set visits its values, `nil` included
   ([`language.md`](language.md#lists-tuples-and-sets-adr-0025)), so it can't stop at the first
-  `nil` as `TFORLOOP` does. M2.18 settles how such a loop runs, in these instructions or one of its
-  own.
+  `nil` as `TFORLOOP` does. M2.18 runs such a loop in these instructions, with no opcode of its own
+  (ADR-0050: loops over collections in the `TFOR` instructions): when `R[A]` is a list or a tuple,
+  `TFORPREP` puts the position 0 in `R[A+1]`, `TFORCALL` puts the element at the position in
+  `R[A+3]` and `nil` in the loop's other variables, and moves the position on, or puts `nil` in
+  `R[A+1]` past the last element, and `TFORLOOP` jumps back while `R[A+1]` isn't `nil`. When `R[A]`
+  is a set, `TFORCALL` puts the member after `R[A+3]` there, as `next` gives a table's keys, and
+  `TFORLOOP` tests `R[A+3]` as for any iterator. [`vm.md`](vm.md#lists-tuples-and-sets) describes
+  the rest.
 
 ### Closures and `<close>` variables
 

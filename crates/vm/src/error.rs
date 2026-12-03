@@ -32,10 +32,10 @@ pub enum Error {
     /// A table was asked for an array part of more than 2^31 slots, or a hash part of more than
     /// 2^30 nodes. Its message is PUC-Rio Lua 5.5.1's.
     TableOverflow,
-    /// The interpreter met an instruction that a later task builds: a list's or a tuple's, which
-    /// M2.18 builds (ADR-0046); an f-string field's with a format spec, which M3.4 builds; or an
-    /// f-string's `JOIN` or `REPR` of a value other than `nil`, a boolean, a number, or a string,
-    /// which M2.13 builds (ADR-0047). M3.4 removes this kind.
+    /// The interpreter met an instruction that a later task builds: an f-string field's with a
+    /// format spec, which M3.4 builds, or an f-string's `JOIN` or `REPR` of a value other than
+    /// `nil`, a boolean, a number, or a string, which M2.13 builds (ADR-0047). M3.4 removes this
+    /// kind.
     NotRunYet(Opcode),
     /// The interpreter met code that breaks a rule the bytecode verifier checks, such as a word
     /// that decodes to no instruction, a jump past the code's end, or an index past a prototype's
@@ -113,11 +113,11 @@ pub enum Error {
         /// The type of the value on its right.
         right: &'static str,
     },
-    /// `#` of a value that isn't a string or a table, whose type the error names. Its message is
-    /// PUC-Rio Lua 5.5.1's.
+    /// `#` of a value that isn't a string, a table, or a collection, whose type the error names. Its
+    /// message is PUC-Rio Lua 5.5.1's.
     Length(&'static str),
-    /// `in` looking in a value that isn't a table or a string, whose type the error names
-    /// (ADR-0024).
+    /// `in` looking in a value that isn't a table, a string, or a collection, whose type the error
+    /// names (ADR-0024).
     Membership(&'static str),
     /// `in` looking for a value that isn't a string, whose type the error names, in a string
     /// (ADR-0024).
@@ -141,6 +141,14 @@ pub enum Error {
     /// A `__bool` metamethod that returned a value other than a boolean, whose type the error
     /// names (ADR-0026: the details of truth).
     BoolNotBoolean(&'static str),
+    /// An index of a list or a tuple, whose type the error names, outside `-#c` to `#c - 1`, in a
+    /// read or an assignment. Its message is Python's `IndexError`'s (ADR-0050: Python's messages
+    /// for collections).
+    IndexOutOfRange(&'static str),
+    /// A list or a set, whose type the error names, used as a table key or a set member, alone or
+    /// inside a tuple, since only a value that never changes hashes by value. Its message is
+    /// Python's `unhashable type` (ADR-0050).
+    Unhashable(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -206,6 +214,8 @@ impl fmt::Display for Error {
             Self::BoolNotBoolean(name) => {
                 write!(f, "'__bool' must return a boolean, not a {name} value")
             }
+            Self::IndexOutOfRange(name) => write!(f, "{name} index out of range"),
+            Self::Unhashable(name) => write!(f, "unhashable type: '{name}'"),
         }
     }
 }
@@ -387,6 +397,26 @@ mod tests {
         assert_eq!(
             Error::InvalidCode.to_string(),
             "internal error: the code breaks a rule of the bytecode verifier"
+        );
+    }
+
+    #[test]
+    fn the_collections_errors_have_python_s_messages() {
+        assert_eq!(
+            Error::IndexOutOfRange("list").to_string(),
+            "list index out of range"
+        );
+        assert_eq!(
+            Error::IndexOutOfRange("tuple").to_string(),
+            "tuple index out of range"
+        );
+        assert_eq!(
+            Error::Unhashable("list").to_string(),
+            "unhashable type: 'list'"
+        );
+        assert_eq!(
+            Error::Unhashable("set").to_string(),
+            "unhashable type: 'set'"
         );
     }
 

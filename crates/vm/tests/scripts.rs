@@ -1,7 +1,7 @@
-//! Runs the conformance and extension scripts of the operators, the metamethods, and the loop
-//! collector through the VM, until the conformance runner of M2.14 runs every script with the base
-//! library (ADR-0047, ADR-0048, and ADR-0049: M2.9's, M2.10's, and M2.17's scripts are checked in
-//! the VM's tests). Each test compiles a script, runs it in a state whose globals hold base
+//! Runs the conformance and extension scripts of the operators, the metamethods, the loop
+//! collector, and the collections through the VM, until the conformance runner of M2.14 runs every
+//! script with the base library (ADR-0047, ADR-0048, ADR-0049, and ADR-0050: M2.9's, M2.10's,
+//! M2.17's, and M2.18's scripts are checked in the VM's tests). Each test compiles a script, runs it in a state whose globals hold base
 //! functions of the test's own, drops the state, and compares what the script printed with its
 //! `.out` file, byte for byte: for a conformance script, the output PUC-Rio Lua 5.5.1 printed for
 //! its twin; for an extension script, the output written from the language spec.
@@ -17,7 +17,9 @@
 //! numbers, and strings, whose text needs no object ID; the scripts print nothing else. Its
 //! `setmetatable`, `getmetatable`, `rawget`, `rawset`, `rawequal`, `rawlen`, `next`, and `type`
 //! do what the base library's do for the values the scripts give them, without checking their
-//! arguments. Its `collectgarbage` runs each option on the VM's loop collector, as the memory spec's
+//! arguments. Its `set`, which builds a set from a list, does what the base library's will
+//! (ADR-0050); only the scripts that use it get it, so the stored logs of the others keep their
+//! bytes. Its `collectgarbage` runs each option on the VM's loop collector, as the memory spec's
 //! `collectgarbage` describes: a collection's finalizers run at the safe point after its call. A
 //! warning goes to the output as `lua` writes one to standard error, after `Lua warning: `.
 
@@ -159,6 +161,22 @@ fn type_of(call: &mut NativeCall<'_>) -> Result<(), Error> {
     call.push(string)
 }
 
+/// Returns a new set of the values of the list or the tuple that is its argument, or an empty set
+/// without one, as the base library's `set` will (M3.15).
+fn set(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let values = match argument(call, 0) {
+        Value::List(handle) | Value::Tuple(handle) => call.heap().elements(handle)?.to_vec(),
+        _ => Vec::new(),
+    };
+    let set = call.heap().create_set(values.len())?;
+    if let Value::Set(handle) = set {
+        for value in values {
+            call.heap().set_add(handle, value)?;
+        }
+    }
+    call.push(set)
+}
+
 /// Returns the name of `mode`, as `collectgarbage` gives it.
 const fn mode_name(mode: CollectorMode) -> &'static [u8] {
     match mode {
@@ -256,6 +274,9 @@ const NATIVES: [(&str, NativeFunction); 11] = [
     ("collectgarbage", collectgarbage),
 ];
 
+/// The native functions the scripts of lists, tuples, and sets call too.
+const COLLECTIONS: [(&str, NativeFunction); 1] = [("set", set)];
+
 /// Returns the path of `file` in the repository's `tests` folder.
 fn path(file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -264,7 +285,7 @@ fn path(file: &str) -> PathBuf {
 }
 
 /// Compiles and runs the script `script`, and returns what it printed and its collection log.
-fn run(script: &str) -> (Vec<u8>, Vec<Collection>) {
+fn run(script: &str, extra: &[(&str, NativeFunction)]) -> (Vec<u8>, Vec<Collection>) {
     let source = std::fs::read(path(script)).expect("the script exists");
     let lexed = lex(
         &source,
@@ -282,7 +303,7 @@ fn run(script: &str) -> (Vec<u8>, Vec<Collection>) {
     let Value::Table(globals) = vm.globals() else {
         unreachable!("the globals are a table");
     };
-    for (name, function) in NATIVES {
+    for &(name, function) in NATIVES.iter().chain(extra) {
         let heap = vm.heap_mut();
         let native = heap.create_native(function).expect("a native function");
         let key = heap.create_string(name.as_bytes()).expect("a string");
@@ -312,8 +333,15 @@ fn run(script: &str) -> (Vec<u8>, Vec<Collection>) {
 /// in each of two runs, which must give the same collection log. Returns the log as text.
 #[track_caller]
 fn prints(script: &str, expected: &str) -> String {
+    prints_with(script, expected, &[])
+}
+
+/// Checks that `script` prints the bytes of `expected`, as [`prints`] does, in a state whose
+/// globals also hold the native functions of `extra`.
+#[track_caller]
+fn prints_with(script: &str, expected: &str, extra: &[(&str, NativeFunction)]) -> String {
     let expected = std::fs::read(path(expected)).expect("the output exists");
-    let runs = [run(script), run(script)];
+    let runs = [run(script, extra), run(script, extra)];
     for (printed, _) in &runs {
         assert_eq!(
             String::from_utf8_lossy(printed),
@@ -412,5 +440,14 @@ fn the_operators_extension_prints_its_written_output() {
 
 #[test]
 fn the_truth_extension_prints_its_written_output() {
-    prints("extensions/truth.lua", "extensions/truth.out");
+    prints_with("extensions/truth.lua", "extensions/truth.out", &COLLECTIONS);
+}
+
+#[test]
+fn the_collections_extension_prints_its_written_output() {
+    prints_with(
+        "extensions/collections.lua",
+        "extensions/collections.out",
+        &COLLECTIONS,
+    );
 }
