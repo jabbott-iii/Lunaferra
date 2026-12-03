@@ -298,6 +298,39 @@ impl Heap {
         self.strings.equal(a, b)
     }
 
+    /// Returns the text of `error`, as PUC-Rio Lua 5.5.1's `lua` writes an error that reaches it:
+    /// a string value's bytes, a number value's text, `(error object is a table value)` for any
+    /// other value, naming its type, and the message of any other error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(1);
+    /// let message = heap.create_string(b"boom")?;
+    /// assert_eq!(heap.error_text(&Error::Value(message)), b"boom");
+    /// assert_eq!(heap.error_text(&Error::Value(Value::Integer(42))), b"42");
+    /// assert_eq!(heap.error_text(&Error::Value(Value::Nil)), b"(error object is a nil value)");
+    /// assert_eq!(heap.error_text(&Error::NotCallable("nil")), b"attempt to call a nil value");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn error_text(&self, error: &Error) -> Vec<u8> {
+        match error {
+            Error::Value(Value::String(handle)) => self
+                .string_bytes(*handle)
+                .map_or_else(|stale| stale.to_string().into_bytes(), <[u8]>::to_vec),
+            Error::Value(value) => value
+                .to_number_text()
+                .unwrap_or_else(|| error.to_string())
+                .into_bytes(),
+            other => other.to_string().into_bytes(),
+        }
+    }
+
     /// Adds a counted reference to the object `value` refers to, as copying it into another place
     /// that holds values does. A number, a boolean, `nil`, or [`Value::Unassigned`] refers to no
     /// object, so this does nothing for one.

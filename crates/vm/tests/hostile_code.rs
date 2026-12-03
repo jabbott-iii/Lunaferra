@@ -18,11 +18,12 @@ fn prototype(code: &[Instruction], constants: Vec<Constant>, registers: u8) -> P
     prototype
 }
 
-/// Loads `prototype` in a new state, calls it, and returns its results.
+/// Loads `prototype` in a new state, calls it, and returns its results, or the kind of the error it
+/// raised, without the position the interpreter adds (ADR-0051).
 fn run(prototype: Prototype) -> Result<Vec<Value>, Error> {
     let mut vm = Vm::with_seed(0).expect("a state");
     let function = vm.load(prototype).expect("the prototype loads");
-    vm.call(function, &[])
+    vm.call(function, &[]).map_err(|error| error.kind().clone())
 }
 
 #[test]

@@ -129,6 +129,8 @@ impl Vm {
                 self.nested += 1;
                 self.invoke(frame, at, arguments.len(), Kind::Meta(finish))
             })
+            .and_then(|flow| self.proceed(frame, flow))
+            .map(drop)
     }
 
     /// Finishes the instruction that the running frame `frame` ran when it called a metamethod,
@@ -288,7 +290,7 @@ impl Vm {
         key: Value,
     ) -> Result<(), Error> {
         let mut object = object;
-        for _ in 0..MAX_TAG_LOOP {
+        for step in 0..MAX_TAG_LOOP {
             match self.index_step(object, key) {
                 Ok(Step::Done(value)) => return self.copy_to(slot(frame, dst), value),
                 Ok(Step::Call(handler)) => {
@@ -296,7 +298,10 @@ impl Vm {
                     return self.call_meta(frame, handler, &[object, key], at, Finish::Store(dst));
                 }
                 Ok(Step::Next(next)) => object = next,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.operand_fault = step == 0;
+                    return Err(error);
+                }
             }
         }
         Err(Error::IndexChain)
@@ -348,7 +353,7 @@ impl Vm {
         value: Value,
     ) -> Result<(), Error> {
         let mut object = object;
-        for _ in 0..MAX_TAG_LOOP {
+        for step in 0..MAX_TAG_LOOP {
             match self.new_index_step(object, key) {
                 Ok(Step::Done(Value::Table(table))) => {
                     return self.heap.table_set(table, key, value);
@@ -369,7 +374,10 @@ impl Vm {
                 // A step that finds a table or a list to store into is an arm above, so `Done` here
                 // never happens; it shares the arm that goes on, which has no branch of its own.
                 Ok(Step::Done(next) | Step::Next(next)) => object = next,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.operand_fault = step == 0;
+                    return Err(error);
+                }
             }
         }
         Err(Error::NewIndexChain)
@@ -494,12 +502,16 @@ impl Vm {
         };
         self.to_close.pop();
         let value = self.stack.get(at);
-        frame.pc = frame.pc.saturating_sub(1);
+        let pc = frame.pc;
+        frame.pc = pc.saturating_sub(1);
         self.heap
             .metamethod(value, Event::Close)
             .and_then(|handler| {
                 self.call_meta(frame, handler, &[value], keep.max(at + 1), Finish::Discard)
             })
             .map(|()| true)
+            // An error names the instruction that ran, not the one before it. A call that fails
+            // leaves `frame` as it was, or of no function, whose position nothing reads.
+            .inspect_err(|_| frame.pc = pc)
     }
 }

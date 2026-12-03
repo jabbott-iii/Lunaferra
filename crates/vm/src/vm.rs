@@ -1,16 +1,18 @@
 //! The state that runs code: [`Vm`] holds a heap, the register stack, the frames of the Lua
-//! functions that are running, the cells of the locals they captured, and their `<close>`
-//! variables, and runs prototypes in its interpreter. It is a module of its own because calls,
-//! returns, and closing cells change all of these together; the interpreter's loop, in a module
-//! inside this one, runs the instructions, and the metamethods and finalizers it calls are in
-//! modules of their own.
+//! functions that are running, the cells of the locals they captured, their `<close>` variables,
+//! and the protected calls in progress, and runs prototypes in its interpreter. It is a module of
+//! its own because calls, returns, errors, and closing cells change all of these together; the
+//! interpreter's loop, in a module inside this one, runs the instructions, and the metamethods,
+//! finalizers, protected calls, and names of errors are in modules of their own.
 
 mod compare;
 mod finalizers;
 mod for_loop;
 mod interpreter;
 mod metamethods;
+mod names;
 mod operators;
+mod protect;
 mod text;
 
 use std::fmt;
@@ -18,12 +20,14 @@ use std::iter;
 
 use lunaferra_bytecode::Prototype;
 
-use crate::function::{Cell, NativeCall};
+use crate::error::Position;
+use crate::function::{Cell, NativeCall, Request};
 use crate::meter;
 use crate::stack::{MAX_SLOTS, Stack};
-use crate::{Error, Handle, Heap, Value};
+use crate::{Arenas, Error, Handle, Heap, Value};
 
-use metamethods::{Callee, Finish};
+use metamethods::Finish;
+use protect::Protection;
 
 /// The bytes each frame of the list of suspended frames counts.
 const FRAME_CHARGE: u64 = 64;
@@ -33,6 +37,9 @@ const OPEN_CHARGE: u64 = 16;
 
 /// The bytes each entry of the list of `<close>` variables counts: a slot.
 const CLOSE_CHARGE: u64 = 8;
+
+/// The bytes each entry of the list of protected calls in progress counts.
+const PROTECTION_CHARGE: u64 = 48;
 
 /// A state that runs Lunaferra's bytecode: a [`Heap`], the register stack, the frames of the Lua
 /// functions that are running, and the table of globals.
@@ -52,7 +59,9 @@ const CLOSE_CHARGE: u64 = 8;
 /// tail calls of any length runs in the stack of one call. A call that would need more than
 /// 1,000,000 slots raises [`Error::StackOverflow`], as PUC-Rio Lua 5.5.1's does.
 ///
-/// A native function runs to its end before the call returns, and can't call back into Lua yet.
+/// A native function runs to its end before the call returns. It can end its call with a protected
+/// call, as `pcall` does ([`NativeCall::protected_call`]), which the interpreter runs as a frame of
+/// its loop too, so protected calls nest without using the native stack.
 ///
 /// # Metamethods
 ///
@@ -89,11 +98,15 @@ const CLOSE_CHARGE: u64 = 8;
 ///
 /// # Errors
 ///
-/// An error stops the call that [`Vm::call`] made, closes the cells of the locals its frames
-/// captured, so closures made in it keep their values, and releases every value its frames held.
-/// It doesn't call `__close` yet, which M2.11 adds. Its message is PUC-Rio Lua 5.5.1's where Lua
-/// 5.5 has the same error, without the `chunk:line:` before it or the variable it names after it,
-/// which M2.11 adds.
+/// An error unwinds to the innermost protected call, or stops the call that [`Vm::call`] made when
+/// none catches it (ADR-0051: protected calls as frames of the one loop). A protected call's
+/// message handler runs first, where the error was raised. Then the frames above the protected call
+/// are left: the cells of the locals they captured close, so closures made in them keep their
+/// values, and their open `<close>` variables close one at a time, the last opened first, each
+/// `__close` getting the error's value as its second argument, as PUC-Rio Lua 5.5.1 does. An error
+/// that an instruction raises is an [`Error::Runtime`], with the chunk and line it was raised at
+/// and the variable its message names, as PUC-Rio's message gives them; its kind is PUC-Rio Lua
+/// 5.5.1's where Lua 5.5 has the same error.
 ///
 /// # Example
 ///
@@ -132,8 +145,15 @@ pub struct Vm {
     top: usize,
     /// The table of globals, which each loaded chunk gets as its `_ENV`.
     globals: Handle,
-    /// The metamethods and finalizers called and not yet returned.
+    /// The metamethods, finalizers, protected calls, and message handlers called and not yet
+    /// returned.
     nested: usize,
+    /// The protected calls in progress, the innermost last.
+    protections: Vec<Protection>,
+    /// Whether the last [`Error::NotIndexable`] that an index or an assignment raised was about the
+    /// value the instruction gave it, not about a value its `__index` or `__newindex` led to, so
+    /// that the error names the instruction's operand.
+    operand_fault: bool,
     /// The levels of the comparisons of lists and tuples in progress, the latest last.
     levels: Vec<compare::Level>,
     /// The comparisons that wait for a metamethod's result, the latest last.
@@ -159,33 +179,65 @@ impl fmt::Debug for Sink {
     }
 }
 
-/// What the return of a frame does.
+/// What the return of a call does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
-    /// The frame the host or a finalizer called: its return ends the interpreter's loop, and
-    /// leaves every result at its function's slot.
+    /// The call the host or a finalizer made: its return ends the interpreter's loop, and leaves
+    /// every result at its function's slot.
     Host,
     /// A call from Lua code, whose caller keeps this many results, or every one for `None`.
     Lua(Option<u8>),
     /// A metamethod's call, whose return finishes the instruction that called it.
     Meta(Finish),
+    /// The callee of the innermost protected call: its return ends the protected call with `true`
+    /// and its results.
+    Protected,
+    /// The message handler of the innermost protected call: its first result is the error's new
+    /// value, and its return goes on to leave the frames above the protected call.
+    Handler,
+    /// A `__close` that leaving the frames above the innermost protected call called: its return
+    /// goes on with closing them.
+    Unwind,
+    /// No Lua function: the place of the host, or of the native function a protected call ended,
+    /// below the frames that run. A frame of this kind never runs.
+    Base,
 }
 
 impl Kind {
     /// Returns the number of results the caller keeps, or `None` for every result.
     const fn wanted(self) -> Option<u8> {
         match self {
-            Self::Host => None,
+            Self::Host | Self::Protected | Self::Base => None,
             Self::Lua(wanted) => wanted,
-            Self::Meta(Finish::Discard) => Some(0),
-            Self::Meta(_) => Some(1),
+            Self::Meta(Finish::Discard) | Self::Unwind => Some(0),
+            Self::Meta(_) | Self::Handler => Some(1),
         }
     }
 }
 
+/// What the interpreter's loop does after a call ends or an error is caught.
+#[derive(Clone, Copy, Debug)]
+enum Flow {
+    /// The running frame goes on.
+    Run,
+    /// The host's call ended with this many results at its function's slot.
+    Done(usize),
+    /// A call of kind `kind`, whose function was in slot `func`, ended with `count` results from
+    /// slot `first`, which its kind delivers.
+    Returned {
+        func: usize,
+        first: usize,
+        count: usize,
+        kind: Kind,
+    },
+    /// Leaving the frames above the innermost protected call goes on, with the error's value at
+    /// the top of the stack.
+    Unwind,
+}
+
 /// What the interpreter knows of a running Lua function.
 #[derive(Clone, Copy, Debug)]
-struct Frame {
+pub(crate) struct Frame {
     /// The closure, which the slot `func` holds a counted reference to.
     closure: Handle,
     /// The closure's prototype.
@@ -202,6 +254,93 @@ struct Frame {
     varargs: usize,
     /// What its return does.
     kind: Kind,
+}
+
+/// Returns the chunk and line of the instruction that `frame`, a Lua function's, runs: the one
+/// before its next, which for a waiting frame is the call it waits on. A line the debug information
+/// doesn't give is no position, as PUC-Rio's `luaL_where` gives none.
+fn frame_position(heap: &Heap, frame: &Frame) -> Option<Position> {
+    heap.prototypes.get(frame.proto).ok().and_then(|proto| {
+        proto
+            .debug
+            .lines
+            .get(frame.pc.saturating_sub(1))
+            .map(|&line| Position::new(&proto.debug.source, Some(line)))
+    })
+}
+
+/// Returns the chunk and line of the Lua function `level` levels above a native function that
+/// `caller` called, with `frames` suspended below, as PUC-Rio Lua 5.5.1's `luaL_where` finds them:
+/// `None` for level 0, a native function, the host, or past the last level.
+///
+/// The levels go down from `caller`, or from a native function when the host or the VM called the
+/// native function, such as `pcall` calling `error`. Below a Lua function's frame is the frame
+/// that called it, and below a protected call's callee, or a `__close` an error called, the native
+/// function that made the protected call; a host's call has nothing below it.
+pub(crate) fn position_at_level(
+    heap: &Heap,
+    frames: &[Frame],
+    caller: &Frame,
+    level: usize,
+) -> Option<Position> {
+    /// One level: a Lua function's frame with the number of frames below it, a native function
+    /// with the number of frames below it, or the end.
+    #[derive(Clone, Copy)]
+    enum Level {
+        Lua(Frame, usize),
+        Native(usize),
+        End,
+    }
+    let lua_below = |below: usize| {
+        below
+            .checked_sub(1)
+            .and_then(|index| frames.get(index).map(|&frame| Level::Lua(frame, index)))
+            .unwrap_or(Level::End)
+    };
+    if level == 0 {
+        return None;
+    }
+    let mut at = if caller.kind == Kind::Base {
+        Level::Native(frames.len())
+    } else {
+        Level::Lua(*caller, frames.len())
+    };
+    for _ in 1..level {
+        at = match at {
+            Level::Lua(frame, below) => match frame.kind {
+                Kind::Host | Kind::Base => Level::End,
+                Kind::Protected | Kind::Unwind => Level::Native(below),
+                Kind::Lua(_) | Kind::Meta(_) | Kind::Handler => lua_below(below),
+            },
+            Level::Native(below) => lua_below(below),
+            Level::End => break,
+        };
+    }
+    match at {
+        Level::Lua(frame, _) => frame_position(heap, &frame),
+        Level::Native(_) | Level::End => None,
+    }
+}
+
+impl Frame {
+    /// Returns a frame of [`Kind::Base`], which stands for the host or a native function below
+    /// the frames that run, and names no closure.
+    const fn base() -> Self {
+        let none = Handle {
+            index: u32::MAX,
+            generation: u32::MAX,
+        };
+        Self {
+            closure: none,
+            proto: none,
+            pc: 0,
+            func: 0,
+            base: 0,
+            extent: 0,
+            varargs: 0,
+            kind: Kind::Base,
+        }
+    }
 }
 
 /// An open cell, and the slot it names.
@@ -249,6 +388,8 @@ impl Vm {
                 top: 0,
                 globals,
                 nested: 0,
+                protections: Vec::new(),
+                operand_fault: false,
                 levels: Vec::new(),
                 waiting: Vec::new(),
                 warnings: Sink::default(),
@@ -328,9 +469,11 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// Returns the error that stopped the call: [`Error::NotCallable`] when `function` isn't a
-    /// function and has no `__call` metamethod, [`Error::StaleHandle`] when it or an argument
-    /// refers to no live object, a runtime error a Lua function raised, or an error a native
+    /// Returns the error that stopped the call, which no protected call in it caught:
+    /// [`Error::NotCallable`] when `function` isn't a function and has no `__call` metamethod,
+    /// [`Error::StaleHandle`] when it or an argument refers to no live object, an
+    /// [`Error::Runtime`] that an instruction of a Lua function raised, with its position, an
+    /// [`Error::Value`] that `error` raised, whose value the caller owns, or an error a native
     /// function returned. The state is ready for another call afterward.
     ///
     /// The finalizers that wait run before the call returns, whether it returns its results or an
@@ -350,8 +493,18 @@ impl Vm {
             .and_then(|()| self.run(func, arguments.len()))
             .or_else(|error| self.unwind(func, 0).and(Err(error)));
         self.nested = nested;
+        self.stack.recover();
         self.run_finalizers();
         results
+    }
+
+    /// Releases the value of `error` when it is an [`Error::Value`], whose counted reference
+    /// whoever drops the error owns.
+    fn discard(&mut self, error: Error) -> Result<(), Error> {
+        match error {
+            Error::Value(value) => self.heap.release(value),
+            _ => Ok(()),
+        }
     }
 
     /// Runs the finalizers that wait, one loop collection, and the finalizers it queued, as
@@ -369,19 +522,27 @@ impl Vm {
     }
 
     /// Calls the function in slot `func` with the `count` arguments after it, and returns its
-    /// results, leaving the stack as long as it was before the function went in. A Lua function's
-    /// frame is a host's frame, whose return ends the interpreter's loop.
+    /// results, leaving the stack as long as it was before the function went in. The call is a
+    /// host's call, whose return ends the interpreter's loop. Only the protected calls it starts
+    /// catch its errors; an error that none catches leaves its frames for the caller to abandon.
     fn run(&mut self, func: usize, count: usize) -> Result<Vec<Value>, Error> {
-        let kept = self
-            .callable(func, count)
-            .and_then(|(callee, count)| match callee {
-                Callee::Lua(closure) => self
-                    .enter(closure, func, count, Kind::Host)
-                    .and_then(|frame| self.execute(frame)),
-                Callee::Native(native) => self
-                    .call_native(native, func, count)
-                    .and_then(|results| self.place_results(func, func + 1 + count, results, None)),
-            })?;
+        let base = self.protections.len();
+        let mut frame = Frame::base();
+        let ran = self
+            .invoke(&mut frame, func, count, Kind::Host)
+            .and_then(|flow| self.proceed(&mut frame, flow))
+            .or_else(|error| self.catch(&mut frame, error, base))
+            .and_then(|done| match done {
+                Some(kept) => Ok(kept),
+                None => self.execute(frame, base),
+            });
+        let kept = match ran {
+            Ok(kept) => kept,
+            Err(error) => {
+                self.protections.truncate(base);
+                return Err(error);
+            }
+        };
         let results = (func..func + kept)
             .map(|slot| self.stack.take(slot))
             .collect();
@@ -460,22 +621,54 @@ impl Vm {
     }
 
     /// Calls the native function `native`, in slot `func`, with the `count` arguments after it,
-    /// and returns the number of results it pushed after them.
-    fn call_native(&mut self, native: Handle, func: usize, count: usize) -> Result<usize, Error> {
+    /// for the running frame `caller`, and returns the number of values it pushed after them and
+    /// the protected call it asked for, if any. An error it returns gets no position, as an error a
+    /// C function raises gets none in PUC-Rio (ADR-0051).
+    fn call_native(
+        &mut self,
+        caller: &Frame,
+        native: Handle,
+        func: usize,
+        count: usize,
+    ) -> Result<(usize, Option<Request>), Error> {
         let first = func + 1;
         let end = first + count;
-        self.stack
+        let mut request = None;
+        let called = self
+            .stack
             .truncate(end, &mut self.heap)
             .and_then(|()| self.heap.natives.get(native).map(|native| native.function))
             .and_then(|function| {
-                function(&mut NativeCall {
+                let mut call = NativeCall {
                     heap: &mut self.heap,
                     stack: &mut self.stack,
                     first,
                     count,
-                })
-            })
-            .map(|()| self.stack.len().saturating_sub(end))
+                    frames: &self.frames,
+                    caller: *caller,
+                    request: None,
+                };
+                let called = function(&mut call);
+                request = call.request.take();
+                called
+            });
+        match called {
+            Ok(()) => Ok((self.stack.len().saturating_sub(end), request)),
+            Err(error) => {
+                let error = if caller.kind == Kind::Base {
+                    error
+                } else {
+                    error.raised_by_native()
+                };
+                // The handler of a protected call the native asked for is the request's to release.
+                match request {
+                    Some(Request {
+                        handler: Some(handler),
+                    }) => self.heap.release(handler).and(Err(error)),
+                    _ => Err(error),
+                }
+            }
+        }
     }
 
     /// Moves the `count` results from slot `first` down to slot `func`, keeping `wanted` of them,
@@ -504,38 +697,116 @@ impl Vm {
 
     /// Returns from the running frame, `frame`, with the `count` values from slot `first`: closes
     /// the cells of its locals, places its results for its caller, and makes the caller's frame
-    /// the running one. A metamethod's return then finishes the instruction that called it.
-    /// Returns the number of results when the frame was a host's, whose results stay at its
-    /// function's slot.
-    fn leave(
-        &mut self,
-        frame: &mut Frame,
-        first: usize,
-        count: usize,
-    ) -> Result<Option<usize>, Error> {
+    /// the running one. A metamethod's return then finishes the instruction that called it. The
+    /// return of a protected call's callee, of a message handler, or of a `__close` that an error
+    /// called goes on as [`Vm::complete`] says, and a host's call ends the loop.
+    fn leave(&mut self, frame: &mut Frame, first: usize, count: usize) -> Result<Flow, Error> {
         let callee = *frame;
         self.close(callee.base)
             .and_then(|()| self.place_results(callee.func, first, count, callee.kind.wanted()))
             .and_then(|kept| {
                 self.top = callee.func + kept;
-                if callee.kind == Kind::Host {
-                    return Ok(Some(kept));
-                }
-                // Only a host's frame has no caller.
-                self.frames.pop().map_or(Ok(Some(kept)), |caller| {
-                    *frame = caller;
-                    self.stack
-                        .ensure(caller.extent, &mut self.heap.meter)
+                match callee.kind {
+                    // A frame of no function never runs, so it never returns.
+                    Kind::Host | Kind::Base => Ok(Flow::Done(kept)),
+                    // A Lua function's frame and a metamethod's always have a caller.
+                    Kind::Lua(_) | Kind::Meta(_) => self
+                        .frames
+                        .pop()
+                        .ok_or(Error::InvalidCode)
+                        .and_then(|caller| {
+                            *frame = caller;
+                            self.stack.ensure(caller.extent, &mut self.heap.meter)
+                        })
                         .and_then(|()| match callee.kind {
                             Kind::Meta(finish) => {
                                 self.nested -= 1;
                                 self.finish(frame, callee.func, finish)
                             }
-                            Kind::Host | Kind::Lua(_) => Ok(()),
+                            _ => Ok(()),
                         })
-                        .map(|()| None)
-                })
+                        .map(|()| Flow::Run),
+                    Kind::Protected | Kind::Handler | Kind::Unwind => Ok(Flow::Returned {
+                        func: callee.func,
+                        first: callee.func,
+                        count: kept,
+                        kind: callee.kind,
+                    }),
+                }
             })
+    }
+
+    /// Delivers the `count` results from slot `first` of a call of kind `kind` whose function was
+    /// in slot `func`: places as many as the kind keeps at `func`, then goes on as the kind says,
+    /// for `frame`, the caller's frame when the call was a Lua function's or a metamethod's.
+    fn complete(
+        &mut self,
+        frame: &mut Frame,
+        func: usize,
+        first: usize,
+        count: usize,
+        kind: Kind,
+    ) -> Result<Flow, Error> {
+        let kept = self.place_results(func, first, count, kind.wanted());
+        kept.and_then(|kept| match kind {
+            // A frame of no function never calls, so no call returns to one.
+            Kind::Host | Kind::Base => {
+                self.top = func + kept;
+                Ok(Flow::Done(kept))
+            }
+            Kind::Lua(_) => {
+                self.top = func + kept;
+                self.stack
+                    .ensure(frame.extent, &mut self.heap.meter)
+                    .map(|()| Flow::Run)
+            }
+            Kind::Meta(finish) => {
+                self.top = func + kept;
+                self.stack
+                    .ensure(frame.extent, &mut self.heap.meter)
+                    .and_then(|()| {
+                        self.nested -= 1;
+                        self.finish(frame, func, finish)
+                    })
+                    .map(|()| Flow::Run)
+            }
+            Kind::Protected => self
+                .innermost()
+                .and_then(|protection| self.end_protection(frame, protection, Ok(kept))),
+            Kind::Handler => {
+                let value = self.stack.take(func);
+                self.stack
+                    .truncate(func, &mut self.heap)
+                    .and_then(|()| self.innermost())
+                    .and_then(|protection| self.unwind_to(frame, protection, value))
+            }
+            Kind::Unwind => {
+                self.nested = self.nested.saturating_sub(1);
+                self.stack
+                    .truncate(func, &mut self.heap)
+                    .map(|()| Flow::Unwind)
+            }
+        })
+    }
+
+    /// Goes on from `flow` until a Lua frame runs, returning `None`, or the host's call ends,
+    /// returning its number of results: delivers each call's results, and leaves the frames above
+    /// the innermost protected call while an error unwinds to it.
+    fn proceed(&mut self, frame: &mut Frame, flow: Flow) -> Result<Option<usize>, Error> {
+        let mut flow = flow;
+        loop {
+            flow = match flow {
+                Flow::Run => return Ok(None),
+                Flow::Done(kept) => return Ok(Some(kept)),
+                Flow::Returned {
+                    func,
+                    first,
+                    count,
+                    kind,
+                } => self.complete(frame, func, first, count, kind)?,
+                Flow::Unwind => self.close_next(frame)?,
+            };
+        }
     }
 
     /// Closes every open cell that names slot `level` or one above it, over the value of its slot.

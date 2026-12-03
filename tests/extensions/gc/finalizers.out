@@ -15,8 +15,8 @@ outer done
 finalize	inner
 no finalizers ran
 finalizing broken
-Lua warning: error in __gc (attempt to index a nil value)
-Lua warning: error in __gc (attempt to call a number value)
+Lua warning: error in __gc (finalizers.lua:72: attempt to index a nil value (local 'missing'))
+Lua warning: error in __gc (attempt to call a number value (metamethod '__gc'))
 the errors became warnings
 the end of the script
 finalize	marked third, marks none

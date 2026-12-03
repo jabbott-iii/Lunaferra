@@ -1,10 +1,12 @@
 //! Runs the conformance and extension scripts of the operators, the metamethods, the loop
-//! collector, and the collections through the VM, until the conformance runner of M2.14 runs every
-//! script with the base library (ADR-0047, ADR-0048, ADR-0049, and ADR-0050: M2.9's, M2.10's,
-//! M2.17's, and M2.18's scripts are checked in the VM's tests). Each test compiles a script, runs it in a state whose globals hold base
-//! functions of the test's own, drops the state, and compares what the script printed with its
-//! `.out` file, byte for byte: for a conformance script, the output PUC-Rio Lua 5.5.1 printed for
-//! its twin; for an extension script, the output written from the language spec.
+//! collector, the collections, and errors through the VM, until the conformance runner of M2.14
+//! runs every script with the base library (ADR-0047, ADR-0048, ADR-0049, ADR-0050, and ADR-0051:
+//! M2.9's, M2.10's, M2.17's, M2.18's, and M2.11's scripts are checked in the VM's tests). Each test
+//! compiles a script, names its chunk after the script's file, as `lua` names it, runs it in a
+//! state whose globals hold base functions of the test's own, drops the state, and compares what
+//! the script printed with its `.out` file, byte for byte: for a conformance script, the output
+//! PUC-Rio Lua 5.5.1 printed for its twin; for an extension script, the output written from the
+//! language spec.
 //!
 //! Each script runs twice, with hash seed 0, and both runs must give the same collection log. A
 //! conformance script's log must also match the one stored in `tests/conformance/logs/`, one line
@@ -20,12 +22,16 @@
 //! arguments. Its `set`, which builds a set from a list, does what the base library's will
 //! (ADR-0050); only the scripts that use it get it, so the stored logs of the others keep their
 //! bytes. Its `collectgarbage` runs each option on the VM's loop collector, as the memory spec's
-//! `collectgarbage` describes: a collection's finalizers run at the safe point after its call. A
-//! warning goes to the output as `lua` writes one to standard error, after `Lua warning: `.
+//! `collectgarbage` describes: a collection's finalizers run at the safe point after its call. Its
+//! `pcall`, `xpcall`, and `error`, which only the script of errors gets, do what the base library's
+//! will over the VM's protected calls, without checking their arguments, and its `select` gives
+//! only the count of `select("#", ...)`. A warning goes to the output as `lua` writes one to
+//! standard error, after `Lua warning: `.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use lunaferra_bytecode::Prototype;
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
 use lunaferra_vm::{
@@ -259,6 +265,70 @@ fn collectgarbage(call: &mut NativeCall<'_>) -> Result<(), Error> {
     call.push(result)
 }
 
+/// Pushes copies of `values` as the call's results, each with a counted reference of its own.
+fn push_all(call: &mut NativeCall<'_>, values: &[Value]) -> Result<(), Error> {
+    values.iter().try_for_each(|&value| {
+        call.heap().increment(value)?;
+        call.push(value)
+    })
+}
+
+/// Calls its first argument with the others in a protected call, as `pcall` does, without checking
+/// that it has one.
+fn pcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let arguments = call.arguments().to_vec();
+    push_all(call, &arguments)?;
+    call.protected_call(None)
+}
+
+/// Calls its first argument with the arguments after its second in a protected call whose message
+/// handler is its second, as `xpcall` does, without checking that the handler is a function.
+fn xpcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let arguments = call.arguments().to_vec();
+    let (function, handler, rest) = (
+        argument(call, 0),
+        argument(call, 1),
+        arguments.get(2..).unwrap_or(&[]),
+    );
+    push_all(call, &[function])?;
+    push_all(call, rest)?;
+    call.heap().increment(handler)?;
+    call.protected_call(Some(handler))
+}
+
+/// Raises its first argument as an error, as `error` does: a string gets the position of the Lua
+/// function `level` levels up and `: ` before it, with the level its second argument gives, 1 by
+/// default, which is the function that called `error`, and no position for level 0.
+fn error(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let value = argument(call, 0);
+    let level = match argument(call, 1) {
+        Value::Integer(level) => usize::try_from(level).unwrap_or(0),
+        _ => 1,
+    };
+    let value = match (value, call.position(level)) {
+        (Value::String(handle), Some(position)) => {
+            let message = [
+                format!("{position}: ").as_bytes(),
+                call.heap().string_bytes(handle)?,
+            ]
+            .concat();
+            call.heap().create_string(&message)?
+        }
+        (value, _) => {
+            call.heap().increment(value)?;
+            value
+        }
+    };
+    Err(Error::Value(value))
+}
+
+/// Returns the number of its arguments after the first, as `select("#", ...)` does; the scripts
+/// call it with `"#"` alone.
+fn select(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let count = call.arguments().len().saturating_sub(1);
+    call.push(Value::Integer(i64::try_from(count).expect("a count fits")))
+}
+
 /// The native functions the scripts call by name.
 const NATIVES: [(&str, NativeFunction); 11] = [
     ("print", print),
@@ -277,11 +347,36 @@ const NATIVES: [(&str, NativeFunction); 11] = [
 /// The native functions the scripts of lists, tuples, and sets call too.
 const COLLECTIONS: [(&str, NativeFunction); 1] = [("set", set)];
 
+/// The native functions the script of errors calls too. Only the scripts that use them get them,
+/// so the stored logs of the others keep their bytes.
+const ERRORS: [(&str, NativeFunction); 4] = [
+    ("pcall", pcall),
+    ("xpcall", xpcall),
+    ("error", error),
+    ("select", select),
+];
+
 /// Returns the path of `file` in the repository's `tests` folder.
 fn path(file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests")
         .join(file)
+}
+
+/// Names the chunk of `prototype` `@` and the file name of `script` alone, such as
+/// `@errors.lua`, in its debug information and in that of every prototype nested in it, as `lua`
+/// names a script that it runs from the script's folder, so that messages name the same chunk.
+fn name_chunk(prototype: &mut Prototype, script: &str) {
+    let file = Path::new(script)
+        .file_name()
+        .expect("a script has a file name")
+        .as_encoded_bytes();
+    let source: Box<[u8]> = [&b"@"[..], file].concat().into();
+    let mut pending = vec![prototype];
+    while let Some(prototype) = pending.pop() {
+        prototype.debug.source = source.clone();
+        pending.extend(prototype.children.iter_mut());
+    }
 }
 
 /// Compiles and runs the script `script`, and returns what it printed and its collection log.
@@ -296,7 +391,8 @@ fn run(script: &str, extra: &[(&str, NativeFunction)]) -> (Vec<u8>, Vec<Collecti
     .expect("the script lexes");
     let tree =
         CompactTree::build(&source, &lexed, &parse(&source, &lexed)).expect("the script parses");
-    let prototype = compile(&source, &lexed, &tree).expect("the script compiles");
+    let mut prototype = compile(&source, &lexed, &tree).expect("the script compiles");
+    name_chunk(&mut prototype, script);
 
     let mut vm = Vm::with_seed(0).expect("a state");
     vm.heap_mut().record_collections();
@@ -366,9 +462,17 @@ fn prints_with(script: &str, expected: &str, extra: &[(&str, NativeFunction)]) -
 /// `LUNAFERRA_RECORD_LOGS` is set.
 #[track_caller]
 fn conforms(name: &str) {
-    let log = prints(
+    conforms_with(name, &[]);
+}
+
+/// Checks the conformance script `name` as [`conforms`] does, in a state whose globals also hold
+/// the native functions of `extra`.
+#[track_caller]
+fn conforms_with(name: &str, extra: &[(&str, NativeFunction)]) {
+    let log = prints_with(
         &format!("conformance/{name}.lua"),
         &format!("conformance/reference/{name}.out"),
+        extra,
     );
     let stored = path(&format!("conformance/logs/{name}.log"));
     if std::env::var_os("LUNAFERRA_RECORD_LOGS").is_some() {
@@ -400,6 +504,11 @@ fn metamethods_print_what_puc_rio_printed_for_their_twin() {
 #[test]
 fn loops_are_collected_as_puc_rio_collected_their_twins() {
     conforms("gc");
+}
+
+#[test]
+fn errors_print_what_puc_rio_printed_for_their_twin() {
+    conforms_with("errors", &ERRORS);
 }
 
 #[test]

@@ -53,7 +53,11 @@ operations behind `collectgarbage`'s options, and the collection log (M2.17), an
 and sets: their arenas and charges, indexes from `-#c` to `#c - 1`, `#`, `in`, `==`, and the
 orderings, which call the metamethods of their elements, `+`, `*`, the set operators, tuples
 hashed by value as keys, the types' shared metatables, the generic `for` over their values, and
-their place in the loop collector and weak tables (M2.18);
+their place in the loop collector and weak tables (M2.18), and errors as values and protected
+calls: runtime errors that keep their kind, with the chunk and line and the variable PUC-Rio's
+message names, found by a symbolic execution of the bytecode, error values, the protected calls a
+native function hands the VM, as M2.13's `pcall` will, which run as frames of its one loop with
+their message handlers, and `__close` with the error's value when an error leaves a block (M2.11);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -71,16 +75,15 @@ targets (M0.4) and the `lexer` and `parser` targets, which also run generated pr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds eight scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and `gc.lua`, and their Lua 5.5
-twins with the twins' recorded `.out` files, and the stored collection logs of four of them in
-`tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`, `truth.lua`,
+`tests/conformance/` holds nine scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, and `errors.lua`, and
+their Lua 5.5 twins with the twins' recorded `.out` files, and the stored collection logs of five of
+them in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`, `truth.lua`,
 `metamethods.lua`, `collections.lua`, `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and
 `gc/resurrected.lua` with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.11, which builds errors as values and protected
-calls.
+merge to `main` (M0.6). The next task is M2.12, which builds coroutines.
 
 ## Read before working
 

@@ -122,10 +122,11 @@ fn state() -> Vm {
 }
 
 /// Loads `source` in `vm`, calls it, and returns its results, as counted references the caller
-/// owns.
+/// owns, or the kind of the error it raised, without the position the interpreter adds, which
+/// `tests/errors.rs` checks (ADR-0051).
 fn run_in(vm: &mut Vm, source: &str) -> Result<Vec<Value>, Error> {
     let chunk = vm.load(compiled(source)).expect("the chunk loads");
-    let results = vm.call(chunk, &[]);
+    let results = vm.call(chunk, &[]).map_err(|error| error.kind().clone());
     vm.heap_mut().release(chunk).expect("a release");
     results
 }

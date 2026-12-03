@@ -312,9 +312,10 @@ settled what the design left open:
   gets a new one.
 - **A native function runs to its end.** A `NativeFunction` is a Rust `fn` that gets a
   `NativeCall`: its arguments, borrowed from the stack, and the heap. It pushes its results with
-  `NativeCall::push`, and an error it returns is raised where it was called. It can't call back
-  into Lua until M2.11 and M2.12 settle how `pcall` calls a function and how a yield crosses a
-  native call (ADR-0046).
+  `NativeCall::push`, and an error it returns is raised where it was called. It can't call Lua and
+  go on afterward (ADR-0046), but since M2.11 it can end its call with a protected call, as
+  [Errors](#errors) describes, and `NativeCall::position` gives the chunk and line of the functions
+  that called it.
 - **The loops.** `FORPREP` and `FORLOOP` keep PUC-Rio Lua 5.5.1's state in the loop's registers,
   as [`bytecode.md`](bytecode.md#loops) lays it out, with Lunaferra's half-open range: an integer
   loop counts its passes before the first from the last integer before the stop, so a stop of
@@ -330,10 +331,10 @@ settled what the design left open:
   PUC-Rio's `luaG_findlocal` does. They keep the slot of each other value in a list, which
   [Metamethods](#metamethods) closes. `SETLIST` first grows the table's array part to hold every
   value it stores, as PUC-Rio's `luaH_resizearray` does.
-- **Errors.** An error stops the host's call, closes the cells of the locals its frames captured, so
-  closures made in it keep their values, forgets its open `<close>` variables without calling
-  `__close`, which M2.11 adds, and releases every value its frames held. Its message has no
-  `chunk:line:` before it and no variable name after it until M2.11.
+- **Errors.** An error unwinds to the innermost protected call, or stops the host's call when none
+  catches it, as [Errors](#errors) describes. Either way, the frames it leaves close the cells of
+  the locals they captured, so closures made in them keep their values, and release every value
+  they held.
 - **Code that breaks the bytecode's rules.** A word that decodes to no instruction, a jump outside
   the code, a missing `EXTRA` word, or an index past a prototype's children raises
   `Error::InvalidCode`, an internal error, and a register, constant, or upvalue past the last reads
@@ -401,8 +402,9 @@ operand has one.
 
 Each error has PUC-Rio Lua 5.5.1's message where Lua 5.5 raises the same error, and a message in
 its style where only Lunaferra raises one (ADR-0047). The table gives each `Error` variant, an
-expression that raises it, and its message. M2.11 adds `chunk:line:` before each message and the
-variable's name after it, such as `(local 'x')`.
+expression that raises it, and its message. An instruction that raises one adds `chunk:line:` before
+the message and, for some, the variable's name after it, such as `(local 'x')`, as
+[Errors](#errors) describes.
 
 | Expression | `Error` | Message |
 | :- | :- | :- |
@@ -472,7 +474,8 @@ Built in M2.10 for the events the VM reads (ADR-0048: the metamethods the VM rea
 or a return closes a variable, `__contains`, `__bool`, `__gc`, and `__mode`, as
 `crates/vm/src/meta.rs`, `crates/vm/src/vm/metamethods.rs`, and `crates/vm/src/vm/finalizers.rs`
 hold them. `__tostring`, `__name`, `__metatable`, and `__pairs` come with the functions that read
-them in M2.13, `__format` in M3.4, and `__close` when an error closes a variable in M2.11.
+them in M2.13, and `__format` in M3.4. M2.11 added `__close` when an error closes a variable, as
+[Errors](#errors) describes.
 [`memory.md`](memory.md) describes `__gc` and `__mode`, and the loop collector, which M2.17 built in
 `crates/vm/src/collector.rs` and which runs at the same safe points as finalizers, after the
 instruction whose allocations call for it. The code settled what the design left open:
@@ -541,6 +544,75 @@ from the debug information and, once it reaches the host, a hint such as "did yo
 (ADR-0029: runtime errors with their source line, a caret, and a hint). The VM works out no hint
 while the script runs, so `pcall` and its cost don't change (M2.20).
 
+Built in M2.11, as ADR-0051 decided (the script checked in the VM's tests, protected calls as
+frames of the one loop, runtime errors kept typed, and `pcall` catching all but internal errors).
+`crates/vm/src/vm/protect.rs` holds protected calls and unwinding, and
+`crates/vm/src/vm/names.rs` the positions and names of errors. The code settled what the design
+left open:
+
+- **Errors stay typed.** An error that an instruction of a Lua function raises is
+  `Error::Runtime`: its kind, such as `Error::NotIndexable`, with a `Position`, the chunk's name
+  and the instruction's line, and the `Variable` its message names, if any, whose `Display` is
+  PUC-Rio's message, such as `main.lua:3: attempt to index a nil value (global 'config')`.
+  `Error::kind` gives the kind of either form. `error(v)` raises `Error::Value`, which holds `v`, a
+  counted reference that whoever gets the error owns. The VM makes a message string only when a
+  script needs the error as a value: as `pcall`'s result, a handler's argument, or `__close`'s
+  second argument. `Heap::error_text` gives the text of any error, an error value's included.
+- **Positions.** A position shows the chunk's name as PUC-Rio's `luaO_chunkid` does: a name that
+  starts with `=` or `@` without that character, cut to fit 60 bytes, a longer `@` name keeping its
+  end after `...`, and any other name as `[string "..."]` with its first line, cut to 45 bytes. A
+  line the debug information doesn't give shows as `?`. An error a native function returns gets
+  no position, as an error a C function raises gets none in PUC-Rio, such as
+  `invalid key to 'next'`; a native function that wants one, as `error` and the library's argument
+  errors do, writes it from `NativeCall::position(level)`, which walks the levels as PUC-Rio's
+  `luaL_where` does, `pcall` below the function it called counting as a level with no position.
+  `OutOfMemory` gets none either, as PUC-Rio's memory error has none.
+- **Variable names.** The names come from a symbolic execution of the bytecode, a port of PUC-Rio
+  Lua 5.5.1's `getobjname`: the last instruction before the running one that set the register, not
+  inside a jump, names it as a local, an upvalue, a string constant, a global or a field read with
+  a constant key (`integer index` for a constant integer key and `?` for a key that isn't a string
+  constant), or a method. A call names the register of the function it calls, a generic `for` its
+  iterator, `(for iterator 'for iterator')`, and a metamethod that can't be called is named by the
+  event of the instruction that called it, `(metamethod 'add')`, `contains` for `in`, and `bool` for
+  a test of truth; a finalizer's is `(metamethod '__gc')`. An index or an assignment names its
+  operand only when the operand itself is at fault, not a value an `__index` or `__newindex` led
+  to. An operator names the first operand at fault, PUC-Rio's choice, when a register holds it; a
+  constant or an immediate operand isn't named. Lunaferra's own errors whose messages end with an
+  operand's type name it too: `attempt to test membership in a number value (local 'c')` and
+  `attempt to perform bitwise operation on a float value (local 'f')`.
+- **Protected calls.** A native function ends its call with a protected call through
+  `NativeCall::protected_call`: the VM calls the first value it pushed with the others, as a frame
+  of its one loop, and the native's results become `true` and the callee's results, or `false` and
+  the error's value. The callee and its arguments stay where the native pushed them, and the
+  native's own slot holds the handler, since nothing reads the native any more. Each protected call
+  counts as a nested call, as a C call does, and the 201st nested at once ends with `false` and
+  `C stack overflow`, raised inside it. A protected call in a tail call keeps its caller's frame,
+  whose `RETURN` after the `TAILCALL` returns its outcome.
+- **What a protected call catches.** Every runtime error, every error value, and `OutOfMemory`,
+  whose value is `not enough memory`. `StaleHandle` and `InvalidCode` pass through every protected
+  call to the host, and so will M3.2's limit errors. An error whose message string the system
+  refuses to allocate has the value `nil`, where PUC-Rio keeps a `not enough memory` string made in
+  advance, which would add its bytes to every state.
+- **Message handlers.** `xpcall`'s handler runs as a frame above the frames the error stopped,
+  before any of them is left, as PUC-Rio's `luaG_errormsg` calls it, and its first result is the
+  error's new value. An error in the handler calls it again with that error's value, and once 220
+  calls are nested, PUC-Rio Lua 5.5.1's `LUAI_MAXCCALLS / 10 * 11`, the value becomes
+  `error in error handling` without another call. A `nil` value becomes `<no error object>` after
+  the handler, or at once without one.
+- **Closing on an error.** After the handler, the frames above the protected call are left, the
+  cells of their locals close, and the comparisons of collections they ran are dropped. Their open
+  `<close>` variables then close one at a time, the last opened first, each `__close` called as a
+  frame of the loop with the variable's value and the error's value, as PUC-Rio's
+  `luaD_closeprotected` calls them. An error in a `__close` goes to the same protected call, through
+  its handler, and replaces the error's value for the variables left. The error's value waits in the
+  callee's slot meanwhile, so closing a variable or ending the protected call needs no room on a
+  full stack. A `__close` that would be the 201st nested call isn't called, and the protected call
+  ends with `C stack overflow`.
+- **A full stack.** A call that overflows the stack's 1,000,000 slots raises `stack overflow`, and
+  the stack may then hold 200 slots more, PUC-Rio's `ERRORSTACKSIZE`, for the handler and the
+  `__close` calls; past those, an overflow raises `error in error handling`. The room goes once a
+  protected call ends, or the host's call returns, with the stack back within its limit.
+
 ## Coroutines
 
 Each coroutine has its own register stack and frame list in the threads arena. `resume` switches
@@ -601,6 +673,10 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
     error, and no index reads or writes past its end.
 15. A comparison of collections that an error stops, in a metamethod of its elements or of its own,
     leaves no level, no waiting comparison, and no counted reference behind.
+16. A protected call catches every error raised inside it but an internal one, and leaves no frame,
+    no protected call, and no counted reference behind, whether it returns or catches an error.
+17. Every message in `tests/conformance/errors.lua` matches PUC-Rio Lua 5.5.1's, with its position
+    and variable.
 
 ## Tests
 
@@ -608,9 +684,10 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   and lengths of tables with holes. Until the conformance runner of M2.14,
   `crates/vm/tests/tables.rs` builds the tables of `tests/conformance/length.lua` through the
   heap's API and compares each `#` with the twin's recorded output, under four seeds, and
-  `crates/vm/tests/scripts.rs` runs `tests/conformance/arithmetic.lua` and
-  `tests/conformance/tostring.lua` through the VM, with a `print` of its own, and compares what
-  each prints with its twin's recorded output (ADR-0047). Unit tests in
+  `crates/vm/tests/scripts.rs` runs `tests/conformance/arithmetic.lua`,
+  `tests/conformance/tostring.lua`, and, since M2.11, `tests/conformance/errors.lua` through the VM,
+  with a `print` of its own, and compares what each prints with its twin's recorded output
+  (ADR-0047, ADR-0051). Unit tests in
   `crates/vm/src/table.rs` check node layouts, sizes after a rehash, each path of `#`, and the
   float hash against the values PUC-Rio Lua 5.5.1's code gives.
 - Invariant 2: the `interpreter` fuzz target runs generated programs under instruction and memory
@@ -669,6 +746,15 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `tests/extensions/collections.lua`, which `crates/vm/tests/scripts.rs` runs with a test-written
   `set`, prints its written output, and `crates/vm/tests/hostile_code.rs` runs `APPEND` and `TUPLE`
   of values that aren't lists, and `TUPLE` of a list another register holds.
+- Invariants 16 and 17, and the rest of [Errors](#errors): `tests/conformance/errors.lua` prints
+  each message `pcall` and `xpcall` catch, `error`'s values and levels, handlers, and `__close` on
+  an error, which `crates/vm/tests/scripts.rs` compares with its twin's recorded output (ADR-0051).
+  `crates/vm/tests/errors.rs` checks each error's kind, position, and variable, the names of
+  Lunaferra's own errors and of each metamethod, errors from native functions, `position` at each
+  kind of frame, protected calls the host makes, internal errors passing through, the limits of 200
+  nested protected calls and 220 for handlers, the 200 slots of a full stack, 20,001 `__close` calls
+  on a 256 KiB stack, and two rounds of protected calls ending with the same bytes. Unit tests in
+  `crates/vm/src/error.rs` check chunk names and each message's form.
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

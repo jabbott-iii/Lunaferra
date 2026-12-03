@@ -4,9 +4,8 @@
 //! tuples, sets, and functions, with their metatables, and the deterministic loop collector, which
 //! frees the objects only loops of references keep alive. It holds the interpreter, which runs the
 //! prototypes the compiler emits, with the operators on numbers, strings, and collections,
-//! metamethods, and finalizers. Later
-//! tasks of the [roadmap] add coroutines, limits, and debug hooks, as the [VM spec] and the
-//! [memory spec] describe.
+//! metamethods, finalizers, errors as values, and protected calls. Later tasks of the [roadmap] add
+//! coroutines, limits, and debug hooks, as the [VM spec] and the [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and contains no
 //! `unsafe` code (ADR-0011: the heap is safe Rust, with generational handles). The `lunaferra`
@@ -21,7 +20,9 @@
 //!   and nothing converts between strings and numbers (ADR-0023). Lists and tuples compare element
 //!   by element, calling their elements' metamethods (ADR-0050). It calls the metamethods the VM
 //!   reads, runs finalizers at its safe points and when it is dropped, and sends their errors as
-//!   warnings to the host's sink (ADR-0048).
+//!   warnings to the host's sink (ADR-0048). It runs the protected calls native functions ask for,
+//!   as `pcall` and `xpcall` do, as frames of its one loop, with their message handlers and the
+//!   `__close` calls an error makes (ADR-0051).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
@@ -39,7 +40,8 @@
 //!   by Python's rule (ADR-0025), and [`Value::to_number_text`] writes a number as `tostring`
 //!   does.
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
-//!   arguments, the heap, and the place for its results.
+//!   arguments, the heap, the place for its results, a way to end its call with a protected call,
+//!   and the positions of the Lua functions that called it.
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
 //!   each with a [`Handle`]. It counts the references to each object, and moves an object whose
 //!   count reaches 0 to its dying list.
@@ -47,8 +49,10 @@
 //!   every object left unreferenced, walking the dying lists instead of recursing.
 //! - [`Meter`] counts the heap's bytes by fixed charges, so the count is the same on every target.
 //! - [`Error`] is the error the heap and the interpreter return: a stale handle, a refused
-//!   allocation, or a runtime error, with PUC-Rio Lua 5.5.1's message where Lua 5.5 has the same
-//!   error.
+//!   allocation, a runtime error, with PUC-Rio Lua 5.5.1's message where Lua 5.5 has the same
+//!   error, or a Lua value raised as an error. A runtime error an instruction raises is an
+//!   [`Error::Runtime`], a [`RuntimeError`] with its kind, its [`Position`], and the [`Variable`]
+//!   its message names, of a [`VariableKind`], such as `(global 'x')`.
 //!
 //! # Example
 //!
@@ -114,6 +118,10 @@
 //! - Finalizers run only at safe points, one at a time, in the order their tables were queued, and
 //!   an error in one becomes a warning instead of stopping the script. A loop collection queues the
 //!   finalizers of the marked tables it finds in the reverse of the order they were marked.
+//! - A protected call catches every error raised inside it but [`Error::StaleHandle`] and
+//!   [`Error::InvalidCode`], and its handler, its callee, and the `__close` calls of an error run
+//!   as frames of the one loop, so they nest without using the native stack; more than 200
+//!   protected calls nested at once end with `C stack overflow`.
 //! - A loop collection runs at a safe point, after the instruction whose allocations pass the
 //!   schedule's pause, or when a script or the host asks for one, never inside a finalizer.
 //!
@@ -142,7 +150,7 @@ mod work;
 pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
 pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
-pub use error::Error;
+pub use error::{Error, Position, RuntimeError, Variable, VariableKind};
 pub use function::{NativeCall, NativeFunction};
 pub use heap::Heap;
 pub use meter::Meter;

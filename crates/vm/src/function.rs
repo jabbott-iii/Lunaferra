@@ -12,9 +12,11 @@
 
 use lunaferra_bytecode::{Constant, DebugInfo, Prototype, UpvalueDesc};
 
+use crate::error::Position;
 use crate::meter::charge;
 use crate::stack::Stack;
-use crate::{Error, Handle, Heap, Object, Value};
+use crate::vm::{Frame, position_at_level};
+use crate::{Arenas, Error, Handle, Heap, Object, Value};
 
 /// The bytes each word of a prototype's code counts.
 const WORD_CHARGE: u64 = 4;
@@ -134,8 +136,9 @@ impl Closure {
 /// results by pushing them with [`NativeCall::push`]. An error it returns is raised where the
 /// script called it.
 ///
-/// A native function can't call back into Lua yet: M2.11 and M2.12 settle how `pcall` calls a
-/// function and how a coroutine yields across a native call (ADR-0046).
+/// A native function can't call Lua and go on afterward, but it can end its call with a protected
+/// call of a function, as `pcall` does, with [`NativeCall::protected_call`], whose outcome becomes
+/// its results (ADR-0051).
 pub type NativeFunction = fn(&mut NativeCall<'_>) -> Result<(), Error>;
 
 /// A native function in the heap.
@@ -167,8 +170,8 @@ impl Object for Cell {
     const CHARGE: u64 = 40;
 }
 
-/// What a native function gets when a script or the host calls it: its arguments, the heap, and
-/// the place for its results.
+/// What a native function gets when a script or the host calls it: its arguments, the heap, the
+/// place for its results, and the positions of the Lua functions that called it.
 ///
 /// The arguments are borrowed: the call holds their counted references, so a native function that
 /// keeps one copies it with [`Heap::increment`]. A result pushed with [`NativeCall::push`] is a
@@ -205,6 +208,21 @@ pub struct NativeCall<'a> {
     pub(crate) first: usize,
     /// The number of arguments.
     pub(crate) count: usize,
+    /// The frames of the Lua functions that wait for a call to return.
+    pub(crate) frames: &'a [Frame],
+    /// The frame of the Lua function that called the native function, or a frame of no function
+    /// when the host or the VM did.
+    pub(crate) caller: Frame,
+    /// The protected call the native function asked for, if any.
+    pub(crate) request: Option<Request>,
+}
+
+/// A protected call a native function asked for: the VM calls the first value it pushed with the
+/// others, and the native's results are the outcome.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Request {
+    /// The message handler, a counted reference, if any.
+    pub(crate) handler: Option<Value>,
 }
 
 impl NativeCall<'_> {
@@ -228,6 +246,93 @@ impl NativeCall<'_> {
     /// [`Error::OutOfMemory`] when it can't grow. The call releases `value` then.
     pub fn push(&mut self, value: Value) -> Result<(), Error> {
         self.stack.push(value, self.heap)
+    }
+
+    /// Ends the call with a protected call, as `pcall` and `xpcall` do (ADR-0051): once the native
+    /// function returns `Ok`, the VM calls the first value it pushed with the others as arguments,
+    /// and the call's results are then `true` and that call's results, or `false` and the error's
+    /// value when it raised an error that a protected call catches, which every error but
+    /// [`Error::StaleHandle`] and [`Error::InvalidCode`] is. Pushing no value calls `nil`.
+    ///
+    /// With `handler`, a counted reference that the call takes over, an error's value goes to it
+    /// first, as to `xpcall`'s message handler: it is called where the error was raised, before any
+    /// frame is left, and its first result is the error's new value. An error in the handler calls
+    /// it again with that error's value, until 220 calls are nested, when the value becomes
+    /// `error in error handling`, as in PUC-Rio Lua 5.5.1.
+    ///
+    /// A runtime error's value is its message string, with its position and variable, as PUC-Rio
+    /// Lua 5.5.1's is, or `nil` when the system refuses the string's allocation, and an error
+    /// value's is its own value, with `nil` replaced by `<no error object>` after the handler. The
+    /// callee runs as a frame of the interpreter's loop, and a protected call counts as a nested
+    /// call: the 201st nested at once ends with `false` and `C stack overflow`.
+    ///
+    /// Asking again replaces the earlier request, releasing its handler. An error the native
+    /// function returns cancels the request.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, NativeCall, Value, Vm};
+    ///
+    /// /// Calls its first argument with the others in a protected call, as `pcall` does.
+    /// fn pcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    ///     let arguments = call.arguments().to_vec();
+    ///     for argument in arguments {
+    ///         call.heap().increment(argument)?;
+    ///         call.push(argument)?;
+    ///     }
+    ///     call.protected_call(None)
+    /// }
+    ///
+    /// /// Raises its argument as an error.
+    /// fn raise(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    ///     let value = call.arguments().first().copied().unwrap_or(Value::Nil);
+    ///     call.heap().increment(value)?;
+    ///     Err(Error::Value(value))
+    /// }
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut vm = Vm::with_seed(1)?;
+    /// let pcall = vm.heap_mut().create_native(pcall)?;
+    /// let raise = vm.heap_mut().create_native(raise)?;
+    /// let results = vm.call(pcall, &[raise, Value::Integer(42)])?;
+    /// assert_eq!(results, [Value::Boolean(false), Value::Integer(42)]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of releasing an earlier request's handler, which only a stale handle
+    /// gives, and [`Error::StackOverflow`] or [`Error::OutOfMemory`] when the native pushed nothing
+    /// and the stack can't hold the `nil` to call.
+    pub fn protected_call(&mut self, handler: Option<Value>) -> Result<(), Error> {
+        let earlier = self.request.replace(Request { handler });
+        let released = match earlier {
+            Some(Request {
+                handler: Some(handler),
+            }) => self.heap.release(handler),
+            _ => Ok(()),
+        };
+        // With nothing pushed, the function called is `nil`, in a slot of its own.
+        let pushed = self.stack.len() > self.first + self.count;
+        released.and_then(|()| {
+            if pushed {
+                Ok(())
+            } else {
+                self.push(Value::Nil)
+            }
+        })
+    }
+
+    /// Returns the chunk and line that the Lua function `level` levels up is running, as PUC-Rio
+    /// Lua 5.5.1's `luaL_where` finds them for `error` and the library's argument errors: level 1
+    /// is the function that called this native function, level 2 the one that called that, and so
+    /// on. Returns `None` for level 0, which is this function, for a level that is a native
+    /// function, such as `pcall` below the function it called, or the host, and past the last.
+    #[must_use]
+    pub fn position(&self, level: usize) -> Option<Position> {
+        position_at_level(self.heap, self.frames, &self.caller, level)
     }
 }
 

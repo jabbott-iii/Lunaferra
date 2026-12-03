@@ -1623,7 +1623,56 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - `collections.lua` prints its written output, once M2.14 can run it.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.11 — vm: errors and protected calls**
+- [x] **M2.11 — vm: errors and protected calls**
+  - Note: 2026-12-02, the owner's choices (ADR-0051: M2.11's script checked in the VM's tests,
+    protected calls as frames of the one loop, runtime errors kept typed, and `pcall` catching all
+    but internal errors). M2.14's runner comes after this task, so `crates/vm/tests/scripts.rs` runs
+    `tests/conformance/errors.lua` with test-written `pcall`, `xpcall`, `error`, and `select`, and
+    `Verify` runs the VM's tests instead of the runner.
+  - Note: Built on 2026-12-02 in `lunaferra-vm`, as [`specs/vm.md`](specs/vm.md#errors) describes.
+    An error an instruction raises is `Error::Runtime`, a `RuntimeError` with its kind, a
+    `Position`, and the `Variable` its message names, of a `VariableKind`; `error(v)` raises
+    `Error::Value`, and `Error::ErrorInErrorHandling` is new. `crates/vm/src/vm/names.rs` ports
+    PUC-Rio Lua 5.5.1's `getobjname` and `funcnamefromcode` to Lunaferra's instructions, and
+    `crates/vm/src/vm/protect.rs` runs protected calls, message handlers, and `__close` on an error
+    as frames of the loop, of three new kinds. `NativeCall::protected_call` asks for a protected
+    call and `NativeCall::position` gives a caller's chunk and line, and `Heap::error_text` gives
+    any error's text. `Error` is no longer `Eq`, since it can hold a float. The list of protected
+    calls counts 48 bytes an entry, and the stack may hold 200 slots more while the error of an
+    overflow is handled.
+  - Note: PUC-Rio Lua 5.5.1's source and its `lua`, read and run on 2026-12-02, gave the behavior
+    the VM follows: the message handler runs where the error was raised; an error in it calls it
+    again, until 220 nested C calls give `error in error handling`; `nil` becomes
+    `<no error object>` after the handler; `__close` runs after the error has left the frames, with
+    the error's value, and an error in it replaces that value; an error a C function raises, such as
+    `invalid key to 'next'`, or `pcall(42)`'s, has no position; and after a stack overflow the
+    handler gets `ERRORSTACKSIZE`, 200 more slots. `lua` reached `C stack overflow` at 198 nested
+    `pcall`s, where Lunaferra reaches it at 200, since `lua` runs the script inside C calls of its
+    own; `errors.lua` prints the message, not the depth.
+  - Note: `tests/conformance/reference/errors.out` was recorded on 2026-12-02 with the PUC-Rio Lua
+    5.5.1 at `~/.local/share/lua/src/lua-5.5.1/src/lua`, through `LUNAFERRA_PUC_LUA`, and a second
+    `cargo xtask record` reported `unchanged`. It also checks the messages the note from M2.8 names:
+    a numeric `for`, a `<close>` variable, a named vararg table's `n`, a call, an index, and a stack
+    overflow.
+  - Note: `crates/vm/tests/scripts.rs` now names each script's chunk `@` and its file name, as `lua`
+    does, so the stored logs of `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and `gc.lua`
+    count the names' bytes: 30, 13, 560, and 77 more, one name in each prototype. `gc.lua`'s third
+    collection moved from instruction 336 to 338, since its schedule starts from the higher count;
+    each frees what it freed before. The logs were recorded again with `LUNAFERRA_RECORD_LOGS=1`,
+    with `errors.log` new.
+  - Note: The tests whose expectations changed, each because errors now carry their context: the
+    helpers of `crates/vm/tests/collections.rs`, `interpreter.rs`, `operators.rs`, `metamethods.rs`,
+    `folding.rs`, and `hostile_code.rs` that compare an error from compiled code now compare its
+    `Error::kind`, and `crates/vm/tests/errors.rs` checks positions and names;
+    `an_error_deep_in_a_finalizer_unwinds_its_frames_and_becomes_a_warning` expects the warning's
+    position, `[string ""]:2:`; the two warning lines of `tests/extensions/gc/finalizers.out` gained
+    `finalizers.lua:72:` with `(local 'missing')`, and `(metamethod '__gc')`; and
+    `the_stack_stops_at_a_million_slots` in `crates/vm/src/stack.rs` checks the 200 slots after an
+    overflow before it checks that the limit holds again.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 7,958 lines and 10,779 regions
+    of `lunaferra-vm`, up from 7,114 and 9,812. The branches that only a refused allocation or a
+    broken invariant could take are written as chains of `Result` combinators, as the rest of the
+    crate's are, so an error whose message string can't be allocated has the value `nil` (ADR-0051).
   - Note (from M2.18): A comparison of lists or tuples that waits for an element's metamethod is in
     `Vm::waiting`, with its levels in `Vm::levels`, each naming its frame's base. `unwind` drops
     those of the frames it leaves (`abandon_comparisons` in `crates/vm/src/vm/compare.rs`), so a
@@ -1650,9 +1699,15 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Accept:
     - Every message matches PUC-Rio's, including `(global 'x')`, `(local 'x')`, `(field 'x')`,
       `(upvalue 'x')`, and `(method 'x')`.
-  - Verify: `cargo test -p lunaferra --test conformance --locked`
+  - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.20 — vm: spans and hints for runtime errors**
+  - Note (from M2.11): An error an instruction raises is `Error::Runtime`, whose `RuntimeError`
+    holds the kind, a `Position` with the chunk's name and the line, and the `Variable` the message
+    names; both structs are `#[non_exhaustive]`, so the span goes in `Position` and the hint can go
+    beside them. `describe` in `crates/vm/src/vm/names.rs` makes the context from the running
+    frame's instruction, the one place that knows the span's index (ADR-0051). Hosts and tests match
+    on `Error::kind`, never on the message.
   - Note: added on 2026-11-24, when the owner asked for five improvements to draft (ADR-0029). It
     is listed where it is to be done, after M2.11.
   - Note: 2026-11-24, the owner accepted ADR-0029 (runtime errors with their source line, a caret,
@@ -1668,6 +1723,13 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm -p lunaferra --locked`
 
 - [ ] **M2.12 — vm: coroutines**
+  - Note (from M2.11): A protected call is a frame of the one loop (ADR-0051): `Vm::protections`
+    lists them, each naming the slot of the native that asked for it, its callee's slot, the frames
+    below, and how the native's call returns, and the callee, the message handler, and each
+    `__close` an error calls run as frames of the kinds `Protected`, `Handler`, and `Unwind` in
+    `crates/vm/src/vm.rs`. A coroutine needs its own list of protections beside its frames, so a
+    yield inside `pcall` keeps them, and `Vm::catch` catches only the protections from the base the
+    running call started at. `Vm::nested` counts protected calls and handlers as C calls.
   - Note (from M2.17): A thread joins the loop collector as a variant of `Collectable` in
     `crates/vm/src/collector.rs`, whose references are its stack's values, its frames' closures,
     and its open cells' slots, so that a coroutine whose function refers to the coroutine is freed
@@ -1683,6 +1745,16 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra-vm --locked`
 
 - [ ] **M2.13 — stdlib: the base library**
+  - Note (from M2.11): `pcall` and `xpcall` push their callee and its arguments and call
+    `NativeCall::protected_call`, with the handler for `xpcall`; `error` raises `Error::Value`, with
+    `NativeCall::position(level)` and `: ` before a string, as `luaB_error` does; and the argument
+    errors take `position(1)`, as `luaL_argerror` does through `luaL_error`.
+    `crates/vm/tests/scripts.rs` and `crates/vm/tests/errors.rs` have test-written versions without
+    argument checks, so `pcall()`'s `bad argument #1 to 'pcall' (value expected)` and `xpcall`'s for
+    a handler that isn't a function are this task's (ADR-0051). A native function still can't call
+    Lua and go on afterward, so `assert` with `__bool` and `tostring` with `__tostring` need a way
+    to: a continuation through a protected call, or plain calls from natives, which this task
+    settles.
   - Note (from M2.18): `Value::type_name` gives `"list"`, `"tuple"`, and `"set"`. `setmetatable` on
     a collection raises an error (ADR-0026), while `Heap::set_metatable` on one sets its type's
     shared metatable, which M3.15's libraries use. `JOIN` and `REPR` of a list, a tuple, or a set
@@ -1731,6 +1803,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+  - Note (from M2.11): `crates/vm/tests/scripts.rs` runs `tests/conformance/errors.lua` with
+    test-written `pcall`, `xpcall`, `error`, and `select`, which only that script gets, and names
+    each script's chunk `@` and its file name, as `lua` does, so that messages name `errors.lua`;
+    the stored logs count those names' bytes (ADR-0051). An `Error::Value` that reaches the host
+    holds a counted reference the host releases.
   - Note (from M2.18): `crates/vm/tests/scripts.rs` runs `tests/extensions/collections.lua`, and the
     cases of lists, tuples, and sets in `tests/extensions/truth.lua`, with a test-written `set` that
     only those two scripts get, so the stored logs keep their bytes (ADR-0050).
@@ -1838,6 +1915,10 @@ originals.
 scripts within limits, and gets every standard library it grants.
 
 - [ ] **M3.1 — lunaferra: the full embedding API**
+  - Note (from M2.11): `lunaferra::Error` carries the VM's `Error::kind` and, for a runtime error,
+    its `Position` and `Variable`; an `Error::Value` holds a counted Lua value, which the API turns
+    into a handle the host owns. `Heap::error_text` gives any error's text as `lua` writes it
+    (ADR-0051).
   - Note (from M2.17): `Lua::collect` is `Vm::collect`, which runs the finalizers that wait, a
     collection, and the finalizers it queued. `Options`' `pause` is
     `Heap::set_collector_param(CollectorParam::Pause, ..)` and its `automatic`
@@ -1908,6 +1989,11 @@ scripts within limits, and gets every standard library it grants.
     returns `not enough memory` when that growth fails; the limit's check has to cover that growth
     too. A collection's own table of trial counts isn't counted, since it lives only while the
     collection runs.
+  - Note (from M2.11): A limit error must pass through every protected call, as `StaleHandle` and
+    `InvalidCode` do: `Error::is_internal` is what `Vm::catch` asks. After an overflow the stack may
+    hold `ERROR_SLOTS`, 200, more slots until `Stack::recover` (PUC-Rio's `ERRORSTACKSIZE`), and
+    protected calls and message handlers count toward `Vm::nested`, whose limits are 200 and 220
+    (ADR-0051).
   - Note (from M2.8): The register stack stops at PUC-Rio's `LUAI_MAXSTACK` of 1,000,000 slots,
     `MAX_SLOTS` in `crates/vm/src/stack.rs`, with `stack overflow`. A Lua call doesn't recurse in
     Rust, and a native function can't call Lua, so no limit on nested native calls exists yet.

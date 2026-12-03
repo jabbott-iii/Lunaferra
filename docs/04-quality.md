@@ -81,9 +81,10 @@ before it, the bytes the heap counted before and after it, and the objects it fr
 script with no collection has an empty log. The runner runs each script twice and fails when the two
 logs differ, or differ from the stored one, so a change in what a script allocates, frees, or
 counts shows in review. Until M2.14's runner exists, `crates/vm/tests/scripts.rs` does this for the
-conformance scripts it runs, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, and `gc.lua`
-(ADR-0049: M2.17's scripts and logs checked in the VM's tests), and the logs include the
-instructions of that test's own setup, so the runner records them again.
+conformance scripts it runs, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, and
+`errors.lua` (ADR-0049: M2.17's scripts and logs checked in the VM's tests; ADR-0051), naming each
+chunk after its file as the runner will, and the logs include the instructions of that test's own
+setup, so the runner records them again.
 
 Never edit a log by hand. When a change is meant to alter one, record the logs again and read the
 difference before committing it:

@@ -1,19 +1,30 @@
 //! The error type of the crate's functions, kept in a module of its own so that each module that
-//! returns it can name it.
+//! returns it can name it, with the context a runtime error carries: where a Lua function raised it
+//! and the variable its message names.
 
 use std::collections::TryReserveError;
 use std::fmt;
 
 use lunaferra_bytecode::Opcode;
 
-use crate::Handle;
+use crate::{Handle, Value};
+
+/// The most bytes of a chunk's name that a message shows: PUC-Rio Lua 5.5.1's `LUA_IDSIZE`, which
+/// counts the C string's terminating zero.
+const ID_SIZE: usize = 60;
 
 /// An error from one of this crate's functions.
 ///
-/// A runtime error that Lunaferra shares with Lua 5.5 has PUC-Rio Lua 5.5.1's message, without the
-/// `chunk:line:` that PUC-Rio puts before it and without the name of the variable that some
-/// messages end with, such as `(global 'x')`: M2.11 turns runtime errors into Lua values with both.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Each variant but [`Error::Value`] and [`Error::Runtime`] is a *kind* of error. A runtime error
+/// that Lunaferra shares with Lua 5.5 has PUC-Rio Lua 5.5.1's message. When an instruction of a Lua
+/// function raises one, the interpreter wraps its kind in [`Error::Runtime`], with the chunk and
+/// line it was raised at and the variable its message names, such as `(global 'x')`, which
+/// PUC-Rio's message adds; [`Error::kind`] gives the kind of either (ADR-0051: runtime errors stay
+/// typed). `error(v)` raises [`Error::Value`], which holds the Lua value.
+///
+/// Errors are compared by kind and by value, so `Error` is [`PartialEq`] but not [`Eq`], since a
+/// float in an error value isn't.
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
     /// A handle names a slot that no longer holds the object it was made for: the object was freed,
@@ -149,6 +160,258 @@ pub enum Error {
     /// inside a tuple, since only a value that never changes hashes by value. Its message is
     /// Python's `unhashable type` (ADR-0050).
     Unhashable(&'static str),
+    /// A Lua value raised as an error: by `error`, by a native function, or again by a script that
+    /// caught it. The value is a counted reference that whoever gets the error owns and releases
+    /// with [`Arenas::release`](crate::Arenas::release); cloning the error copies the reference
+    /// without counting it. Its `Display` names only the value's type, as
+    /// `(error object is a string value)`, since its text is in the heap:
+    /// [`Heap::error_text`](crate::Heap::error_text) gives the text.
+    Value(Value),
+    /// A runtime error with the context PUC-Rio Lua 5.5.1's message gives it: where a Lua function
+    /// raised it, and the variable or metamethod it names (ADR-0051).
+    Runtime(Box<RuntimeError>),
+    /// An error raised while `xpcall`'s message handler handled one, once 220 calls are nested:
+    /// PUC-Rio Lua 5.5.1's `LUAI_MAXCCALLS / 10 * 11`. Its message is PUC-Rio Lua 5.5.1's.
+    ErrorInErrorHandling,
+}
+
+impl Error {
+    /// Returns the error's kind: the error inside an [`Error::Runtime`], or the error itself.
+    #[must_use]
+    pub fn kind(&self) -> &Self {
+        match self {
+            Self::Runtime(runtime) => &runtime.kind,
+            other => other,
+        }
+    }
+
+    /// Returns whether the error is an internal one, which a protected call doesn't catch:
+    /// [`Error::StaleHandle`] or [`Error::InvalidCode`], which only a bug in Lunaferra or code that
+    /// breaks the bytecode's rules raises (ADR-0051).
+    #[must_use]
+    pub fn is_internal(&self) -> bool {
+        matches!(self.kind(), Self::StaleHandle(_) | Self::InvalidCode)
+    }
+
+    /// Returns whether an instruction that raises this error adds its position and variable to
+    /// it: every kind but [`Error::OutOfMemory`], whose message PUC-Rio gives without a position,
+    /// and the internal errors. An error value or an error that has its context already gets no
+    /// more.
+    pub(crate) fn is_bare(&self) -> bool {
+        !matches!(
+            self,
+            Self::StaleHandle(_)
+                | Self::OutOfMemory
+                | Self::InvalidCode
+                | Self::Value(_)
+                | Self::Runtime(_)
+                | Self::ErrorInErrorHandling
+        )
+    }
+
+    /// Wraps a bare kind in [`Error::Runtime`] with no position and no variable, so that the
+    /// instruction that called the native function that returned it adds none, as PUC-Rio's C
+    /// functions raise errors without a position. Any other error is returned as it is.
+    pub(crate) fn raised_by_native(self) -> Self {
+        if self.is_bare() {
+            Self::Runtime(Box::new(RuntimeError::new(self, None, None)))
+        } else {
+            self
+        }
+    }
+}
+
+/// A runtime error with the context PUC-Rio Lua 5.5.1's message gives it (ADR-0051).
+///
+/// Its `Display` is PUC-Rio's message: the position and `: `, when there is one, then the kind's
+/// message with the variable's description, such as
+/// `main.lua:3: attempt to index a nil value (global 'config')`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct RuntimeError {
+    /// The error's kind, never [`Error::Runtime`], [`Error::Value`], or an internal error.
+    pub kind: Error,
+    /// Where a Lua function raised it, or `None` for an error that a native function or the VM
+    /// raised outside an instruction, such as a protected call's callee that can't be called.
+    pub position: Option<Position>,
+    /// The variable or metamethod the message names, if the bytecode gives one.
+    pub variable: Option<Variable>,
+}
+
+impl RuntimeError {
+    /// Returns a runtime error of kind `kind`, raised at `position`, whose message names
+    /// `variable`.
+    #[must_use]
+    pub const fn new(kind: Error, position: Option<Position>, variable: Option<Variable>) -> Self {
+        Self {
+            kind,
+            position,
+            variable,
+        }
+    }
+}
+
+/// Where an instruction of a Lua function raised an error: its chunk and its line.
+///
+/// Its `Display` is `chunk:line`, with the chunk's name shown as PUC-Rio Lua 5.5.1's
+/// `luaO_chunkid` shows it: a name that starts with `=` or `@` without that character, and any
+/// other as `[string "..."]`, each cut to fit 60 bytes. A line the debug information doesn't
+/// give shows as `?`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Position {
+    /// The chunk's name, as the prototype's debug information holds it, such as `@main.lua`.
+    pub source: Box<[u8]>,
+    /// The source line of the instruction, or `None` when the debug information has none.
+    pub line: Option<u32>,
+}
+
+impl Position {
+    /// Returns a position in the chunk named `source` at `line`.
+    #[must_use]
+    pub fn new(source: &[u8], line: Option<u32>) -> Self {
+        Self {
+            source: Box::from(source),
+            line,
+        }
+    }
+
+    /// Returns the chunk's name as a message shows it, as PUC-Rio Lua 5.5.1's `luaO_chunkid`
+    /// writes it.
+    #[must_use]
+    pub fn chunk(&self) -> Vec<u8> {
+        chunk_id(&self.source)
+    }
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let chunk = String::from_utf8_lossy(&self.chunk()).into_owned();
+        match self.line {
+            Some(line) => write!(f, "{chunk}:{line}"),
+            None => write!(f, "{chunk}:?"),
+        }
+    }
+}
+
+/// Returns the name of the chunk `source` as PUC-Rio Lua 5.5.1's `luaO_chunkid` writes it into
+/// a buffer of 60 bytes.
+fn chunk_id(source: &[u8]) -> Vec<u8> {
+    const MORE: &[u8] = b"...";
+    match source.split_first() {
+        Some((b'=', rest)) => rest[..rest.len().min(ID_SIZE - 1)].to_vec(),
+        Some((b'@', rest)) if source.len() <= ID_SIZE => rest.to_vec(),
+        Some((b'@', rest)) => {
+            // The buffer keeps `...` and the end of the name, with room for the zero.
+            let kept = ID_SIZE - MORE.len() - 1;
+            [MORE, &rest[rest.len() - kept..]].concat()
+        }
+        _ => {
+            // Room for the prefix, `...`, the suffix, and the zero.
+            let room = ID_SIZE - b"[string \"...\"]".len() - 1;
+            let line = source.iter().position(|&byte| byte == b'\n');
+            let mut id = b"[string \"".to_vec();
+            match line {
+                None if source.len() < room => id.extend_from_slice(source),
+                _ => {
+                    let end = line.unwrap_or(source.len()).min(room);
+                    id.extend_from_slice(&source[..end]);
+                    id.extend_from_slice(MORE);
+                }
+            }
+            id.extend_from_slice(b"\"]");
+            id
+        }
+    }
+}
+
+/// The variable or metamethod a runtime error's message names, as PUC-Rio Lua 5.5.1's
+/// `varinfo` and `funcnamefromcode` find it in the bytecode, such as `(local 'x')`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Variable {
+    /// What the name is.
+    pub kind: VariableKind,
+    /// The name, such as `x`, `integer index` for a field read with a constant integer key, or the
+    /// event of a metamethod without `__`, such as `index`.
+    pub name: Box<str>,
+}
+
+impl Variable {
+    /// Returns a variable of kind `kind` named `name`.
+    #[must_use]
+    pub fn new(kind: VariableKind, name: &str) -> Self {
+        Self {
+            kind,
+            name: Box::from(name),
+        }
+    }
+}
+
+impl fmt::Display for Variable {
+    /// Writes ` (kind 'name')`, as PUC-Rio's `formatvarinfo` does, with the space before it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, " ({} '{}')", self.kind.name(), self.name)
+    }
+}
+
+/// What a name in a runtime error's message is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum VariableKind {
+    /// A global: a field of `_ENV` read with a constant name.
+    Global,
+    /// A local variable.
+    Local,
+    /// An upvalue.
+    Upvalue,
+    /// A field of a table that isn't `_ENV`, read with a constant key.
+    Field,
+    /// A method, read by `obj:name(...)`.
+    Method,
+    /// A string constant.
+    Constant,
+    /// A metamethod, named by its event without `__`, such as `index`, or `__gc` for a finalizer.
+    Metamethod,
+    /// The iterator of a generic `for`.
+    ForIterator,
+}
+
+impl VariableKind {
+    /// Returns the kind's name in a message, as PUC-Rio Lua 5.5.1 writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Local => "local",
+            Self::Upvalue => "upvalue",
+            Self::Field => "field",
+            Self::Method => "method",
+            Self::Constant => "constant",
+            Self::Metamethod => "metamethod",
+            Self::ForIterator => "for iterator",
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let position = self
+            .position
+            .as_ref()
+            .map_or_else(String::new, |position| format!("{position}: "));
+        match (&self.kind, &self.variable) {
+            // PUC-Rio's `luaG_tointerror` names the variable after `number`.
+            (Error::NoIntegerRepresentation, Some(variable)) => {
+                write!(
+                    f,
+                    "{position}number{variable} has no integer representation"
+                )
+            }
+            (kind, Some(variable)) => write!(f, "{position}{kind}{variable}"),
+            (kind, None) => write!(f, "{position}{kind}"),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -216,6 +479,11 @@ impl fmt::Display for Error {
             }
             Self::IndexOutOfRange(name) => write!(f, "{name} index out of range"),
             Self::Unhashable(name) => write!(f, "unhashable type: '{name}'"),
+            Self::Value(value) => {
+                write!(f, "(error object is a {} value)", value.type_name())
+            }
+            Self::Runtime(runtime) => runtime.fmt(f),
+            Self::ErrorInErrorHandling => f.write_str("error in error handling"),
         }
     }
 }
@@ -417,6 +685,128 @@ mod tests {
         assert_eq!(
             Error::Unhashable("set").to_string(),
             "unhashable type: 'set'"
+        );
+    }
+
+    #[test]
+    fn a_chunk_s_name_shows_as_puc_rio_shows_it() {
+        let shown = |source: &[u8]| String::from_utf8(chunk_id(source)).unwrap();
+        assert_eq!(shown(b"=stdin"), "stdin");
+        assert_eq!(shown(b"@main.lua"), "main.lua");
+        assert_eq!(shown(b"x = 1"), "[string \"x = 1\"]");
+        assert_eq!(shown(b""), "[string \"\"]");
+        assert_eq!(shown(b"x = 1\nreturn x"), "[string \"x = 1...\"]");
+        // Each kind keeps what fits in 60 bytes with the C string's zero.
+        let long = "a".repeat(70);
+        assert_eq!(shown(format!("={long}").as_bytes()), "a".repeat(59));
+        let path = format!("@/{}/end.lua", "d".repeat(70));
+        assert_eq!(
+            shown(path.as_bytes()),
+            format!("...{}", &path[path.len() - 56..])
+        );
+        assert_eq!(
+            shown(format!("@{}", "f".repeat(59)).as_bytes()),
+            "f".repeat(59)
+        );
+        assert_eq!(
+            shown(long.as_bytes()),
+            format!("[string \"{}...\"]", "a".repeat(45))
+        );
+        assert_eq!(
+            shown("b".repeat(44).as_bytes()),
+            format!("[string \"{}\"]", "b".repeat(44))
+        );
+    }
+
+    #[test]
+    fn a_runtime_error_shows_its_position_and_variable_as_puc_rio_does() {
+        let position = Position::new(b"@main.lua", Some(12));
+        assert_eq!(position.chunk(), b"main.lua");
+        let local = Variable::new(VariableKind::Local, "x");
+        let error = |kind, position, variable| {
+            Error::Runtime(Box::new(RuntimeError::new(kind, position, variable))).to_string()
+        };
+        assert_eq!(
+            error(
+                Error::NotCallable("nil"),
+                Some(position.clone()),
+                Some(local.clone())
+            ),
+            "main.lua:12: attempt to call a nil value (local 'x')"
+        );
+        assert_eq!(
+            error(Error::NoIntegerRepresentation, None, Some(local)),
+            "number (local 'x') has no integer representation"
+        );
+        assert_eq!(
+            error(
+                Error::ForStepZero,
+                Some(Position::new(b"=stdin", None)),
+                None
+            ),
+            "stdin:?: 'for' step is zero"
+        );
+    }
+
+    #[test]
+    fn each_kind_of_variable_has_puc_rio_s_name() {
+        let names = [
+            VariableKind::Global,
+            VariableKind::Local,
+            VariableKind::Upvalue,
+            VariableKind::Field,
+            VariableKind::Method,
+            VariableKind::Constant,
+            VariableKind::Metamethod,
+            VariableKind::ForIterator,
+        ]
+        .map(VariableKind::name);
+        assert_eq!(
+            names,
+            [
+                "global",
+                "local",
+                "upvalue",
+                "field",
+                "method",
+                "constant",
+                "metamethod",
+                "for iterator"
+            ]
+        );
+        assert_eq!(
+            Variable::new(VariableKind::ForIterator, "for iterator").to_string(),
+            " (for iterator 'for iterator')"
+        );
+    }
+
+    #[test]
+    fn an_error_s_kind_and_whether_it_is_internal() {
+        let wrapped = Error::Runtime(Box::new(RuntimeError::new(Error::InvalidCode, None, None)));
+        assert_eq!(wrapped.kind(), &Error::InvalidCode);
+        assert!(wrapped.is_internal());
+        assert!(
+            Error::StaleHandle(Handle {
+                index: 0,
+                generation: 0
+            })
+            .is_internal()
+        );
+        assert!(!Error::OutOfMemory.is_internal());
+        assert_eq!(Error::OutOfMemory.kind(), &Error::OutOfMemory);
+        assert_eq!(
+            Error::Value(Value::Nil).to_string(),
+            "(error object is a nil value)"
+        );
+        assert_eq!(
+            Error::ErrorInErrorHandling.to_string(),
+            "error in error handling"
+        );
+        // Only a bare kind gets a native function's empty context.
+        assert_eq!(Error::OutOfMemory.raised_by_native(), Error::OutOfMemory);
+        assert_eq!(
+            Error::ForStepZero.raised_by_native(),
+            Error::Runtime(Box::new(RuntimeError::new(Error::ForStepZero, None, None)))
         );
     }
 

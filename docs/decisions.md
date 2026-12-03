@@ -2741,3 +2741,104 @@ it is `Proposed`, and no code may depend on it.
     the key is freed, and a node has no room for it.
 - **Revisit when:** a host measures the check of waiting comparisons in a profile of `==` or `in`,
   or a script needs a weak table to let go of a tuple key.
+
+## ADR-0051 — Check M2.11's script in the VM's tests, run protected calls as frames of the one loop, keep runtime errors typed, and let `pcall` catch all but internal errors
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Context:**
+  - M2.11 builds errors as values, `pcall` and `xpcall`, `__close` when an error closes a variable,
+    and the variable descriptions of PUC-Rio Lua 5.5.1's runtime messages, such as `(global 'x')`
+    ([`specs/vm.md`](specs/vm.md#errors)). Its `Verify` line runs
+    `cargo test -p lunaferra --test conformance`, the runner that M2.14 builds after it, and its
+    script needs `pcall`, `error`, and `print`, which M2.13 builds. ADR-0047 to ADR-0050 met the
+    same problem for M2.9, M2.10, M2.17, and M2.18 by running their scripts in
+    `crates/vm/tests/scripts.rs`.
+  - ADR-0046 (native functions that can't call back) left M2.11 to settle how `pcall` calls a
+    function. The interpreter runs Lua calls and metamethods in one loop, without recursion in
+    Rust, and the coroutine spec says a coroutine may yield across `pcall` and `xpcall` (M2.12).
+    PUC-Rio's `lua_pcallk` takes a continuation for the same reason.
+  - `lunaferra_vm::Error` holds a kind for each runtime error, which the VM's tests match on and
+    which M2.20's hints need (ADR-0029: runtime errors with a source line, a caret, and a hint). In
+    PUC-Rio every error is a Lua value, and a runtime error is the string of its message, with
+    `chunk:line:` before it and the variable's description after it.
+  - The sandbox spec says `pcall` can't catch a limit error, which M3.2 builds. `Error` also has
+    internal errors, `StaleHandle` and `InvalidCode`, which only a bug in Lunaferra or code that
+    breaks the bytecode's rules raises.
+  - PUC-Rio Lua 5.5.1's source and its `lua`, read and run on 2026-12-02, gave the behavior the VM
+    follows: a message handler runs where the error was raised, before any frame is left; an
+    error in the handler calls it again with that error, and once 220 C calls are nested the error
+    becomes `error in error handling`; a `nil` error object becomes `<no error object>` after the
+    handler; `__close` gets the error object as its second argument, after the error has left the
+    frames, and an error in it replaces the error object; an error a C function raises itself, such
+    as `invalid key to 'next'`, has no `chunk:line:`; and the variable descriptions come from
+    PUC-Rio's symbolic execution of the bytecode in `ldebug.c`.
+  - On 2026-12-02 the agent asked the owner four questions: how M2.11 checks its script, how
+    `pcall` calls a function, what error the host gets for a runtime error, and which errors
+    `pcall` catches.
+- **Decision** (the owner chose the first answer to each of the four questions on 2026-12-02):
+  - **The script runs in the VM's tests.** `crates/vm/tests/scripts.rs` runs
+    `tests/conformance/errors.lua` with test-written `pcall`, `xpcall`, `error`, and the base
+    functions the earlier scripts use, compares what it prints with its twin's recorded output, and
+    checks its stored collection log. M2.11's `Verify` line becomes
+    `cargo test -p lunaferra-vm --locked`, and M2.14's runner takes the script over.
+  - **A protected call is a frame of the one loop.** A native function can end its call by handing
+    the VM a protected call of the values it pushed, with an optional message handler. The VM runs
+    the callee as a frame of its loop, and an error unwinds only to the innermost protected call:
+    the handler, if any, runs as a frame above the error before any frame is left, then the frames
+    above the protected call are left, their open `<close>` variables are closed one at a time with
+    the error's value, each as a frame of the loop, and the native's results become `false` and the
+    error's value, or `true` and the callee's results when it returns. Each protected call counts
+    as a nested call toward the limit of 200, as a C call does in PUC-Rio. `NativeFunction`'s type
+    doesn't change; `NativeCall` gains the request, and a way to read the chunk and line of the
+    functions that called it, which `error`'s level and the library's argument errors need. Plain
+    calls from a native, which `assert` with `__bool`, `tostring` with `__tostring`, and
+    `table.sort`'s comparator need, are left to the tasks that build those functions.
+  - **Runtime errors stay typed.** An error that an instruction of a Lua function raises keeps its
+    kind, wrapped in `Error::Runtime` with the chunk and line it was raised at and the variable or
+    metamethod the message names. An error a native function returns gets no position unless the
+    native wrote one, as PUC-Rio's C functions do. `error(v)` raises `Error::Value`, which holds a
+    counted Lua value. The VM makes a kind's message string only when a script needs it as a value:
+    for `pcall`'s result, a handler's argument, or `__close`'s second argument.
+  - **`pcall` catches all but internal errors.** `pcall` and `xpcall` catch every runtime error,
+    every error value, and `Error::OutOfMemory`, which becomes `not enough memory`. `StaleHandle`
+    and `InvalidCode` pass through every protected call to the host, as M3.2's limit errors will.
+  - The agent chose the rest, as PUC-Rio does it where Lua 5.5 has the same behavior: Lunaferra's
+    own errors whose messages end with the type of an operand, such as
+    `attempt to test membership in a number value`, name the operand's variable as PUC-Rio's type
+    errors do; a message handler that isn't callable counts toward the 220 nested calls like one
+    that raises an error; after a stack overflow the stack may hold 200 slots more for the handler
+    and the `__close` calls, as PUC-Rio's `ERRORSTACKSIZE` allows; a `__close` that would be the
+    201st nested call isn't called, and its protected call ends with `C stack overflow`; and an
+    error whose message string the system refuses to allocate has the value `nil`, where PUC-Rio
+    keeps a `not enough memory` string made in advance, which would change every state's bytes.
+- **Consequences:**
+  - Good: M2.11 is checked and ticked in its milestone's order, and M2.12, M2.13, and M2.20 are
+    unblocked.
+  - Good: nested `pcall`s, handlers, and `__close` calls use no native stack for Lua code, and
+    M2.12 can let a coroutine yield across a protected call without rebuilding it.
+  - Good: a host, a test, and M2.20 match on an error's kind and read its position from fields,
+    never from a message's text, and no message string is made for an error that reaches the host.
+  - Good: a script can't hide a bug in Lunaferra, or in hand-built bytecode, from the host.
+  - Bad: the VM keeps a list of protected calls, which an error and a return must keep in step with
+    the frames, and three more kinds of frame return.
+  - Bad: `Error` holds a Lua value, so it is no longer `Eq`, and a host that drops an
+    `Error::Value` without releasing its value leaks the value until the state is dropped.
+  - Bad: the VM's tests that compared a runtime error with a kind now compare the error's kind,
+    and new tests check positions and descriptions.
+  - Follow-up: M2.12 lets a coroutine yield across a protected call; M2.13 builds `pcall`, `xpcall`,
+    `error`, `assert`, and the argument errors on this API, and adds plain calls from natives if
+    `assert` and `tostring` need them; M2.14's runner runs `errors.lua`; M2.20 adds the span and
+    the hints to `Error::Runtime`; M3.1's `lunaferra::Error` carries the kind and the Lua value;
+    M3.2 makes the limit errors pass through protected calls.
+- **Alternatives considered:**
+  - For the checks, leaving M2.11 unticked until M2.14's runner runs its script, which blocks every
+    later task of M2.
+  - For `pcall`, a `NativeCall::call` that runs a nested interpreter loop in Rust, up to 200 deep,
+    which is smaller now but can't let a coroutine yield across it, so M2.12 would rebuild `pcall`.
+  - For the error type, making each runtime error its message string when it is raised, as PUC-Rio
+    does, which loses the kind for hosts and for M2.20's hints.
+  - For what `pcall` catches, every error, internal ones included, which would let a script hide a
+    bug from the host.
+- **Revisit when:** M2.12's coroutines need a protected call to keep state that a frame of the loop
+  can't hold, or a host reports a need to catch an internal error in a script.

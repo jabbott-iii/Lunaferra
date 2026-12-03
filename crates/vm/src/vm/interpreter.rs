@@ -10,7 +10,7 @@ use std::mem;
 use lunaferra_bytecode::{Instruction, UpvalueDesc};
 
 use super::metamethods::{Callee, Then, is_number};
-use super::{FRAME_CHARGE, Frame, Kind, Vm, for_loop, operators};
+use super::{FRAME_CHARGE, Flow, Frame, Kind, Vm, for_loop, operators};
 use crate::collection;
 use crate::function::Cell;
 use crate::meta::Event;
@@ -74,6 +74,14 @@ impl From<Bitwise> for Binary {
     }
 }
 
+/// Returns the operand of an `EXTRA` word, or `None` for any other instruction.
+pub(super) fn extra_operand(instruction: Instruction) -> Option<usize> {
+    match instruction {
+        Instruction::Extra { value } => Some(usize::try_from(value.get()).unwrap_or(usize::MAX)),
+        _ => None,
+    }
+}
+
 /// Returns the index of the instruction `count` instructions before `pc`, or one past every
 /// instruction when that would be before the first.
 fn back(pc: usize, count: u16) -> usize {
@@ -81,16 +89,21 @@ fn back(pc: usize, count: u16) -> usize {
 }
 
 impl Vm {
-    /// Runs `frame`, and the frames it calls, until it returns, and returns the number of results
-    /// it left at its function's slot. After each instruction, a safe point, a loop collection
-    /// runs when the schedule by allocation count calls for one, and then the finalizers that
-    /// wait run.
-    pub(super) fn execute(&mut self, mut frame: Frame) -> Result<usize, Error> {
+    /// Runs `frame`, and the frames it calls, until the host's call returns, and returns the
+    /// number of results it left at its function's slot. An error goes to the innermost protected
+    /// call from the protection `base` on, which [`Vm::catch`] runs, and stops the loop when none
+    /// catches it. After each instruction, a safe point, a loop collection runs when the schedule
+    /// by allocation count calls for one, and then the finalizers that wait run.
+    pub(super) fn execute(&mut self, mut frame: Frame, base: usize) -> Result<usize, Error> {
         loop {
             let stepped = self
                 .step(&mut frame)
                 .and_then(|done| self.collect_if_due().map(|()| done));
-            if let Some(results) = stepped? {
+            let done = match stepped {
+                Ok(done) => done,
+                Err(error) => self.catch(&mut frame, error, base)?,
+            };
+            if let Some(results) = done {
                 return Ok(results);
             }
             if self.heap.has_finalizers() {
@@ -248,7 +261,7 @@ impl Vm {
                 let at = slot(frame, func);
                 let count = self.count(at + 1, args);
                 self.invoke(frame, at, count, Kind::Lua(results.checked_sub(1)))
-                    .map(running)
+                    .and_then(|flow| self.proceed(frame, flow))
             }
             Instruction::TailCall { func, args } => self.tail_call(frame, func, args),
             Instruction::Return { first, values } => {
@@ -589,10 +602,8 @@ impl Vm {
 
     /// Returns the operand of the `EXTRA` word that must come next, and moves past it.
     fn extra(&self, frame: &mut Frame) -> Result<usize, Error> {
-        self.fetch(frame).and_then(|instruction| match instruction {
-            Instruction::Extra { value } => Ok(usize::try_from(value.get()).unwrap_or(usize::MAX)),
-            _ => Err(Error::InvalidCode),
-        })
+        self.fetch(frame)
+            .and_then(|instruction| extra_operand(instruction).ok_or(Error::InvalidCode))
     }
 
     /// Returns the value of `register` in `frame`, without a reference of its own.
@@ -751,46 +762,56 @@ impl Vm {
 
     /// Calls the value in slot `func` with the `count` arguments after it, through `__call`
     /// metamethods, for a return that does what `kind` says. A Lua function's frame becomes the
-    /// running one, and `frame` waits for it to return; a native function runs to its end, and a
-    /// metamethod's result then finishes the instruction that called it.
+    /// running one, and `frame` waits for it to return, unless it is of no function; a native
+    /// function runs to its end, and its results are then delivered, or the protected call it
+    /// asked for starts. [`Vm::proceed`] goes on from the flow this returns.
     pub(super) fn invoke(
         &mut self,
         frame: &mut Frame,
         func: usize,
         count: usize,
         kind: Kind,
-    ) -> Result<(), Error> {
+    ) -> Result<Flow, Error> {
+        let suspends = frame.kind != Kind::Base;
         let frames = self.frames.len() + 1;
         self.callable(func, count)
             .and_then(|(callee, count)| match callee {
-                Callee::Lua(closure) => meter::reserve(
-                    &mut self.frames,
-                    frames,
-                    MAX_SLOTS,
-                    FRAME_CHARGE,
-                    &mut self.heap.meter,
-                )
-                .and_then(|()| self.enter(closure, func, count, kind))
-                .map(|callee| {
-                    self.frames.push(*frame);
-                    *frame = callee;
-                }),
-                Callee::Native(native) => self
-                    .call_native(native, func, count)
-                    .and_then(|results| {
-                        self.place_results(func, func + 1 + count, results, kind.wanted())
-                    })
-                    .and_then(|kept| {
-                        self.top = func + kept;
-                        self.stack.ensure(frame.extent, &mut self.heap.meter)
-                    })
-                    .and_then(|()| match kind {
-                        Kind::Meta(finish) => {
-                            self.nested -= 1;
-                            self.finish(frame, func, finish)
-                        }
-                        Kind::Host | Kind::Lua(_) => Ok(()),
-                    }),
+                Callee::Lua(closure) => {
+                    let reserved = if suspends {
+                        meter::reserve(
+                            &mut self.frames,
+                            frames,
+                            MAX_SLOTS,
+                            FRAME_CHARGE,
+                            &mut self.heap.meter,
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    reserved
+                        .and_then(|()| self.enter(closure, func, count, kind))
+                        .map(|callee| {
+                            if suspends {
+                                self.frames.push(*frame);
+                            }
+                            *frame = callee;
+                            Flow::Run
+                        })
+                }
+                Callee::Native(native) => {
+                    self.call_native(frame, native, func, count)
+                        .and_then(|(results, request)| match request {
+                            None => Ok(Flow::Returned {
+                                func,
+                                first: func + 1 + count,
+                                count: results,
+                                kind,
+                            }),
+                            Some(request) => {
+                                self.protect(frame, func, results, request.handler, kind)
+                            }
+                        })
+                }
             })
     }
 
@@ -815,12 +836,22 @@ impl Vm {
                     .and_then(|()| self.enter(closure, target, count, kind))
                     .map(|callee| {
                         *frame = callee;
-                        None
+                        Flow::Run
                     }),
-                Callee::Native(native) => self
-                    .call_native(native, at, count)
-                    .and_then(|results| self.leave(frame, at + 1 + count, results)),
+                Callee::Native(native) => {
+                    self.call_native(frame, native, at, count)
+                        .and_then(|(results, request)| match request {
+                            None => self.leave(frame, at + 1 + count, results),
+                            // A protected call can't take the frame's place: the frame waits for it
+                            // with every result kept, and its `RETURN` after the `TAILCALL` returns
+                            // them.
+                            Some(request) => {
+                                self.protect(frame, at, results, request.handler, Kind::Lua(None))
+                            }
+                        })
+                }
             })
+            .and_then(|flow| self.proceed(frame, flow))
     }
 
     /// Runs a return of the `count` values from slot `first`: closes the frame's `<close>`
@@ -839,6 +870,7 @@ impl Vm {
                     Ok(None)
                 } else {
                     self.leave(frame, first, count)
+                        .and_then(|flow| self.proceed(frame, flow))
                 }
             })
     }
@@ -1015,7 +1047,9 @@ impl Vm {
                 .copy_to(at + 5, self.stack.get(at + 3))
                 .and_then(|()| self.copy_to(at + 4, self.stack.get(at + 1)))
                 .and_then(|()| self.copy_to(at + 3, self.stack.get(at)))
-                .and_then(|()| self.invoke(frame, at + 3, 2, Kind::Lua(Some(results)))),
+                .and_then(|()| self.invoke(frame, at + 3, 2, Kind::Lua(Some(results))))
+                .and_then(|flow| self.proceed(frame, flow))
+                .map(drop),
         }
     }
 

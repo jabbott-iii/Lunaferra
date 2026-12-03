@@ -5,6 +5,7 @@
 
 use super::Vm;
 use super::metamethods::MAX_NESTED;
+use crate::error::{RuntimeError, Variable, VariableKind};
 use crate::meta::Event;
 use crate::{Arenas, Error, Value};
 
@@ -66,7 +67,25 @@ impl Vm {
             // The error is the finalizer's to report, as a warning; unwinding its frames releases
             // what they held, and its own errors would come from the same broken state.
             let _ = self.unwind(func, frames);
-            self.warn(format!("error in __gc ({error})").as_bytes());
+            let error = match error {
+                // A `__gc` that can't be called: PUC-Rio's `funcnamefromcall` names it as a
+                // finalizer's metamethod.
+                Error::NotCallable(_) => Error::Runtime(Box::new(RuntimeError {
+                    kind: error,
+                    position: None,
+                    variable: Some(Variable::new(VariableKind::Metamethod, "__gc")),
+                })),
+                other => other,
+            };
+            // PUC-Rio's `luaE_warnerror` writes a string error object, and no other.
+            let message = match &error {
+                Error::Value(Value::String(_)) => self.heap.error_text(&error),
+                Error::Value(_) => b"error object is not a string".to_vec(),
+                other => other.to_string().into_bytes(),
+            };
+            // Releasing an error value can only fail on a stale handle, which leaves nothing to do.
+            let _ = self.discard(error);
+            self.warn(&[&b"error in __gc ("[..], &message, b")"].concat());
         }
         self.nested = nested;
     }

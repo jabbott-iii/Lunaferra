@@ -502,12 +502,13 @@ Each task that builds a kind of object or a buffer records its charges here:
 | A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
 | A native function | 24 bytes for its object | M2.8 |
 | An upvalue cell | 40 bytes for its object | M2.8 |
-| The register stack | 16 bytes for each slot of its capacity, which grows by the rule above, or to the slots a call needs when that is more, up to 1,000,000 slots | M2.8 |
+| The register stack | 16 bytes for each slot of its capacity, which grows by the rule above, or to the slots a call needs when that is more, up to 1,000,000 slots, and 200 more while the error of an overflow is handled | M2.8, M2.11 |
 | The list of frames that wait for a call to return | 64 bytes for each frame of its capacity | M2.8 |
 | The list of open upvalue cells | 16 bytes for each entry of its capacity: a slot and a handle | M2.8 |
 | The list of objects marked for finalization | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The queue of pending finalizers | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The list of open `<close>` variables | 8 bytes for each entry of its capacity: a slot | M2.10 |
+| The list of protected calls in progress | 48 bytes for each entry of its capacity: the slots of the native function and its callee, how the native's call returns, the frames below, and the count of nested calls (ADR-0051) | M2.11 |
 | The name of each metamethod event the heap looks up, such as `__index` | A string's charges, from the first lookup of the event until the heap is dropped | M2.10 |
 | The list of candidates for the loop collector | 16 bytes for each entry of its capacity, a value's charge for an object's kind and handle, until a collection frees the list (ADR-0049) | M2.17 |
 | The list of weak tables | 8 bytes for each entry of its capacity: a handle (ADR-0049) | M2.17 |
@@ -518,8 +519,8 @@ entries' charges.
 
 A prototype's parts count by their lengths, as the compiler made them: a prototype never grows, so
 the same chunk counts the same bytes on every target. The register stack and the lists of frames,
-open cells, levels, and waiting comparisons keep their capacity once they have grown, so a state's
-bytes show the deepest its calls and comparisons went.
+open cells, levels, waiting comparisons, and protected calls keep their capacity once they have
+grown, so a state's bytes show the deepest its calls and comparisons went.
 
 A table's parts don't follow the rule above: they take the sizes PUC-Rio Lua 5.5.1 gives them, so
 that `#` gives PUC-Rio's border ([`vm.md`](vm.md#sizes)). A constructor asks for the slots and the

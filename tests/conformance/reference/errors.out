@@ -1,0 +1,81 @@
+2	false	errors.lua:15: attempt to index a nil value (global 'undefined')
+2	false	errors.lua:16: attempt to index a nil value (local 't')
+2	false	errors.lua:17: attempt to index a nil value (field 'a')
+2	false	errors.lua:18: attempt to index a nil value (upvalue 'up')
+2	false	errors.lua:19: attempt to call a nil value (global 'undefinedfunction')
+2	false	errors.lua:20: attempt to call a nil value (method 'draw')
+2	false	errors.lua:21: attempt to call a nil value (field 'draw')
+2	false	errors.lua:22: attempt to call a string value (local 's')
+2	false	errors.lua:23: attempt to call a string value (constant 'lit')
+2	false	errors.lua:24: attempt to call a nil value (upvalue 'up')
+2	false	errors.lua:25: attempt to index a nil value (field 'integer index')
+2	false	errors.lua:26: attempt to call a nil value (field '?')
+2	false	errors.lua:27: attempt to call a nil value (field 'lit')
+2	false	errors.lua:28: attempt to index a nil value (field 'b')
+2	false	errors.lua:29: attempt to index a nil value (global 'undefined')
+2	false	errors.lua:32: attempt to perform arithmetic on a nil value (local 'a')
+2	false	errors.lua:33: attempt to perform arithmetic on a nil value
+2	false	errors.lua:34: attempt to perform arithmetic on a table value (field 'x')
+2	false	errors.lua:35: attempt to perform arithmetic on a nil value (local 'a')
+2	false	errors.lua:36: attempt to get length of a number value (local 'n')
+2	false	errors.lua:37: attempt to perform bitwise operation on a table value (local 't')
+2	false	errors.lua:38: number (local 'f') has no integer representation
+2	false	errors.lua:39: attempt to perform arithmetic on a table value (local 'g')
+2	false	errors.lua:40: attempt to compare number with string
+2	false	errors.lua:41: attempt to compare two table values
+2	false	errors.lua:42: attempt to divide by zero
+2	false	errors.lua:43: attempt to perform 'n%0'
+2	false	errors.lua:44: table index is nil
+2	false	errors.lua:45: table index is NaN
+2	false	errors.lua:46: bad 'for' limit (number expected, got string)
+2	false	errors.lua:47: 'for' step is zero
+2	false	errors.lua:48: attempt to call a number value (for iterator 'for iterator')
+2	false	errors.lua:49: variable 'c' got a non-closable value
+2	false	errors.lua:50: vararg table has no proper 'n'
+2	false	errors.lua:53: attempt to call a number value (metamethod 'add')
+2	false	errors.lua:54: attempt to index a number value
+2	false	errors.lua:55: attempt to index a number value
+2	false	errors.lua:56: attempt to call a number value (local 't')
+2	false	errors.lua:57: attempt to call a number value (metamethod 'len')
+2	false	errors.lua:58: attempt to call a number value (metamethod 'lt')
+2	false	errors.lua:59: attempt to call a number value (metamethod 'unm')
+2	false	errors.lua:60: attempt to call a number value (metamethod 'eq')
+2	false	errors.lua:61: attempt to call a number value (metamethod 'close')
+2	false	<no error object>
+2	false	<no error object>
+2	false	msg
+2	false	msg
+2	false	errors.lua:68: msg
+2	false	errors.lua:69: level 1
+2	false	level 2
+2	false	errors.lua:71: deep
+2	false	42
+2	false	<no error object>
+false	table	7
+2	false	errors.lua:78: no field foo
+4	true	1	2	3
+1	1
+2	false	attempt to call a number value
+3	true	false	x
+2	false	handled: errors.lua:87: boom
+2	false	H:errors.lua:88: attempt to call a nil value (local 'x')
+2	false	error in error handling
+2	false	ok: errors.lua:91: again
+2	false	nil
+2	false	<no error object>
+2	true	7
+2	false	errors.lua:101: E
+ b=errors.lua:101: E a=errors.lua:101: E
+2	false	errors.lua:104: in close
+ a=errors.lua:104: in close
+2	false	errors.lua:107: in close
+ a=errors.lua:107: in close
+2	false	errors.lua:110: bottom
+ 1=errors.lua:110: bottom 2=errors.lua:110: bottom 3=errors.lua:110: bottom
+2	false	H(errors.lua:114: E)
+ handler c=H(errors.lua:114: E)
+2	false	attempt to call a number value
+2	false	errors.lua:119: stack overflow
+2	false	H:errors.lua:119: stack overflow
+2	false	error in error handling
+2	false	C stack overflow

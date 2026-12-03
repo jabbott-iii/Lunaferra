@@ -4,8 +4,8 @@
 -- expressions, and f-strings. Lua 5.5 has no counterpart to compare with, so operators.out holds
 -- the output written from the language spec's "Meanings". The conformance runner (M2.14) will
 -- compare the two; until then, `crates/vm/tests/scripts.rs` runs this script through the VM. The
--- errors that only Lunaferra raises, such as `"10" + 1`, `1 / 0`, `1 << -1`, and `3.0 | 1`, can't
--- be caught before `pcall` (M2.11), so the VM's tests check them.
+-- errors that only Lunaferra raises, such as `"10" + 1`, `1 / 0`, `1 << -1`, and `3.0 | 1`, are
+-- checked by the VM's tests, in `crates/vm/tests/operators.rs` and `crates/vm/tests/errors.rs`.
 
 -- `**` gives an integer for two integers when the exponent isn't negative, wrapping around as `*`
 -- does, and groups from the right.

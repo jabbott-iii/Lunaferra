@@ -141,7 +141,8 @@ fn describe(vm: &Vm, value: Value) -> String {
     }
 }
 
-/// Compiles and runs `source`, and returns its one result described, or the error it raised.
+/// Compiles and runs `source`, and returns its one result described, or the kind of the error it
+/// raised, without the position the interpreter adds (ADR-0051).
 fn run(source: &str) -> Result<String, Error> {
     let bytes = source.as_bytes();
     let lexed =
@@ -151,7 +152,7 @@ fn run(source: &str) -> Result<String, Error> {
     let prototype = compile(bytes, &lexed, &tree).expect("the source compiles");
     let mut vm = Vm::with_seed(0).expect("a state");
     let chunk = vm.load(prototype).expect("the chunk loads");
-    let results = vm.call(chunk, &[]);
+    let results = vm.call(chunk, &[]).map_err(|error| error.kind().clone());
     vm.heap_mut().release(chunk).expect("a release");
     results.map(|values| {
         let described = values

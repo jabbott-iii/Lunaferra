@@ -2,8 +2,8 @@
 //! compiles a Lunaferra source, runs it in a `Vm` whose `setmetatable` gives any value a metatable,
 //! as `debug.setmetatable` does, and checks the values it returns, the error it raises, or the
 //! warnings and log its finalizers leave. `tests/conformance/metamethods.lua` and the scripts in
-//! `tests/extensions/` cover what a script can print; these cover native metamethods, the errors
-//! scripts can't catch before M2.11, and the limits.
+//! `tests/extensions/` cover what a script can print; these cover native metamethods, the kind of
+//! each error metamethods raise, and the limits.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -109,10 +109,14 @@ impl State {
         Self { vm, warnings }
     }
 
-    /// Runs `source`, and returns its results described, or its error.
+    /// Runs `source`, and returns its results described, or the kind of its error, without the
+    /// position the interpreter adds, which `tests/errors.rs` checks (ADR-0051).
     fn run(&mut self, source: &str) -> Result<Vec<String>, Error> {
         let chunk = load(&mut self.vm, source);
-        let results = self.vm.call(chunk, &[]);
+        let results = self
+            .vm
+            .call(chunk, &[])
+            .map_err(|error| error.kind().clone());
         self.vm.heap_mut().release(chunk).expect("a release");
         results.map(|values| self.described(values))
     }
@@ -571,7 +575,8 @@ fn an_error_deep_in_a_finalizer_unwinds_its_frames_and_becomes_a_warning() {
     assert_eq!(results, Ok(vec!["0".to_owned()]));
     assert_eq!(
         state.warnings(),
-        ["error in __gc (attempt to perform arithmetic on a nil value)"]
+        // The chunk has no name, so its position shows as PUC-Rio shows an empty name.
+        ["error in __gc ([string \"\"]:2: attempt to perform arithmetic on a nil value)"]
     );
 }
 

@@ -100,6 +100,12 @@ impl Number {
     }
 }
 
+/// Returns whether `value` is a float with no integer equal to it, which a bitwise operator can't
+/// take, as PUC-Rio's `luaG_tointerror` tests it to find the operand its message names.
+pub(crate) fn lacks_integer(value: Value) -> bool {
+    number(value).is_some_and(Number::lacks_integer)
+}
+
 /// Returns `value` as a number, or `None` when it isn't one.
 const fn number(value: Value) -> Option<Number> {
     match value {

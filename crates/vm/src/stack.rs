@@ -12,6 +12,10 @@ use crate::{Arenas, Error, Heap, Value};
 /// raises `stack overflow`, as PUC-Rio's does.
 pub(crate) const MAX_SLOTS: usize = 1_000_000;
 
+/// The slots the stack may hold past [`MAX_SLOTS`] while the error of an overflow is handled, for a
+/// message handler or a `__close`: PUC-Rio Lua 5.5.1's `ERRORSTACKSIZE` less `LUAI_MAXSTACK`.
+const ERROR_SLOTS: usize = 200;
+
 /// The bytes each slot of the stack's capacity counts: a [`Value`].
 const SLOT_CHARGE: u64 = 16;
 
@@ -21,15 +25,32 @@ const SLOT_CHARGE: u64 = 16;
 /// in a slot that holds nothing, and a slot past it holds nothing. Reading past the end gives
 /// `nil`, and writing past it drops the value, so code that breaks the bytecode's rules can't make
 /// the stack panic.
+///
+/// Once a call overflows it, the stack may hold 200 slots more, as PUC-Rio's grows to
+/// `ERRORSTACKSIZE`, so that the error's message handler and `__close` calls can run, until
+/// [`Stack::recover`] finds it back within its limit.
 #[derive(Debug, Default)]
 pub(crate) struct Stack {
     slots: Vec<Value>,
+    /// Whether a call overflowed the stack, so that it may hold [`ERROR_SLOTS`] more.
+    overflowed: bool,
 }
 
 impl Stack {
     /// Returns an empty stack, which allocates nothing until it first grows.
     pub(crate) const fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    /// Takes the room for handling an overflow back once the stack is within its limit again, as
+    /// PUC-Rio's `luaD_shrinkstack` does after a protected call ends.
+    pub(crate) fn recover(&mut self) {
+        if self.slots.len() <= MAX_SLOTS {
+            self.overflowed = false;
+        }
     }
 
     /// Returns the number of slots in use.
@@ -55,16 +76,28 @@ impl Stack {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StackOverflow`] when `len` is more than 1,000,000, and
-    /// [`Error::OutOfMemory`] when the system refuses the allocation.
+    /// Returns [`Error::StackOverflow`] when `len` is more than 1,000,000, and from then on lets
+    /// the stack hold 200 slots more, until [`Stack::recover`]; past those it returns
+    /// [`Error::ErrorInErrorHandling`]. Returns [`Error::OutOfMemory`] when the system refuses the
+    /// allocation.
     pub(crate) fn ensure(&mut self, len: usize, meter: &mut Meter) -> Result<(), Error> {
         if len <= self.slots.len() {
             return Ok(());
         }
-        if len > MAX_SLOTS {
+        let limit = if self.overflowed {
+            MAX_SLOTS + ERROR_SLOTS
+        } else {
+            MAX_SLOTS
+        };
+        if len > limit {
+            // An overflow while an overflow is handled is PUC-Rio's `luaD_errerr`.
+            if self.overflowed {
+                return Err(Error::ErrorInErrorHandling);
+            }
+            self.overflowed = true;
             return Err(Error::StackOverflow);
         }
-        meter::reserve(&mut self.slots, len, MAX_SLOTS, SLOT_CHARGE, meter)
+        meter::reserve(&mut self.slots, len, limit, SLOT_CHARGE, meter)
             .map(|()| self.slots.resize(len, Value::Nil))
     }
 
@@ -139,6 +172,20 @@ mod tests {
             stack.ensure(MAX_SLOTS + 1, &mut heap.meter),
             Err(Error::StackOverflow)
         );
+        // Handling the overflow may use 200 slots more, as PUC-Rio's `ERRORSTACKSIZE` does, and
+        // no more.
+        stack
+            .ensure(MAX_SLOTS + ERROR_SLOTS, &mut heap.meter)
+            .unwrap();
+        assert_eq!(
+            stack.ensure(MAX_SLOTS + ERROR_SLOTS + 1, &mut heap.meter),
+            Err(Error::ErrorInErrorHandling)
+        );
+        // The room stays while the stack is past its limit, and goes once it is back.
+        stack.recover();
+        assert_eq!(stack.len(), MAX_SLOTS + ERROR_SLOTS);
+        stack.truncate(MAX_SLOTS, &mut heap).unwrap();
+        stack.recover();
         let string = heap.create_string(b"dropped").unwrap();
         let before = heap.bytes();
         assert_eq!(stack.push(string, &mut heap), Err(Error::StackOverflow));
