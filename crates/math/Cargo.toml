@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-math"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Floating-point math functions for Lunaferra, with the same bits on every target."
 
 [lints]
 workspace = true

@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The embedding API of Lunaferra, a VM with a JIT compiler for a scripting language derived from Lua 5.5, with no third-party code."
 
 [lints]
 workspace = true

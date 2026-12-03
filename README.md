@@ -7,8 +7,9 @@ reference counting, with a loop collector that runs at points the program fixes,
 the same values in the same order.
 
 **Status:** design and the first test tools. The design documents in [`docs/`](docs/) are
-written, and the Cargo workspace has a crate for each part, apart from the two that packages need,
-which wait for their decision records. The parser's crate has its first seven pieces: byte spans
+written, and the Cargo workspace has a crate for each part, at version 0.1.0, which reserves the
+crates' names on crates.io: a pushed version tag publishes them, but most hold no code yet. The
+parser's crate has its first seven pieces: byte spans
 that mark places in source text, with line maps that turn a byte offset into a line and column,
 counting lines as PUC-Rio Lua 5.5.1 does; the lexer, which splits source text into tokens, keeps
 the spaces and comments around each one, and reports a malformed token with the message PUC-Rio

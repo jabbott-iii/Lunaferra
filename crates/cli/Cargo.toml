@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-cli"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The lunaferra command, for Lunaferra, a scripting language derived from Lua 5.5."
 
 # The binary is `lunaferra`, the command users run. Its docs aren't built, because `cargo doc`
 # would warn that their output collides with the `lunaferra` library's

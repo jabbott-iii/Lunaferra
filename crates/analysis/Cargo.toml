@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-analysis"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The semantic model of Lunaferra's tools: scopes, symbols, control flow, data flow, and modules."
 
 [lints]
 workspace = true

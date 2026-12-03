@@ -88,6 +88,7 @@ Each row is something Lunaferra needs, and how it gets it without a third-party 
 | Lint and format checks for Rust | Clippy and rustfmt from the toolchain | Check commands in `.claude/rules/rust.md` |
 | Lint and format checks for Lua | Lunaferra's own linter and formatter | `lunaferra-lint` and `lunaferra-fmt` (M7) |
 | Catching breaking API changes | Comparing each release's public items by hand | Release checklist (M12.2) |
+| Publishing the crates on crates.io | `cargo publish --workspace` in a workflow of Lunaferra's own, with `actions/checkout` and the runner's `curl` and `python3`, in place of a publishing action | `.github/workflows/release.yml` (ADR-0052) |
 | Mutation testing | None yet; the backlog holds a tool of Lunaferra's own | — |
 | Seed for string hashing | Randomness from the standard library's `RandomState` | `lunaferra-vm` (M2.3) |
 | String hashing | SipHash-1-3 of Lunaferra's own, checked against the standard library's SipHash-2-4 and CPython's SipHash-1-3 (ADR-0043) | `lunaferra-vm` (M2.3) |

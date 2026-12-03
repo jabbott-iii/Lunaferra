@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-stdlib"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The standard libraries of Lunaferra: Lua 5.5's, with positions that start at 0."
 
 [lints]
 workspace = true

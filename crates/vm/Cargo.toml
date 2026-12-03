@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-vm"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The virtual machine of Lunaferra: its heap, loop collector, values, tables, interpreter, metamethods, and coroutines."
 
 [dependencies]
 lunaferra-bytecode.workspace = true

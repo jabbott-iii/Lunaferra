@@ -38,6 +38,9 @@ fuzzer, and the conformance recorder, on an empty workspace, locally and in CI.
     allows `unwrap` in tests, but not in a helper function in a crate's `tests/` folder, which uses
     `expect` instead.
   - Note: No crate sets `version`, so Cargo gives each one 0.0.0 and won't publish it.
+  - Note: 2026-12-02, the owner's choice (ADR-0052: publish every crate at 0.1.0 from a version
+    tag, to reserve its name): every member now has the workspace's version, 0.1.0, and
+    `lunaferra-toml` and `lunaferra-package` joined the workspace with only their crate docs.
   - Note: Step 3 of the definition of done, coverage, couldn't run, because M0.3 builds
     `cargo xtask coverage`. Until then, `cargo xtask` runs an empty `main` and exits with status 0
     whatever it is given.
@@ -2361,6 +2364,9 @@ based on Cargo. It sits after M3, because a state's packages build on `require` 
 `lunaferra run` (M3.14), and before M6, whose analysis reads the manifest (M6.3).
 
 - [ ] **M14.9 — toml: values, parser, document, and writer**
+  - Note: 2026-12-02, the owner's choice (ADR-0052): `lunaferra-toml` is in the workspace
+    already, in the crate map's order, with only its crate docs, published at 0.1.0 to reserve
+    its name. This task builds it there.
   - Note: added on 2026-11-25, when the owner chose TOML files used the way Cargo uses them
     (ADR-0038). It is listed where it is to be done, before M14.1, which reads the manifest with it.
   - Depends: M0.2
@@ -2381,6 +2387,10 @@ based on Cargo. It sits after M3, because a state's packages build on `require` 
     `cargo xtask fuzz toml --seed 0 --runs 1000000`
 
 - [ ] **M14.1 — package: the manifest and config files**
+  - Note: 2026-12-02, the owner's choice (ADR-0052): `lunaferra-package` is in the workspace
+    already, in the crate map's order, with only its crate docs and no dependencies, published at
+    0.1.0 to reserve its name. This task adds its dependencies and builds it there; a new name for
+    it, if the term crater changes it, needs a crate of that name on crates.io.
   - Note: 2026-11-25, the owner chose TOML files used the way Cargo uses them, so this task reads
     `Lunaferra.toml` and `config.toml` with `lunaferra-toml` (M14.9) instead of building a reader
     for data-only Lua files; it was "package: data-only files and the manifest".
@@ -3330,6 +3340,10 @@ hints from annotations, within the optimizing JIT budget.
 embed Lunaferra and use its language and tools.
 
 - [ ] **M12.1 — docs: the release document**
+  - Note: 2026-12-02, the owner's choice (ADR-0052): `docs/05-release.md` exists, with the
+    versioning, the one-time setup, how to make a release with `make release`, and the release
+    workflow, which publishes in the order of the crates' dependencies. This task adds the build
+    profiles and the release checklist.
   - Depends: M11.5, M13.6
   - Do:
     - Write `docs/05-release.md`: build profiles, versioning, the publishing order of the crates,
@@ -3343,6 +3357,11 @@ embed Lunaferra and use its language and tools.
   - Note (from M0.1): No crate sets `version` yet, so Cargo gives each one 0.0.0 and won't publish
     it. Once the crates have versions, `lunaferra-testkit`, `lunaferra-fuzz`, `lunaferra-webtest`,
     and `xtask`, which the crate map keeps off crates.io, each need `publish = false`.
+  - Note: 2026-12-02, the owner's choice (ADR-0052): every crate has version 0.1.0, a
+    `description`, and the workspace's `repository`; the four test tools set `publish = false`;
+    and a dry run of `cargo publish --workspace --locked` packaged and built the 19 crates that the
+    crate map marks for crates.io. The READMEs, license files, keywords, categories, and docs.rs settings
+    remain, with the review of every public item.
   - Depends: M12.1
   - Do:
     - Review every public item of every published crate by hand, give each crate a README, and set
@@ -3363,6 +3382,11 @@ embed Lunaferra and use its language and tools.
   - Verify: `cargo test --workspace --locked`
 
 - [ ] **M12.4 — ci: release checks**
+  - Note: 2026-12-02, the owner's choice (ADR-0052): `.github/workflows/release.yml` publishes
+    the crates on each tag `v<version>` with the owner's token, kept in the `crates-io`
+    environment, where this task planned dry runs without a token. `cargo publish --workspace`
+    packages and builds every crate before it uploads any, which is the dry run planned here.
+    This task adds the checks of M12.1's checklist that can run in CI to that workflow.
   - Depends: M12.2
   - Do:
     - Add a workflow that runs the dry runs on each tag, pinned by commit hash, without a token.

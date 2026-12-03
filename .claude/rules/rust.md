@@ -29,9 +29,8 @@ so they can fill them in.
 
 - **Crates:** the members of the Cargo workspace, one for each crate in the crate map in
   `docs/01-architecture.md`, which gives the job of each and the task that builds it. Each holds
-  only its crate docs until that task, and `lunaferra-toml` and `lunaferra-package` join the
-  workspace in M14.9 and M14.1. They are the parser, the TOML parser, the package manifests and
-  dependency resolver, the bytecode format, the compiler, the VM with its reference-counted heap
+  only its crate docs until that task. They are the parser, the TOML parser, the package manifests
+  and dependency resolver, the bytecode format, the compiler, the VM with its reference-counted heap
   and deterministic loop collector, the just-in-time (JIT) compiler for x86-64, the standard
   library, the embedding API, the analysis crates (a semantic model, a type checker, a linter, a
   formatter, and static application security testing (SAST)), JSON, the language server, the debug
@@ -72,11 +71,14 @@ so they can fill them in.
   PUC-Rio Lua 5.5.1's English wording, because scripts match on them
 - **Concurrency:** none: no crate starts a thread or an async runtime. Lua coroutines run on the
   thread that resumes them, inside one Lua state
-- **Public API:** every published crate, the embedding API above all. No tool catches breaking
-  changes yet, because `cargo-semver-checks` is third party, so compare each release's public items
-  with the previous release's by hand
-- **Published crates:** none published yet. Each crate that the crate map in
-  `docs/01-architecture.md` marks for crates.io needs a README of its own and docs.rs settings
+- **Public API:** every published crate, the embedding API above all, from M12's first release.
+  Version 0.1.x only reserves the crates' names on crates.io, so a change to its API isn't a
+  break (ADR-0052). No tool catches breaking changes yet, because `cargo-semver-checks` is third
+  party, so compare each release's public items with the previous release's by hand
+- **Published crates:** each crate that the crate map in `docs/01-architecture.md` marks for
+  crates.io, which `.github/workflows/release.yml` publishes from a version tag, as
+  `docs/05-release.md` describes. Each needs a README of its own and docs.rs settings, which
+  M12.2 adds
 - **Design docs:** `docs/specs/<crate>.md`, one for each crate except the test tools, which
   `docs/04-quality.md` describes, plus the specs for contracts that span crates: `language`,
   `memory`, `sandbox`, and `diagnostics`

@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-types"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The gradual type checker of Lunaferra, a scripting language derived from Lua 5.5."
 
 [lints]
 workspace = true

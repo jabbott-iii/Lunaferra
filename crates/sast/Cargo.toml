@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-sast"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The security scanner of Lunaferra: taint analysis and security rules, with SARIF output."
 
 [lints]
 workspace = true

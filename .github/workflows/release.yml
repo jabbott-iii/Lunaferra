@@ -1,0 +1,144 @@
+# Publishes Lunaferra's crates on crates.io when a tag `v<version>` is pushed, as
+# `docs/05-release.md` describes, with the secret and the settings it needs. `make release
+# VERSION=v<version>` pushes the tag. Version 0.1.0 reserves the crates' names (ADR-0052).
+#
+# As in `ci.yml`, every action is pinned to a full commit hash, with its release's tag in a comment,
+# and the only action is `actions/checkout`. The toolchain comes from rustup, at the version that
+# `rust-toolchain.toml` pins. The token lives in the `crates-io` environment, which only `v*` tags
+# may use, and only the `publish` job reads it.
+name: "Release"
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+defaults:
+  run:
+    # An explicit `bash` runs each script with `-e` and `-o pipefail`, so a step fails when any
+    # command in it fails, even one in the middle of a pipe.
+    shell: bash
+
+# One release at a time, and none canceled: a second tag waits for the first to finish.
+concurrency:
+  group: "release"
+  cancel-in-progress: false
+
+jobs:
+  # Decides whether the tag is a release before anything is published: it must name the
+  # workspace's version, its commit must be on `main`, and CI must have passed on that commit.
+  gate:
+    name: "Check the tag"
+    if: github.repository == 'jabbott-iii/Lunaferra'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the code
+      actions: read # find CI's runs of the commit
+    steps:
+      # All of the history, to see whether the tag's commit is on `main`.
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "Check the tag, the version, and CI"
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but the workspace's version is $version: tag v$version, or change the version first."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::$TAG isn't on main: a release is made from main's history."
+            exit 1
+          fi
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&event=push&status=success" --jq .total_count)
+          if [ "$passed" = 0 ]; then
+            echo "::error::CI hasn't passed on $COMMIT. Wait for it, then run this workflow again."
+            exit 1
+          fi
+
+  # Every crate that the workspace doesn't mark `publish = false`, in the order of their
+  # dependencies. `cargo publish --workspace` packages every crate and builds each from its package
+  # before it uploads any, so a crate that won't build from its package, or a stale `Cargo.lock`,
+  # stops the release with nothing published.
+  publish:
+    name: "Publish the crates"
+    needs: gate
+    runs-on: ubuntu-latest
+    # crates.io takes 5 new crates at once, then one every 10 minutes, so the first release, of 19
+    # new crates, waits about 140 minutes. crates.io limits new versions of existing crates much
+    # less, so a later release isn't expected to wait.
+    timeout-minutes: 240
+    environment:
+      name: "crates-io"
+    permissions:
+      contents: read # check out the code
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install the Rust version in rust-toolchain.toml"
+        run: |
+          rustup toolchain install
+          rustc --version
+      # crates.io takes each version of a crate once, and `cargo publish` stops when a version it
+      # was given is there already, so each attempt leaves out the crates a failed attempt
+      # published. An attempt that crates.io stops for publishing too many new crates (status
+      # 429), or that times out waiting for a crate to show in the index, is tried again after a
+      # wait. Any other failure ends the job; run it again once the cause is fixed.
+      - name: "Publish"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::The crates-io environment has no CARGO_REGISTRY_TOKEN secret (docs/05-release.md)."
+            exit 1
+          fi
+          version=${TAG#v}
+          crates=$(cargo metadata --no-deps --format-version 1 --locked | python3 -I -c '
+          import json, sys
+          for package in json.load(sys.stdin)["packages"]:
+              if package["publish"] is None:
+                  print(package["name"])
+          ')
+          log="$RUNNER_TEMP/publish.log"
+          for attempt in $(seq 1 25); do
+            exclude=()
+            left=()
+            for name in $crates; do
+              status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+                --user-agent "jabbott-iii/Lunaferra release workflow" \
+                "https://crates.io/api/v1/crates/$name/$version")
+              if [ "$status" = 200 ]; then
+                exclude+=(--exclude "$name")
+              else
+                left+=("$name")
+              fi
+            done
+            if [ "${#left[@]}" = 0 ]; then
+              echo "Every crate is on crates.io at $version."
+              exit 0
+            fi
+            echo "Attempt $attempt: publishing ${left[*]}"
+            if cargo publish --workspace --locked "${exclude[@]}" 2>&1 | tee "$log"; then
+              exit 0
+            elif grep --quiet 'status 429' "$log"; then
+              echo "crates.io limits how fast new crates are published: waiting 10 minutes."
+              sleep 610
+            elif grep --quiet 'timeout while waiting' "$log"; then
+              sleep 60
+            else
+              exit 1
+            fi
+          done
+          echo "::error::The crates weren't all published after 25 attempts."
+          exit 1

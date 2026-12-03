@@ -1,0 +1,11 @@
+[package]
+name = "lunaferra-package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lunaferra's package manifests, lock files, config files, versions, dependency resolver, and module graph."
+
+[lints]
+workspace = true

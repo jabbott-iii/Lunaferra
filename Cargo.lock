@@ -4,22 +4,22 @@ version = 4
 
 [[package]]
 name = "lunaferra"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-analysis"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-bytecode"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lunaferra-testkit",
 ]
 
 [[package]]
 name = "lunaferra-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lunaferra-syntax",
  "lunaferra-testkit",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "lunaferra-compiler"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lunaferra-bytecode",
  "lunaferra-math",
@@ -37,15 +37,15 @@ dependencies = [
 
 [[package]]
 name = "lunaferra-dap"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-fmt"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-fuzz"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lunaferra-compiler",
  "lunaferra-syntax",
@@ -54,53 +54,61 @@ dependencies = [
 
 [[package]]
 name = "lunaferra-jit"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-json"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-lint"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-lsp"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-math"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lunaferra-testkit",
 ]
 
 [[package]]
+name = "lunaferra-package"
+version = "0.1.0"
+
+[[package]]
 name = "lunaferra-sast"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-stdlib"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-syntax"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lunaferra-testkit",
 ]
 
 [[package]]
 name = "lunaferra-testkit"
-version = "0.0.0"
+version = "0.1.0"
+
+[[package]]
+name = "lunaferra-toml"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-types"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "lunaferra-vm"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lunaferra-bytecode",
  "lunaferra-compiler",
@@ -111,8 +119,8 @@ dependencies = [
 
 [[package]]
 name = "lunaferra-webtest"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"

@@ -1,0 +1,11 @@
+[package]
+name = "lunaferra-toml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TOML values, parser, and writer for Lunaferra's package files, with documents that keep their comments for editing."
+
+[lints]
+workspace = true

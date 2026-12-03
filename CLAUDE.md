@@ -15,10 +15,9 @@ commits. Read the rule for each kind of file you touch.
 ## Status
 
 Design and the first test tools: the documents in `docs/` exist, and the Cargo workspace has every
-crate of the crate map in `docs/01-architecture.md` except `lunaferra-toml` and `lunaferra-package`,
-which M14.9 and M14.1 add once their decision records are accepted. Each crate holds only its crate
-docs, except `lunaferra-syntax`, which holds source IDs, spans, and line maps (M1.1), the lexer
-(M1.2), the parser's events, the lossless tree built from them, and typed views of its nodes (M1.3),
+crate of the crate map in `docs/01-architecture.md`, at version 0.1.0. Each crate holds only its
+crate docs, except `lunaferra-syntax`, which holds source IDs, spans, and line maps (M1.1), the
+lexer (M1.2), the parser's events, the lossless tree built from them, and typed views of its nodes (M1.3),
 the parser, which reads every statement (M1.4) and every expression, with Python's operators and
 their precedence (M1.5), the parser's recovery after each syntax error, with the diagnostic
 type that every tool reports and a `P` code for each kind of syntax error (M1.6), the compact
@@ -83,7 +82,10 @@ them in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`
 `gc/resurrected.lua` with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
-merge to `main` (M0.6). The next task is M2.12, which builds coroutines.
+merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
+marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.12, which
+builds coroutines.
 
 ## Read before working
 
@@ -94,6 +96,7 @@ merge to `main` (M0.6). The next task is M2.12, which builds coroutines.
 | Dependencies, `Cargo.toml`, workflows | [`docs/02-dependency-policy.md`](docs/02-dependency-policy.md) and `.claude/rules/dependencies.md` |
 | A new target or platform-specific code | [`docs/03-platforms.md`](docs/03-platforms.md) |
 | Tests, fuzzing, coverage, CI | [`docs/04-quality.md`](docs/04-quality.md) and `.claude/rules/testing.md` |
+| Releases, versions, the `Makefile`, and `.github/workflows/release.yml` | [`docs/05-release.md`](docs/05-release.md), and ADR-0052 in [`docs/decisions.md`](docs/decisions.md) |
 | The language: syntax, semantics, operators, indexes, and extensions | [`docs/specs/language.md`](docs/specs/language.md), which says where it differs from the [Lua 5.5 Reference Manual](https://www.lua.org/manual/5.5/) |
 | Memory, reference counting, the loop collector, `__gc`, weak tables | [`docs/specs/memory.md`](docs/specs/memory.md) |
 | Libraries a host grants, limits, untrusted input | [`docs/specs/sandbox.md`](docs/specs/sandbox.md) |

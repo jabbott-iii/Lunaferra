@@ -1,8 +1,11 @@
 [package]
 name = "lunaferra-jit"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "The just-in-time compiler of Lunaferra, for x86-64 and AArch64."
 
 [lints]
 workspace = true

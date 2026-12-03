@@ -123,6 +123,13 @@ Update them in the same change, in the shape
 - [@jabbott-iii](https://github.com/jabbott-iii) reviews each pull request, as
   `.github/CODEOWNERS` assigns.
 
+## Releases
+
+The owner releases Lunaferra by tagging a commit on `main` with `make release VERSION=v<version>`.
+The tag starts the release workflow, `.github/workflows/release.yml`, which publishes the crates on
+crates.io, as [`docs/05-release.md`](docs/05-release.md) describes. A contribution needs no release
+step.
+
 ## Report a problem
 
 - Report a bug or request a feature with the forms on the

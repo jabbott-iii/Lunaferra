@@ -28,8 +28,8 @@ so they can fill them in.
 
 - **Docs folder:** `docs/`
 - **Core documents:** `00-overview.md`, `01-architecture.md`, `02-dependency-policy.md`,
-  `03-platforms.md`, and `04-quality.md`. `05-release.md` comes before the first crates.io release
-  (M12.1)
+  `03-platforms.md`, `04-quality.md`, and `05-release.md`, which M12.1 completes before M12's first
+  release
 - **Specs:** `docs/specs/<name>.md`: one for each crate except the test tools (`lunaferra-testkit`,
   `lunaferra-fuzz`, `lunaferra-webtest`, and `xtask`), which `docs/04-quality.md` describes, plus
   one for each contract that spans crates: `language`, `memory`, `sandbox`, and `diagnostics`

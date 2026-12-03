@@ -2842,3 +2842,87 @@ it is `Proposed`, and no code may depend on it.
     bug from the host.
 - **Revisit when:** M2.12's coroutines need a protected call to keep state that a frame of the loop
   can't hold, or a host reports a need to catch an internal error in a script.
+
+## ADR-0052 — Publish every crate at 0.1.0 from a version tag, to reserve its name on crates.io
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Context:**
+  - On 2026-12-02 the owner asked to publish Lunaferra's crates on crates.io at version 0.1.0, even
+    the ones that hold no code, to reserve their names before someone else takes them. The owner
+    also asked that a pushed tag start the publishing, and that `make release VERSION=v0.1.0` push
+    the tag, as in the owner's Nadir project. crates.io gives a name to whoever publishes it
+    first. That day its API answered 404 for each of the 22 names in the crate map, so all of them
+    were free.
+  - No crate set `version`, so Cargo gave each one 0.0.0 and refused to publish it. M12 planned the
+    first publication: M12.1 the release document, M12.2 the READMEs and docs.rs settings, and
+    M12.4 a workflow that runs dry runs on each tag without a token, while the owner publishes by
+    hand.
+  - `lunaferra-toml` and `lunaferra-package` weren't in the workspace: M14.9 and M14.1 add them
+    once ADR-0038 (packages and modules, as Cargo has them) is accepted, and it is still proposed.
+  - `rust.md` counts every published crate as public API, and `commits.md` makes a break in that
+    API a breaking change, with a `BREAKING CHANGE:` trailer and a decision record. Six crates hold
+    code: `lunaferra-syntax`, `-bytecode`, `-math`, `-compiler`, `-vm`, and `-cli`.
+  - crates.io never takes the same version of a crate twice: a published version can't be changed,
+    only yanked, which keeps new lock files from choosing it. It lets an account publish 5 new
+    crates at once, and then one every 10 minutes.
+  - ADR-0002 (no third-party code) allows only the actions of the `actions` and `github`
+    organizations, so the usual publishing actions are out.
+- **Decision** (the user chose the first option of each of three questions on 2026-12-02):
+  - Every member of the workspace has the workspace's version, 0.1.0 now, and the 19 crates that
+    the crate map marks for crates.io are published at it. The test tools, `lunaferra-testkit`,
+    `lunaferra-fuzz`, `lunaferra-webtest`, and `xtask`, set `publish = false`, as the crate map
+    keeps them off crates.io.
+  - `lunaferra-toml` and `lunaferra-package` join the workspace now with only their crate docs, so
+    their names are reserved too. M14.9 and M14.1 still build them once ADR-0038 is accepted.
+  - Version 0.1.x only reserves the names. Each crate goes up with the code it holds at the tag,
+    but for `rust.md` and `commits.md` its API counts as published only from M12's first release.
+    Until then, a change to it isn't a breaking change and needs no record.
+  - `.github/workflows/release.yml` runs on each pushed tag `v*`. Its `gate` job stops the run
+    unless the tag is `v` and the workspace's version, the tag's commit is on `main`, and CI passed
+    on that commit. Its `publish` job then runs `cargo publish --workspace --locked` with the token
+    in the `crates-io` environment, which only `v*` tags may use.
+  - The root `Makefile`'s `make release VERSION=v<version>` checks the version and `main` as the
+    gate does, and that the remote doesn't have the tag yet, then tags `HEAD` and pushes the tag.
+  - The agent chose the rest: the workflow and the `Makefile` follow Nadir's, with `python3` in
+    place of `jq` and no GitHub release or container image. When crates.io refuses a new crate for
+    coming too soon (status 429), or a crate is slow to show in its index, the job waits and tries
+    again, up to 25 times, leaving out the crates already there. Each crate gets a `description`
+    and the workspace's `repository`; READMEs, license files, keywords, and categories wait for
+    M12.2.
+- **Consequences:**
+  - Good: no one else can publish a crate under any of the 19 names.
+  - Good: the path that M12's releases will take exists and runs once before it matters, and it
+    uses only `actions/checkout`, Cargo, and the runner's `curl` and `python3`.
+  - Good: `cargo publish --workspace` packages every crate and builds each from its package before
+    it uploads any, so a crate that won't build from crates.io stops the release with nothing
+    published.
+  - Bad: a token that can publish every crate is stored in GitHub. Only the `publish` job reads it,
+    and only for a `v*` tag, but anyone who can push such a tag can start a release.
+  - Bad: the 0.1.0 pages on crates.io show no README, and the packages name the MIT license without
+    carrying its text. The six crates with code put an unfinished API on crates.io, which a user
+    could depend on, and 0.1.0 can only be yanked, never changed.
+  - Bad: the first run waits about 140 minutes, for crates.io's limit on new crates.
+  - Bad: `lunaferra-toml` and `lunaferra-package` exist before ADR-0038 is accepted. If the owner
+    rejects it, their names stay reserved with nothing to fill them.
+  - Follow-up: the owner sets up the token and the environment and pushes the tag, as
+    `docs/05-release.md` describes. M12.1 completes `docs/05-release.md`; M12.2 adds the READMEs,
+    license files, and docs.rs settings; M12.4 adds the release checks that can run in CI to the
+    workflow; and M14.9 and M14.1 build the two new crates.
+- **Alternatives considered:**
+  - Publishing by hand from the owner's machine: no secret in GitHub, but each release would
+    depend on that machine's state, and the owner asked for a tag to start it.
+  - Publishing packages the workflow makes, holding only a notice: no unfinished API on crates.io,
+    but the workflow would serve this release alone, and M12 would build another.
+  - Waiting for M14 to add `lunaferra-toml` and `lunaferra-package`: keeps the plan as written, but
+    leaves two names open.
+  - Publishing the test tools too: reserves three more names, but puts crates on crates.io that the
+    crate map keeps off it.
+  - Counting 0.1.0 as fully published: every change to the API of the six crates with code, through
+    M2 to M11, would need a breaking-change trailer and a record.
+  - crates.io's trusted publishing, which trades the workflow's GitHub identity for a token that
+    lasts minutes: no stored secret, but it is set up on an existing crate's settings page, so it
+    can't publish a new crate, and the usual action for it, `rust-lang/crates-io-auth-action`, is
+    third party.
+- **Revisit when:** M12's first release ends the reservation, or the owner moves publishing to
+  trusted publishing once the crates exist.

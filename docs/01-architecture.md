@@ -161,6 +161,7 @@ Cargo.lock
 rust-toolchain.toml   Rust 1.100.0 with Clippy, rustfmt, and llvm-tools
 clippy.toml
 .cargo/config.toml    the `cargo xtask` alias
+Makefile              `make release`, which tags a release and pushes the tag
 crates/<name>/        one folder per crate in the crate map
 fuzz/                 lunaferra-fuzz, with corpus/ and regressions/
 xtask/                coverage, conformance recording, test runners, and benchmarks

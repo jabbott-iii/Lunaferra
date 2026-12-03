@@ -1,6 +1,7 @@
 # The Lunaferra workspace: one member for each crate in the crate map of
-# `docs/01-architecture.md`, in the same order. `lunaferra-toml` and `lunaferra-package` join in
-# M14.9 and M14.1, once their decision records are accepted.
+# `docs/01-architecture.md`, in the same order. `lunaferra-toml` and `lunaferra-package` hold only
+# their crate docs, which reserve their names on crates.io (ADR-0052), until M14.9 and M14.1 build
+# them once their decision records are accepted.
 [workspace]
 resolver = "3"
 members = [
@@ -18,6 +19,8 @@ members = [
     "crates/fmt",
     "crates/sast",
     "crates/json",
+    "crates/toml",
+    "crates/package",
     "crates/lsp",
     "crates/dap",
     "crates/cli",
@@ -28,20 +31,26 @@ members = [
 ]
 
 # The crates that other members depend on, declared once so that each member refers to them with
-# `workspace = true`.
+# `workspace = true`. A published crate's dependency on another names its version too, which must
+# be the workspace's version, because crates.io resolves it there. `lunaferra-testkit` has no
+# version: it stays off crates.io, and Cargo drops a dev-dependency without a version from the
+# crates it publishes.
 [workspace.dependencies]
-lunaferra-bytecode = { path = "crates/bytecode" }
-lunaferra-compiler = { path = "crates/compiler" }
-lunaferra-math = { path = "crates/math" }
-lunaferra-syntax = { path = "crates/syntax" }
+lunaferra-bytecode = { path = "crates/bytecode", version = "0.1.0" }
+lunaferra-compiler = { path = "crates/compiler", version = "0.1.0" }
+lunaferra-math = { path = "crates/math", version = "0.1.0" }
+lunaferra-syntax = { path = "crates/syntax", version = "0.1.0" }
 lunaferra-testkit = { path = "crates/testkit" }
 
-# No crate sets `version` yet, so Cargo gives each one 0.0.0 and refuses to publish it. The
-# release tasks of milestone M12 set the versions.
+# Every member has the workspace's version, and the release workflow publishes the crates at it
+# when the tag `v<version>` is pushed (`docs/05-release.md`). Version 0.1.0 reserves the crates'
+# names on crates.io (ADR-0052); M12's first release is the first whose API counts as published.
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
+repository = "https://github.com/jabbott-iii/Lunaferra"
 
 # Every member inherits these with `[lints] workspace = true`, as `.claude/rules/rust.md` says.
 # The check commands turn each warning into an error.
