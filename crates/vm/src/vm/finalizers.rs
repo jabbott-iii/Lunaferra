@@ -70,11 +70,11 @@ impl Vm {
             let error = match error {
                 // A `__gc` that can't be called: PUC-Rio's `funcnamefromcall` names it as a
                 // finalizer's metamethod.
-                Error::NotCallable(_) => Error::Runtime(Box::new(RuntimeError {
-                    kind: error,
-                    position: None,
-                    variable: Some(Variable::new(VariableKind::Metamethod, "__gc")),
-                })),
+                Error::NotCallable(_) => Error::Runtime(Box::new(RuntimeError::new(
+                    error,
+                    None,
+                    Some(Variable::new(VariableKind::Metamethod, "__gc")),
+                ))),
                 other => other,
             };
             // PUC-Rio's `luaE_warnerror` writes a string error object, and no other.

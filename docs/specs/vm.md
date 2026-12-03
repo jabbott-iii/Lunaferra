@@ -578,7 +578,47 @@ An error with a `nil` value becomes a string, as Lua 5.5 does.
 Beside each message, which stays as it is, an error carries the span of the failing expression
 from the debug information and, once it reaches the host, a hint such as "did you mean `print`?"
 (ADR-0029: runtime errors with their source line, a caret, and a hint). The VM works out no hint
-while the script runs, so `pcall` and its cost don't change (M2.20).
+while the script runs, so `pcall` and its cost don't change.
+
+Built in M2.20, as ADR-0056 decided (an error points at the value at fault, and its hint is
+gathered when it leaves the script). `crates/vm/src/vm/names.rs` finds the span with the variable,
+and `crates/vm/src/vm/hints.rs` holds the hints:
+
+- **The span.** `Position::span` is the span of the instruction that set the register holding the
+  value the message names, when one did: `pirnt` in `pirnt("hi")`, `t.x` in `t.x.y = 1`, `b` in
+  `a + b`, and a local's name where a `MOVE` copied it to call it. Otherwise it is the span of the
+  instruction that raised the error, the whole failing expression: `t.x` when `t` is a local or an
+  upvalue the instruction reads in place, `1 < {}`, or a loop's header. The spans are those of
+  [`compiler.md`](compiler.md#spans).
+- **When a hint is gathered.** `describe` asks for a hint only when the error leaves the script: no
+  protected call is in progress, no coroutine runs, and no finalizer runs. It reads the failing
+  frame, which still holds every value, before any frame is left, and changes nothing in the
+  state: no count, no counted byte, and no work unit. An error that `pcall`, a coroutine's
+  `resume`, or a finalizer's warning catches costs only that test.
+- **The hints**, as `Hint`'s `Display` writes them:
+  - `DidYouMean`, "did you mean `print`?", for a message that names a global, a field, or a
+    method whose value is `nil`. The candidates are the string keys of the table the name was read
+    from, found from the instruction that read it, and of the tables that its metatable's
+    `__index` fields lead to, at most 100 tables, each once; and for a global, the locals active
+    at the instruction and the function's upvalues but `_ENV`. The table is known when it is an
+    upvalue's, a register's that no instruction may have set since the read, or the object a
+    method call passes; `get().x` reads its table from the register the field goes to, so it gets
+    none. A candidate is a name a script can write, of at most 64 bytes, one or two edits away by
+    the optimal string alignment distance (an insertion, a deletion, a change, or a swap of two
+    neighboring bytes is one edit), and fewer edits away than the name has bytes. The fewest edits
+    win, then the lowest name in byte order. A name longer than 64 bytes, or more than 1,000
+    candidates, gives none.
+  - `Nonlocal`, "add `nonlocal count`", for `local 'count' read before assignment`, when an
+    enclosing function has a local `count` active at the `CLOSURE` that makes the failing
+    function's closure, the nearest first. A prototype doesn't know its parent, so the VM finds it
+    among the live prototypes, up to 256 levels out.
+  - `Tostring`, "convert with `tostring(n)`, or use an f-string", for `+` between a string and a
+    number, in either order.
+  - `CallWithColon`, "call it with `:`", for `attempt to index a nil value (local 'self')`, when
+    `self` is register 0 of a function with a parameter, as a function defined with `:` has.
+  - `Length`, "the list has 3 elements, at indexes -3 to 2" or "the list is empty", for a list or a
+    tuple indexed out of range when the failing instruction's operand is one, not a table whose
+    `__index` led to it.
 
 Built in M2.11, as ADR-0051 decided (the script checked in the VM's tests, protected calls as
 frames of the one loop, runtime errors kept typed, and `pcall` catching all but internal errors).
@@ -810,7 +850,12 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 - Invariant 7: a property test builds strings and lists by `+` with and without other holders and
   compares each result with a copy (M4.9).
 - Invariant 8: `tests/conformance/errors.lua` prints each caught message, which stays its recorded
-  output with hints on (M2.20).
+  output, and `crates/lunaferra/tests/hints.rs` checks that a script that catches an error sees its
+  message alone. The same file checks the span of each kind of value at fault and of an error that
+  names none, and gives each hint scripts that get it and near misses that get none, with the
+  limits of 64 bytes, 1,000 candidates, and 100 tables at and one past each. `edits` and `is_name`
+  have unit tests in `crates/vm/src/vm/hints.rs`, and `Code::kept` in
+  `crates/vm/src/vm/names.rs`.
 - Invariant 9: `crates/vm/tests/strings.rs` runs generated sequences of creating, copying, and
   releasing strings against a model, and checks that held short strings with the same bytes share
   one handle; unit tests in `crates/vm/src/string.rs` check the intern table's buckets after each

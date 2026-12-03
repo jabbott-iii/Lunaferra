@@ -11,11 +11,16 @@
 //!
 //! Statements that control flow open blocks in the builder of [`function`], which joins each
 //! `goto` and `break` to its label when the label's block ends, as PUC-Rio's `leaveblock` does.
+//!
+//! Each instruction takes a span, the bytes of the source it comes from, as the compiler spec's
+//! "Spans" lists them: an expression's code the expression's, and a statement's own code the part
+//! of the statement it runs, such as an assignment's target or a loop's header. Tasks carry the
+//! spans their code needs, since the descriptors and the places they leave are used later.
 
 mod expression;
 mod function;
 
-use lunaferra_bytecode::{Constant, Instruction, Prototype, U24, UpvalueDesc};
+use lunaferra_bytecode::{ByteRange, Constant, Instruction, Prototype, U24, UpvalueDesc};
 use lunaferra_syntax::compact::{
     Args, AttName, Attrib, BinaryOp, Branch, Bytes, Call, Comparison, Conversion, ExprId, ExprKind,
     FStringField, FStringPart, FunctionId, List, Name, Stat, StatId, StatKind, TableField, Target,
@@ -155,41 +160,54 @@ enum Task {
     /// Ends the innermost open `for` loop, whose `FORPREP` or `TFORPREP` is at `prep`, and which
     /// `header` describes.
     ForEnd { prep: usize, header: ForHeader },
-    /// Brings the names of a `local` declaration into scope once its values, `values` of them, are
-    /// adjusted to its names, as PUC-Rio's `localstat` does.
+    /// Brings the names of a `local` declaration at `span` into scope once its values, `values` of
+    /// them, are adjusted to its names, as PUC-Rio's `localstat` does.
     Locals {
         names: List<AttName>,
         values: usize,
         after: u32,
+        span: ByteRange,
     },
     /// Brings every name of a `local` declaration but its last into scope, the last being a
     /// constant that takes no register.
     ConstantLocal { names: List<AttName>, after: u32 },
     /// Resolves an assignment's target, after the targets from `base` in the places.
     Target { target: Target, base: usize },
-    /// Compiles an assignment's values, once its targets, from `base` in the places, are known.
-    AssignValues { values: List<ExprId>, base: usize },
-    /// Stores an assignment's values, `values` of them, into its targets from `base` in the
-    /// places.
-    Assign { base: usize, values: usize },
+    /// Compiles the values of an assignment at `span`, once its targets, from `base` in the places,
+    /// are known.
+    AssignValues {
+        values: List<ExprId>,
+        base: usize,
+        span: ByteRange,
+    },
+    /// Stores the values, `values` of them, of an assignment at `span` into its targets from `base`
+    /// in the places.
+    Assign {
+        base: usize,
+        values: usize,
+        span: ByteRange,
+    },
     /// Stores a function into the variable its statement names, on `line`.
     StoreFunction { line: u32 },
     /// Ends a `local function`: the local's range starts after the closure.
     LocalFunctionDefined,
     /// Checks and stores a `global function` named `name`, on `line`.
     StoreGlobalFunction { name: Name, line: u32 },
-    /// Checks and stores the values, `values` of them, of a `global` declaration into its names,
-    /// on `line`.
+    /// Checks and stores the values, `values` of them, of a `global` declaration at `span` into its
+    /// names, on `line`.
     StoreGlobals {
         names: List<AttName>,
         values: usize,
         line: u32,
+        span: ByteRange,
     },
-    /// Returns the values, `values` of them, of a `return`, which start in the register `first`.
+    /// Returns the values, `values` of them, of the `return` at `span`, which start in the register
+    /// `first`.
     Return {
         first: u8,
         values: usize,
         after: u32,
+        span: ByteRange,
     },
     /// Throws away a call statement's results.
     CallStatement,
@@ -204,52 +222,91 @@ enum Task {
     /// Settles the expression in parentheses on top into one value.
     Paren,
     /// Indexes the value on top with the name `field`, as an assignment's target if `target`
-    /// says so.
-    Field { field: Name, target: bool },
-    /// Prepares the value on top to be indexed by `index`.
-    IndexKey { index: ExprId, target: bool },
+    /// says so, in the expression or the target at `span`.
+    Field {
+        field: Name,
+        target: bool,
+        span: ByteRange,
+    },
+    /// Prepares the value on top to be indexed by `index`, in the expression or the target at
+    /// `span`.
+    IndexKey {
+        index: ExprId,
+        target: bool,
+        span: ByteRange,
+    },
     /// Indexes the table prepared before with the key on top.
-    Index { target: bool },
-    /// Puts the function on top in the register its call starts from.
-    CallBase { args: Args },
-    /// Makes the object on top the method `method` and its first argument.
-    Method { method: Name, args: Args },
-    /// Emits a call, with its last argument on top.
-    CallEnd { args: Args },
-    /// Prepares the left operand on top of a binary operator on `line`.
+    Index { target: bool, span: ByteRange },
+    /// Puts the function on top in the register its call, at `span`, starts from.
+    CallBase { args: Args, span: ByteRange },
+    /// Makes the object on top the method `method` and its first argument, in the call at `span`.
+    Method {
+        method: Name,
+        args: Args,
+        span: ByteRange,
+    },
+    /// Emits the call at `span`, with its last argument on top.
+    CallEnd { args: Args, span: ByteRange },
+    /// Prepares the left operand on top of a binary operator on `line`, in the operation at
+    /// `span`.
     BinaryRight {
         operator: BinaryOp,
         line: u32,
         right: ExprId,
+        span: ByteRange,
     },
-    /// Applies a binary operator on `line` to the two operands on top.
+    /// Applies a binary operator on `line` to the two operands on top, in the operation at `span`.
     Binary {
         operator: BinaryOp,
         line: u32,
         after: u32,
+        span: ByteRange,
     },
-    /// Applies a unary operator on `line` to the operand on top.
-    Unary { operator: UnaryOp, line: u32 },
-    /// Prepares the left operand on top of the comparison `at` of a chain.
-    CompareRight { rest: List<Comparison>, at: usize },
-    /// Emits the comparison `at` of a chain on the two operands on top.
-    Compare { rest: List<Comparison>, at: usize },
-    /// Tests the condition on top of a conditional expression.
+    /// Applies a unary operator on `line` to the operand on top, in the operation at `span`.
+    Unary {
+        operator: UnaryOp,
+        line: u32,
+        span: ByteRange,
+    },
+    /// Prepares the left operand on top of the comparison `at` of the chain at `span`.
+    CompareRight {
+        rest: List<Comparison>,
+        at: usize,
+        span: ByteRange,
+    },
+    /// Emits the comparison `at` of the chain at `span` on the two operands on top.
+    Compare {
+        rest: List<Comparison>,
+        at: usize,
+        span: ByteRange,
+    },
+    /// Tests the condition on top of the conditional expression at `span`.
     ConditionTest {
         then_value: ExprId,
         else_value: ExprId,
+        span: ByteRange,
     },
-    /// Puts the first value of a conditional expression in its register.
+    /// Puts the first value of the conditional expression at `span` in its register.
     ConditionElse {
         else_value: ExprId,
         false_list: Option<usize>,
+        span: ByteRange,
     },
-    /// Puts the second value of a conditional expression in the first's register.
-    ConditionEnd { register: u8, jump: usize },
-    /// Compiles a function body, which starts on `line_defined` as PUC-Rio counts it.
-    FunctionBody { id: FunctionId, line_defined: u32 },
-    /// Ends a function body, and makes its closure in the function around it.
-    CloseFunction { id: FunctionId },
+    /// Puts the second value of the conditional expression at `span` in the first's register.
+    ConditionEnd {
+        register: u8,
+        jump: usize,
+        span: ByteRange,
+    },
+    /// Compiles a function body, which starts on `line_defined` as PUC-Rio counts it, and whose
+    /// closure the expression or the statement at `span` makes.
+    FunctionBody {
+        id: FunctionId,
+        line_defined: u32,
+        span: ByteRange,
+    },
+    /// Ends a function body, and makes its closure in the function around it, at `span`.
+    CloseFunction { id: FunctionId, span: ByteRange },
     /// Ends the main chunk.
     CloseChunk,
     // Constructors.
@@ -259,21 +316,30 @@ enum Task {
     ListItem { items: List<ExprId>, at: usize },
     /// Keeps the positional value on top until the next field.
     Positional,
-    /// Prepares the field of a table constructor whose key is on top, then compiles `value`.
-    TableKey { value: ExprId, saved: u8 },
+    /// Prepares the field at `span` of a table constructor, whose key is on top, then compiles
+    /// `value`.
+    TableKey {
+        value: ExprId,
+        saved: u8,
+        span: ByteRange,
+    },
     /// Stores the value on top into the field prepared before.
     TableStore { saved: u8 },
     /// Ends a constructor.
     ConstructorEnd,
     // f-strings.
-    /// Compiles an f-string, or a field's format spec, from its parts.
-    FString(List<FStringPart>),
+    /// Compiles an f-string, or a field's format spec, from its parts, at `span`.
+    FString {
+        parts: List<FStringPart>,
+        span: ByteRange,
+    },
     /// Compiles the part `at` of an f-string.
     FStringPart { parts: List<FStringPart>, at: usize },
     /// Puts the value on top of an f-string's field in its register, and converts it.
     FStringField { field: FStringField },
-    /// Formats the value in `register` with the spec on top.
-    FStringFormat { register: u8 },
+    /// Formats the value in `register`, of the field whose expression is at `span`, with the spec
+    /// on top.
+    FStringFormat { register: u8, span: ByteRange },
     /// Joins the parts of an f-string.
     FStringEnd,
 }
@@ -290,6 +356,8 @@ enum Building {
 #[derive(Debug)]
 struct Constructor {
     building: Building,
+    /// The constructor's span, which its own instructions take.
+    span: ByteRange,
     /// The position of its `NEWTABLE` or `NEWLIST`, whose sizes are known at its end.
     pc: usize,
     /// The register that holds the table or the list.
@@ -309,6 +377,8 @@ struct Constructor {
 /// An open f-string.
 #[derive(Debug)]
 struct FString {
+    /// The f-string's span, which its `JOIN` instructions and its text take.
+    span: ByteRange,
     /// The register of its first part.
     base: u8,
     /// The parts in registers from `base`.
@@ -358,6 +428,9 @@ struct For {
 /// What a `for` loop's body needs from its header.
 #[derive(Clone, Copy, Debug)]
 struct ForHeader {
+    /// The header's span, from the `for` to the end of its last value, which the loop's own
+    /// instructions take.
+    span: ByteRange,
     /// Where the `do` starts.
     at_do: u32,
     /// The line that the loop's instructions take: the line of the `for` of a numeric loop, and
@@ -381,8 +454,9 @@ struct Generator<'a> {
     tasks: Vec<Task>,
     /// The descriptors of the expressions compiled and not used yet.
     values: Vec<Exp>,
-    /// The variables that assignments, function statements, and table fields will store into.
-    places: Vec<Place>,
+    /// The variables that assignments, function statements, and table fields will store into,
+    /// each with the span of its target, which the store takes.
+    places: Vec<(Place, ByteRange)>,
     /// The tables being indexed, whose keys are being compiled.
     tables: Vec<Table>,
     /// The register each call being compiled starts from.
@@ -400,6 +474,22 @@ struct Generator<'a> {
     /// The offset from which PUC-Rio's parser would have read its next token: the token a
     /// limit's error is near.
     after: u32,
+}
+
+/// Returns `span` as the range of bytes that an instruction's debug information holds.
+const fn range(span: Span) -> ByteRange {
+    ByteRange {
+        start: span.start,
+        end: span.end,
+    }
+}
+
+/// Returns the range from the start of `first` to the end of `last`.
+const fn from_to(first: ByteRange, last: ByteRange) -> ByteRange {
+    ByteRange {
+        start: first.start,
+        end: last.end,
+    }
 }
 
 /// Returns the variable that `binding` is, if it is one, rather than a constant or the running
@@ -474,7 +564,11 @@ impl Generator<'_> {
         self.push_statements(self.tree.block(), false);
         let resolution = self.resolution;
         let scope = resolution.chunk();
-        if let Err(stop) = self.begin_function(0, scope, Extra::Chunk, 0) {
+        let whole = ByteRange {
+            start: 0,
+            end: self.tree.eof().end,
+        };
+        if let Err(stop) = self.begin_function(0, scope, Extra::Chunk, 0, whole) {
             return Err(self.error(stop));
         }
         while let Some(task) = self.tasks.pop() {
@@ -537,11 +631,12 @@ impl Generator<'_> {
                 names,
                 values,
                 after,
+                span,
             } => {
                 let mut last = self.pop();
                 self.after = after;
                 let names = &self.tree[names];
-                self.adjust(names.len(), values, &mut last);
+                self.adjust(names.len(), values, &mut last, span);
                 self.declare(names, after)?;
                 self.check_to_close(names, after);
             }
@@ -554,22 +649,23 @@ impl Generator<'_> {
                 self.check_to_close(rest, after);
             }
             Task::Target { target, base } => self.target(target, base),
-            Task::AssignValues { values, base } => {
+            Task::AssignValues { values, base, span } => {
                 let values = &self.tree[values];
                 self.push_list(
                     values,
                     Task::Assign {
                         base,
                         values: values.len(),
+                        span,
                     },
                 );
             }
-            Task::Assign { base, values } => self.assign(base, values),
+            Task::Assign { base, values, span } => self.assign(base, values, span),
             Task::StoreFunction { line } => {
                 let mut closure = self.pop();
-                let place = self.places.pop().expect("a function statement's place");
+                let (place, span) = self.places.pop().expect("a function statement's place");
                 let f = self.f();
-                f.store(place, &mut closure);
+                f.store(place, &mut closure, span);
                 f.fix_line(line);
             }
             Task::LocalFunctionDefined => {
@@ -578,22 +674,24 @@ impl Generator<'_> {
             }
             Task::StoreGlobalFunction { name, line } => {
                 let mut closure = self.pop();
-                let place = self.places.pop().expect("a global function's place");
+                let (place, span) = self.places.pop().expect("a global function's place");
                 self.check_global(name, line);
                 let f = self.f();
-                f.store(place, &mut closure);
+                f.store(place, &mut closure, span);
                 f.fix_line(line);
             }
             Task::StoreGlobals {
                 names,
                 values,
                 line,
-            } => self.store_globals(names, values, line),
+                span,
+            } => self.store_globals(names, values, line, span),
             Task::Return {
                 first,
                 values,
                 after,
-            } => self.return_values(first, values, after),
+                span,
+            } => self.return_values(first, values, after, span),
             Task::CallStatement => {
                 let call = self
                     .pop()
@@ -607,28 +705,40 @@ impl Generator<'_> {
                 let mut value = self.pop();
                 self.f().put_next(&mut value);
             }
-            Task::Void => self.values.push(Exp::new(Kind::Void)),
+            Task::Void => {
+                // An empty list emits no code, so its descriptor's span is never used.
+                let span = self.current().span;
+                self.values.push(Exp::new(Kind::Void, span));
+            }
             Task::Paren => {
                 let mut value = self.pop();
                 self.f().discharge_vars(&mut value);
                 self.values.push(value);
             }
-            Task::Field { field, target } => {
+            Task::Field {
+                field,
+                target,
+                span,
+            } => {
                 let mut object = self.pop();
-                let mut key = self.string(field.text);
+                let mut key = self.string(field.text, range(field.span));
                 let f = self.f();
                 let table = f.table(&mut object);
                 let place = f.indexed(table, &mut key);
-                self.place(place, target);
+                self.place(place, target, span);
             }
-            Task::IndexKey { index, target } => {
+            Task::IndexKey {
+                index,
+                target,
+                span,
+            } => {
                 let mut object = self.pop();
                 let table = self.f().table(&mut object);
                 self.tables.push(table);
-                self.tasks.push(Task::Index { target });
+                self.tasks.push(Task::Index { target, span });
                 self.tasks.push(Task::Expr(index));
             }
-            Task::Index { target } => {
+            Task::Index { target, span } => {
                 let mut key = self.pop();
                 let table = self
                     .tables
@@ -637,31 +747,37 @@ impl Generator<'_> {
                 let f = self.f();
                 f.settle(&mut key);
                 let place = f.indexed(table, &mut key);
-                self.place(place, target);
+                self.place(place, target, span);
             }
-            Task::CallBase { args } => {
+            Task::CallBase { args, span } => {
                 self.after = args.span.start;
                 let mut function = self.pop();
                 let base = self.f().put_next(&mut function);
                 self.calls.push(base);
-                self.push_list(&self.tree[args.values], Task::CallEnd { args });
+                self.push_list(&self.tree[args.values], Task::CallEnd { args, span });
             }
-            Task::Method { method, args } => {
+            Task::Method { method, args, span } => {
                 self.after = args.span.start;
                 let mut object = self.pop();
                 let tree = self.tree;
-                let base = self.f().method(&mut object, &tree[method.text]);
+                // The method is read from the object's start to the end of its name.
+                let read = ByteRange {
+                    start: span.start,
+                    end: method.span.end,
+                };
+                let base = self.f().method(&mut object, &tree[method.text], read);
                 self.calls.push(base);
-                self.push_list(&tree[args.values], Task::CallEnd { args });
+                self.push_list(&tree[args.values], Task::CallEnd { args, span });
             }
-            Task::CallEnd { args } => self.call_end(args),
+            Task::CallEnd { args, span } => self.call_end(args, span),
             Task::BinaryRight {
                 operator,
                 line,
                 right,
+                span,
             } => {
-                let span = self.tree[right].span;
-                self.after = span.start;
+                let right_span = self.tree[right].span;
+                self.after = right_span.start;
                 let mut left = self.pop();
                 let f = self.f();
                 f.line = line;
@@ -670,7 +786,8 @@ impl Generator<'_> {
                 self.tasks.push(Task::Binary {
                     operator,
                     line,
-                    after: span.end,
+                    after: right_span.end,
+                    span,
                 });
                 self.tasks.push(Task::Expr(right));
             }
@@ -678,62 +795,83 @@ impl Generator<'_> {
                 operator,
                 line,
                 after,
+                span,
             } => {
                 self.after = after;
                 let right = self.pop();
                 let mut left = self.pop();
-                self.f().posfix(operator, &mut left, right, line);
+                self.f().posfix(operator, &mut left, right, line, span);
                 self.values.push(left);
             }
-            Task::Unary { operator, line } => {
+            Task::Unary {
+                operator,
+                line,
+                span,
+            } => {
                 let mut operand = self.pop();
-                self.f().prefix(operator, &mut operand, line);
+                self.f().prefix(operator, &mut operand, line, span);
                 self.values.push(operand);
             }
-            Task::CompareRight { rest, at } => {
+            Task::CompareRight { rest, at, span } => {
                 let comparison = self.tree[rest][at];
                 self.after = self.tree[comparison.operand].span.start;
                 let mut left = self.pop();
                 self.f().compare_infix(comparison.operator, &mut left);
                 self.values.push(left);
-                self.tasks.push(Task::Compare { rest, at });
+                self.tasks.push(Task::Compare { rest, at, span });
                 self.tasks.push(Task::Expr(comparison.operand));
             }
-            Task::Compare { rest, at } => self.compare(rest, at),
+            Task::Compare { rest, at, span } => self.compare(rest, at, span),
             Task::ConditionTest {
                 then_value,
                 else_value,
+                span,
             } => {
                 let mut condition = self.pop();
                 self.f().go_if_true(&mut condition);
                 self.tasks.push(Task::ConditionElse {
                     else_value,
                     false_list: condition.f,
+                    span,
                 });
                 self.tasks.push(Task::Expr(then_value));
             }
             Task::ConditionElse {
                 else_value,
                 false_list,
+                span,
             } => {
                 let mut value = self.pop();
                 let f = self.f();
                 let register = f.put_next(&mut value);
+                f.span = span;
                 let jump = f.jump();
                 f.free = register;
                 f.patch_to_here(false_list);
-                self.tasks.push(Task::ConditionEnd { register, jump });
+                self.tasks.push(Task::ConditionEnd {
+                    register,
+                    jump,
+                    span,
+                });
                 self.tasks.push(Task::Expr(else_value));
             }
-            Task::ConditionEnd { register, jump } => {
+            Task::ConditionEnd {
+                register,
+                jump,
+                span,
+            } => {
                 let mut value = self.pop();
                 let f = self.f();
                 f.put_next(&mut value);
                 f.patch_to_here(Some(jump));
-                self.values.push(Exp::new(Kind::Fixed(register)));
+                self.values.push(Exp::new(Kind::Fixed(register), span));
             }
-            Task::FunctionBody { id, line_defined } => self.open_function(id, line_defined)?,
-            Task::CloseFunction { id } => self.close_function(id)?,
+            Task::FunctionBody {
+                id,
+                line_defined,
+                span,
+            } => self.open_function(id, line_defined, span)?,
+            Task::CloseFunction { id, span } => self.close_function(id, span)?,
             Task::CloseChunk => {
                 // PUC-Rio's last line is that of the last token before the end of the source.
                 let tokens = self.lexed.tokens();
@@ -744,7 +882,7 @@ impl Generator<'_> {
                     .map_or(1, |token| self.line(token.span.end));
                 let mut chunk = self.functions.pop().expect("the main chunk is open");
                 chunk.line = line;
-                chunk.emit(Instruction::Return0);
+                chunk.emit_at(Instruction::Return0, range(self.tree.eof()));
                 self.after = self.tree.eof().start;
                 let closed = chunk.close_block(false);
                 if let Some(fail) = chunk.failed.take() {
@@ -769,39 +907,42 @@ impl Generator<'_> {
                 constructor.item = Some(item);
                 constructor.pending += 1;
             }
-            Task::TableKey { value, saved } => {
+            Task::TableKey { value, saved, span } => {
                 let mut key = self.pop();
                 let register = self.constructor().register;
                 let f = self.f();
                 f.settle(&mut key);
                 let place = f.indexed(Table::Register(register), &mut key);
-                self.places.push(place);
+                self.places.push((place, span));
                 self.tasks.push(Task::TableStore { saved });
                 self.tasks.push(Task::Expr(value));
             }
             Task::TableStore { saved } => {
                 let mut value = self.pop();
-                let place = self
+                let (place, span) = self
                     .places
                     .pop()
                     .expect("a table field's place is prepared first");
                 let f = self.f();
-                f.store(place, &mut value);
+                f.store(place, &mut value, span);
                 f.free = saved;
             }
             Task::ConstructorEnd => self.constructor_end(),
-            Task::FString(parts) => self.fstring(parts),
+            Task::FString { parts, span } => self.fstring(parts, span),
             Task::FStringPart { parts, at } => self.fstring_part(parts, at),
             Task::FStringField { field } => self.fstring_field(field),
-            Task::FStringFormat { register } => {
+            Task::FStringFormat { register, span } => {
                 let mut spec = self.pop();
                 let f = self.f();
                 let spec = f.put_next(&mut spec);
-                f.emit(Instruction::Format {
-                    dst: register,
-                    value: register,
-                    spec,
-                });
+                f.emit_at(
+                    Instruction::Format {
+                        dst: register,
+                        value: register,
+                        spec,
+                    },
+                    span,
+                );
                 f.free_register(spec);
             }
             Task::FStringEnd => {
@@ -809,12 +950,16 @@ impl Generator<'_> {
                 let fstring = self.fstrings.pop().expect("an f-string is open");
                 let count = u8::try_from(fstring.count).unwrap_or(u8::MAX);
                 let f = self.f();
-                f.emit(Instruction::Join {
-                    first: fstring.base,
-                    count,
-                });
+                f.emit_at(
+                    Instruction::Join {
+                        first: fstring.base,
+                        count,
+                    },
+                    fstring.span,
+                );
                 f.free = fstring.base + 1;
-                self.values.push(Exp::new(Kind::Fixed(fstring.base)));
+                self.values
+                    .push(Exp::new(Kind::Fixed(fstring.base), fstring.span));
             }
         }
         Ok(())
@@ -824,6 +969,7 @@ impl Generator<'_> {
 /// Stores the positional values waiting in registers into the constructor `c`'s table or list:
 /// `count` of them, or every value up to the top for 0, as PUC-Rio's `luaK_setlist` does.
 fn store_pending(f: &mut Function, c: &mut Constructor, count: u8) {
+    f.span = c.span;
     match c.building {
         Building::Table => {
             f.emit(Instruction::SetList {
@@ -924,6 +1070,21 @@ impl Generator<'_> {
         tokens.get(at).map_or(start, |token| token.span.end)
     }
 
+    /// Returns the span of the token that starts at `at`, or else of the one that ends there, or
+    /// else the empty span at `at`: the token, such as an `end`, where a block's own code is.
+    fn token_span(&self, at: u32) -> ByteRange {
+        let tokens = self.lexed.tokens();
+        let next = tokens.partition_point(|token| token.span.start < at);
+        let starting = tokens.get(next).filter(|token| token.span.start == at);
+        let ending = next
+            .checked_sub(1)
+            .and_then(|last| tokens.get(last))
+            .filter(|token| token.span.end == at);
+        starting
+            .or(ending)
+            .map_or(ByteRange { start: at, end: at }, |token| range(token.span))
+    }
+
     /// Returns where the last token of a statement that ends at `end` starts, such as its `end`.
     fn last_token_start(&self, end: u32) -> u32 {
         let tokens = self.lexed.tokens();
@@ -949,17 +1110,21 @@ impl Generator<'_> {
         }
     }
 
-    /// Returns the descriptor of the string `text`.
-    fn string(&self, text: Bytes) -> Exp {
-        Exp::new(Kind::Const(Constant::String(Box::from(&self.tree[text]))))
+    /// Returns the descriptor of the string `text`, at `span`.
+    fn string(&self, text: Bytes, span: ByteRange) -> Exp {
+        Exp::new(
+            Kind::Const(Constant::String(Box::from(&self.tree[text]))),
+            span,
+        )
     }
 
-    /// Leaves `place` as an assignment's target, if `target` says so, or as an expression's value.
-    fn place(&mut self, place: Place, target: bool) {
+    /// Leaves `place`, at `span`, as an assignment's target, if `target` says so, or as an
+    /// expression's value.
+    fn place(&mut self, place: Place, target: bool, span: ByteRange) {
         if target {
-            self.places.push(place);
+            self.places.push((place, span));
         } else {
-            self.values.push(Exp::new(Kind::Var(place)));
+            self.values.push(Exp::new(Kind::Var(place), span));
         }
     }
 
@@ -1048,62 +1213,67 @@ impl Generator<'_> {
         }
     }
 
-    /// Returns the descriptor of a read of what `binding` binds: a variable, which a
-    /// `CHECKASSIGNED` follows where it may be unassigned; a constant's value; or the running
-    /// closure.
-    fn read_binding(&mut self, binding: Binding) -> Exp {
+    /// Returns the descriptor of a read of what `binding` binds, by the name at `span`: a variable,
+    /// which a `CHECKASSIGNED` follows where it may be unassigned; a constant's value; or the
+    /// running closure.
+    fn read_binding(&mut self, binding: Binding, span: ByteRange) -> Exp {
         let resolution = self.resolution;
         match (variable(binding), binding) {
             (Some(place), _) => {
-                let mut e = Exp::new(Kind::Var(self.slot(place)));
+                let mut e = Exp::new(Kind::Var(self.slot(place)), span);
                 if place.check {
                     let f = self.f();
                     let src = f.put_any(&mut e);
                     let name = f.name_operand(&resolution[place.var].name);
-                    f.emit(Instruction::CheckAssigned { src, name });
+                    f.emit_at(Instruction::CheckAssigned { src, name }, span);
                 }
                 e
             }
-            (None, Binding::Constant(var)) => Exp::new(Kind::Const(
-                resolution
-                    .constant(var)
-                    .cloned()
-                    .expect("a constant local has a value"),
-            )),
+            (None, Binding::Constant(var)) => Exp::new(
+                Kind::Const(
+                    resolution
+                        .constant(var)
+                        .cloned()
+                        .expect("a constant local has a value"),
+                ),
+                span,
+            ),
             (None, _) => {
-                let pc = self.f().emit(Instruction::LoadSelf { dst: 0 });
-                Exp::new(Kind::Reloc(pc))
+                let pc = self.f().emit_at(Instruction::LoadSelf { dst: 0 }, span);
+                Exp::new(Kind::Reloc(pc), span)
             }
         }
     }
 
-    /// Returns the descriptor of a read of the name `text`, whose token starts where `span` does.
+    /// Returns the descriptor of a read of the name `text`, whose token is at `span`.
     fn read_name(&mut self, span: Span, text: Bytes) -> Exp {
         match self.meaning(span) {
-            Meaning::Bound(binding) => self.read_binding(binding),
-            Meaning::Global { env } => Exp::new(Kind::Var(self.global(env, text))),
+            Meaning::Bound(binding) => self.read_binding(binding, range(span)),
+            Meaning::Global { env } => {
+                Exp::new(Kind::Var(self.global(env, text, span)), range(span))
+            }
         }
     }
 
-    /// Returns the global named `text`: the field of `_ENV`, which `env` binds, as PUC-Rio's
-    /// `buildglobal` gives it.
-    fn global(&mut self, env: Binding, text: Bytes) -> Place {
-        let mut env = self.read_binding(env);
-        let mut key = self.string(text);
+    /// Returns the global named `text`, whose token is at `span`: the field of `_ENV`, which `env`
+    /// binds, as PUC-Rio's `buildglobal` gives it.
+    fn global(&mut self, env: Binding, text: Bytes, span: Span) -> Place {
+        let mut env = self.read_binding(env, range(span));
+        let mut key = self.string(text, range(span));
         let f = self.f();
         let table = f.table(&mut env);
         f.indexed(table, &mut key)
     }
 
-    /// Returns the variable that a store into the name `text`, whose token starts where `span`
-    /// does, writes: a local, an upvalue, or a global.
+    /// Returns the variable that a store into the name `text`, whose token is at `span`, writes: a
+    /// local, an upvalue, or a global.
     fn assigned(&mut self, span: Span, text: Bytes) -> Place {
         match self.meaning(span) {
             // The resolver refuses a store into a constant, and the running closure is only read.
             Meaning::Bound(binding) => {
                 variable(binding).map_or(Place::Local(0), |place| self.slot(place))
             }
-            Meaning::Global { env } => self.global(env, text),
+            Meaning::Global { env } => self.global(env, text, span),
         }
     }
 
@@ -1130,12 +1300,16 @@ impl Generator<'_> {
         let tree = self.tree;
         let stat = tree[id];
         let line = self.line(stat.span.start);
+        let span = range(stat.span);
         self.after = stat.span.end;
-        self.f().line = line;
+        let f = self.f();
+        f.line = line;
+        // The code a statement emits on its own, such as a `goto`'s, takes the statement's span.
+        f.span = span;
         match stat.kind {
             StatKind::Assign { targets, values } => {
                 let base = self.places.len();
-                self.tasks.push(Task::AssignValues { values, base });
+                self.tasks.push(Task::AssignValues { values, base, span });
                 for &target in tree[targets].iter().rev() {
                     self.tasks.push(Task::Target { target, base });
                 }
@@ -1143,7 +1317,7 @@ impl Generator<'_> {
             }
             StatKind::Call(call) => {
                 self.tasks.push(Task::CallStatement);
-                self.call(call);
+                self.call(call, span);
                 return Ok(());
             }
             StatKind::Do(body) => {
@@ -1166,6 +1340,7 @@ impl Generator<'_> {
                 self.tasks.push(Task::FunctionBody {
                     id: function,
                     line_defined: line,
+                    span,
                 });
                 return Ok(());
             }
@@ -1182,22 +1357,24 @@ impl Generator<'_> {
                 self.tasks.push(Task::FunctionBody {
                     id: function,
                     line_defined: self.line(start),
+                    span,
                 });
                 return Ok(());
             }
             StatKind::GlobalFunction { name, function } => {
                 let place = self.assigned(name.span, name.text);
-                self.places.push(place);
+                self.places.push((place, range(name.span)));
                 self.tasks.push(Task::StoreGlobalFunction { name, line });
                 self.tasks.push(Task::FunctionBody {
                     id: function,
                     line_defined: self.line(tree[function].span.start),
+                    span,
                 });
                 return Ok(());
             }
             StatKind::Local { names, values } => return self.local(names, values, stat.span),
             StatKind::Global { names, values } => {
-                self.global_declaration(names, values);
+                self.global_declaration(names, values, span);
                 return Ok(());
             }
             // A label emits no code, and `Task::Labels` puts each run of labels, which
@@ -1218,6 +1395,7 @@ impl Generator<'_> {
                             first,
                             values: list.len(),
                             after: tree[*last].span.end,
+                            span,
                         },
                     ),
                 }
@@ -1365,9 +1543,12 @@ impl Generator<'_> {
         } = self.open_if();
         let next = tree[branches].get(at + 1);
         if next.is_some() || else_body.is_some() {
-            let line = self.line_before(self.branch_end(tree[branches][at]));
+            let branch_end = self.branch_end(tree[branches][at]);
+            let line = self.line_before(branch_end);
+            let span = self.token_span(branch_end);
             let f = self.f();
             f.line = line;
+            f.span = span;
             let jump = f.jump();
             f.concat(&mut escape, Some(jump));
             self.ifs
@@ -1441,9 +1622,11 @@ impl Generator<'_> {
     fn while_end(&mut self, end: u32, start: usize, exit: Option<usize>) -> Result<(), Stop> {
         let at_end = self.last_token_start(end);
         let line = self.line_before(at_end);
+        let span = self.token_span(at_end);
         self.after = at_end;
         let f = self.f();
         f.line = line;
+        f.span = span;
         f.jump_to(start);
         self.checkpoint()?;
         let closed = self.close_block(self.line(end), end);
@@ -1458,7 +1641,9 @@ impl Generator<'_> {
     fn repeat_end(&mut self, condition: ExprId, end: u32, start: usize) -> Result<(), Stop> {
         let value = self.pop();
         let mut exit = self.condition(value, condition);
+        let span = range(self.tree[condition].span);
         let f = self.f();
+        f.span = span;
         if f.block_captured() {
             let out = f.jump();
             f.patch_to_here(exit);
@@ -1505,15 +1690,20 @@ impl Generator<'_> {
             ForKind::Numeric { name, stop, step } => {
                 let last = step.unwrap_or(stop);
                 let at_do = self.next_token(tree[last].span.end);
+                let span = ByteRange {
+                    start: open.span.start,
+                    end: tree[last].span.end,
+                };
                 self.after = at_do;
                 if step.is_none() {
                     let stop_line = self.line(tree[stop].span.end);
                     let f = self.f();
                     f.line = stop_line;
-                    f.put_next(&mut Exp::new(Kind::Const(Constant::Integer(1))));
+                    f.put_next(&mut Exp::new(Kind::Const(Constant::Integer(1)), span));
                 }
                 self.for_state(2)?;
                 let header = ForHeader {
+                    span,
                     at_do,
                     line: self.line(open.span.start),
                     base: open.base,
@@ -1528,9 +1718,13 @@ impl Generator<'_> {
                     .zip(given.last())
                     .expect("a generic `for` loop has a value");
                 let at_do = self.next_token(tree[last_value].span.end);
+                let span = ByteRange {
+                    start: open.span.start,
+                    end: tree[last_value].span.end,
+                };
                 self.after = at_do;
                 let mut last = self.pop();
-                self.adjust(4, given.len(), &mut last);
+                self.adjust(4, given.len(), &mut last, span);
                 self.for_state(3)?;
                 let f = self.f();
                 f.mark_to_be_closed();
@@ -1539,6 +1733,7 @@ impl Generator<'_> {
                 f.check_stack(2);
                 let names = &tree[names];
                 let header = ForHeader {
+                    span,
                     at_do,
                     // The line PUC-Rio has read to once it has read the first token after `in`.
                     line: self.line(self.token_end(tree[first].span.start)),
@@ -1574,6 +1769,7 @@ impl Generator<'_> {
         let tree = self.tree;
         let resolution = self.resolution;
         let ForHeader {
+            span,
             at_do,
             base,
             results,
@@ -1585,10 +1781,13 @@ impl Generator<'_> {
         let do_line = self.line(after_do);
         let f = self.f();
         f.line = do_line;
-        let prep = f.emit(match results {
-            Some(_) => Instruction::TForPrep { base, skip: 0 },
-            None => Instruction::ForPrep { base, skip: 0 },
-        });
+        let prep = f.emit_at(
+            match results {
+                Some(_) => Instruction::TForPrep { base, skip: 0 },
+                None => Instruction::ForPrep { base, skip: 0 },
+            },
+            span,
+        );
         // Both preps free the register of the loop's last value, which its first variable takes,
         // as PUC-Rio's `forbody` frees it.
         f.free = f.active;
@@ -1624,6 +1823,7 @@ impl Generator<'_> {
             .span
             .end;
         let ForHeader {
+            span,
             line,
             base,
             results,
@@ -1632,6 +1832,7 @@ impl Generator<'_> {
         let at_end = self.last_token_start(end);
         let closed = self.close_block(self.line_before(at_end), at_end);
         let f = self.f();
+        f.span = span;
         let here = f.label();
         let skip = f.loop_distance(prep, here);
         match results {
@@ -1677,15 +1878,17 @@ impl Generator<'_> {
         let src = f.register(var);
         f.mark_to_be_closed();
         f.line = line;
-        f.emit(Instruction::Tbc { src });
+        f.emit_at(Instruction::Tbc { src }, range(name.name.span));
     }
 
     /// Closes the innermost block, as PUC-Rio's `leaveblock` does once its last token used ends
-    /// on `line` and its next starts at `at`.
+    /// on `line` and its next starts at `at`. Its `CLOSE` takes the span of the token at `at`.
     fn close_block(&mut self, line: u32, at: u32) -> Result<(), Stop> {
         self.after = at;
+        let span = self.token_span(at);
         let f = self.f();
         f.line = line;
+        f.span = span;
         f.close_block(true).map_err(|error| jump_error(error, line))
     }
 
@@ -1722,15 +1925,16 @@ impl Generator<'_> {
                     names,
                     values: given.len(),
                     after: span.end,
+                    span: range(span),
                 },
             );
         }
         Ok(())
     }
 
-    /// Compiles a `global` declaration of `names`, which stores `values` if it has any, as
-    /// PUC-Rio's `initglobal` does.
-    fn global_declaration(&mut self, names: List<AttName>, values: List<ExprId>) {
+    /// Compiles a `global` declaration at `span` of `names`, which stores `values` if it has any,
+    /// as PUC-Rio's `initglobal` does.
+    fn global_declaration(&mut self, names: List<AttName>, values: List<ExprId>, span: ByteRange) {
         let tree = self.tree;
         let given = &tree[values];
         let Some(first) = given.first() else {
@@ -1738,7 +1942,7 @@ impl Generator<'_> {
         };
         for name in &tree[names] {
             let place = self.assigned(name.name.span, name.name.text);
-            self.places.push(place);
+            self.places.push((place, range(name.name.span)));
         }
         // PUC-Rio checks each global on the line of the token after the `=`.
         let line = self.line(tree[*first].span.start);
@@ -1748,43 +1952,46 @@ impl Generator<'_> {
                 names,
                 values: given.len(),
                 line,
+                span,
             },
         );
     }
 
     /// Returns the variable that a function statement named `path`, and `method` after it,
-    /// stores into, as PUC-Rio's `funcname` finds it.
-    fn function_name(&mut self, path: &[Name], method: Option<Name>) -> Place {
+    /// stores into, as PUC-Rio's `funcname` finds it, with the span of the whole name.
+    fn function_name(&mut self, path: &[Name], method: Option<Name>) -> (Place, ByteRange) {
         let (first, rest) = path
             .split_first()
             .expect("a function statement's name has a part");
         if rest.is_empty() && method.is_none() {
-            return self.assigned(first.span, first.text);
+            return (self.assigned(first.span, first.text), range(first.span));
         }
         let mut e = self.read_name(first.span, first.text);
         let mut place = Place::Local(0);
         for name in rest.iter().chain(method.as_ref()) {
-            let mut key = self.string(name.text);
+            let mut key = self.string(name.text, range(name.span));
             let f = self.f();
             let table = f.table(&mut e);
             place = f.indexed(table, &mut key);
-            e = Exp::new(Kind::Var(place));
+            e = Exp::new(Kind::Var(place), from_to(e.span, range(name.span)));
         }
-        place
+        (place, e.span)
     }
 
     /// Resolves an assignment's target, whose places start at `base`.
     fn target(&mut self, target: Target, base: usize) {
+        let span = range(target.span);
         match target.kind {
             TargetKind::Name(text) => {
                 let place = self.assigned(target.span, text);
-                self.check_conflict(place, base);
-                self.places.push(place);
+                self.check_conflict(place, base, span);
+                self.places.push((place, span));
             }
             TargetKind::Field { object, field } => {
                 self.tasks.push(Task::Field {
                     field,
                     target: true,
+                    span,
                 });
                 self.tasks.push(Task::Expr(object));
             }
@@ -1792,16 +1999,18 @@ impl Generator<'_> {
                 self.tasks.push(Task::IndexKey {
                     index,
                     target: true,
+                    span,
                 });
                 self.tasks.push(Task::Expr(object));
             }
         }
     }
 
-    /// Saves the local or upvalue `place`, which an assignment stores into, in a register of its
-    /// own when a target before it in the assignment, from `base` in the places, indexes it, so
-    /// that target uses the value from before the assignment, as PUC-Rio's `check_conflict` does.
-    fn check_conflict(&mut self, place: Place, base: usize) {
+    /// Saves the local or upvalue `place`, which an assignment stores into at `span`, in a
+    /// register of its own when a target before it in the assignment, from `base` in the places,
+    /// indexes it, so that target uses the value from before the assignment, as PUC-Rio's
+    /// `check_conflict` does.
+    fn check_conflict(&mut self, place: Place, base: usize, span: ByteRange) {
         let extra = self.current().free;
         let save = match place {
             Place::Local(src) => Instruction::Move { dst: extra, src },
@@ -1812,7 +2021,7 @@ impl Generator<'_> {
             _ => return,
         };
         let mut conflict = false;
-        for earlier in &mut self.places[base..] {
+        for (earlier, _) in &mut self.places[base..] {
             match *earlier {
                 Place::UpvalueField { table, key } => {
                     if place == Place::Upvalue(table) {
@@ -1839,37 +2048,38 @@ impl Generator<'_> {
         }
         if conflict {
             let f = self.f();
-            f.emit(save);
+            f.emit_at(save, span);
             f.reserve(1);
         }
     }
 
-    /// Stores an assignment's values, `values` of them, the last on top, into its targets, from
-    /// `base` in the places, as PUC-Rio's `restassign` does: the last target first.
-    fn assign(&mut self, base: usize, values: usize) {
+    /// Stores the values, `values` of them, the last on top, of the assignment at `span` into its
+    /// targets, from `base` in the places, as PUC-Rio's `restassign` does: the last target first.
+    fn assign(&mut self, base: usize, values: usize, span: ByteRange) {
         let mut last = self.pop();
         let targets = self.places.len() - base;
         if values == targets {
-            let place = self.places.pop().expect("an assignment has a target");
+            let (place, target) = self.places.pop().expect("an assignment has a target");
             let f = self.f();
             f.discharge_vars(&mut last);
-            f.store(place, &mut last);
+            f.store(place, &mut last, target);
         } else {
-            self.adjust(targets, values, &mut last);
+            self.adjust(targets, values, &mut last, span);
         }
         while self.places.len() > base {
-            let place = self
+            let (place, target) = self
                 .places
                 .pop()
                 .expect("an assignment's targets are its places");
-            self.store_top(place);
+            self.store_top(place, target);
         }
     }
 
     /// Adjusts a list of `values` values, the last of which is `e`, to `variables` values in
     /// registers, as PUC-Rio's `adjust_assign` does: a last call or `...` gives the values
-    /// missing, `nil` fills them in otherwise, and the values too many are dropped.
-    fn adjust(&mut self, variables: usize, values: usize, e: &mut Exp) {
+    /// missing, `nil` fills them in otherwise, with the span `span` of the statement, and the
+    /// values too many are dropped.
+    fn adjust(&mut self, variables: usize, values: usize, e: &mut Exp, span: ByteRange) {
         let more = variables.saturating_sub(values);
         let fewer = values.saturating_sub(variables);
         let f = self.f();
@@ -1882,6 +2092,7 @@ impl Generator<'_> {
                 f.put_next(e);
             }
             if more > 0 {
+                f.span = span;
                 f.load_nil(f.free, u8::try_from(more).unwrap_or(u8::MAX));
             }
         }
@@ -1894,51 +2105,54 @@ impl Generator<'_> {
         }
     }
 
-    /// Stores the value in the last register taken into `place`, and frees that register, as
-    /// PUC-Rio's `storevartop` does.
-    fn store_top(&mut self, place: Place) {
+    /// Stores the value in the last register taken into `place`, whose target is at `span`, and
+    /// frees that register, as PUC-Rio's `storevartop` does.
+    fn store_top(&mut self, place: Place, span: ByteRange) {
         let f = self.f();
-        let mut top = Exp::new(Kind::Fixed(f.free.saturating_sub(1)));
-        f.store(place, &mut top);
+        let mut top = Exp::new(Kind::Fixed(f.free.saturating_sub(1)), span);
+        f.store(place, &mut top, span);
     }
 
     /// Checks that the global `name` has no value yet, on `line`, before a `global` declaration or
-    /// a `global function` assigns it, as PUC-Rio's `checkglobal` does.
+    /// a `global function` assigns it, as PUC-Rio's `checkglobal` does. The check takes the span
+    /// of the name.
     fn check_global(&mut self, name: Name, line: u32) {
         let tree = self.tree;
         let place = self.assigned(name.span, name.text);
+        let span = range(name.span);
         let f = self.f();
-        let mut value = Exp::new(Kind::Var(place));
+        let mut value = Exp::new(Kind::Var(place), span);
         let src = f.put_any(&mut value);
         f.fix_line(line);
         let name = f.name_operand(&tree[name.text]);
-        f.emit(Instruction::CheckGlobal { src, name });
+        f.emit_at(Instruction::CheckGlobal { src, name }, span);
         f.fix_line(line);
         f.free_exp(&value);
     }
 
-    /// Checks and stores the values of a `global` declaration of `names`, `values` of them with
-    /// the last on top, into their places, the last first, on `line`.
-    fn store_globals(&mut self, names: List<AttName>, values: usize, line: u32) {
+    /// Checks and stores the values of a `global` declaration at `span` of `names`, `values` of
+    /// them with the last on top, into their places, the last first, on `line`.
+    fn store_globals(&mut self, names: List<AttName>, values: usize, line: u32, span: ByteRange) {
         let tree = self.tree;
         let declared = &tree[names];
         let mut last = self.pop();
-        self.adjust(declared.len(), values, &mut last);
+        self.adjust(declared.len(), values, &mut last, span);
         for name in declared.iter().rev() {
             self.check_global(name.name, line);
-            let place = self
+            let (place, target) = self
                 .places
                 .pop()
                 .expect("a global's place is resolved first");
-            self.store_top(place);
+            self.store_top(place, target);
         }
     }
 
     /// Returns the values of a `return`, `values` of them with the last on top, from the register
     /// `first`, as PUC-Rio's `retstat` does: a call alone becomes a tail call, unless the
     /// `return` is in the scope of a `<close>` variable, which must close after the call returns.
-    /// For 255 values or more, which `RETURN` can't count, it records [`Limit::Returns`].
-    fn return_values(&mut self, first: u8, values: usize, after: u32) {
+    /// For 255 values or more, which `RETURN` can't count, it records [`Limit::Returns`]. The
+    /// return takes `span`, the statement's.
+    fn return_values(&mut self, first: u8, values: usize, after: u32, span: ByteRange) {
         self.after = after;
         let mut last = self.pop();
         let f = self.f();
@@ -1964,7 +2178,7 @@ impl Generator<'_> {
                 values: operand,
             }
         };
-        f.emit(instruction);
+        f.emit_at(instruction, span);
     }
 
     // Expressions.
@@ -1974,6 +2188,7 @@ impl Generator<'_> {
     fn expression(&mut self, id: ExprId) {
         let tree = self.tree;
         let expr = tree[id];
+        let span = range(expr.span);
         self.after = expr.span.end;
         let line = self.line(expr.span.end);
         self.f().line = line;
@@ -1993,7 +2208,7 @@ impl Generator<'_> {
                     },
                     _ => Instruction::Vararg { dst: 0, results: 1 },
                 };
-                Kind::Vararg(f.emit(instruction))
+                Kind::Vararg(f.emit_at(instruction, span))
             }
             ExprKind::Name(text) => {
                 let value = self.read_name(expr.span, text);
@@ -2009,6 +2224,7 @@ impl Generator<'_> {
                 self.tasks.push(Task::Field {
                     field,
                     target: false,
+                    span,
                 });
                 self.tasks.push(Task::Expr(object));
                 return;
@@ -2017,12 +2233,13 @@ impl Generator<'_> {
                 self.tasks.push(Task::IndexKey {
                     index,
                     target: false,
+                    span,
                 });
                 self.tasks.push(Task::Expr(object));
                 return;
             }
             ExprKind::Call(call) => {
-                self.call(call);
+                self.call(call, span);
                 return;
             }
             ExprKind::Binary {
@@ -2035,6 +2252,7 @@ impl Generator<'_> {
                     operator,
                     line: self.line(operator_span.start),
                     right,
+                    span,
                 });
                 self.tasks.push(Task::Expr(left));
                 return;
@@ -2043,13 +2261,14 @@ impl Generator<'_> {
                 self.tasks.push(Task::Unary {
                     operator,
                     line: self.line(expr.span.start),
+                    span,
                 });
                 self.tasks.push(Task::Expr(operand));
                 return;
             }
             ExprKind::Compare { first, rest } => {
                 self.chains.push(None);
-                self.tasks.push(Task::CompareRight { rest, at: 0 });
+                self.tasks.push(Task::CompareRight { rest, at: 0, span });
                 self.tasks.push(Task::Expr(first));
                 return;
             }
@@ -2061,6 +2280,7 @@ impl Generator<'_> {
                 self.tasks.push(Task::ConditionTest {
                     then_value,
                     else_value,
+                    span,
                 });
                 self.tasks.push(Task::Expr(condition));
                 return;
@@ -2070,11 +2290,12 @@ impl Generator<'_> {
                 self.tasks.push(Task::FunctionBody {
                     id: function,
                     line_defined: self.line(tree[function].span.start),
+                    span,
                 });
                 return;
             }
             ExprKind::Table(fields) => {
-                self.begin_constructor(Building::Table);
+                self.begin_constructor(Building::Table, span);
                 self.tasks.push(Task::ConstructorEnd);
                 if !tree[fields].is_empty() {
                     self.tasks.push(Task::TableField { fields, at: 0 });
@@ -2087,7 +2308,7 @@ impl Generator<'_> {
                 } else {
                     Building::Tuple
                 };
-                self.begin_constructor(building);
+                self.begin_constructor(building, span);
                 self.tasks.push(Task::ConstructorEnd);
                 if !tree[items].is_empty() {
                     self.tasks.push(Task::ListItem { items, at: 0 });
@@ -2095,18 +2316,18 @@ impl Generator<'_> {
                 return;
             }
             ExprKind::FString(parts) => {
-                self.tasks.push(Task::FString(parts));
+                self.tasks.push(Task::FString { parts, span });
                 return;
             }
         };
-        self.values.push(Exp::new(kind));
+        self.values.push(Exp::new(kind, span));
     }
 
-    /// Pushes the tasks that compile `call`.
-    fn call(&mut self, call: Call) {
+    /// Pushes the tasks that compile `call`, whose span is `span`.
+    fn call(&mut self, call: Call, span: ByteRange) {
         match call {
             Call::Function { callee, args } => {
-                self.tasks.push(Task::CallBase { args });
+                self.tasks.push(Task::CallBase { args, span });
                 self.tasks.push(Task::Expr(callee));
             }
             Call::Method {
@@ -2114,15 +2335,15 @@ impl Generator<'_> {
                 method,
                 args,
             } => {
-                self.tasks.push(Task::Method { method, args });
+                self.tasks.push(Task::Method { method, args, span });
                 self.tasks.push(Task::Expr(object));
             }
         }
     }
 
-    /// Emits a call whose arguments are `args`, with the last on top, as PUC-Rio's `funcargs`
-    /// does: one result, unless the code that uses it asks for another count.
-    fn call_end(&mut self, args: Args) {
+    /// Emits a call at `span` whose arguments are `args`, with the last on top, as PUC-Rio's
+    /// `funcargs` does: one result, unless the code that uses it asks for another count.
+    fn call_end(&mut self, args: Args, span: ByteRange) {
         self.after = args.span.end;
         let line = self.line(args.span.start);
         let mut last = self.pop();
@@ -2140,33 +2361,39 @@ impl Generator<'_> {
             }
             f.free - base
         };
-        let pc = f.emit(Instruction::Call {
-            func: base,
-            args: count,
-            results: 2,
-        });
+        let pc = f.emit_at(
+            Instruction::Call {
+                func: base,
+                args: count,
+                results: 2,
+            },
+            span,
+        );
         f.fix_line(line);
         f.free = base + 1;
-        self.values.push(Exp::new(Kind::Call { pc, base }));
+        self.values.push(Exp::new(Kind::Call { pc, base }, span));
     }
 
-    /// Emits the comparison `at` of a chain, on the two operands on top. Each comparison but the
-    /// last jumps out of the chain when it is false, and its right operand, evaluated once, stays
-    /// for the next, as the left one; the last leaves the chain's descriptor.
-    fn compare(&mut self, rest: List<Comparison>, at: usize) {
+    /// Emits the comparison `at` of the chain at `span`, on the two operands on top. Each
+    /// comparison but the last jumps out of the chain when it is false, and its right operand,
+    /// evaluated once, stays for the next, as the left one; the last leaves the chain's
+    /// descriptor. Each comparison takes the span from its left operand to its right one.
+    fn compare(&mut self, rest: List<Comparison>, at: usize, span: ByteRange) {
         let tree = self.tree;
         let comparisons = &tree[rest];
         let operator = comparisons[at].operator;
         let mut right = self.pop();
         let left = self.pop();
         let mut chain = self.chains.pop().expect("a chain of comparisons is open");
+        let one = from_to(left.span, right.span);
         let f = self
             .functions
             .last_mut()
             .expect("code is generated in a function");
         if at + 1 == comparisons.len() {
-            let mut result = f.compare(operator, left, right);
+            let mut result = f.compare(operator, left, right, one);
             f.concat(&mut result.f, chain);
+            result.span = span;
             self.values.push(result);
             return;
         }
@@ -2175,24 +2402,31 @@ impl Generator<'_> {
         } else {
             None
         };
-        let mut result = f.compare(operator, left, right.clone());
+        let mut result = f.compare(operator, left, right.clone(), one);
         f.go_if_true(&mut result);
         f.concat(&mut chain, result.f);
         // The comparison freed a temporary right operand; it goes back to the lowest free
         // register, which the left operand may have used.
         if let Some(register) = kept.filter(|&register| register >= f.active) {
             if f.free < register {
-                f.emit(Instruction::Move {
-                    dst: f.free,
-                    src: register,
-                });
+                f.emit_at(
+                    Instruction::Move {
+                        dst: f.free,
+                        src: register,
+                    },
+                    right.span,
+                );
             }
-            right = Exp::new(Kind::Fixed(f.free));
+            right = Exp::new(Kind::Fixed(f.free), right.span);
             f.reserve(1);
         }
         self.chains.push(chain);
         self.values.push(right);
-        self.tasks.push(Task::CompareRight { rest, at: at + 1 });
+        self.tasks.push(Task::CompareRight {
+            rest,
+            at: at + 1,
+            span,
+        });
     }
 
     // Functions.
@@ -2200,13 +2434,15 @@ impl Generator<'_> {
     /// Starts a function's code: makes its builder, with its upvalues taken from the function
     /// being built, and brings its parameters, the register for its extra arguments, the register
     /// of its running closure, and its function-wide locals into scope, as PUC-Rio's `open_func`
-    /// and `parlist` do. The `)` after its parameters is at `close`.
+    /// and `parlist` do. The `)` after its parameters is at `close`, and the code that starts it
+    /// takes `span`, the function's own.
     fn begin_function(
         &mut self,
         line_defined: u32,
         scope: &FunctionScope,
         extra: Extra,
         close: u32,
+        span: ByteRange,
     ) -> Result<(), Stop> {
         let resolution = self.resolution;
         let tree = self.tree;
@@ -2233,6 +2469,7 @@ impl Generator<'_> {
             .collect();
         let mut function = Function::new(line_defined, upvalues, names, self.caps);
         function.line = self.line(close);
+        function.span = span;
         function.open_block(BlockKind::Plain);
         self.functions.push(function);
         // PUC-Rio brings the parameters into scope once it has read the `)` after them.
@@ -2287,15 +2524,20 @@ impl Generator<'_> {
     }
 
     /// Opens the function body `id`, which starts on `line_defined`, and pushes the tasks that
-    /// compile its statements and close it.
-    fn open_function(&mut self, id: FunctionId, line_defined: u32) -> Result<(), Stop> {
+    /// compile its statements and close it, making its closure at `span`.
+    fn open_function(
+        &mut self,
+        id: FunctionId,
+        line_defined: u32,
+        span: ByteRange,
+    ) -> Result<(), Stop> {
         let resolution = self.resolution;
         let tree = self.tree;
         let function = tree[id];
         let scope = resolution
             .function(id)
             .expect("the resolution has a scope for each function body");
-        self.tasks.push(Task::CloseFunction { id });
+        self.tasks.push(Task::CloseFunction { id, span });
         self.push_statements(function.body, false);
         let extra = match function.vararg {
             None => Extra::None,
@@ -2308,20 +2550,23 @@ impl Generator<'_> {
             .iter()
             .find(|token| token.kind == TokenKind::RightParen)
             .map_or(function.span.start, |token| token.span.start);
-        self.begin_function(line_defined, scope, extra, close)
+        self.begin_function(line_defined, scope, extra, close, range(function.span))
     }
 
     /// Ends the function body `id`, and makes its closure in the next free register of the
-    /// function around it, as PUC-Rio's `close_func` and `codeclosure` do.
+    /// function around it, as PUC-Rio's `close_func` and `codeclosure` do. The function's last
+    /// return takes the span of its `end`, and the closure `closure`, the span of the expression or
+    /// the statement that makes it.
     ///
     /// PUC-Rio makes the closure before it joins the body's `goto` statements to their labels, so
     /// a limit the closure passes comes before an error in the body's jumps.
-    fn close_function(&mut self, id: FunctionId) -> Result<(), Stop> {
+    fn close_function(&mut self, id: FunctionId, closure: ByteRange) -> Result<(), Stop> {
         let span = self.tree[id].span;
         let line = self.line(span.end);
+        let end = self.token_span(self.last_token_start(span.end));
         let mut child = self.functions.pop().expect("a function body is open");
         child.line = line;
-        child.emit(Instruction::Return0);
+        child.emit_at(Instruction::Return0, end);
         // PUC-Rio joins the body's `goto` statements once it has read the `end`.
         self.after = span.end;
         let closed = child.close_block(false);
@@ -2335,11 +2580,14 @@ impl Generator<'_> {
         let f = self.f();
         f.line = line;
         let index = f.add_child(prototype);
-        let pc = f.emit(Instruction::Closure {
-            dst: 0,
-            child: index,
-        });
-        let mut closure = Exp::new(Kind::Reloc(pc));
+        let pc = f.emit_at(
+            Instruction::Closure {
+                dst: 0,
+                child: index,
+            },
+            closure,
+        );
+        let mut closure = Exp::new(Kind::Reloc(pc), closure);
         f.put_next(&mut closure);
         self.values.push(closure);
         closed
@@ -2347,26 +2595,30 @@ impl Generator<'_> {
 
     // Constructors.
 
-    /// Opens a constructor of `building`: emits the instruction that makes the table or the list,
-    /// whose sizes are set at its end, in the next free register.
-    fn begin_constructor(&mut self, building: Building) {
+    /// Opens a constructor of `building` at `span`: emits the instruction that makes the table or
+    /// the list, whose sizes are set at its end, in the next free register.
+    fn begin_constructor(&mut self, building: Building, span: ByteRange) {
         let f = self.f();
         let register = f.free;
-        let pc = f.emit(match building {
-            Building::Table => Instruction::NewTable {
-                dst: register,
-                array: 0,
-                hash: 0,
+        let pc = f.emit_at(
+            match building {
+                Building::Table => Instruction::NewTable {
+                    dst: register,
+                    array: 0,
+                    hash: 0,
+                },
+                Building::List | Building::Tuple => Instruction::NewList {
+                    dst: register,
+                    capacity: 0,
+                },
             },
-            Building::List | Building::Tuple => Instruction::NewList {
-                dst: register,
-                capacity: 0,
-            },
-        });
+            span,
+        );
         f.reserve(1);
         let batch = batch(f.free);
         self.constructors.push(Constructor {
             building,
+            span,
             pc,
             register,
             stored: 0,
@@ -2400,21 +2652,23 @@ impl Generator<'_> {
                 self.tasks.push(Task::Expr(value));
             }
             TableField::Named { name, value } => {
-                let mut key = self.string(name.text);
+                let mut key = self.string(name.text, range(name.span));
                 let constructor = self.constructor();
                 constructor.named += 1;
                 let register = constructor.register;
                 let f = self.f();
                 let saved = f.free;
                 let place = f.indexed(Table::Register(register), &mut key);
-                self.places.push(place);
+                let span = from_to(range(name.span), range(tree[value].span));
+                self.places.push((place, span));
                 self.tasks.push(Task::TableStore { saved });
                 self.tasks.push(Task::Expr(value));
             }
             TableField::Index { key, value } => {
                 self.constructor().named += 1;
                 let saved = self.current().free;
-                self.tasks.push(Task::TableKey { value, saved });
+                let span = from_to(range(tree[key].span), range(tree[value].span));
+                self.tasks.push(Task::TableKey { value, saved, span });
                 self.tasks.push(Task::Expr(key));
             }
         }
@@ -2486,24 +2740,26 @@ impl Generator<'_> {
             },
         );
         if constructor.building == Building::Tuple {
-            f.emit(Instruction::Tuple { list: register });
+            f.emit_at(Instruction::Tuple { list: register }, constructor.span);
         }
-        self.values.push(Exp::new(Kind::Fixed(register)));
+        self.values
+            .push(Exp::new(Kind::Fixed(register), constructor.span));
     }
 
     // f-strings.
 
-    /// Compiles an f-string, or a field's format spec, whose parts are `parts`: a constant string
-    /// if it holds only text, and otherwise its parts in registers from the next free one, which
-    /// one `JOIN` joins into the first.
-    fn fstring(&mut self, parts: List<FStringPart>) {
+    /// Compiles an f-string, or a field's format spec, at `span`, whose parts are `parts`: a
+    /// constant string if it holds only text, and otherwise its parts in registers from the next
+    /// free one, which one `JOIN` joins into the first.
+    fn fstring(&mut self, parts: List<FStringPart>, span: ByteRange) {
         let tree = self.tree;
         if let Some(text) = fold::text_only(tree, parts) {
-            self.values.push(Exp::new(Kind::Const(text)));
+            self.values.push(Exp::new(Kind::Const(text), span));
             return;
         }
         let base = self.current().free;
         self.fstrings.push(FString {
+            span,
             base,
             count: 0,
             batch: batch(base) + 1,
@@ -2549,10 +2805,13 @@ impl Generator<'_> {
                 .functions
                 .last_mut()
                 .expect("code is generated in a function");
-            f.emit(Instruction::Join {
-                first: state.base,
-                count: u8::try_from(state.count).unwrap_or(u8::MAX),
-            });
+            f.emit_at(
+                Instruction::Join {
+                    first: state.base,
+                    count: u8::try_from(state.count).unwrap_or(u8::MAX),
+                },
+                state.span,
+            );
             f.free = state.base + 1;
             state.count = 1;
         }
@@ -2566,7 +2825,8 @@ impl Generator<'_> {
             return;
         }
         self.make_room();
-        let mut part = Exp::new(Kind::Const(Constant::String(text.into_boxed_slice())));
+        let span = self.fstring_state().span;
+        let mut part = Exp::new(Kind::Const(Constant::String(text.into_boxed_slice())), span);
         self.f().put_next(&mut part);
         self.fstring_state().count += 1;
     }
@@ -2576,25 +2836,32 @@ impl Generator<'_> {
     /// through `FORMAT`, after `tostring` for `!s`.
     fn fstring_field(&mut self, field: FStringField) {
         let mut value = self.pop();
+        let span = value.span;
         let f = self.f();
         let register = f.put_next(&mut value);
         let repr = field.conversion == Some(Conversion::Repr)
             || (field.expr_text.is_some() && field.conversion.is_none() && field.spec.is_none());
         if repr {
-            f.emit(Instruction::Repr {
-                dst: register,
-                src: register,
-            });
+            f.emit_at(
+                Instruction::Repr {
+                    dst: register,
+                    src: register,
+                },
+                span,
+            );
         }
         if let Some(spec) = field.spec {
             if field.conversion == Some(Conversion::Str) {
-                f.emit(Instruction::Join {
-                    first: register,
-                    count: 1,
-                });
+                f.emit_at(
+                    Instruction::Join {
+                        first: register,
+                        count: 1,
+                    },
+                    span,
+                );
             }
-            self.tasks.push(Task::FStringFormat { register });
-            self.tasks.push(Task::FString(spec));
+            self.tasks.push(Task::FStringFormat { register, span });
+            self.tasks.push(Task::FString { parts: spec, span });
         }
         self.fstring_state().count += 1;
     }

@@ -1,5 +1,5 @@
 //! The builder of one function's prototype: [`Function`] holds the code emitted so far, with its
-//! lines, constants, children, and debug locals, the registers in use, and the lists of jumps
+//! lines and spans, constants, children, and debug locals, the registers in use, and the lists of jumps
 //! still to be patched, as PUC-Rio Lua 5.5.1's `FuncState` does.
 //!
 //! A module of its own because it is the one place that writes code, so the limits that the
@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 
 use lunaferra_bytecode::{
-    Constant, I24, Instruction, LocalVar, Opcode, Prototype, U24, UpvalueDesc,
+    ByteRange, Constant, I24, Instruction, LocalVar, Opcode, Prototype, U24, UpvalueDesc,
 };
 use lunaferra_syntax::Span;
 
@@ -198,6 +198,7 @@ pub(super) enum Varargs {
 pub(super) struct Function {
     code: Vec<Instruction>,
     lines: Vec<u32>,
+    spans: Vec<ByteRange>,
     /// The offset of each jump, by position: the jump's own offset once it is patched, or the
     /// offset to the next jump in its list, or [`NO_JUMP`] at the list's end, until then. Other
     /// instructions hold 0.
@@ -246,6 +247,8 @@ pub(super) struct Function {
     last_target: usize,
     /// The line each new instruction gets.
     pub(super) line: u32,
+    /// The span each new instruction gets: the bytes of the source it comes from.
+    pub(super) span: ByteRange,
     /// The line PUC-Rio counts the function from, which its limit errors name, or 0 for the main
     /// chunk.
     pub(super) line_defined: u32,
@@ -265,6 +268,7 @@ impl Function {
         Self {
             code: Vec::new(),
             lines: Vec::new(),
+            spans: Vec::new(),
             offsets: Vec::new(),
             constants: Vec::new(),
             constant_index: HashMap::new(),
@@ -289,6 +293,7 @@ impl Function {
             max: 0,
             last_target: 0,
             line: line_defined,
+            span: ByteRange::default(),
             line_defined,
             failed: None,
         }
@@ -314,12 +319,20 @@ impl Function {
         self.code[pc] = instruction;
     }
 
-    /// Emits `instruction` on the current line, and returns its position.
+    /// Emits `instruction` on the current line, with the current span, and returns its position.
     pub(super) fn emit(&mut self, instruction: Instruction) -> usize {
         self.code.push(instruction);
         self.lines.push(self.line);
+        self.spans.push(self.span);
         self.offsets.push(0);
         self.code.len() - 1
+    }
+
+    /// Emits `instruction` as [`Function::emit`] does, with `span` as its span and the span of
+    /// the instructions after it, until another is set.
+    pub(super) fn emit_at(&mut self, instruction: Instruction, span: ByteRange) -> usize {
+        self.span = span;
+        self.emit(instruction)
     }
 
     /// Gives the last instruction `line`, as PUC-Rio's `luaK_fixline` does.
@@ -330,10 +343,16 @@ impl Function {
             .expect("a line is fixed only after an instruction is emitted") = line;
     }
 
+    /// Returns the span of the instruction at `pc`.
+    pub(super) fn span_at(&self, pc: usize) -> ByteRange {
+        self.spans[pc]
+    }
+
     /// Removes the last instruction, as PUC-Rio's `removelastinstruction` does.
     pub(super) fn remove_last(&mut self) {
         self.code.pop();
         self.lines.pop();
+        self.spans.pop();
         self.offsets.pop();
     }
 
@@ -998,6 +1017,7 @@ impl Function {
         prototype.is_vararg = self.varargs != Varargs::None;
         prototype.max_registers = self.max;
         prototype.debug.lines = self.lines;
+        prototype.debug.spans = self.spans;
         prototype.debug.locals = self.locals;
         prototype.debug.upvalue_names = self.upvalue_names;
         prototype

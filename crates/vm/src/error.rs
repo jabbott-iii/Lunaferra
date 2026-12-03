@@ -1,9 +1,11 @@
 //! The error type of the crate's functions, kept in a module of its own so that each module that
-//! returns it can name it, with the context a runtime error carries: where a Lua function raised it
-//! and the variable its message names.
+//! returns it can name it, with the context a runtime error carries: where a Lua function raised it,
+//! the variable its message names, and the hint an error that reached the host may have.
 
 use std::collections::TryReserveError;
 use std::fmt;
+
+use lunaferra_bytecode::ByteRange;
 
 use crate::{Handle, Value};
 
@@ -212,6 +214,15 @@ impl Error {
         }
     }
 
+    /// Returns the context of an [`Error::Runtime`], or `None` for any other error.
+    #[must_use]
+    pub fn as_runtime(&self) -> Option<&RuntimeError> {
+        match self {
+            Self::Runtime(runtime) => Some(runtime),
+            _ => None,
+        }
+    }
+
     /// Returns whether the error is an internal one, which a protected call doesn't catch:
     /// [`Error::StaleHandle`] or [`Error::InvalidCode`], which only a bug in Lunaferra or code that
     /// breaks the bytecode's rules raises (ADR-0051).
@@ -249,11 +260,13 @@ impl Error {
     }
 }
 
-/// A runtime error with the context PUC-Rio Lua 5.5.1's message gives it (ADR-0051).
+/// A runtime error with the context PUC-Rio Lua 5.5.1's message gives it (ADR-0051), and the hint
+/// that Lunaferra works out for it once it reaches the host (ADR-0056).
 ///
 /// Its `Display` is PUC-Rio's message: the position and `: `, when there is one, then the kind's
 /// message with the variable's description, such as
-/// `main.lua:3: attempt to index a nil value (global 'config')`.
+/// `main.lua:3: attempt to index a nil value (global 'config')`. The hint isn't part of it, so a
+/// script that catches the error sees the message alone.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct RuntimeError {
@@ -264,22 +277,27 @@ pub struct RuntimeError {
     pub position: Option<Position>,
     /// The variable or metamethod the message names, if the bytecode gives one.
     pub variable: Option<Variable>,
+    /// A likely fix, when one applies, which the VM works out only for an error raised while no
+    /// protected call, coroutine, or finalizer runs, which only the host sees (ADR-0056).
+    pub hint: Option<Hint>,
 }
 
 impl RuntimeError {
     /// Returns a runtime error of kind `kind`, raised at `position`, whose message names
-    /// `variable`.
+    /// `variable`, with no hint.
     #[must_use]
     pub const fn new(kind: Error, position: Option<Position>, variable: Option<Variable>) -> Self {
         Self {
             kind,
             position,
             variable,
+            hint: None,
         }
     }
 }
 
-/// Where an instruction of a Lua function raised an error: its chunk and its line.
+/// Where an instruction of a Lua function raised an error: its chunk, its line, and the span of
+/// the expression at fault.
 ///
 /// Its `Display` is `chunk:line`, with the chunk's name shown as PUC-Rio Lua 5.5.1's
 /// `luaO_chunkid` shows it: a name that starts with `=` or `@` without that character, and any
@@ -292,16 +310,28 @@ pub struct Position {
     pub source: Box<[u8]>,
     /// The source line of the instruction, or `None` when the debug information has none.
     pub line: Option<u32>,
+    /// The bytes of the chunk's source that the error points at, or `None` when the debug
+    /// information has no spans: the expression whose value the message names, when an
+    /// instruction read it, such as `pirnt` in `pirnt("hi")`, and else the whole expression of the
+    /// instruction that raised the error, such as `a < b` (ADR-0056).
+    pub span: Option<ByteRange>,
 }
 
 impl Position {
-    /// Returns a position in the chunk named `source` at `line`.
+    /// Returns a position in the chunk named `source` at `line`, with no span.
     #[must_use]
     pub fn new(source: &[u8], line: Option<u32>) -> Self {
         Self {
             source: Box::from(source),
             line,
+            span: None,
         }
+    }
+
+    /// Returns the position with `span` as its span.
+    #[must_use]
+    pub fn with_span(self, span: Option<ByteRange>) -> Self {
+        Self { span, ..self }
     }
 
     /// Returns the chunk's name as a message shows it, as PUC-Rio Lua 5.5.1's `luaO_chunkid`
@@ -380,6 +410,59 @@ impl fmt::Display for Variable {
     /// Writes ` (kind 'name')`, as PUC-Rio's `formatvarinfo` does, with the space before it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, " ({} '{}')", self.kind.name(), self.name)
+    }
+}
+
+/// A likely fix for a runtime error that reached the host, which its `Display` writes, such as
+/// "did you mean `print`?" (ADR-0029: runtime errors with their source line, a caret, and a hint).
+///
+/// The VM works out a hint only for an error raised while no protected call, coroutine, or
+/// finalizer runs, so a script never sees one, and an error that `pcall` catches costs only that
+/// test (ADR-0056).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Hint {
+    /// The visible name closest to the one the message names, whose value is `nil`: a key of the
+    /// table it was read from, or of the tables that table's `__index` leads to, and for a global
+    /// also a local or an upvalue, within two edits.
+    DidYouMean(Box<str>),
+    /// The local this name, read before any assignment, would be in the nearest enclosing function
+    /// that has a local of the name, which a `nonlocal` declaration reaches.
+    Nonlocal(Box<str>),
+    /// `+` between a string and a number, which never converts one into the other (ADR-0023).
+    Tostring,
+    /// An index of `nil` through `self`, a function's first parameter, as when a method is called
+    /// with `.`, which passes no object.
+    CallWithColon,
+    /// A list or a tuple, whose type it names, indexed out of range, with its length.
+    Length {
+        /// `list` or `tuple`.
+        type_name: &'static str,
+        /// The number of elements.
+        length: usize,
+    },
+}
+
+impl fmt::Display for Hint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DidYouMean(name) => write!(f, "did you mean `{name}`?"),
+            Self::Nonlocal(name) => write!(f, "add `nonlocal {name}`"),
+            Self::Tostring => f.write_str("convert with `tostring(n)`, or use an f-string"),
+            Self::CallWithColon => f.write_str("call it with `:`"),
+            Self::Length {
+                type_name,
+                length: 0,
+            } => write!(f, "the {type_name} is empty"),
+            Self::Length { type_name, length } => {
+                let elements = if *length == 1 { "element" } else { "elements" };
+                write!(
+                    f,
+                    "the {type_name} has {length} {elements}, at indexes -{length} to {}",
+                    length - 1
+                )
+            }
+        }
     }
 }
 
@@ -828,9 +911,58 @@ mod tests {
     }
 
     #[test]
+    fn each_hint_writes_its_fix() {
+        let hints = [
+            Hint::DidYouMean(Box::from("print")),
+            Hint::Nonlocal(Box::from("count")),
+            Hint::Tostring,
+            Hint::CallWithColon,
+            Hint::Length {
+                type_name: "list",
+                length: 0,
+            },
+            Hint::Length {
+                type_name: "tuple",
+                length: 1,
+            },
+            Hint::Length {
+                type_name: "list",
+                length: 3,
+            },
+        ]
+        .map(|hint| hint.to_string());
+        assert_eq!(
+            hints,
+            [
+                "did you mean `print`?",
+                "add `nonlocal count`",
+                "convert with `tostring(n)`, or use an f-string",
+                "call it with `:`",
+                "the list is empty",
+                "the tuple has 1 element, at indexes -1 to 0",
+                "the list has 3 elements, at indexes -3 to 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_position_s_span_leaves_its_text_as_it_is() {
+        let span = ByteRange { start: 6, end: 11 };
+        let position = Position::new(b"@main.lua", Some(2)).with_span(Some(span));
+        assert_eq!(position.span, Some(span));
+        assert_eq!(position.to_string(), "main.lua:2");
+        assert_eq!(Position::new(b"@main.lua", Some(2)).span, None);
+    }
+
+    #[test]
     fn an_error_s_kind_and_whether_it_is_internal() {
         let wrapped = Error::Runtime(Box::new(RuntimeError::new(Error::InvalidCode, None, None)));
         assert_eq!(wrapped.kind(), &Error::InvalidCode);
+        assert_eq!(
+            wrapped.as_runtime(),
+            Some(&RuntimeError::new(Error::InvalidCode, None, None))
+        );
+        assert_eq!(Error::OutOfMemory.as_runtime(), None);
         assert!(wrapped.is_internal());
         assert!(
             Error::StaleHandle(Handle {

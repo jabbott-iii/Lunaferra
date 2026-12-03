@@ -61,7 +61,9 @@ PUC-Rio's errors for a yield across a plain call, a finalizer, a message handler
 calls of an error, and plain calls, in which a native function calls a function and goes on with
 its results (M2.12), and object IDs, which the text of a table, a function, or a thread shows,
 the load of source text through the parser and the compiler, the registry, the output sink, and
-the operations of a native function's call that the base library needs (M2.13);
+the operations of a native function's call that the base library needs (M2.13), and each runtime
+error's span, the value at fault's or else the failing expression's, and the hints it works out
+when an error leaves the script (M2.20);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
@@ -69,7 +71,8 @@ ahead of M3.15 (M2.14);
 `lunaferra`, which holds the minimal embedding API: `Lua`, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
 through `FromLua`, and its errors, and the conformance runner in its tests, which runs every
-conformance and extension script through it, and the numeric `for` property test (M2.14);
+conformance and extension script through it, and the numeric `for` property test (M2.14), and a
+runtime error's location and hint in `RuntimeError` (M2.20);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -78,7 +81,8 @@ upvalue, with PUC-Rio's errors for an assignment to a `<const>` variable and for
 expression and the statements that store values, registers allocated in PUC-Rio's order, constant
 folding, and PUC-Rio's errors for the limits on registers, local variables, returns, and multiple
 results (M2.6), and the statements that control flow, `goto`, labels, `break`, and `<close>`
-variables, with PUC-Rio's errors for labels and `goto` statements (M2.7);
+variables, with PUC-Rio's errors for labels and `goto` statements (M2.7), and the span of each
+instruction (M2.20);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
@@ -98,8 +102,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.20, which
-gives runtime errors the span of the expression that failed and a hint.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.15, which
+builds `lunaferra run`.
 
 ## Read before working
 

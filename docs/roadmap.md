@@ -1704,7 +1704,23 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       `(upvalue 'x')`, and `(method 'x')`.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.20 — vm: spans and hints for runtime errors**
+- [x] **M2.20 — vm: spans and hints for runtime errors**
+  - Note: 2026-12-03, the owner's choice (ADR-0056: an error points at the value at fault, the VM
+    gathers its hint when it leaves the script, and hosts get a `RuntimeError` with its location
+    and hint). The compiler records each instruction's span as
+    [`specs/compiler.md`](specs/compiler.md#spans) lists; `Position::span` and the five hints of
+    `lunaferra_vm::Hint` are built in `crates/vm/src/vm/names.rs` and `crates/vm/src/vm/hints.rs`,
+    as [`specs/vm.md`](specs/vm.md#errors) describes; and `lunaferra::Error::Runtime` holds a
+    `RuntimeError` with `message`, `location`, and `hint`.
+  - Note: The ten stored collection logs were recorded again: each starts 8 bytes higher for each
+    instruction of its chunk, from 32 bytes for `hello.lua` to 11,080 for `base.lua`; every
+    collection that frees an object frees the same objects after the same instruction; and only
+    scheduled collections that free nothing moved or went, since the schedule counts bytes. Every
+    script's output is unchanged.
+  - Note: `crates/lunaferra/tests/hints.rs` holds 20 tests: the span of each kind of value at fault,
+    and each hint with scripts that get it and near misses that get none. `cargo xtask coverage`
+    reports 100% of lines and regions, 24,917 lines and 31,301 regions, of which `lunaferra-vm` has
+    9,455 and 12,522, `lunaferra-compiler` 4,353 and 5,048, and `lunaferra` 192 and 187.
   - Note (from M2.14): `lunaferra::Error::Runtime` holds only the error's text, from
     `Heap::error_text`, and `convert` in `crates/lunaferra/src/error.rs` is the one place a VM
     error becomes the API's, so the span and the hint join it there (ADR-0055).
@@ -1990,6 +2006,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
 
 - [ ] **M2.21 — cli: runtime errors with their source line, a caret, and a hint**
   - Note: added on 2026-11-24 with M2.20 (ADR-0029).
+  - Note (from M2.20): `lunaferra::Error::Runtime` holds a `RuntimeError`, whose `location` gives
+    the chunk's name as `Chunk::name` took it, such as `@main.lua`, the line, and the byte offsets
+    `start` and `end` of the span in that chunk's source, and whose `hint` is the hint's text, such
+    as ``did you mean `print`?``. `pirnt("hi")` points at `pirnt`. An error that `error` or a library
+    function raised has neither, so `run` prints its message alone (ADR-0056).
   - Note (from M1.10): `text::render` in `crates/cli/src/text.rs` writes a `Diagnostic` in the text
     format, with the source line cut to 100 bytes and its control characters escaped. A runtime
     error isn't a `Diagnostic`, so it needs the part of `render` after the first line on its own.
@@ -2036,6 +2057,10 @@ scripts within limits, and gets every standard library it grants.
     function, a collection, or a thread. `Error` has `Syntax`, `Runtime`, and `FromLua`, each
     `Runtime` holding only the text of the VM's error, so an internal error or `not enough memory`
     reaches the host as a runtime error until this task gives errors their kinds (ADR-0055).
+  - Note (from M2.20): `Error::Runtime` now holds a `lunaferra::RuntimeError`, a
+    `#[non_exhaustive]` struct of the `message`, the `location`, and the `hint`, so the kind and
+    the Lua value can join it as fields (ADR-0056). The VM gathers a hint only when no protected
+    call, coroutine, or finalizer runs, in `describe` in `crates/vm/src/vm/names.rs`.
     `Lua::new` opens the base library after `Vm::new` starts the loop collector's schedule, so the
     first instruction of every state's first chunk runs a collection that frees nothing;
     `Options::gc` could restart the schedule after the libraries open.
@@ -2399,6 +2424,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.12 — bytecode: precompiled chunks and the verifier**
+  - Note (from M2.20): `DebugInfo::spans` holds a `ByteRange` of byte offsets for each word of code,
+    which a chunk must carry for an error to point inside a line; ADR-0029 says to revisit if the
+    spans make the conformance scripts' chunks more than a quarter larger. A verifier that checks
+    them has each span's `start` at most its `end`.
   - Note (from M2.13): base `load` reads text only, and gives
     `attempt to load a binary chunk (mode is 't')`, the mode without `b`, for a chunk that starts
     with the byte 27 (ADR-0054); this task reads such a chunk when the mode and the host allow it.
@@ -3441,6 +3470,8 @@ launched by `lunaferra dap` or running inside a host.
   - Verify: `cargo test -p lunaferra-dap --locked`
 
 - [ ] **M10.3 — dap: stack, variables, and evaluation**
+  - Note (from M2.20): A stop on an error can show `lunaferra::RuntimeError`'s `location` and
+    `hint`, which the VM works out only for an error that leaves the script (ADR-0056).
   - Depends: M10.2
   - Do:
     - Build stack traces, scopes, variables with expansion, `evaluate`, `setVariable`, and stopping

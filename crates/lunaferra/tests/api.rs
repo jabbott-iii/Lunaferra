@@ -7,6 +7,46 @@ use std::rc::Rc;
 
 use lunaferra::{Error, FromLua, Lua, Options, Value};
 
+/// What a test compares of an error: a runtime error's message, its location as the chunk's name,
+/// the line, and the text of the source its span covers, and its hint, or any other error's text.
+#[derive(Debug, PartialEq, Eq)]
+enum Raised {
+    Runtime {
+        message: String,
+        location: Option<(String, u32, String)>,
+        hint: Option<String>,
+    },
+    Other(String),
+}
+
+/// Returns what `result`, from running `source`, raised, to compare whole.
+fn raised<T>(source: &str, result: Result<T, Error>) -> Result<T, Raised> {
+    result.map_err(|error| match error {
+        Error::Runtime(error) => Raised::Runtime {
+            message: String::from_utf8_lossy(&error.message).into_owned(),
+            location: error.location.map(|location| {
+                (
+                    String::from_utf8_lossy(&location.chunk).into_owned(),
+                    location.line,
+                    source[location.start..location.end].to_owned(),
+                )
+            }),
+            hint: error.hint,
+        },
+        other => Raised::Other(other.to_string()),
+    })
+}
+
+/// Returns a runtime error with `message`, which points nowhere and has no hint, as an error that
+/// `error` raises.
+fn message(message: &str) -> Raised {
+    Raised::Runtime {
+        message: message.to_owned(),
+        location: None,
+        hint: None,
+    }
+}
+
 /// Returns a state with seed 0 and a list that its output sink fills.
 fn state() -> (Lua, Rc<RefCell<Vec<u8>>>) {
     let mut lua = Lua::new(Options::default().hash_seed(0)).expect("a state");
@@ -87,19 +127,24 @@ fn a_chunk_that_doesn_t_compile_gives_the_syntax_error() {
 #[test]
 fn a_runtime_error_gives_its_message_and_leaves_the_state_ready() {
     let (mut lua, printed) = state();
+    let source = "local t = nil\nprint(t.x)";
     assert_eq!(
-        lua.load("local t = nil\nprint(t.x)")
-            .name("@main.lua")
-            .exec(),
-        Err(Error::Runtime(
-            b"main.lua:2: attempt to index a nil value (local 't')".to_vec()
-        ))
+        raised(source, lua.load(source).name("@main.lua").exec()),
+        Err(Raised::Runtime {
+            message: String::from("main.lua:2: attempt to index a nil value (local 't')"),
+            // A local that the instruction reads in place points at the whole failing expression.
+            location: Some((String::from("@main.lua"), 2, String::from("t.x"))),
+            hint: None,
+        })
     );
+    let source = "return 1 + {}";
     assert_eq!(
-        lua.load("return 1 + {}").name("=calc").eval::<i64>(),
-        Err(Error::Runtime(
-            b"calc:1: attempt to perform arithmetic on a table value".to_vec()
-        ))
+        raised(source, lua.load(source).name("=calc").eval::<i64>()),
+        Err(Raised::Runtime {
+            message: String::from("calc:1: attempt to perform arithmetic on a table value"),
+            location: Some((String::from("=calc"), 1, String::from("1 + {}"))),
+            hint: None,
+        })
     );
     assert_eq!(lua.load("print('still here')").exec(), Ok(()));
     assert_eq!(*printed.borrow(), b"still here\n");
@@ -109,28 +154,25 @@ fn a_runtime_error_gives_its_message_and_leaves_the_state_ready() {
 fn an_error_value_gives_its_text_as_lua_writes_it() {
     let (mut lua, _) = state();
     assert_eq!(
-        lua.load("error('boom')").name("=chunk").exec(),
-        Err(Error::Runtime(b"chunk:1: boom".to_vec()))
+        raised("", lua.load("error('boom')").name("=chunk").exec()),
+        Err(message("chunk:1: boom"))
     );
+    assert_eq!(raised("", lua.load("error(42)").exec()), Err(message("42")));
     assert_eq!(
-        lua.load("error(42)").exec(),
-        Err(Error::Runtime(b"42".to_vec()))
-    );
-    assert_eq!(
-        lua.load("error({})").eval::<Value>(),
-        Err(Error::Runtime(b"(error object is a table value)".to_vec()))
+        raised("", lua.load("error({})").eval::<Value>()),
+        Err(message("(error object is a table value)"))
     );
 }
 
 #[test]
 fn the_value_of_an_error_is_released() {
     let (mut lua, printed) = state();
-    let raised = lua
+    let result = lua
         .load("error(setmetatable({}, {__gc = function() print('released') end}))")
         .exec();
     assert_eq!(
-        raised,
-        Err(Error::Runtime(b"(error object is a table value)".to_vec()))
+        raised("", result),
+        Err(message("(error object is a table value)"))
     );
     assert_eq!(lua.load("print('after')").exec(), Ok(()));
     assert_eq!(*printed.borrow(), b"released\nafter\n");
@@ -140,27 +182,20 @@ fn the_value_of_an_error_is_released() {
 fn a_chunk_without_a_name_is_named_by_its_source() {
     let (mut lua, _) = state();
     assert_eq!(
-        lua.load("error('boom')").exec(),
-        Err(Error::Runtime(
-            b"[string \"error('boom')\"]:1: boom".to_vec()
-        ))
+        raised("", lua.load("error('boom')").exec()),
+        Err(message("[string \"error('boom')\"]:1: boom"))
     );
     assert_eq!(
-        lua.load("error('first')\nprint('second')").exec(),
-        Err(Error::Runtime(
-            b"[string \"error('first')...\"]:1: first".to_vec()
-        ))
+        raised("", lua.load("error('first')\nprint('second')").exec()),
+        Err(message("[string \"error('first')...\"]:1: first"))
     );
     let long = format!("error('long') -- {}", "x".repeat(100));
     assert_eq!(
-        lua.load(&long).exec(),
-        Err(Error::Runtime(
-            format!(
-                "[string \"error('long') -- {}...\"]:1: long",
-                "x".repeat(28)
-            )
-            .into_bytes()
-        ))
+        raised("", lua.load(&long).exec()),
+        Err(message(&format!(
+            "[string \"error('long') -- {}...\"]:1: long",
+            "x".repeat(28)
+        )))
     );
     assert_eq!(
         lua.load("=named\nerror('x')").exec(),
@@ -272,25 +307,35 @@ fn value_names_its_type_as_type_does() {
 
 #[test]
 fn each_error_writes_its_message() {
+    let (mut lua, _) = state();
+    let runtime = lua
+        .load("pirnt('hi')")
+        .name("@main.lua")
+        .exec()
+        .expect_err("`pirnt` is no function");
     let texts = [
         Error::Syntax(b"input:1: unexpected symbol near '\xff'".to_vec()),
-        Error::Runtime(b"main.lua:2: boom".to_vec()),
+        runtime.clone(),
         Error::FromLua {
             from: "table",
             to: "Value",
         },
     ]
     .map(|error| error.to_string());
+    // A runtime error writes its message alone, without its location or its hint.
     assert_eq!(
         texts,
         [
             "input:1: unexpected symbol near '\u{fffd}'",
-            "main.lua:2: boom",
+            "main.lua:1: attempt to call a nil value (global 'pirnt')",
             "can't convert a table value to Value",
         ]
     );
-    let error: Box<dyn std::error::Error> = Box::new(Error::Runtime(b"boom".to_vec()));
-    assert_eq!(error.to_string(), "boom");
+    let error: Box<dyn std::error::Error> = Box::new(runtime);
+    assert_eq!(
+        error.to_string(),
+        "main.lua:1: attempt to call a nil value (global 'pirnt')"
+    );
 }
 
 #[test]

@@ -15,7 +15,9 @@
 //! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names and
 //!   [`Chunk::exec`] or [`Chunk::eval`] runs.
 //! - [`Value`] is a result the host gets, and [`FromLua`] converts one into a Rust type.
-//! - [`Error`] is a syntax error, a runtime error, or a result the Rust type can't hold.
+//! - [`Error`] is a syntax error, a runtime error, or a result the Rust type can't hold. A
+//!   [`RuntimeError`] has its message, the [`Location`] in the source it points at, and a hint,
+//!   such as ``did you mean `print`?``, when Lunaferra can work one out.
 //! - [`Lua::record_collections`] and [`Lua::collections`] give the state's log of [`Collection`]s,
 //!   each loop collection and the [`Collectable`] objects it freed.
 //!
@@ -41,13 +43,16 @@
 //!     .eval()?;
 //! assert_eq!(total, 10);
 //!
-//! let error = lua.load("return missing.field").name("=example").exec();
-//! assert_eq!(
-//!     error,
-//!     Err(Error::Runtime(
-//!         b"example:1: attempt to index a nil value (global 'missing')".to_vec()
-//!     ))
-//! );
+//! // A runtime error keeps PUC-Rio's message, and points at the expression at fault with a hint.
+//! if let Err(Error::Runtime(error)) = lua.load("pirnt('hi')").name("=example").exec() {
+//!     assert_eq!(
+//!         error.message,
+//!         b"example:1: attempt to call a nil value (global 'pirnt')"
+//!     );
+//!     let location = error.location.expect("an instruction raised the error");
+//!     assert_eq!((location.line, location.start, location.end), (1, 0, 5));
+//!     assert_eq!(error.hint.as_deref(), Some("did you mean `print`?"));
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -69,7 +74,7 @@ mod error;
 mod lua;
 mod value;
 
-pub use error::Error;
+pub use error::{Error, Location, RuntimeError};
 pub use lua::{Chunk, Lua, Options};
 pub use lunaferra_vm::{Collectable, Collection};
 pub use value::{FromLua, Value};

@@ -6,8 +6,12 @@
 //!
 //! A module of its own because these methods are where the code for an expression is chosen, and
 //! they need only the function being built, not the tree or the resolution.
+//!
+//! A descriptor also holds its expression's span, so the code that settles its value takes that
+//! span, however late the generator emits it; an operator's code takes the span of the whole
+//! operation.
 
-use lunaferra_bytecode::{Constant, Instruction};
+use lunaferra_bytecode::{ByteRange, Constant, Instruction};
 use lunaferra_syntax::compact::{BinaryOp, CompareOp, UnaryOp};
 
 use super::function::{Fail, Function};
@@ -69,8 +73,8 @@ pub(super) enum Multiple {
 pub(super) enum Table {
     /// In a register.
     Register(u8),
-    /// In an upvalue.
-    Upvalue(u8),
+    /// In an upvalue, read by the expression at this span.
+    Upvalue(u8, ByteRange),
 }
 
 /// An expression's descriptor: where its value is, and the jumps that leave it when it is true
@@ -84,15 +88,19 @@ pub(super) struct Exp {
     pub(super) t: Option<usize>,
     /// The jumps taken when the expression is false.
     pub(super) f: Option<usize>,
+    /// The bytes of the source the expression comes from, which the code that settles its value
+    /// takes.
+    pub(super) span: ByteRange,
 }
 
 impl Exp {
-    /// Returns a descriptor with no jumps.
-    pub(super) const fn new(kind: Kind) -> Self {
+    /// Returns a descriptor of the expression at `span`, with no jumps.
+    pub(super) const fn new(kind: Kind, span: ByteRange) -> Self {
         Self {
             kind,
             t: None,
             f: None,
+            span,
         }
     }
 
@@ -310,7 +318,10 @@ impl Function {
                 Instruction::GetField { dst: 0, table, key }
             }
             Kind::Var(Place::Indexed { table, key }) => {
-                self.free_exps(&Exp::new(Kind::Fixed(table)), &Exp::new(Kind::Fixed(key)));
+                self.free_exps(
+                    &Exp::new(Kind::Fixed(table), e.span),
+                    &Exp::new(Kind::Fixed(key), e.span),
+                );
                 Instruction::GetTable { dst: 0, table, key }
             }
             Kind::Call { base, .. } => {
@@ -326,12 +337,15 @@ impl Function {
                 return;
             }
         };
-        e.kind = Kind::Reloc(self.emit(instruction));
+        e.kind = Kind::Reloc(self.emit_at(instruction, e.span));
     }
 
     /// Puts the value of `e` in `register`, leaving its jumps, as PUC-Rio's `discharge2reg` does.
+    /// The code it emits, and the code that follows it until another span is set, takes the span
+    /// of `e`.
     fn discharge_to(&mut self, e: &mut Exp, register: u8) {
         self.discharge_vars(e);
+        self.span = e.span;
         match &e.kind {
             Kind::Const(value) => {
                 let value = value.clone();
@@ -397,7 +411,7 @@ impl Function {
             self.patch_list_with(e.f, end, Some(register), load_false.unwrap_or(end));
             self.patch_list_with(e.t, end, Some(register), load_true.unwrap_or(end));
         }
-        *e = Exp::new(Kind::Fixed(register));
+        *e = Exp::new(Kind::Fixed(register), e.span);
         register
     }
 
@@ -430,7 +444,7 @@ impl Function {
     /// else goes to a register, as PUC-Rio's `luaK_exp2anyregup` does.
     pub(super) fn table(&mut self, e: &mut Exp) -> Table {
         if let (Kind::Var(Place::Upvalue(upvalue)), false) = (&e.kind, e.has_jumps()) {
-            return Table::Upvalue(*upvalue);
+            return Table::Upvalue(*upvalue, e.span);
         }
         Table::Register(self.put_any(e))
     }
@@ -468,9 +482,9 @@ impl Function {
     pub(super) fn indexed(&mut self, table: Table, key: &mut Exp) -> Place {
         let string = self.string_operand(key);
         let register = match (table, string) {
-            (Table::Upvalue(table), Some(key)) => return Place::UpvalueField { table, key },
-            (Table::Upvalue(upvalue), None) => {
-                self.put_any(&mut Exp::new(Kind::Var(Place::Upvalue(upvalue))))
+            (Table::Upvalue(table, _), Some(key)) => return Place::UpvalueField { table, key },
+            (Table::Upvalue(upvalue, span), None) => {
+                self.put_any(&mut Exp::new(Kind::Var(Place::Upvalue(upvalue)), span))
             }
             (Table::Register(register), _) => register,
         };
@@ -493,15 +507,16 @@ impl Function {
         }
     }
 
-    /// Stores the value of `e` into `place`, as PUC-Rio's `luaK_storevar` does, always from a
-    /// register.
-    pub(super) fn store(&mut self, place: Place, e: &mut Exp) {
+    /// Stores the value of `e` into `place`, whose target is at `span`, as PUC-Rio's
+    /// `luaK_storevar` does, always from a register. The store takes the target's span.
+    pub(super) fn store(&mut self, place: Place, e: &mut Exp, span: ByteRange) {
         if let Place::Local(register) = place {
             self.free_exp(e);
             self.put(e, register);
             return;
         }
         let src = self.put_any(e);
+        self.span = span;
         self.emit(match place {
             // A local was stored above.
             Place::Upvalue(upvalue) | Place::Local(upvalue) => {
@@ -521,21 +536,24 @@ impl Function {
 
     /// Makes `e` the method `name` of the object `e` was, with the object in the register after
     /// it, as PUC-Rio's `luaK_self` does, and returns the method's register, where its call
-    /// starts.
-    pub(super) fn method(&mut self, e: &mut Exp, name: &[u8]) -> u8 {
+    /// starts. The code that reads the method takes `span`, from the object to the method's name.
+    pub(super) fn method(&mut self, e: &mut Exp, name: &[u8], span: ByteRange) -> u8 {
         let object = self.put_any(e);
         self.free_exp(e);
         let base = self.free;
         self.reserve(2);
         let key = self.string(name);
         if let Ok(key) = u8::try_from(key) {
-            self.emit(Instruction::Method {
-                dst: base,
-                object,
-                key,
-            });
+            self.emit_at(
+                Instruction::Method {
+                    dst: base,
+                    object,
+                    key,
+                },
+                span,
+            );
         } else {
-            let mut name = Exp::new(Kind::Const(Constant::String(Box::from(name))));
+            let mut name = Exp::new(Kind::Const(Constant::String(Box::from(name))), span);
             let key = self.put_any(&mut name);
             self.emit(Instruction::Move {
                 dst: base.saturating_add(1),
@@ -548,7 +566,7 @@ impl Function {
             });
             self.free_exp(&name);
         }
-        *e = Exp::new(Kind::Fixed(base));
+        *e = Exp::new(Kind::Fixed(base), span);
         base
     }
 
@@ -584,11 +602,12 @@ impl Function {
     }
 
     /// Emits a jump taken when `e` is `jump_if`, as PUC-Rio's `jumponcond` does. A `NOT` just
-    /// emitted is dropped, and the test turned around instead.
+    /// emitted is dropped, and the test turned around instead, with the `NOT`'s span.
     fn jump_on(&mut self, e: &mut Exp, jump_if: bool) -> usize {
         if let Kind::Reloc(pc) = e.kind
             && let Instruction::Not { src, .. } = self.at(pc)
         {
+            self.span = self.span_at(pc);
             self.remove_last();
             return self.condition_jump(Instruction::Test {
                 src,
@@ -597,6 +616,7 @@ impl Function {
         }
         let src = self.discharge_to_any(e);
         self.free_exp(e);
+        self.span = e.span;
         self.condition_jump(Instruction::TestSet {
             dst: src,
             src,
@@ -633,18 +653,19 @@ impl Function {
         self.patch_to_here(e.f.take());
     }
 
-    /// Makes `e` its negation, `not e`, as PUC-Rio's `codenot` does: a constant folds, a
-    /// comparison turns around, and anything else gets a `NOT`.
-    fn not(&mut self, e: &mut Exp) {
+    /// Makes `e` its negation, `not e`, whose span is `span`, as PUC-Rio's `codenot` does: a
+    /// constant folds, a comparison turns around, and anything else gets a `NOT`.
+    fn not(&mut self, e: &mut Exp, span: ByteRange) {
         match &e.kind {
             Kind::Const(value) => e.kind = Kind::Const(Constant::Boolean(!fold::truth(value))),
             Kind::Jump(pc) => self.negate(*pc),
             _ => {
                 let src = self.discharge_to_any(e);
                 self.free_exp(e);
-                e.kind = Kind::Reloc(self.emit(Instruction::Not { dst: 0, src }));
+                e.kind = Kind::Reloc(self.emit_at(Instruction::Not { dst: 0, src }, span));
             }
         }
+        e.span = span;
         std::mem::swap(&mut e.t, &mut e.f);
         self.remove_values(e.f);
         self.remove_values(e.t);
@@ -653,23 +674,23 @@ impl Function {
     // Operators.
 
     /// Applies the unary `operator` to `e`, on `line`, as PUC-Rio's `luaK_prefix` does: `not`,
-    /// `-`, `+`, and `~` fold on a constant, and `#` never does.
-    pub(super) fn prefix(&mut self, operator: UnaryOp, e: &mut Exp, line: u32) {
+    /// `-`, `+`, and `~` fold on a constant, and `#` never does. The operation's span is `span`.
+    pub(super) fn prefix(&mut self, operator: UnaryOp, e: &mut Exp, line: u32, span: ByteRange) {
         self.discharge_vars(e);
         let make: fn(u8, u8) -> Instruction = match operator {
-            UnaryOp::Not => return self.not(e),
+            UnaryOp::Not => return self.not(e, span),
             UnaryOp::Negate => |dst, src| Instruction::Unm { dst, src },
             UnaryOp::Plus => |dst, src| Instruction::Plus { dst, src },
             UnaryOp::BitNot => |dst, src| Instruction::BNot { dst, src },
             UnaryOp::Length => |dst, src| Instruction::Len { dst, src },
         };
         if let Some(value) = e.constant().and_then(|value| fold::unary(operator, value)) {
-            e.kind = Kind::Const(value);
+            *e = Exp::new(Kind::Const(value), span);
             return;
         }
         let src = self.put_any(e);
         self.free_exp(e);
-        e.kind = Kind::Reloc(self.emit(make(0, src)));
+        *e = Exp::new(Kind::Reloc(self.emit_at(make(0, src), span)), span);
         self.fix_line(line);
     }
 
@@ -690,8 +711,15 @@ impl Function {
     }
 
     /// Finishes the binary `operator` on `e1` and `e2`, on `line`, leaving the result in `e1`, as
-    /// PUC-Rio's `luaK_posfix` does.
-    pub(super) fn posfix(&mut self, operator: BinaryOp, e1: &mut Exp, mut e2: Exp, line: u32) {
+    /// PUC-Rio's `luaK_posfix` does. The operation's span is `span`.
+    pub(super) fn posfix(
+        &mut self,
+        operator: BinaryOp,
+        e1: &mut Exp,
+        mut e2: Exp,
+        line: u32,
+        span: ByteRange,
+    ) {
         self.discharge_vars(&mut e2);
         let Some(arithmetic) = Arithmetic::of(operator) else {
             if operator == BinaryOp::And {
@@ -699,13 +727,13 @@ impl Function {
             } else {
                 self.concat(&mut e2.t, e1.t);
             }
-            *e1 = e2;
+            *e1 = Exp { span, ..e2 };
             return;
         };
         if let (Some(left), Some(right)) = (e1.constant(), e2.constant())
             && let Some(value) = fold::binary(operator, left, right)
         {
-            *e1 = Exp::new(Kind::Const(value));
+            *e1 = Exp::new(Kind::Const(value), span);
             return;
         }
         let instruction = if let (Arithmetic::Add, Some(value)) = (arithmetic, e2.small_integer()) {
@@ -719,9 +747,9 @@ impl Function {
             let lhs = self.put_any(e1);
             arithmetic.registers(0, lhs, rhs)
         };
-        let pc = self.emit(instruction);
+        let pc = self.emit_at(instruction, span);
         self.free_exps(e1, &e2);
-        *e1 = Exp::new(Kind::Reloc(pc));
+        *e1 = Exp::new(Kind::Reloc(pc), span);
         self.fix_line(line);
     }
 
@@ -745,10 +773,16 @@ impl Function {
         }
     }
 
-    /// Emits the comparison `e1 operator e2` and the jump taken when it is true, and returns the
-    /// comparison, as PUC-Rio's `codeeq` and `codeorder` do. It frees the registers of both
-    /// operands.
-    pub(super) fn compare(&mut self, operator: CompareOp, mut e1: Exp, mut e2: Exp) -> Exp {
+    /// Emits the comparison `e1 operator e2`, whose span is `span`, and the jump taken when it is
+    /// true, and returns the comparison, as PUC-Rio's `codeeq` and `codeorder` do. It frees the
+    /// registers of both operands.
+    pub(super) fn compare(
+        &mut self,
+        operator: CompareOp,
+        mut e1: Exp,
+        mut e2: Exp,
+        span: ByteRange,
+    ) -> Exp {
         self.discharge_vars(&mut e2);
         let test = match operator {
             CompareOp::Equal | CompareOp::NotEqual | CompareOp::Is | CompareOp::IsNot => {
@@ -792,7 +826,8 @@ impl Function {
             }
         };
         self.free_exps(&e1, &e2);
-        Exp::new(Kind::Jump(self.condition_jump(test)))
+        self.span = span;
+        Exp::new(Kind::Jump(self.condition_jump(test)), span)
     }
 
     /// Returns the test of `e1 < e2`, or of `e1 <= e2` when `operator` says so, with a small

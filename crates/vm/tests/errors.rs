@@ -10,8 +10,8 @@ use std::cell::Cell;
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
 use lunaferra_vm::{
-    Arenas, Error, Handle, NativeCall, NativeFunction, Position, RuntimeError, Value, Variable,
-    VariableKind, Vm,
+    Arenas, ByteRange, Error, Handle, NativeCall, NativeFunction, Position, RuntimeError, Value,
+    Variable, VariableKind, Vm,
 };
 
 thread_local! {
@@ -209,22 +209,38 @@ fn returns(source: &str, expected: &[&str]) {
     assert_eq!(run(source), Ok(expected), "{source}");
 }
 
-/// Returns a runtime error of kind `kind` raised at `line` of `test.lua`, naming `variable`.
-fn at(line: u32, kind: Error, variable: Option<(VariableKind, &str)>) -> Error {
+/// Returns the span of `text`, which occurs once in `source`.
+fn span_of(source: &str, text: &str) -> ByteRange {
+    let start = source.find(text).expect("the text is in the source");
+    assert_eq!(source.rfind(text), Some(start), "{text} occurs once");
+    let offset = |at: usize| u32::try_from(at).expect("a test's source is short");
+    ByteRange {
+        start: offset(start),
+        end: offset(start + text.len()),
+    }
+}
+
+/// Returns a runtime error of kind `kind` raised at `line` of `test.lua`, at `span`, naming
+/// `variable`.
+fn at(line: u32, span: ByteRange, kind: Error, variable: Option<(VariableKind, &str)>) -> Error {
     Error::Runtime(Box::new(RuntimeError::new(
         kind,
-        Some(Position::new(b"@test.lua", Some(line))),
+        Some(Position::new(b"@test.lua", Some(line)).with_span(Some(span))),
         variable.map(|(kind, name)| Variable::new(kind, name)),
     )))
 }
 
 #[test]
 fn a_runtime_error_carries_its_kind_position_and_variable() {
-    let error = run("local x = 1\nlocal t\nreturn t.field").unwrap_err();
+    let source = "local x = 1\nlocal t\nreturn t.field";
+    let error = run(source).unwrap_err();
+    // A local the instruction reads in place has no instruction of its own, so the span is the
+    // whole failing expression's (ADR-0056).
     assert_eq!(
         error,
         at(
             3,
+            span_of(source, "t.field"),
             Error::NotIndexable("nil"),
             Some((VariableKind::Local, "t"))
         )
@@ -312,13 +328,20 @@ fn an_upvalue_read_with_a_constant_key_is_named_as_an_upvalue() {
 
 #[test]
 fn a_value_an_index_metamethod_led_to_is_not_named() {
+    let read = "local t = setmetatable({}, {__index = 7})\nreturn t.x";
     assert_eq!(
-        run("local t = setmetatable({}, {__index = 7})\nreturn t.x").unwrap_err(),
-        at(2, Error::NotIndexable("number"), None)
+        run(read).unwrap_err(),
+        at(2, span_of(read, "t.x"), Error::NotIndexable("number"), None)
     );
+    let store = "local t = setmetatable({}, {__newindex = 7})\nt.x = 1";
     assert_eq!(
-        run("local t = setmetatable({}, {__newindex = 7})\nt.x = 1").unwrap_err(),
-        at(2, Error::NotIndexable("number"), None)
+        run(store).unwrap_err(),
+        at(
+            2,
+            span_of(store, "t.x"),
+            Error::NotIndexable("number"),
+            None
+        )
     );
 }
 

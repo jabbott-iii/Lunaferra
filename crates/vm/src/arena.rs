@@ -400,6 +400,23 @@ impl<T: Object> Arena<T> {
         live(&self.slots, handle).is_ok()
     }
 
+    /// Returns every live object with its handle, in the order of their slots.
+    pub(crate) fn live_objects(&self) -> impl Iterator<Item = (Handle, &T)> {
+        // An arena holds fewer than `u32::MAX` slots, so each index fits.
+        self.slots.iter().zip(0..).filter_map(|(slot, index)| {
+            slot.object
+                .as_ref()
+                .filter(|_| slot.count > 0)
+                .map(|object| {
+                    let handle = Handle {
+                        index,
+                        generation: slot.generation,
+                    };
+                    (handle, object)
+                })
+        })
+    }
+
     /// Frees the object that joined the dying list last, refunds its [`Object::CHARGE`] to `meter`,
     /// and returns it, so the caller can release the references it held. Returns `None` when no
     /// object is dying.

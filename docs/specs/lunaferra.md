@@ -45,9 +45,16 @@ Built in M2.14, with the base library in every state, as the crate's documentati
   minimal API has no handles; a result of any other type fails to convert. `FromLua` converts to
   `Value`, `bool`, `i64`, `f64`, `String`, `Vec<u8>`, and `Option<T>`, and converts nothing between
   strings and numbers, never a float to an integer, and an integer to the nearest float.
-- `Error` is `Syntax`, with PUC-Rio's message for a chunk's first error; `Runtime`, with the text
-  `lua` writes for an error that nothing caught, which releases the value of an error value; or
+- `Error` is `Syntax`, with PUC-Rio's message for a chunk's first error; `Runtime`, with a
+  `RuntimeError` for an error that nothing caught, which releases the value of an error value; or
   `FromLua`, which names the Lua type and the Rust type. M3.1 gives errors the VM's kinds.
+- `RuntimeError`, built in M2.20 as ADR-0056 decided (a struct with the message, its location, and
+  a hint), holds the `message`, the text `lua` writes; its `location`, if an instruction raised the
+  error: a `Location` with the chunk's name as the host gave it, the line, and the byte offsets
+  `start` and `end` of the span in that chunk's source, as [`vm.md`](vm.md#errors) picks it; and
+  its `hint`, if the VM worked one out. Both structs are `#[non_exhaustive]`, so a host reads their
+  fields, and `Display` of the error writes the message alone. An error that `error` or a library
+  function raised has no location and no hint.
 - `Lua::record_collections` starts the state's collection log and `Lua::collections` returns it,
   as `lunaferra::Collection`s, each naming the `Collectable` objects it freed
   ([`memory.md`](memory.md#determinism)).
@@ -138,7 +145,7 @@ assert_eq!(result, "hello, world");
   turns the limits off and leaves the libraries as they are.
 - A runtime error carries the failing expression's span and, where Lunaferra can work one out, a
   hint, beside its unchanged message (ADR-0029: runtime errors with their source line, a caret, and
-  a hint; M2.20).
+  a hint), as [The minimal API](#the-minimal-api) describes.
 - `Error` covers syntax errors, runtime errors with their Lua value, limit errors, exit requests
   from `os.exit`, a JIT mode asked for without the `jit` feature or on a target without a JIT, and
   internal errors.
@@ -182,7 +189,9 @@ assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
   script in `tests/conformance/` and `tests/extensions/` through it, as
   [`04-quality.md`](../04-quality.md#conformance-scripts) describes, and
   `crates/lunaferra/tests/numeric_for.rs` checks invariant 4 of
-  [`language.md`](language.md#invariants) for the numeric `for`.
+  [`language.md`](language.md#invariants) for the numeric `for`. `crates/lunaferra/tests/hints.rs`
+  checks the location and the hint of runtime errors, each hint with scripts that get it and near
+  misses that get none.
 - Invariant 1: an integration test keeps a value, a table, a function, and a task, drops their
   state, and checks that each use returns `Error::StateDropped` and each drop does nothing.
 - Invariant 2: an integration test with two states.

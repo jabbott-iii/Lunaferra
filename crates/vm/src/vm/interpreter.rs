@@ -679,7 +679,7 @@ impl Vm {
 
     /// Returns the value of the running function's upvalue `upvalue`, without a reference of its
     /// own.
-    fn upvalue(&self, frame: &Frame, upvalue: u8) -> Value {
+    pub(super) fn upvalue(&self, frame: &Frame, upvalue: u8) -> Value {
         self.cell(frame, upvalue)
             .map_or(Value::Nil, |(_, cell)| match cell {
                 Cell::Open { thread, slot } => self.open_value(thread, slot),

@@ -62,7 +62,11 @@ lets an entry of a table with weak keys keep its value only while its key lives 
 the same hash seed collect after the same instructions and free the same objects in the same
 order. A runtime error has PUC-Rio Lua 5.5.1's message, with the chunk and line it was raised at and
 the variable it names, as in `attempt to index a nil value (global 'config')`, and any value can be
-raised as an error. A protected call, which a Rust function asks the VM for, as the base library's
+raised as an error. Beside the message, which a script sees unchanged, an error that reaches the
+host points at the bytes of the source at fault, such as `pirnt` in `pirnt("hi")`, and may carry a
+hint: the closest defined name, as in ``did you mean `print`?``, `nonlocal` for a local of an
+enclosing function, `tostring` for a string added to a number, `:` for a method called with `.`, or
+the length of a list indexed out of range. A protected call, which a Rust function asks the VM for, as the base library's
 `pcall` does, catches an error, runs its message handler where the error was raised, and
 closes the `<close>` variables the error leaves, each with the error's value. Coroutines run in
 the same loop of the interpreter: a Rust function resumes, yields, or closes one, as the
@@ -85,8 +89,9 @@ a local must check that it is assigned. A function that calls itself needs no re
 and an assignment to a `<const>` variable gets the error PUC-Rio Lua 5.5.1 gives. The compiler
 also turns every expression and statement into bytecode, `if`, the loops, `goto`, `break`, and
 `<close>` variables included, with registers allocated in PUC-Rio Lua 5.5.1's order and operations
-on constants worked out at compile time, and reports a label defined twice or a `goto` with no
-label it may reach with PUC-Rio Lua 5.5.1's message. The other crates
+on constants worked out at compile time, records the bytes of the source that each instruction
+comes from, and reports a label defined twice or a `goto` with no label it may reach with PUC-Rio
+Lua 5.5.1's message. The other crates
 hold only their documentation, except the test tools: the test kit, which has a seeded random
 generator, a property-test runner, and a generator of valid Lunaferra programs; the fuzzer, which
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and

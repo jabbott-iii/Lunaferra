@@ -415,7 +415,7 @@ The code settled what the sketch left open:
   captures, or `Upvalue(u)`, one of the enclosing function's own upvalues, which it shares.
 - `DebugInfo` holds the chunk's name, as any bytes, as `load` was given it; the line and the span
   of each word of code, a span being a `ByteRange` of byte offsets into the source, which the
-  compiler records from M2.20; each `LocalVar`, with its name, its register, and the range of code
+  compiler records as [`compiler.md`](compiler.md#spans) lists (M2.20); each `LocalVar`, with its name, its register, and the range of code
   where the register holds it; and the name of each upvalue. M3.12 settles which parts a chunk
   that `string.dump` strips keeps.
 - A `TypeHint` gives a register a `HintType` over a range of code. M4.3, which has the compiler

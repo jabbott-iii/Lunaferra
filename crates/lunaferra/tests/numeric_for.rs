@@ -154,11 +154,20 @@ fn loops_at_the_ends_of_the_integers_stop_without_overflowing() {
 }
 
 #[test]
-fn a_step_of_zero_raises_an_error() {
+fn a_step_of_zero_raises_an_error_at_the_loop_s_header() {
+    let source = "for v = 0, 3, 0 do end";
+    let Err(Error::Runtime(error)) = visit(source) else {
+        panic!("{source} raises a runtime error");
+    };
     assert_eq!(
-        visit("for v = 0, 3, 0 do end"),
-        Err(Error::Runtime(
-            b"[string \"for v = 0, 3, 0 do end\"]:1: 'for' step is zero".to_vec()
-        ))
+        error.message,
+        b"[string \"for v = 0, 3, 0 do end\"]:1: 'for' step is zero"
     );
+    let location = error.location.expect("the loop's preparation raised it");
+    assert_eq!(
+        (location.chunk.as_slice(), location.line),
+        (source.as_bytes(), 1)
+    );
+    assert_eq!(&source[location.start..location.end], "for v = 0, 3, 0");
+    assert_eq!(error.hint, None);
 }

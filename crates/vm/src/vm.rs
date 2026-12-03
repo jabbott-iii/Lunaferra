@@ -9,6 +9,7 @@
 mod compare;
 mod finalizers;
 mod for_loop;
+mod hints;
 mod interpreter;
 mod load;
 mod metamethods;

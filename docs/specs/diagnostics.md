@@ -149,9 +149,11 @@ broken.lua:2:1: error[P0013]: 'then' expected near 'print'
   for `~=` or a binary `~` says what the message already says.
 
 Runtime errors from a running script aren't diagnostics. They keep PUC-Rio Lua 5.5.1's wording,
-because scripts match on them. The `lunaferra` command and the debugger still print them in the text
-format: the message, the file, line, and column, the source line with carets under the failing
-expression, and a hint (ADR-0029: runtime errors with their source line, a caret, and a hint).
+because scripts match on them. The `lunaferra` command, from M2.21, and the debugger, from M10.3,
+print them in the text format all the same: the message, the file, line, and column, the source
+line with carets under the failing expression, and a hint (ADR-0029: runtime errors with their
+source line, a caret, and a hint). Since M2.20, `lunaferra::RuntimeError` gives them the location and
+the hint ([`lunaferra.md`](lunaferra.md#the-minimal-api)).
 
 ## Suppression comments
 

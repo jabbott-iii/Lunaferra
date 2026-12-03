@@ -316,6 +316,41 @@ the jump back of a `while`, and a block's `CLOSE` are on the line of the last to
 `FORLOOP` is on the line of its `for`, and a `TFORCALL` and a `TFORLOOP` on the line of their
 loop's first value.
 
+### Spans
+
+Built in M2.20, as ADR-0029 (runtime errors with their source line, a caret, and a hint) decided:
+each word of code also takes a span, the byte offsets in the source of the code it comes from,
+which the VM gives a runtime error so that a caret can point inside a line (ADR-0056: an error
+points at the value at fault). The code generator emits much of an expression's code late, once it
+knows where the value must go, so each expression's descriptor holds the expression's span, and the
+code that settles the value takes that span whenever it is emitted.
+
+- A read takes the span of what it reads: `a`, then `a.b`, for `a.b`; `t[i]` for an index; a
+  literal for its constant; `...` itself; and a name for the check of a function-wide local.
+- An operator takes the whole operation, such as `a.b + c`, `-t`, or `not b`. Each comparison of a
+  chain takes its own span, from its left operand to its right one, and the chain's value the
+  whole chain's.
+- A test and its jump take the span of what they test, so a test that replaces a `not` takes the
+  `not`'s.
+- A call takes the whole call, `pirnt("hi")`, and a `SELF` the object and the method's name,
+  `obj:draw`.
+- A store takes its target: `t.x` in `t.x = 1`, a function statement's name, such as `m.a.b`, and
+  a table constructor's field, such as `name = value` or `[k] = v`.
+- A closure takes the function expression or the whole function statement, a constructor its
+  brackets and what they hold, and an f-string the whole literal; a field's conversion and format
+  take the field's expression.
+- A loop's own instructions take its header, from `for` to the end of its last value: `FORPREP`,
+  `FORLOOP`, `TFORPREP`, `TFORCALL`, `TFORLOOP`, and the default step of a numeric loop. A
+  `<close>` variable's `TBC` takes its name. A `goto`, a `break`, a `return`, and the `LOADNIL` that
+  adjusts a statement's values take the statement.
+- A jump past the rest of an `if`, the jump back of a `while`, and a block's `CLOSE` take the token
+  that ends the block: `elseif`, `else`, or `end`. A function's last return takes its `end`, and
+  the main chunk's the empty span at the end of the source. The code that starts a function takes
+  the function, from its `(`, and the main chunk's the whole source.
+
+A span counts 8 bytes in a prototype's memory charge, as the table of charges in
+[`memory.md`](memory.md#charges-and-growth) has said since M2.8, before any span was recorded.
+
 ### Limits
 
 The code generator keeps each operand within the reach that
@@ -422,6 +457,7 @@ Hints never change what the bytecode does.
    Lua 5.5.1's message and line.
 6. A read of a function-wide local is checked unless every path to it assigns the local first.
 7. Compiling takes the same amount of call stack however deeply the source nests.
+8. Each word of code has a span, and each span lies inside the source.
 
 ## Tests
 
@@ -464,6 +500,9 @@ Hints never change what the bytecode does.
   `or`s, and comparisons, and 100,000 labels and `goto` statements. The tests of the `and`s and
   of the labels also check their time: 100,000 must compile within 64 times the time of 6,250,
   where linear time takes about 16 times and quadratic time 256.
+- Invariant 8: `check_spans` in `crates/compiler/tests/generate.rs` checks the spans of every
+  prototype the file compiles, the conformance scripts' included, and four tests there list the
+  span of each instruction of sources that hold each kind of expression and statement.
 - The scoping property of [`language.md`](language.md#tests) (its invariant 8):
   `crates/compiler/tests/scoping.rs` generates 2,000 programs of nested functions, assignments,
   locals, blocks, and declarations, and checks each assignment against a model of the scoping

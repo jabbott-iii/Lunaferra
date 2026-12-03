@@ -1361,7 +1361,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0029 — Show runtime errors with their source line, a caret, and a hint
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0056 settles which span an error gets, when the VM gathers a hint's
+  data, and how `lunaferra::Error` carries them
 - **Date:** 2026-11-24
 - **Context:**
   - The owner wants Lunaferra to stay easy to learn. On 2026-11-24 the owner asked the agent to
@@ -3265,3 +3266,98 @@ it is `Proposed`, and no code may depend on it.
     `finalizers.lua` and moves its line numbers.
 - **Revisit when:** M3.15 needs `set` to behave differently, a host measures the collection log's
   memory, or a conformance script's twin raises a warning.
+
+## ADR-0056 — Point a runtime error at the value at fault, gather its hint when it leaves the script, and give hosts a `RuntimeError` with its location and hint
+
+- **Status:** Accepted
+- **Date:** 2026-12-03
+- **Context:**
+  - M2.20 builds what ADR-0029 (runtime errors with their source line, a caret, and a hint)
+    decided: each instruction's span in the debug information, and the span and a hint beside an
+    unchanged message in `lunaferra::Error`. ADR-0029 left three things open.
+  - **Which span.** A call's instruction comes from the whole call, `pirnt("hi")`, but M2.21's
+    `Accept` line wants carets under `pirnt` alone. The message names a value, `a nil value (global
+    'pirnt')`, and the VM already finds the instruction that put that value in its register, to
+    name it ([`specs/vm.md`](specs/vm.md#errors)).
+  - **When to gather a hint's data.** ADR-0029 works out a hint only once an error reaches the
+    host, but by the time `Vm::call` returns, it has left the error's frames and released their
+    values. A field's or a method's "did you mean" needs the keys of the table the name was read
+    from, `nonlocal` needs the locals of the enclosing function, and a list's length needs the list.
+  - **The API's shape.** `lunaferra::Error::Runtime` held only the message's bytes (ADR-0055: the
+    minimal API), and M3.1 gives errors their kinds.
+  - On 2026-12-03 the agent asked the owner three questions: where an error's span points, when the
+    VM gathers a hint's data, and how `lunaferra::Error` carries the span and the hint.
+- **Decision** (the owner chose the first answer to each of the three questions on 2026-12-03):
+  - **The span is the value at fault's.** An error whose message names a value that an instruction
+    read, such as a global, a field, a method, an upvalue, or a local that a `MOVE` copied, gets
+    the span of that instruction's expression: `pirnt` in `pirnt("hi")`, `config` in `config.x`,
+    and `b` in `a + b`. Any other error gets the span of the instruction that raised it, the whole
+    failing expression: `a < b`, `t[i]`, or `x.y` when `x` is a local the instruction reads in
+    place.
+  - **The VM gathers a hint when the error leaves the script.** When an instruction raises an
+    error while no protected call, coroutine, or finalizer runs, so that only the host can see it,
+    the VM reads what the hint needs from the failing frame at once, before any frame is left,
+    while the frame still holds every value. An error that `pcall` catches costs only that test,
+    and no object lives longer.
+  - **`lunaferra::Error::Runtime` holds a `RuntimeError`,** a `#[non_exhaustive]` struct with the
+    `message` as before, its `location`, if any, and its `hint`, if any. A `Location` holds the
+    chunk's name as the host gave it, the line, and the byte offsets in the chunk's source where
+    the span starts and ends. `Display` still writes the message alone.
+  - The agent chose the rest:
+  - **Each instruction's span.** The compiler gives each word of code the span of the expression it
+    evaluates, or for the code of a statement, the part of the statement it runs, as
+    [`specs/compiler.md`](specs/compiler.md#spans) lists. A span counts 8 bytes in a prototype's
+    charge, as M2.8 set it, so the ten stored collection logs change once: each counts 8 more
+    bytes for each instruction, and a scheduled collection that frees nothing may move or go.
+  - **The hints**, each worked out by `lunaferra-vm` and written by the `Display` of
+    `lunaferra_vm::Hint`:
+    - **Did you mean.** For a message that names a global, a field, or a method whose value is
+      `nil`, the closest name among the string keys of the table it was read from and of the
+      tables that table's `__index` fields lead to, at most 100 tables, each once, and for a
+      global also the
+      locals active at the instruction and the function's upvalues but `_ENV`: "did you mean
+      `print`?". A name qualifies within two edits, counting an insertion, a deletion, a
+      substitution, or a swap of two neighboring bytes as one edit, and with fewer edits than the
+      undefined name has bytes, so a one-letter name gets no hint. The fewest edits win, then the
+      lowest name in byte order. A name longer than 64 bytes gets no hint, and past 1,000
+      candidate names the search stops with none, which bounds its cost.
+    - **`nonlocal`.** For `local 'x' read before assignment`, when the nearest enclosing function
+      that has a local named `x` where it makes the failing function's closure is found among the
+      state's prototypes: "add `nonlocal x`".
+    - **`tostring`.** For `+` between a string and a number, either way round: "convert with
+      `tostring(n)`, or use an f-string".
+    - **`:`.** For `attempt to index a nil value (local 'self')`, when `self` is the function's
+      first parameter: "call it with `:`".
+    - **Length.** For a list or a tuple indexed out of range, when the failing instruction's operand
+      is one: "the list has 3 elements, at indexes -3 to 2", or "the list is empty". A tuple gets
+      it too, since its error is the same.
+  - **What gets no location or hint.** An error a native function or `error` raised has no span of
+    its own, so it gets neither, as it gets no `chunk:line:` from the VM. An error raised in a
+    coroutine or a finalizer gets no hint, since `resume` or the finalizer's warning catches it, and
+    a syntax error, whose message names its line, keeps `Error::Syntax`.
+- **Consequences:**
+  - Good: the carets point at what the message talks about, which M2.21 prints as its `Accept` line
+    wants.
+  - Good: `pcall`, and every error a script catches, cost only one test more, since the search
+    that names a variable also finds the span, and no value lives longer.
+  - Good: M3.1 can add an error's kind and Lua value to `RuntimeError` without another change of
+    shape.
+  - Bad: the VM must find the enclosing function by searching every prototype of the state, since
+    a prototype doesn't know its parent; that costs time only when an error reaches the host.
+  - Bad: an error raised inside a coroutine gets no hint, since `resume` catches it first.
+  - Bad: a hint reads the frame as it is when the error is raised, so a closure that changed the
+    indexed table's local between the read and the error would make it look in the new table.
+  - Bad: every test that compared `Error::Runtime` with a message now compares the message field.
+  - Follow-up: M2.21 prints the location and the hint in `lunaferra run`; M10.3 shows them in the
+    debugger; M3.1 adds the kind and the Lua value.
+- **Alternatives considered:**
+  - For the span, always the span of the instruction that raised the error: one rule, but the
+    carets would sit under `pirnt("hi")`, and M2.21's `Accept` line would change.
+  - For a hint's data, working out hints after the call returns from what is still alive, the
+    globals and the debug information, which gives no hint for a field, a method, or a list; or a
+    counted reference to the indexed value in every runtime error, which keeps objects alive longer
+    and changes what `pcall` costs.
+  - For the API, a struct variant, `Error::Runtime { message, location, hint }`, which M3.1 would
+    change again.
+- **Revisit when:** a user reports a hint that sent them the wrong way, a host needs hints for
+  errors in coroutines, or searching the prototypes shows in a profile of a host's error path.

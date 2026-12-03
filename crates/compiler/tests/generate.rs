@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Instant;
 
-use lunaferra_bytecode::{Constant, Instruction, Prototype, UpvalueDesc};
+use lunaferra_bytecode::{ByteRange, Constant, Instruction, Prototype, UpvalueDesc};
 use lunaferra_compiler::{Error, ErrorKind, Limit, compile};
 use lunaferra_syntax::{CompactTree, Event, Limits, Origin, SourceId, lex, parse};
 
@@ -33,6 +33,7 @@ fn compiled(source: &str) -> Result<Prototype, Error> {
 fn prototype(source: &str) -> Prototype {
     let prototype = compiled(source).expect("the source compiles");
     check(&prototype);
+    check_spans(&prototype, source.len());
     // Compiling the same source twice gives the same prototype.
     assert_eq!(compiled(source).expect("the source compiles"), prototype);
     prototype
@@ -284,6 +285,19 @@ fn check(prototype: &Prototype) {
     );
     for child in &prototype.children {
         check(child);
+    }
+}
+
+/// Checks that `prototype` and its children have a span for each word of code, inside a source of
+/// `length` bytes.
+fn check_spans(prototype: &Prototype, length: usize) {
+    assert_eq!(prototype.debug.spans.len(), prototype.code.len());
+    for span in &prototype.debug.spans {
+        let end = usize::try_from(span.end).expect("a span's end fits in a usize");
+        assert!(span.start <= span.end && end <= length, "{span:?}");
+    }
+    for child in &prototype.children {
+        check_spans(child, length);
     }
 }
 
@@ -2690,6 +2704,213 @@ fn each_instruction_takes_the_line_puc_rio_gives_it() {
     assert_eq!(p.debug.lines[..4], [3, 1, 1, 1]);
     // An empty chunk's return is on line 1.
     assert_eq!(prototype("").debug.lines, [1]);
+}
+
+// Spans.
+
+/// Returns each instruction of `prototype`'s code beside the text of `source` that its span
+/// covers.
+fn spans<'a>(prototype: &Prototype, source: &'a str) -> Vec<(String, &'a str)> {
+    let text = |span: &ByteRange| {
+        let start = usize::try_from(span.start).expect("a span's start fits in a usize");
+        let end = usize::try_from(span.end).expect("a span's end fits in a usize");
+        &source[start..end]
+    };
+    listing(prototype)
+        .into_iter()
+        .zip(prototype.debug.spans.iter().map(text))
+        .collect()
+}
+
+/// Returns `pairs` as [`spans`] gives them.
+fn owned<'a>(pairs: &[(&str, &'a str)]) -> Vec<(String, &'a str)> {
+    pairs
+        .iter()
+        .map(|&(instruction, text)| (String::from(instruction), text))
+        .collect()
+}
+
+#[test]
+fn an_expression_s_code_takes_its_span_and_an_operator_s_the_whole_operation() {
+    let source = "local x = a.b + c\npirnt(\"hi\")\nreturn t[i] < 2";
+    assert_eq!(
+        spans(&prototype(source), source),
+        owned(&[
+            // A read takes the span of what it reads, however late it is emitted.
+            ("GetTabUp 0 0 0", "a"),
+            ("GetField 0 0 1", "a.b"),
+            ("GetTabUp 1 0 2", "c"),
+            ("Add 0 0 1", "a.b + c"),
+            ("GetTabUp 1 0 3", "pirnt"),
+            ("LoadK 2 4", "\"hi\""),
+            ("Call 1 2 1", "pirnt(\"hi\")"),
+            ("GetTabUp 1 0 5", "t"),
+            ("GetTabUp 2 0 6", "i"),
+            ("GetTable 1 1 2", "t[i]"),
+            // A comparison's jumps and the code that makes its value take its span.
+            ("LtI 1 2 true", "t[i] < 2"),
+            ("Jmp 1", "t[i] < 2"),
+            ("LFalseSkip 1", "t[i] < 2"),
+            ("LoadTrue 1", "t[i] < 2"),
+            ("Return1 1", "return t[i] < 2"),
+            // The chunk's last return is at the end of the source.
+            ("Return0", ""),
+        ])
+    );
+}
+
+#[test]
+fn stores_methods_tests_and_jumps_take_the_part_of_the_statement_they_run() {
+    let source = "local t = {}\nt.x, t[1] = f(), -t\nobj:draw(1)\n\
+                  if a and not b then t = 1 elseif c then t = 2 else t = 3 end";
+    assert_eq!(
+        spans(&prototype(source), source),
+        owned(&[
+            ("NewTable 0 0 0", "{}"),
+            ("GetTabUp 1 0 1", "f"),
+            ("Call 1 1 2", "f()"),
+            ("Unm 2 0", "-t"),
+            // A store takes the span of its target.
+            ("SetI 0 1 2", "t[1]"),
+            ("SetField 0 0 1", "t.x"),
+            ("GetTabUp 1 0 2", "obj"),
+            ("Method 1 1 3", "obj:draw"),
+            ("LoadI 3 1", "1"),
+            ("Call 1 3 1", "obj:draw(1)"),
+            // A test takes the span of what it tests, a `not` included.
+            ("GetTabUp 1 0 4", "a"),
+            ("Test 1 false", "a"),
+            ("Jmp 5", "a"),
+            ("GetTabUp 1 0 5", "b"),
+            ("Test 1 true", "not b"),
+            ("Jmp 2", "not b"),
+            ("LoadI 0 1", "1"),
+            // A jump past the other branches takes the span of the keyword where it is.
+            ("Jmp 6", "elseif"),
+            ("GetTabUp 1 0 6", "c"),
+            ("Test 1 false", "c"),
+            ("Jmp 2", "c"),
+            ("LoadI 0 2", "2"),
+            ("Jmp 1", "else"),
+            ("LoadI 0 3", "3"),
+            ("Return0", ""),
+        ])
+    );
+}
+
+#[test]
+fn loops_constructors_f_strings_and_conditionals_take_their_own_spans() {
+    let source = "for i = 1, n do print(i) end\nfor k, v in pairs(t) do end\n\
+                  local s = f'{a}-{b!r}'\nlocal l = [1, 2, ...]\nreturn x if c else y";
+    assert_eq!(
+        spans(&prototype(source), source),
+        owned(&[
+            ("LoadI 0 1", "1"),
+            ("GetTabUp 1 0 0", "n"),
+            // A loop's own code, its default step included, takes the span of its header.
+            ("LoadI 2 1", "for i = 1, n"),
+            ("ForPrep 0 3", "for i = 1, n"),
+            ("GetTabUp 3 0 1", "print"),
+            ("Move 4 2", "i"),
+            ("Call 3 2 1", "print(i)"),
+            ("ForLoop 0 4", "for i = 1, n"),
+            ("GetTabUp 0 0 2", "pairs"),
+            ("GetTabUp 1 0 3", "t"),
+            ("Call 0 2 5", "pairs(t)"),
+            ("TForPrep 0 0", "for k, v in pairs(t)"),
+            ("TForCall 0 2", "for k, v in pairs(t)"),
+            ("TForLoop 0 2", "for k, v in pairs(t)"),
+            // A block's `CLOSE` takes the span of the token that ends it.
+            ("Close 0", "end"),
+            ("GetTabUp 0 0 4", "a"),
+            // An f-string's text and its `JOIN` take its span, and a field's conversion the
+            // field's.
+            ("LoadK 1 5", "f'{a}-{b!r}'"),
+            ("GetTabUp 2 0 6", "b"),
+            ("Repr 2 2", "b"),
+            ("Join 0 3", "f'{a}-{b!r}'"),
+            ("NewList 1 2", "[1, 2, ...]"),
+            ("LoadI 2 1", "1"),
+            ("LoadI 3 2", "2"),
+            ("Vararg 4 0", "..."),
+            ("Append 1 0", "[1, 2, ...]"),
+            ("GetTabUp 2 0 7", "c"),
+            ("Test 2 false", "c"),
+            ("Jmp 2", "c"),
+            ("GetTabUp 2 0 8", "x"),
+            ("Jmp 1", "x if c else y"),
+            ("GetTabUp 2 0 9", "y"),
+            ("Return1 2", "return x if c else y"),
+            ("Return0", ""),
+        ])
+    );
+}
+
+#[test]
+fn functions_their_names_checks_and_closes_take_their_own_spans() {
+    let source = "function m.a.b(self) return self.x end\n\
+                  local function g(...) count = count + 1 return 1 < x <= 3 end\n\
+                  while x do local y <close> = z break end";
+    let p = prototype(source);
+    assert_eq!(
+        spans(&p, source),
+        owned(&[
+            ("GetTabUp 0 0 0", "m"),
+            ("GetField 0 0 1", "m.a"),
+            // A closure takes the span of the statement or the expression that makes it, and a
+            // function statement's store the span of its name.
+            ("Closure 1 0", "function m.a.b(self) return self.x end"),
+            ("SetField 0 2 1", "m.a.b"),
+            (
+                "Closure 0 1",
+                "local function g(...) count = count + 1 return 1 < x <= 3 end"
+            ),
+            ("GetTabUp 1 0 3", "x"),
+            ("Test 1 false", "x"),
+            ("Jmp 6", "x"),
+            ("GetTabUp 1 0 4", "z"),
+            // A `<close>` variable's mark takes the span of its name, and a `break` its own.
+            ("Tbc 1", "y"),
+            ("Close 1", "break"),
+            ("Jmp 2", "break"),
+            ("Close 1", "end"),
+            ("Jmp -9", "end"),
+            ("Return0", ""),
+        ])
+    );
+    assert_eq!(
+        spans(&p.children[0], source),
+        owned(&[
+            ("GetField 1 0 0", "self.x"),
+            ("Return1 1", "return self.x"),
+            // A function's last return takes the span of its `end`.
+            ("Return0", "end"),
+        ])
+    );
+    assert_eq!(
+        spans(&p.children[1], source),
+        owned(&[
+            // The code that starts a function takes the function's span, from its `(`.
+            (
+                "Unassign 1 1",
+                "(...) count = count + 1 return 1 < x <= 3 end"
+            ),
+            // A check of a local takes the span of its name.
+            ("CheckAssigned 1 1", "count"),
+            ("AddI 1 1 1", "count + 1"),
+            ("GetTabUp 2 0 1", "x"),
+            // Each comparison of a chain takes its own span, and the chain's value the whole
+            // chain's.
+            ("GtI 2 1 false", "1 < x"),
+            ("Jmp 2", "1 < x"),
+            ("LeI 2 3 true", "x <= 3"),
+            ("Jmp 1", "x <= 3"),
+            ("LFalseSkip 2", "1 < x <= 3"),
+            ("LoadTrue 2", "1 < x <= 3"),
+            ("Return1 2", "return 1 < x <= 3"),
+            ("Return0", "end"),
+        ])
+    );
 }
 
 #[test]
