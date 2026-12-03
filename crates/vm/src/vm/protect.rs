@@ -278,9 +278,10 @@ impl Vm {
             .into_iter()
             .for_each(|innermost| innermost.erred = true);
         *frame = Frame::base();
+        // The callee's own frame starts above its slot, so its comparisons go too.
         let above = protection.callee + 1;
         self.put(protection.callee, value)
-            .and(self.abandon_comparisons(above))
+            .and(self.abandon_comparisons(protection.callee))
             .and(self.close(above))
             .map(|()| Flow::Unwind)
     }

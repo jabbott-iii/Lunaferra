@@ -771,6 +771,27 @@ fn a_protected_call_inside_an_element_s_metamethod_keeps_the_comparison() {
 }
 
 #[test]
+fn a_protected_call_drops_the_comparison_its_callee_was_running() {
+    // The callee compares the lists itself, so the comparison belongs to the callee's own frame,
+    // which the error leaves. A level left behind would hold the lists and answer the next
+    // comparison in a frame at the same slot.
+    let source = "local mt = {__eq = function() error(\"x\") end}\n\
+                  local a, b = setmetatable({}, mt), setmetatable({}, mt)\n\
+                  local function f() return [a] == [b] end\n\
+                  return pcall(f)";
+    let mut vm = state();
+    let mut ends = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(
+            run_in(&mut vm, source),
+            Ok(vec!["false".to_owned(), "test.lua:1: x".to_owned()])
+        );
+        ends.push(vm.heap().bytes());
+    }
+    assert_eq!(ends[0], ends[1]);
+}
+
+#[test]
 fn a_finalizer_s_error_value_becomes_a_warning() {
     let mut vm = state();
     let warnings = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
