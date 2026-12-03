@@ -14,7 +14,7 @@ use crate::table::{Meta, Mode};
 use crate::{Arenas, Error, Handle, Heap, Value};
 
 /// The number of events in [`Event`].
-pub(crate) const EVENTS: usize = 26;
+pub(crate) const EVENTS: usize = 30;
 
 /// The most entries the list of marks holds, so that each position, plus one, fits a slot's link.
 const MAX_MARKS: usize = u32::MAX as usize - 1;
@@ -23,43 +23,80 @@ const MAX_MARKS: usize = u32::MAX as usize - 1;
 /// [`Value`].
 pub(crate) const MARK_CHARGE: u64 = 16;
 
-/// A metamethod event: a field of a metatable that the interpreter reads, named for its key
-/// without the `__`, such as [`Event::Index`] for `__index`. Lunaferra adds `__contains`, for `in`
-/// (ADR-0024), and `__bool`, for truth (ADR-0026), to the events of §2.4 of the Lua 5.5 manual,
-/// and has no `__concat`, because it has no `..`.
+/// A metamethod event: a field of a metatable that the VM or the standard library reads, named for
+/// its key without the `__`, such as [`Event::Index`] for `__index`. Lunaferra adds `__contains`,
+/// for `in` (ADR-0024), and `__bool`, for truth (ADR-0026), to the events of §2.4 of the Lua 5.5
+/// manual, and has no `__concat`, because it has no `..`. [`Heap::metamethod`] reads one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Event {
+#[non_exhaustive]
+pub enum Event {
+    /// `__index`, which an index that finds no value goes to.
     Index,
+    /// `__newindex`, which an assignment to an absent key goes to.
     NewIndex,
+    /// `__gc`, the finalizer.
     Gc,
+    /// `__mode`, which makes a table weak.
     Mode,
+    /// `__len`, for `#`.
     Len,
+    /// `__eq`, for `==` and `!=`.
     Eq,
+    /// `__add`, for `+`.
     Add,
+    /// `__sub`, for `-`.
     Sub,
+    /// `__mul`, for `*`.
     Mul,
+    /// `__mod`, for `%`.
     Mod,
+    /// `__pow`, for `**`.
     Pow,
+    /// `__div`, for `/`.
     Div,
+    /// `__idiv`, for `//`.
     IDiv,
+    /// `__band`, for `&`.
     BAnd,
+    /// `__bor`, for `|`.
     BOr,
+    /// `__bxor`, for `^`.
     BXor,
+    /// `__shl`, for `<<`.
     Shl,
+    /// `__shr`, for `>>`.
     Shr,
+    /// `__unm`, for unary `-`.
     Unm,
+    /// `__bnot`, for unary `~`.
     BNot,
+    /// `__lt`, for `<` and `>`.
     Lt,
+    /// `__le`, for `<=` and `>=`.
     Le,
+    /// `__call`, for a call of a value that isn't a function.
     Call,
+    /// `__close`, for a `<close>` variable.
     Close,
+    /// `__contains`, for `in` (ADR-0024).
     Contains,
+    /// `__bool`, which decides a table's truth (ADR-0026).
     Bool,
+    /// `__tostring`, which `tostring` and `print` call.
+    Tostring,
+    /// `__name`, the type's name that `tostring` and argument errors show.
+    Name,
+    /// `__metatable`, which `getmetatable` returns in place of the metatable, and which keeps
+    /// `setmetatable` from changing it.
+    Metatable,
+    /// `__pairs`, which `pairs` calls.
+    Pairs,
 }
 
 impl Event {
-    /// Returns the key of the event in a metatable.
-    pub(crate) const fn key(self) -> &'static [u8] {
+    /// Returns the key of the event in a metatable, such as `__index`.
+    #[must_use]
+    pub const fn key(self) -> &'static [u8] {
         match self {
             Self::Index => b"__index",
             Self::NewIndex => b"__newindex",
@@ -87,6 +124,10 @@ impl Event {
             Self::Close => b"__close",
             Self::Contains => b"__contains",
             Self::Bool => b"__bool",
+            Self::Tostring => b"__tostring",
+            Self::Name => b"__name",
+            Self::Metatable => b"__metatable",
+            Self::Pairs => b"__pairs",
         }
     }
 }
@@ -264,14 +305,35 @@ impl Heap {
             .and_then(|name| self.peek(metatable, Value::String(name)))
     }
 
-    /// Returns `value`'s metamethod for `event`, the field of its metatable, without a counted
-    /// reference of its own: `nil` when it has no metatable or the metatable has no such field.
+    /// Returns `value`'s metamethod for `event`, the field of its metatable read without
+    /// metamethods, without a counted reference of its own: `nil` when it has no metatable or the
+    /// metatable has no such field, as PUC-Rio Lua 5.5.1's `luaL_getmetafield` reads it. The heap
+    /// makes the event's name the first time a metatable is searched for it, and keeps it.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleHandle`] when `value` names no live table, and [`Error::OutOfMemory`]
     /// when the event's name can't be made.
-    pub(crate) fn metamethod(&mut self, value: Value, event: Event) -> Result<Value, Error> {
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Event, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(1);
+    /// let (table, metatable) = (heap.create_table(0, 0)?, heap.create_table(0, 1)?);
+    /// if let Value::Table(meta) = metatable {
+    ///     let (key, name) = (heap.create_string(b"__name")?, heap.create_string(b"Point")?);
+    ///     heap.table_set(meta, key, name)?;
+    ///     heap.set_metatable(table, Some(meta))?;
+    ///     assert_eq!(heap.metamethod(table, Event::Name)?, name);
+    ///     assert_eq!(heap.metamethod(table, Event::Index)?, Value::Nil);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn metamethod(&mut self, value: Value, event: Event) -> Result<Value, Error> {
         self.metatable(value).and_then(|metatable| {
             metatable.map_or(Ok(Value::Nil), |metatable| self.field(metatable, event))
         })

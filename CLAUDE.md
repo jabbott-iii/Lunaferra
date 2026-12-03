@@ -39,9 +39,8 @@ frames, calls, returns, multiple results, varargs, named vararg tables, proper t
 closures that share the cells of the locals they capture, both `for` loops, and native functions
 (M2.8), and the operators, with Python's results on numbers and PUC-Rio's messages for the errors
 Lua 5.5 shares, the tests of truth by Python's rule, `in`, `is`, numbers written as PUC-Rio writes
-them, and f-strings whose fields hold `nil`, booleans, numbers, and strings; a field's format
-spec, and a field that holds a table, a collection, or a function raise an error until M3.4 or
-M2.13 (M2.9), and metatables, a table's own or its type's, the
+them, and f-strings; a field's format spec, and a field that holds a collection, raise an error
+until M3.4 or M3.15 (M2.9), and metatables, a table's own or its type's, the
 metamethods the VM reads, each Lua one called in a frame of its own, `__contains` and `__bool`
 among them, finalizers at safe points and when a state is dropped, whose errors go as warnings to
 the host's sink, and weak tables, whose `__mode` takes effect at `setmetatable` (M2.10), and the
@@ -55,12 +54,17 @@ hashed by value as keys, the types' shared metatables, the generic `for` over th
 their place in the loop collector and weak tables (M2.18), and errors as values and protected
 calls: runtime errors that keep their kind, with the chunk and line and the variable PUC-Rio's
 message names, found by a symbolic execution of the bytecode, error values, the protected calls a
-native function hands the VM, as M2.13's `pcall` will, which run as frames of its one loop with
+native function hands the VM, as `pcall` does, which run as frames of its one loop with
 their message handlers, and `__close` with the error's value when an error leaves a block (M2.11),
 and coroutines: threads that `resume`, `yield`, and `close` switch the one loop between, with
 PUC-Rio's errors for a yield across a plain call, a finalizer, a message handler, or the `__close`
 calls of an error, and plain calls, in which a native function calls a function and goes on with
-its results (M2.12);
+its results (M2.12), and object IDs, which the text of a table, a function, or a thread shows,
+the load of source text through the parser and the compiler, the registry, the output sink, and
+the operations of a native function's call that the base library needs (M2.13);
+`lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
+`loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
+counting from 0, and no argument converted between strings and numbers (M2.13);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -78,18 +82,19 @@ targets (M0.4) and the `lexer` and `parser` targets, which also run generated pr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds nine scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, and `errors.lua`, and
-their Lua 5.5 twins with the twins' recorded `.out` files, and the stored collection logs of five of
-them in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`, `truth.lua`,
-`metamethods.lua`, `collections.lua`, `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and
-`gc/resurrected.lua` with their written `.out` files.
+`tests/conformance/` holds ten scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and
+`base.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files, and the stored collection
+logs of six of them in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
+`truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`,
+`gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written
+`.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.13, which
-builds the base library.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.14, which
+builds a minimal embedding API and the conformance runner.
 
 ## Read before working
 

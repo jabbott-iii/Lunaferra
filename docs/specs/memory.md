@@ -44,20 +44,24 @@ list of dying ones, whose objects' counts have reached zero and wait to be freed
 | Threads | A coroutine's stack and frames | Yes |
 | Classes and instances | A class's methods and field layout, and an instance's fields (ADR-0007) | Yes |
 
-Built in M2.2 as `lunaferra_vm::Arena`, with this slot and handle, and the flag for an object ID
-joins the slot in M2.13. M2.10 keeps the mark for finalization in `link`, which a live slot doesn't
-otherwise use: while an object is marked, its `link` is the position, plus one, of its entry in the
-heap's list of marks. M2.17 added the loop collector's field, `collector`, which takes the 4 bytes
-of padding that every kind of object's slot had on a 64-bit target, so no object's charge changed:
-it is 0, or 1 while the object is in the list of candidates, or, during a collection, the position
-plus 2 of the object's entry in the collector's table.
+Built in M2.2 as `lunaferra_vm::Arena`, with this slot and handle. M2.10 keeps the mark for
+finalization in `link`, which a live slot doesn't otherwise use: while an object is marked, its
+`link` is the position, plus one, of its entry in the heap's list of marks. M2.17 added the loop
+collector's field, `collector`, which takes the 4 bytes of padding that every kind of object's slot
+had on a 64-bit target, so no object's charge changed: it is 0, or 1 while the object is in the
+list of candidates, or, during a collection, the position plus 2 of the object's entry in the
+collector's table. M2.13 keeps the flag for an object ID in the top bit of `collector`, because the
+slot has no padding left and a native function's 24-byte charge is its whole slot; the collector
+reads and writes its field without that bit, so a collection's table holds at most 2^31 − 2
+entries (ADR-0054).
 
 ```rust
 struct Slot<T> {
     generation: u32,
     count: u32,                 // the references to a live object; 0 when dying or free
     link: Option<NonZeroU32>,   // the next dying or free slot's index plus one, so it takes 4 bytes
-    collector: u32,             // the loop collector's: 0, 1 for a candidate, or an entry plus 2
+    collector: u32,             // the loop collector's: 0, 1 for a candidate, or an entry plus 2;
+                                // its top bit says the object has an ID
     object: Option<T>,          // None when free
 }
 
@@ -130,6 +134,12 @@ Lunaferra shows the object's ID instead (ADR-0019: objects print as IDs, never a
   The counter is 64 bits wide, so it can't run out.
 - IDs depend only on the order of requests, so they repeat from run to run with the rest of the
   program (see "Determinism" below).
+
+Built in M2.13 as `Heap::object_id`, which `tostring`, `print`, and f-strings ask, as described
+here, for tables, Lua and native functions, and threads; M3.4 extends it to strings, lists, tuples,
+and sets for `%p`. The side table is a hash table keyed by the object, never walked, so its order
+never shows, and each entry counts 32 bytes until its object is freed, whether its last reference
+goes or the loop collector frees it (ADR-0054).
 
 ## Counting
 
@@ -526,6 +536,8 @@ Each task that builds a kind of object or a buffer records its charges here:
 | The name of each metamethod event the heap looks up, such as `__index` | A string's charges, from the first lookup of the event until the heap is dropped | M2.10 |
 | The list of candidates for the loop collector | 16 bytes for each entry of its capacity, a value's charge for an object's kind and handle, until a collection frees the list (ADR-0049) | M2.17 |
 | The list of weak tables | 8 bytes for each entry of its capacity: a handle (ADR-0049) | M2.17 |
+| An entry of the table of object IDs | 32 bytes for each object that has an ID: its kind and handle, its ID, and the hash table's room around them (ADR-0054) | M2.13 |
+| The registry | A table's charges, from the first time something asks for it until the state is dropped (ADR-0054) | M2.13 |
 
 The intern table's buckets grow by the rule above, before an entry would fill more than 3/4 of
 them, and never shrink. Like an arena's free slots, its empty buckets count nothing beyond the
@@ -561,14 +573,15 @@ whose value counting freed (see "Weak tables" above).
 Built in M2.17 as operations on the heap, which M2.13's `collectgarbage` calls with its argument
 checks: `Heap::collect`, `Heap::bytes`, `Heap::set_automatic` and `Heap::is_automatic`,
 `Heap::set_collector_mode`, and `Heap::collector_param` and `Heap::set_collector_param`. Inside a
-finalizer, `Heap::collect` runs nothing and returns `false`, so that `collectgarbage` can return
-`fail` there, as PUC-Rio Lua 5.5.1's does. A
-heap starts in the `"incremental"` mode, as PUC-Rio's library does; the standalone `lua` switches
-to `"generational"` when it starts. The parameters start at PUC-Rio Lua 5.5.1's values, 20 for
-`"minormul"`, 50 for `"majorminor"`, 70 for `"minormajor"`, and 200 for `"stepmul"`, apart from
-`"pause"`, which is 100, and `"stepsize"`, which is 20,800, 200 tables of Lunaferra's charge,
-where PUC-Rio's is 200 of its own `Table`, whose size depends on the target. Each is stored as
-given, where PUC-Rio rounds it to a byte of its own floating-point encoding.
+finalizer, `Heap::collect` runs nothing and returns `false`, and `Heap::is_finalizing` says so,
+so that `collectgarbage` returns `fail` there for every option, and -1 for `"param"`, as PUC-Rio
+Lua 5.5.1's does; M2.13 built it so. A heap starts in the `"incremental"` mode, as PUC-Rio's
+library does; the standalone `lua` switches to `"generational"` when it starts. The parameters
+start at PUC-Rio Lua 5.5.1's values, 20 for `"minormul"`, 50 for `"majorminor"`, 70 for
+`"minormajor"`, and 200 for `"stepmul"`, apart from `"pause"`, which is 100, and `"stepsize"`,
+which is 20,800, 200 tables of Lunaferra's charge, where PUC-Rio's is 200 of its own `Table`, whose
+size depends on the target. Each is stored as given, where PUC-Rio rounds it to a byte of its own
+floating-point encoding.
 
 ## Dropping a state
 

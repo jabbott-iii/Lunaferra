@@ -307,6 +307,49 @@ impl Vm {
         Err(Error::IndexChain)
     }
 
+    /// Returns `object[key]`, as a counted reference that the caller owns, through `__index`
+    /// metamethods, as [`Vm::get_into`] finds it, for a native function that the running frame
+    /// `caller` called: an `__index` function is called by a plain call, and its first result kept.
+    pub(super) fn index_plain(
+        &mut self,
+        caller: &Frame,
+        object: Value,
+        key: Value,
+    ) -> Result<Value, Error> {
+        let mut object = object;
+        for _ in 0..MAX_TAG_LOOP {
+            match self.index_step(object, key)? {
+                Step::Done(value) => return self.heap.increment(value).map(|()| value),
+                Step::Call(handler) => {
+                    return self
+                        .plain_call(caller, handler, &[object, key])
+                        .and_then(|results| self.keep_first(results));
+                }
+                Step::Next(next) => object = next,
+            }
+        }
+        Err(Error::IndexChain)
+    }
+
+    /// Returns the truth of `value`, as [`Vm::truth_then`] finds it, for a native function that
+    /// the running frame `caller` called: a table's `__bool` is called by a plain call, and its
+    /// first result must be a boolean.
+    pub(super) fn truth_plain(&mut self, caller: &Frame, value: Value) -> Result<bool, Error> {
+        self.heap.decide(value).and_then(|decided| match decided {
+            Ok(truth) => Ok(truth),
+            Err(handler) => self
+                .plain_call(caller, handler, &[value])
+                .and_then(|results| self.keep_first(results))
+                .and_then(|result| {
+                    let truth = match result {
+                        Value::Boolean(truth) => Ok(truth),
+                        other => Err(Error::BoolNotBoolean(other.type_name())),
+                    };
+                    self.heap.release(result).and(truth)
+                }),
+        })
+    }
+
     /// Returns what indexing `object` with `key` does next. A list or a tuple indexed by a number
     /// gives its element, and by any other key goes to its type's `__index`, as a string does.
     fn index_step(&mut self, object: Value, key: Value) -> Result<Step, Error> {

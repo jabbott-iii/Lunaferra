@@ -13,7 +13,7 @@
 use std::fmt;
 use std::mem;
 
-use crate::arena::Left;
+use crate::arena::{IDENTIFIED, Left};
 use crate::function::Cell;
 use crate::meter;
 use crate::table::{Mode, Table};
@@ -452,6 +452,14 @@ impl Heap {
         self.collector.automatic
     }
 
+    /// Returns whether a finalizer is running, when [`Heap::collect`] runs nothing, and
+    /// `collectgarbage` returns `fail` for every option, as PUC-Rio Lua 5.5.1's `lua_gc` does
+    /// while its collector is stopped to run one.
+    #[must_use]
+    pub const fn is_finalizing(&self) -> bool {
+        self.finalizing
+    }
+
     /// Stores `mode` as the collector's mode and returns the mode before, as
     /// `collectgarbage("incremental")` and `collectgarbage("generational")` do. The loop
     /// collector works the same in both.
@@ -807,9 +815,11 @@ impl Heap {
             return Ok(Some(position));
         }
         let position = analysis.entries.len();
+        // The marker stays below the bit that says an object has an ID.
         let marker = u32::try_from(position)
             .ok()
             .and_then(|position| position.checked_add(FIRST_ENTRY))
+            .filter(|&marker| marker < IDENTIFIED)
             .ok_or(Error::OutOfMemory);
         marker
             .and_then(|marker| {
@@ -1117,7 +1127,8 @@ impl Heap {
             Collectable::Table(handle) => {
                 self.tables
                     .take_live(handle, &mut self.meter)
-                    .and_then(|table| {
+                    .and_then(|(table, identified)| {
+                        self.forget(identified.then_some(object));
                         self.meter.refund(table.parts_charge());
                         push_all(dropped, table.into_references().map(Reference::Value))
                     })
@@ -1125,14 +1136,14 @@ impl Heap {
             Collectable::List(handle) | Collectable::Tuple(handle) => self
                 .sequences
                 .take_live(handle, &mut self.meter)
-                .and_then(|sequence| {
+                .and_then(|(sequence, _)| {
                     self.meter.refund(sequence.parts_charge());
                     push_all(dropped, sequence.values.into_iter().map(Reference::Value))
                 }),
             Collectable::Set(handle) => {
                 self.sets
                     .take_live(handle, &mut self.meter)
-                    .and_then(|set| {
+                    .and_then(|(set, _)| {
                         self.meter.refund(set.parts_charge());
                         push_all(dropped, set.into_references().map(Reference::Value))
                     })
@@ -1140,7 +1151,8 @@ impl Heap {
             Collectable::Function(handle) => self
                 .closures
                 .take_live(handle, &mut self.meter)
-                .and_then(|closure| {
+                .and_then(|(closure, identified)| {
+                    self.forget(identified.then_some(object));
                     self.meter.refund(closure.parts_charge());
                     let cells = closure.cells.into_iter().map(Reference::Cell);
                     push_all(
@@ -1148,13 +1160,14 @@ impl Heap {
                         std::iter::once(Reference::Proto(closure.proto)).chain(cells),
                     )
                 }),
-            Collectable::Native(handle) => {
-                self.natives.take_live(handle, &mut self.meter).map(drop)
-            }
+            Collectable::Native(handle) => self
+                .natives
+                .take_live(handle, &mut self.meter)
+                .map(|(_, identified)| self.forget(identified.then_some(object))),
             Collectable::Cell(handle) => {
                 self.cells
                     .take_live(handle, &mut self.meter)
-                    .and_then(|cell| {
+                    .and_then(|(cell, _)| {
                         let reference = match cell {
                             Cell::Closed(value) => Some(value),
                             Cell::Open { thread, .. } => thread.map(Value::Thread),
@@ -1165,7 +1178,8 @@ impl Heap {
             Collectable::Thread(handle) => self
                 .threads
                 .take_live(handle, &mut self.meter)
-                .and_then(|thread| {
+                .and_then(|(thread, identified)| {
+                    self.forget(identified.then_some(object));
                     self.meter.refund(thread.parts_charge());
                     push_all(dropped, thread.references().map(Reference::Value))
                 }),

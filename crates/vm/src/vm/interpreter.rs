@@ -561,7 +561,7 @@ impl Vm {
                     _ => Err(Error::InvalidCode),
                 }
             }
-            Instruction::Format { .. } => Err(Error::NotRunYet(instruction.opcode())),
+            Instruction::Format { .. } => Err(Error::NotRunYet("FORMAT instructions")),
         }
     }
 

@@ -123,6 +123,29 @@ impl Value {
     pub fn to_number_text(self) -> Option<String> {
         number::text(self)
     }
+
+    /// Returns the number that `text` writes, as PUC-Rio Lua 5.5.1's `lua_stringtonumber` reads
+    /// it for `tonumber`, or `None` when the whole text isn't one number.
+    ///
+    /// The text may have spaces before and after it, as C's `isspace` finds them, and a sign. Its
+    /// numeral reads as the lexer reads one ([`numeral_value`](lunaferra_syntax::numeral_value)):
+    /// an integer if it is one, decimal digits that fit in 64 bits or `0x` and hexadecimal digits,
+    /// which wrap around, and otherwise a float, decimal or hexadecimal, rounded to the nearest.
+    /// `inf` and `nan` aren't numbers, and nor is a text with a zero byte.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lunaferra_vm::Value;
+    ///
+    /// assert_eq!(Value::from_number_text(b" 0x10 "), Some(Value::Integer(16)));
+    /// assert_eq!(Value::from_number_text(b"-1e1"), Some(Value::Float(-10.0)));
+    /// assert_eq!(Value::from_number_text(b"1 2"), None);
+    /// ```
+    #[must_use]
+    pub fn from_number_text(text: &[u8]) -> Option<Self> {
+        number::from_text(text)
+    }
 }
 
 #[cfg(test)]

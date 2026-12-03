@@ -39,7 +39,7 @@ describes; the `lunaferra` crate's scope is `lunaferra`.
 | `lunaferra-bytecode` | Instruction set, function prototypes, chunk format, and verifier | — | Yes | [bytecode](specs/bytecode.md) | M2.1 |
 | `lunaferra-math` | Floating-point functions with the same bits on every target (ADR-0027) | — | Yes | [math](specs/math.md) | M2.19 |
 | `lunaferra-compiler` | Compact tree to bytecode: scopes, registers, strict mode | syntax, bytecode, math | Yes | [compiler](specs/compiler.md) | M2.5 |
-| `lunaferra-vm` | Heap and loop collector, values, tables, interpreter, metamethods, coroutines, limits, debug hooks | bytecode, compiler, math | Yes | [vm](specs/vm.md) | M2.2 |
+| `lunaferra-vm` | Heap and loop collector, values, tables, interpreter, metamethods, coroutines, loading source text, limits, debug hooks | bytecode, compiler, syntax, math | Yes | [vm](specs/vm.md) | M2.2 |
 | `lunaferra-jit` | x86-64 and AArch64 encoders, executable memory, baseline and optimizing tiers | vm, bytecode, math | Yes | [jit](specs/jit.md) | M5 |
 | `lunaferra-stdlib` | The standard libraries, Lua 5.5's with positions from 0 | vm, math | Yes | [stdlib](specs/stdlib.md) | M2.13 |
 | `lunaferra` | The embedding API that hosts depend on | vm, compiler, stdlib; jit with its `jit` feature | Yes | [lunaferra](specs/lunaferra.md) | M2.14 |
@@ -103,7 +103,7 @@ flowchart TB
   types["lunaferra-types<br/>(M6.4)"]:::planned
   analysis["lunaferra-analysis<br/>(M6.1)"]:::planned
   jit["lunaferra-jit<br/>(M5)"]:::planned
-  stdlib["lunaferra-stdlib<br/>(M2.13)"]:::planned
+  stdlib["lunaferra-stdlib<br/>(M2.13)"]
   vm["lunaferra-vm<br/>(M2.2)"]
   compiler["lunaferra-compiler<br/>(M2.5)"]
   bytecode["lunaferra-bytecode<br/>(M2.1)"]
@@ -131,8 +131,9 @@ flowchart TB
   api -.-> stdlib
   api -.-> compiler
   jit -.-> vm
-  stdlib -.-> vm
-  vm -.-> compiler
+  stdlib --> vm
+  vm --> compiler
+  vm --> syntax
   vm --> bytecode
   compiler --> syntax
   compiler --> bytecode
@@ -177,8 +178,9 @@ docs/                 these documents
 
 1. The host creates a state with `lunaferra::Lua::new`, choosing its libraries, limits, and, with
    the `jit` feature, its JIT mode ([`specs/lunaferra.md`](specs/lunaferra.md)).
-2. `Lua::load` passes the source to `lunaferra-syntax`, whose parser builds the compact tree. A
-   syntax error returns a message in PUC-Rio's format, such as
+2. `Lua::load` passes the source to `lunaferra-vm`'s load of text, as the base library's `load` does
+   (ADR-0054: the VM compiles `load`'s text), which has `lunaferra-syntax`'s parser build the
+   compact tree. A syntax error returns a message in PUC-Rio's format, such as
    `input:3: unexpected symbol near 'end'`.
 3. `lunaferra-compiler` resolves names under the scoping rules of
    [`specs/language.md`](specs/language.md#scoping-adr-0025), applies strict mode where it is on

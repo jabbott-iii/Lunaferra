@@ -46,8 +46,9 @@ the locals they capture, tables, both kinds of `for` loop, and functions written
 operators give Python's results on numbers: integers wrap around, `//` and `%` round toward minus
 infinity, and division by zero is an error. `+` joins strings, nothing converts between strings
 and numbers, and truth follows Python's rule, so `0` and `""` are false. Numbers print as PUC-Rio
-Lua 5.5.1 prints them, and f-strings run when their fields hold `nil`, booleans, numbers, or
-strings; an f-string field's format spec doesn't run yet. Lists, tuples, and sets run: a list
+Lua 5.5.1 prints them, and f-strings run, writing a table, a function, or a thread as its type and
+an object ID, as in `table: #1`, never an address; a field that holds a list, a tuple, or a set,
+and a field's format spec, don't run yet. Lists, tuples, and sets run: a list
 holds `nil` and has an exact length, an index outside it is an error, `in`, `==`, and the orderings
 compare elements as Python does, calling their metamethods, a tuple is a key by its values, and a
 `for` loop visits a collection's values. Values take
@@ -62,12 +63,17 @@ the same hash seed collect after the same instructions and free the same objects
 order. A runtime error has PUC-Rio Lua 5.5.1's message, with the chunk and line it was raised at and
 the variable it names, as in `attempt to index a nil value (global 'config')`, and any value can be
 raised as an error. A protected call, which a Rust function asks the VM for, as the base library's
-`pcall` will in M2.13, catches an error, runs its message handler where the error was raised, and
+`pcall` does, catches an error, runs its message handler where the error was raised, and
 closes the `<close>` variables the error leaves, each with the error's value. Coroutines run in
 the same loop of the interpreter: a Rust function resumes, yields, or closes one, as the
 `coroutine` library will in M3.8, and a coroutine yields across protected calls and metamethods,
 with PUC-Rio Lua 5.5.1's error for a yield where Lua 5.5 forbids one. A Rust function can also call
-a Lua function and go on with its results. The compiler's crate
+a Lua function and go on with its results. The VM compiles source text, as `load` needs, with
+PUC-Rio Lua 5.5.1's message for its first syntax error. The standard library's crate holds the base
+library: Lua 5.5's base functions but `dofile` and `loadfile`, such as `print`, `pcall`, `error`,
+`assert`, `load`, `tonumber`, and `tostring`, with PUC-Rio Lua 5.5.1's results and argument errors,
+word for word, apart from `select` and `ipairs`, which count positions from 0, arguments that never
+convert between strings and numbers, and object IDs in place of addresses. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -84,15 +90,16 @@ runs its targets on mutated and generated inputs and saves each input that makes
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
 prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
 lexer and the parser, whose target also resolves and compiles each valid input, and two test the
-fuzzer itself. The nine conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, and `errors.lua`, have
-their twins' output recorded, and wait for the conformance runner that M2.14 builds; until then,
-the VM's tests run `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and
-the extension scripts, and compare the collection log of each of those five conformance scripts
-with the one stored for it. The continuous
+fuzzer itself. The ten conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and
+`base.lua`, have their twins' output recorded, and wait for the conformance runner that M2.14
+builds; until then, the VM's tests run `arithmetic.lua`, `tostring.lua`, `metamethods.lua`,
+`gc.lua`, `errors.lua`, and their extension scripts, the standard library's tests run `base.lua`,
+`object_ids.lua`, and `positions.lua` with the base library, and each compares the collection log
+of its conformance scripts with the one stored for it. The continuous
 integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.13 in the
-[roadmap](docs/roadmap.md), which builds the base library.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.14 in the
+[roadmap](docs/roadmap.md), which builds a minimal embedding API and the conformance runner.
 
 ## What is planned
 

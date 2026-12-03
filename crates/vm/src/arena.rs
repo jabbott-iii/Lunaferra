@@ -34,6 +34,10 @@ pub trait Object {
 /// a link of the free and dying lists.
 const MAX_SLOTS: usize = u32::MAX as usize;
 
+/// The bit of a slot's `collector` field that says its object has an entry in its heap's table of
+/// object IDs. The loop collector's own values stay below it (ADR-0054: object IDs).
+pub(crate) const IDENTIFIED: u32 = 1 << 31;
+
 /// One slot of an arena.
 ///
 /// A slot is in one of three states:
@@ -42,7 +46,8 @@ const MAX_SLOTS: usize = u32::MAX as usize;
 ///   is `None`, unless the object is marked for finalization: then it is the position plus one of
 ///   the object's entry in its heap's list of marks. `collector` is the loop collector's: 0, or
 ///   1 when the object is in its heap's list of candidates, or during a collection the position
-///   plus one of the object's entry in the collector's table;
+///   plus 2 of the object's entry in the collector's table; its top bit, [`IDENTIFIED`], is set
+///   apart from those when the object has an ID;
 /// - dying: `object` holds an object whose count reached 0, `count` is 0, and `link` is the next
 ///   slot of the arena's dying list;
 /// - free: `object` is `None`, `count` is 0, and `link` is the next slot of the free list, unless
@@ -286,7 +291,7 @@ impl<T: Object> Arena<T> {
             }
             (count, _) => {
                 slot.count = count - 1;
-                if slot.collector == 0 {
+                if slot.collector & !IDENTIFIED == 0 {
                     Left::Candidate
                 } else {
                     Left::Held
@@ -296,31 +301,55 @@ impl<T: Object> Arena<T> {
     }
 
     /// Returns the loop collector's field of the live object `handle` names, as [`Slot`] describes
-    /// it, or `None` when `handle` names no live object.
+    /// it, without the bit of [`IDENTIFIED`], or `None` when `handle` names no live object.
     pub(crate) fn collector(&self, handle: Handle) -> Option<u32> {
-        live(&self.slots, handle).ok().map(|slot| slot.collector)
+        live(&self.slots, handle)
+            .ok()
+            .map(|slot| slot.collector & !IDENTIFIED)
     }
 
-    /// Sets the loop collector's field of the live object `handle` names to `value`.
+    /// Sets the loop collector's field of the live object `handle` names to `value`, which is below
+    /// [`IDENTIFIED`], keeping that bit as it was.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleHandle`] when `handle` names no live object.
     pub(crate) fn set_collector(&mut self, handle: Handle, value: u32) -> Result<(), Error> {
-        live_mut(&mut self.slots, handle).map(|slot| slot.collector = value)
+        live_mut(&mut self.slots, handle)
+            .map(|slot| slot.collector = slot.collector & IDENTIFIED | value)
     }
 
-    /// Frees the live object `handle` names at once, whatever its count, as the loop collector
-    /// frees an object that only loops keep alive: refunds its [`Object::CHARGE`] to `meter`, and
-    /// returns it, so the caller can release the references it held. Its slot goes to the free
-    /// list as [`Arena::take_dying`] sends one, and every handle to it goes stale.
+    /// Marks the live object `handle` names as having an entry in its heap's table of object IDs,
+    /// and returns whether it had none before.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleHandle`] when `handle` names no live object.
-    pub(crate) fn take_live(&mut self, handle: Handle, meter: &mut Meter) -> Result<T, Error> {
+    pub(crate) fn identify(&mut self, handle: Handle) -> Result<bool, Error> {
+        live_mut(&mut self.slots, handle).map(|slot| {
+            let first = slot.collector & IDENTIFIED == 0;
+            slot.collector |= IDENTIFIED;
+            first
+        })
+    }
+
+    /// Frees the live object `handle` names at once, whatever its count, as the loop collector
+    /// frees an object that only loops keep alive: refunds its [`Object::CHARGE`] to `meter`, and
+    /// returns it, so the caller can release the references it held, with whether it had an
+    /// object ID, so the caller can remove its entry. Its slot goes to the free list as
+    /// [`Arena::take_dying`] sends one, and every handle to it goes stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
+    pub(crate) fn take_live(
+        &mut self,
+        handle: Handle,
+        meter: &mut Meter,
+    ) -> Result<(T, bool), Error> {
         live_mut(&mut self.slots, handle)?;
         let slot = &mut self.slots[slot_index(handle.index)];
+        let identified = slot.collector & IDENTIFIED != 0;
         slot.count = 0;
         slot.link = None;
         slot.collector = 0;
@@ -331,7 +360,10 @@ impl<T: Object> Arena<T> {
         }
         meter.refund(T::CHARGE);
         self.len -= 1;
-        slot.object.take().ok_or(Error::StaleHandle(handle))
+        slot.object
+            .take()
+            .map(|object| (object, identified))
+            .ok_or(Error::StaleHandle(handle))
     }
 
     /// Marks the live object `handle` names for finalization, with its entry at `position` in its
@@ -375,8 +407,21 @@ impl<T: Object> Arena<T> {
     /// The slot's generation goes up by one, so every handle to the object goes stale, and the slot
     /// joins the free list, unless its generation has reached `u32::MAX`, which retires it.
     pub fn take_dying(&mut self, meter: &mut Meter) -> Option<T> {
+        self.take_dying_identified(meter).map(|(object, _)| object)
+    }
+
+    /// Frees the object that joined the dying list last, as [`Arena::take_dying`] does, and returns
+    /// it with its handle when it had an object ID, so the caller can remove its entry.
+    pub(crate) fn take_dying_identified(
+        &mut self,
+        meter: &mut Meter,
+    ) -> Option<(T, Option<Handle>)> {
         let link = self.dying?;
         let slot = &mut self.slots[index_of(link)];
+        let identified = (slot.collector & IDENTIFIED != 0).then_some(Handle {
+            index: link.get() - 1,
+            generation: slot.generation,
+        });
         self.dying = slot.link;
         slot.link = None;
         slot.collector = 0;
@@ -387,7 +432,7 @@ impl<T: Object> Arena<T> {
         }
         meter.refund(T::CHARGE);
         self.len -= 1;
-        slot.object.take()
+        slot.object.take().map(|object| (object, identified))
     }
 
     /// Puts `object` in the free slot `link` names, which the free list's head always does.
@@ -682,7 +727,7 @@ mod tests {
         let handle = insert(&mut arena, &mut meter, 3);
         arena.increment(handle).unwrap();
         arena.set_collector(handle, 5).unwrap();
-        assert_eq!(arena.take_live(handle, &mut meter), Ok(Thing(3)));
+        assert_eq!(arena.take_live(handle, &mut meter), Ok((Thing(3), false)));
         assert_eq!((arena.len(), meter.bytes()), (0, 0));
         assert_eq!(arena.collector(handle), None);
         assert_eq!(
@@ -711,8 +756,43 @@ mod tests {
             index: 0,
             generation: u32::MAX,
         };
-        assert_eq!(arena.take_live(last, &mut meter), Ok(Thing(4)));
+        assert_eq!(arena.take_live(last, &mut meter), Ok((Thing(4), false)));
         assert_eq!(arena.free, None);
+    }
+
+    #[test]
+    fn an_object_with_an_id_keeps_its_flag_apart_from_the_collector_s_field() {
+        let (mut arena, mut meter) = (Arena::new(), Meter::new());
+        let handle = insert(&mut arena, &mut meter, 5);
+        assert_eq!(arena.identify(handle), Ok(true));
+        assert_eq!(arena.identify(handle), Ok(false));
+        // The collector reads and writes its own field as if the flag weren't there.
+        assert_eq!(arena.collector(handle), Some(0));
+        arena.increment(handle).unwrap();
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Candidate));
+        arena.set_collector(handle, 7).unwrap();
+        assert_eq!(arena.collector(handle), Some(7));
+        assert_eq!(arena.slots[0].collector, IDENTIFIED | 7);
+        arena.set_collector(handle, 0).unwrap();
+        assert_eq!(arena.slots[0].collector, IDENTIFIED);
+        // Freeing the object says it had an ID, and names it by the handle it had.
+        assert_eq!(arena.decrement_counted(handle), Ok(Left::Dying));
+        assert_eq!(
+            arena.take_dying_identified(&mut meter),
+            Some((Thing(5), Some(handle)))
+        );
+        assert_eq!(arena.take_dying_identified(&mut meter), None);
+        // The slot's next object has no ID until it is given one.
+        let next = insert(&mut arena, &mut meter, 6);
+        arena.decrement(next).unwrap();
+        assert_eq!(
+            arena.take_dying_identified(&mut meter),
+            Some((Thing(6), None))
+        );
+        let live = insert(&mut arena, &mut meter, 7);
+        arena.identify(live).unwrap();
+        assert_eq!(arena.take_live(live, &mut meter), Ok((Thing(7), true)));
+        assert_eq!(arena.identify(live), Err(Error::StaleHandle(live)));
     }
 
     #[test]

@@ -2,11 +2,12 @@
 //! tables' probes take, and the seed its hashes use. The values that refer into it are its counted
 //! references.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::mem;
 
 use crate::collection::Sequence;
-use crate::collector::Collector;
+use crate::collector::{Collectable, Collector};
 use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
 use crate::meta::{EVENTS, Event, SHARED_METATABLES};
@@ -16,6 +17,10 @@ use crate::table::{self, Context, KeyChange, Mode, Table};
 use crate::vm::Thread;
 use crate::work::Work;
 use crate::{Arena, Arenas, Error, Handle, Meter, Value};
+
+/// The bytes each entry of the table of object IDs counts: the object, its ID, and the hash table's
+/// room around them.
+const ID_CHARGE: u64 = 32;
 
 /// The heap of one state: the objects its [`Value`]s refer to, the count of their bytes, the count
 /// of the work units its hash tables' probes take, and the seed that its hashes use.
@@ -163,6 +168,13 @@ pub struct Heap {
     pub(crate) finalizing: bool,
     /// The loop collector's candidates, weak tables, schedule, and log.
     pub(crate) collector: Collector,
+    /// The ID of each live object that has been given one (ADR-0019: objects print as IDs). Each
+    /// object with an entry has the flag of [`IDENTIFIED`](crate::arena::IDENTIFIED) in its slot,
+    /// so freeing it removes its entry. Its keys are handles the heap gives out, so a fixed hash
+    /// suits it, and the table is never walked, so its order never shows.
+    ids: HashMap<Collectable, u64, BuildHasherDefault<DefaultHasher>>,
+    /// The last ID given, 0 before the first.
+    last_id: u64,
 }
 
 /// Which objects of a heap are live, for the operations on a weak table, which hold no count on
@@ -236,6 +248,8 @@ impl Heap {
             closing: false,
             finalizing: false,
             collector: Collector::new(),
+            ids: HashMap::with_hasher(BuildHasherDefault::new()),
+            last_id: 0,
         }
     }
 
@@ -362,6 +376,88 @@ impl Heap {
             Value::Function(handle) => self.closures.increment(handle),
             Value::Native(handle) => self.natives.increment(handle),
             Value::Thread(handle) => self.threads.increment(handle),
+        }
+    }
+
+    /// Returns the ID of the object `value` names, giving it the next one the first time it is
+    /// asked for, as `tostring` and `print` show it after `#` (ADR-0019: objects print as IDs,
+    /// never addresses). IDs start at 1 and are never given twice in a heap, even after their
+    /// objects are freed, so they depend only on the order of the requests. Each object with an ID
+    /// counts 32 bytes more until it is freed.
+    ///
+    /// Tables, Lua and native functions, and threads have IDs, which `tostring` names; any other
+    /// value gives `None`. Strings, lists, tuples, and sets get IDs in M3.4, which `%p` needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `value` names no live object, and
+    /// [`Error::OutOfMemory`] when the system refuses an allocation.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Arenas, Error, Heap};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(1);
+    /// let (first, second) = (heap.create_table(0, 0)?, heap.create_table(0, 0)?);
+    /// assert_eq!(heap.object_id(second)?, Some(1));
+    /// assert_eq!(heap.object_id(first)?, Some(2));
+    /// assert_eq!(heap.object_id(second)?, Some(1));
+    /// heap.release(second)?;
+    /// let third = heap.create_table(0, 0)?;
+    /// // The third table reuses the second's slot, but never its ID.
+    /// assert_eq!(heap.object_id(third)?, Some(3));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn object_id(&mut self, value: Value) -> Result<Option<u64>, Error> {
+        let (object, flagged) = match value {
+            Value::Table(handle) => (Collectable::Table(handle), self.tables.identify(handle)),
+            Value::Function(handle) => (
+                Collectable::Function(handle),
+                self.closures.identify(handle),
+            ),
+            Value::Native(handle) => (Collectable::Native(handle), self.natives.identify(handle)),
+            Value::Thread(handle) => (Collectable::Thread(handle), self.threads.identify(handle)),
+            Value::Nil
+            | Value::Boolean(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::List(_)
+            | Value::Tuple(_)
+            | Value::Set(_)
+            | Value::Unassigned => return Ok(None),
+        };
+        flagged
+            .and_then(|first| {
+                if first {
+                    self.assign_id(object)
+                } else {
+                    // An object flagged in its slot has an entry.
+                    Ok(self.ids.get(&object).copied().unwrap_or(0))
+                }
+            })
+            .map(Some)
+    }
+
+    /// Gives `object`, whose slot was just flagged, the next ID, and returns it.
+    fn assign_id(&mut self, object: Collectable) -> Result<u64, Error> {
+        self.ids.try_reserve(1).map_err(Error::from).map(|()| {
+            // The count goes up by one for each object, so 64 bits never run out.
+            self.last_id += 1;
+            self.ids.insert(object, self.last_id);
+            self.meter.charge(ID_CHARGE);
+            self.last_id
+        })
+    }
+
+    /// Removes the ID of `object`, an object being freed whose slot said it had one, if any.
+    pub(crate) fn forget(&mut self, object: Option<Collectable>) {
+        if let Some(object) = object {
+            self.ids.remove(&object);
+            self.meter.refund(ID_CHARGE);
         }
     }
 
@@ -837,7 +933,8 @@ impl Arenas for Heap {
             }
             return dropped.map(|()| true);
         }
-        if let Some(table) = self.tables.take_dying(&mut self.meter) {
+        if let Some((table, id)) = self.tables.take_dying_identified(&mut self.meter) {
+            self.forget(id.map(Collectable::Table));
             self.meter.refund(table.parts_charge());
             for value in table.into_references() {
                 dropped = dropped.and(self.decrement(value));
@@ -858,7 +955,8 @@ impl Arenas for Heap {
             }
             return dropped.map(|()| true);
         }
-        if let Some(closure) = self.closures.take_dying(&mut self.meter) {
+        if let Some((closure, id)) = self.closures.take_dying_identified(&mut self.meter) {
+            self.forget(id.map(Collectable::Function));
             self.meter.refund(closure.parts_charge());
             dropped = self.prototypes.decrement(closure.proto);
             for cell in closure.cells {
@@ -866,7 +964,8 @@ impl Arenas for Heap {
             }
             return dropped.map(|()| true);
         }
-        if self.natives.take_dying(&mut self.meter).is_some() {
+        if let Some((_, id)) = self.natives.take_dying_identified(&mut self.meter) {
+            self.forget(id.map(Collectable::Native));
             return Ok(true);
         }
         match self.cells.take_dying(&mut self.meter) {
@@ -878,8 +977,11 @@ impl Arenas for Heap {
             }
             None => {}
         }
-        match self.threads.take_dying(&mut self.meter) {
-            Some(thread) => self.free_thread(&thread).map(|()| true),
+        match self.threads.take_dying_identified(&mut self.meter) {
+            Some((thread, id)) => {
+                self.forget(id.map(Collectable::Thread));
+                self.free_thread(&thread).map(|()| true)
+            }
             None => Ok(false),
         }
     }

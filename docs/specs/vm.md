@@ -278,8 +278,9 @@ built the loop with every instruction but the operators (ADR-0046: every instruc
 operators in M2.8, with native functions that can't call back), and M2.9 added the operators, the
 tests, and `JOIN` and `REPR`, and M2.10 the metamethods. The loop now runs every instruction of
 [`bytecode.md`](bytecode.md) but `FORMAT`, an f-string field with a format spec, which M3.4
-builds. It raises `Error::NotRunYet` until then, as do `JOIN` and `REPR` of a table, a collection,
-or a function, whose text M2.13 builds (ADR-0047: what M2.9 left to later tasks, `**` without
+builds. It raises `Error::NotRunYet` until then, as do `JOIN` and `REPR` of a list, a tuple, or a
+set, whose text M3.15 builds (ADR-0054); M2.13 built the text of tables and functions (ADR-0047:
+what M2.9 left to later tasks, `**` without
 errors, and the operators' messages). M2.18 added the instructions of lists and tuples. The code
 settled what the design left open:
 
@@ -316,7 +317,27 @@ settled what the design left open:
   its call with a protected call, as [Errors](#errors) describes, and `NativeCall::position` gives
   the chunk and line of the functions that called it. Since M2.12 it can call a function and go on
   with its results, in a plain call, and end its call with a coroutine's resume, yield, or close, as
-  [Coroutines](#coroutines) describes (ADR-0053).
+  [Coroutines](#coroutines) describes (ADR-0053). Since M2.13 it gets what the standard library
+  needs (ADR-0054): `NativeCall::tostring` gives a value's text, as
+  [f-string instructions](#f-string-instructions) describes; `NativeCall::index` reads a field
+  through `__index`, and `NativeCall::truth` tests truth through `__bool`, each calling a Lua
+  metamethod by a plain call; `NativeCall::called_as` names the native function as the instruction
+  that called it does, as PUC-Rio's `funcnamefromcode` does, for argument errors, and
+  `NativeCall::callee` gives the native function itself; `NativeCall::error_value` gives an error's
+  Lua value, as a protected call catches it, and returns an internal error instead;
+  `NativeCall::load_text` loads source text; `NativeCall::registry` gives the state's registry; and
+  `NativeCall::write_output` and `NativeCall::warn` write to the host's sinks.
+- **Loading text.** `Vm::load_text` reads a chunk of source text with `lunaferra-syntax`, compiles
+  it with `lunaferra-compiler`, names its chunk in each prototype's debug information, and loads it
+  as `Vm::load` does, with a chosen `_ENV`, or returns `Error::Syntax` with PUC-Rio Lua 5.5.1's
+  message for its first error: `input:1: unexpected symbol near '='`, the chunk named as
+  `luaO_chunkid` writes it, or `C stack overflow` alone for nesting too deep. The VM depends on the
+  two crates for this; base `load` uses it, and M2.14's `Lua::load` will (ADR-0054). It reads a
+  source with the default limits until M3.2 gives the state its own.
+- **The registry and the sinks.** `Vm::registry` makes a table the first time it is asked for and
+  holds it until the state is dropped, as PUC-Rio's registry holds the standard library's own
+  values. `Vm::set_output_sink` sets where `print` writes, in the pieces it writes, and a state
+  without one drops its output, as the sandbox spec's default does.
 - **The loops.** `FORPREP` and `FORLOOP` keep PUC-Rio Lua 5.5.1's state in the loop's registers,
   as [`bytecode.md`](bytecode.md#loops) lays it out, with Lunaferra's half-open range: an integer
   loop counts its passes before the first from the last integer before the stop, so a stop of
@@ -457,8 +478,19 @@ them, so the code builds `%g` from it, and reads the text back with `str::parse`
 as `string.format("%q")` does: with a backslash before `"`, `\`, and a line feed, which stays in
 the text, and each other control byte, 0 to 31 and 127, as `\` and its value in decimal, with
 three digits when a digit follows it. For any other value, `REPR` writes its `tostring` text.
-Until M2.13 assigns object IDs, `JOIN` and `REPR` raise `Error::NotRunYet` for a table, a list, a
-tuple, a set, or a function, and `FORMAT` raises it until M3.4 (ADR-0047).
+`FORMAT` raises `Error::NotRunYet` until M3.4 (ADR-0047).
+
+Built in M2.13 in `crates/vm/src/vm/text.rs`, as PUC-Rio Lua 5.5.1's `luaL_tolstring` writes a
+value's text (ADR-0054): a value's `__tostring`, called by a plain call, gives it, and must return a
+string or a number, or the call raises `'__tostring' must return a string`; otherwise `nil`, a
+boolean, a number, and a string have their own, and a table, a function, or a thread is named by
+its metatable's `__name` when that is a string, or by its type, then `: #` and its object ID, as in
+`table: #1` ([`memory.md`](memory.md#object-ids)). A list, a tuple, or a set raises
+`Error::NotRunYet` until M3.15 writes its elements. `JOIN` writes a string's own bytes without
+asking its metatable, since the text between an f-string's fields is a string too. `REPR` writes a
+`!r` field when the field is evaluated, and `JOIN` writes the other fields when it joins them, so
+in `f"{t} {g!r}"` the function `g` gets its ID before the table `t`, and its `__tostring` runs
+first.
 
 ## Metamethods
 
@@ -474,9 +506,12 @@ Built in M2.10 for the events the VM reads (ADR-0048: the metamethods the VM rea
 `__len`, `__eq`, `__lt`, `__le`, `__index`, `__newindex`, `__call`, `__close` when a block, a loop,
 or a return closes a variable, `__contains`, `__bool`, `__gc`, and `__mode`, as
 `crates/vm/src/meta.rs`, `crates/vm/src/vm/metamethods.rs`, and `crates/vm/src/vm/finalizers.rs`
-hold them. `__tostring`, `__name`, `__metatable`, and `__pairs` come with the functions that read
-them in M2.13, and `__format` in M3.4. M2.11 added `__close` when an error closes a variable, as
-[Errors](#errors) describes.
+hold them. M2.13 built `__tostring`, `__name`, `__metatable`, and `__pairs` with the functions that
+read them: `tostring`, `print`, and f-strings read `__tostring` and `__name`; `getmetatable` and
+`setmetatable` read `__metatable`; and `pairs` reads `__pairs`, which it calls by a plain call
+(ADR-0054). `lunaferra_vm::Event` names every event, and `Heap::metamethod` reads a value's
+metamethod for one, as PUC-Rio's `luaL_getmetafield` reads it. `__format` comes in M3.4. M2.11
+added `__close` when an error closes a variable, as [Errors](#errors) describes.
 [`memory.md`](memory.md) describes `__gc` and `__mode`, and the loop collector, which M2.17 built in
 `crates/vm/src/collector.rs` and which runs at the same safe points as finalizers, after the
 instruction whose allocations call for it. The code settled what the design left open:
@@ -836,6 +871,18 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   through to the host, plain calls nested 200 deep, positions inside a plain call, and the
   `<close>` variables of a failed plain call, with two rounds of each kind ending with the same
   bytes.
+- What the standard library gets (ADR-0054): `crates/vm/tests/library.rs` runs sources through
+  `Vm::load_text` with test-written native functions. It checks object IDs, their order and their
+  32 bytes, freed with their objects whether the last reference goes or the loop collector frees
+  them; the text of each kind of value, `__name`, and `__tostring` that returns a string, a number,
+  or another value, in `JOIN`, `REPR`, and `NativeCall::tostring`; `Error::NotRunYet` for the text
+  of collections; `load_text`'s chunk names, `_ENV`, and each kind of error; the registry; the
+  sinks; the names `NativeCall::called_as` gives for a call, a tail call, a method, a field, a
+  generic `for`'s iterator, and a metamethod; `NativeCall::index` through `__index` tables and
+  functions, with its errors; `NativeCall::truth` with `__bool`; and `NativeCall::error_value`.
+  Unit tests in `crates/vm/src/arena.rs` check the flag of an object ID beside the collector's
+  field, and those in `crates/vm/src/number.rs` check `Value::from_number_text` on each form of
+  numeral.
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

@@ -1,0 +1,136 @@
+3	1	unused	3
+2	false	assertion failed!
+2	false	message
+2	false	42
+2	false	base.lua:17: assertion failed!
+2	false	base.lua:18: custom
+2	false	<no error object>
+2	false	bad argument #1 to 'assert' (value expected)
+incremental	generational
+0	0	number
+0	false
+0	true
+boolean	boolean
+20	200
+2	false	bad argument #1 to 'collectgarbage' (invalid option 'nonsense')
+2	false	bad argument #2 to 'collectgarbage' (string expected, got no value)
+2	false	bad argument #2 to 'collectgarbage' (invalid option 'nonsense')
+2	false	bad argument #3 to 'collectgarbage' (number expected, got string)
+2	false	bad argument #2 to 'collectgarbage' (number has no integer representation)
+2	false	bad argument #2 to 'collectgarbage' (number expected, got table)
+2	false	plain
+2	false	no position
+2	false	base.lua:40: in a function
+2	false	level two
+2	false	base.lua:42: the caller
+2	false	42
+2	false	<no error object>
+false	table
+2	false	bad argument #2 to 'error' (number expected, got string)
+2	false	bad argument #2 to 'error' (number has no integer representation)
+nil	true	true
+locked
+false
+2	false	bad argument #1 to 'getmetatable' (value expected)
+2	false	bad argument #1 to 'setmetatable' (table expected, got number)
+2	false	bad argument #2 to 'setmetatable' (nil or table expected, got number)
+2	false	bad argument #2 to 'setmetatable' (nil or table expected, got no value)
+2	false	cannot change a protected metatable
+2	false	base.lua:60: cannot change a protected metatable
+0	10
+1	20
+0	0
+1	10
+2	20
+2	false	bad argument #1 to 'ipairs' (value expected)
+2	false	attempt to index a number value
+2	false	bad argument #2 to '?' (number expected, got string)
+1	2
+2	nil	[string "syntax error here"]:1: syntax error near 'error'
+2	nil	named:1: unexpected symbol near <eof>
+2	1	2
+1	42
+function
+3	true	nil	base.lua:78: reader function must return a string
+3	true	nil	base.lua:79: reader failed
+nil	table
+2	nil	attempt to load a text chunk (mode is 'b')
+2	nil	attempt to load a binary chunk (mode is 't')
+2	false	bad argument #3 to 'load' (invalid mode)
+2	false	bad argument #1 to 'load' (function expected, got nil)
+2	false	bad argument #1 to 'load' (function expected, got table)
+1	from env
+2	false	env:1: attempt to index a nil value (upvalue '_ENV')
+3	true	nil	C stack overflow
+1	nil
+2	a	1
+2	false	invalid key to 'next'
+2	false	bad argument #1 to 'next' (table expected, got no value)
+a	1
+4	true
+1	one
+4	1	2	3	4
+4	1	nil	nil	nil
+2	false	bad argument #1 to 'pairs' (value expected)
+2	false	base.lua:104: in pairs
+3	true	1	2
+2	false	bad argument #1 to 'pcall' (value expected)
+2	false	handled: base.lua:109: boom
+2	true	3
+2	false	bad argument #2 to 'xpcall' (function expected, got no value)
+2	false	bad argument #2 to 'xpcall' (function expected, got number)
+
+nil	true	false	1	1.5	s
+custom
+42
+2	false	'__tostring' must return a string
+2	false	base.lua:120: '__tostring' must return a string
+2	false	base.lua:121: in tostring
+written2	false	'__tostring' must return a string
+
+true	true	false	false
+2	false	bad argument #1 to 'rawequal' (value expected)
+2	false	bad argument #2 to 'rawequal' (value expected)
+3	4	0
+2	false	bad argument #1 to 'rawlen' (table or string expected, got number)
+nil	via index	v	v
+2	false	bad argument #1 to 'rawget' (table expected, got number)
+2	false	bad argument #2 to 'rawget' (value expected)
+2	false	table index is nil
+2	false	bad argument #3 to 'rawset' (value expected)
+2	false	bad argument #1 to 'rawset' (table expected, got number)
+2	false	bad argument #2 to 'rawset' (value expected)
+0	2	1
+b	c
+c
+
+2	false	bad argument #1 to 'select' (index out of range)
+2	false	bad argument #1 to 'select' (number expected, got string)
+2	false	bad argument #1 to 'select' (number expected, got no value)
+2	false	bad argument #1 to 'select' (number has no integer representation)
+10	1.5	16	12	100.0	-16.0
+nil	nil	nil	nil	nil	nil	nil
+255	-1295	5	nil	nil	nil
+9223372036854775807	-9223372036854775808	9.2233720368547758e+18
+9223372036854775807	0
+2	false	bad argument #1 to 'tonumber' (value expected)
+2	false	bad argument #2 to 'tonumber' (base out of range)
+2	false	bad argument #2 to 'tonumber' (base out of range)
+2	false	bad argument #1 to 'tonumber' (string expected, got number)
+2	false	bad argument #1 to 'tonumber' (string expected, got Point)
+2	false	bad argument #2 to 'tonumber' (number expected, got table)
+nil	true	12	1.5	s	-0.0	9.2233720368547758e+18
+P	string
+2	false	bad argument #1 to 'tostring' (value expected)
+nil	boolean	number	string	table	function	function
+2	false	bad argument #1 to 'type' (value expected)
+true	Lua 5.5
+0
+2	false	bad argument #1 to 'warn' (string expected, got no value)
+2	false	bad argument #2 to 'warn' (string expected, got table)
+2	false	base.lua:177: bad argument #1 to 's' (number expected, got string)
+2	false	base.lua:178: bad argument #1 to 'f' (number expected, got string)
+2	false	base.lua:179: calling 'f' on bad self (number expected, got table)
+2	false	base.lua:180: bad argument #1 to 'for iterator' (table expected, got number)
+2	false	base.lua:181: bad argument #1 to 'index' (number expected, got table)
+2	false	base.lua:182: bad argument #1 to 'select' (number expected, got string)

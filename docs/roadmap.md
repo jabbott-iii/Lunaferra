@@ -1765,7 +1765,44 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       `table.sort`.
   - Verify: `cargo test -p lunaferra-vm --locked`
 
-- [ ] **M2.13 — stdlib: the base library**
+- [x] **M2.13 — stdlib: the base library**
+  - Note: 2026-12-03, the owner's choices (ADR-0054: M2.13's scripts checked in the standard
+    library's tests, `load`'s text compiled in the VM, `dofile` and `loadfile` moved to M3.9, and
+    `__pairs` called by a plain call). M2.14's runner comes after this task, so
+    `crates/stdlib/tests/scripts.rs` runs the three scripts, and `Verify` runs the VM's and the
+    standard library's tests instead of the runner. `dofile` and `loadfile` moved to M3.9, the
+    owner's choice.
+  - Note: Built on 2026-12-03 in `crates/stdlib/src/base.rs` and `crates/stdlib/src/arguments.rs`,
+    as [`specs/stdlib.md`](specs/stdlib.md#libraries) describes: `lunaferra_stdlib::open_base` puts
+    every base function but `dofile` and `loadfile` in a state, with `_G`, `_VERSION`, and the
+    registry's `_LOADED`. The VM gained what the library needs (ADR-0054): `Heap::object_id`, with
+    the flag in the top bit of a slot's `collector` field and 32 bytes an entry; the text of
+    tables, functions, and threads in `JOIN`, `REPR`, and `NativeCall::tostring`, with `__name` and
+    `__tostring`; `Vm::load_text`, which compiles text with `lunaferra-syntax` and
+    `lunaferra-compiler`, now dependencies of `lunaferra-vm`, and gives `Error::Syntax`;
+    `Vm::registry`; `Vm::set_output_sink`; `Heap::metamethod` with the public `Event`;
+    `Heap::is_finalizing`; `Value::from_number_text`; and `NativeCall::callee`, `called_as`,
+    `index`, `truth`, `error_value`, `load_text`, `registry`, `write_output`, and `warn`.
+    `Error::NotRunYet` names its work as a string, and `Error::TostringNotString` is new.
+  - Note: PUC-Rio Lua 5.5.1's `lbaselib.c` and `lauxlib.c`, read on 2026-12-03, and its `lua`, run
+    the same day, gave each argument check and message. `tests/conformance/reference/base.out` was
+    recorded on 2026-12-03 with the PUC-Rio Lua 5.5.1 at `~/.local/share/lua/src/lua-5.5.1/src/lua`,
+    through `LUNAFERRA_PUC_LUA`. `lua` runs the main chunk under a message handler that `load`'s
+    protected parser inherits, so an error a reader raises, and `C stack overflow`, came back with
+    a traceback; `base.lua` and its twin call those `load`s inside `pcall`, which runs without the
+    handler.
+  - Note: The tests whose expectations changed, each because this task builds what they checked
+    was missing: `the_instructions_later_tasks_build_are_not_run_yet` in
+    `crates/vm/tests/interpreter.rs` became `the_work_later_tasks_build_is_not_run_yet`, which
+    expects `Error::NotRunYet` for `FORMAT` and the text of a list or a tuple, and
+    `an_f_string_names_a_table_or_a_function_by_its_object_id` expects the text of the table and
+    the function its old cases raised errors for (ADR-0047, the owner's choice that M2.13 builds
+    them); `the_interpreter_s_own_errors_name_what_went_wrong` in `crates/vm/src/error.rs` checks
+    `NotRunYet`'s text with a string; and the two `take_live` tests in `crates/vm/src/arena.rs`
+    also check the ID flag it returns.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions: 9,090 lines and 12,053 regions
+    of `lunaferra-vm`, from 8,670 and 11,555 after M2.12, and 625 and 927 of `lunaferra-stdlib`.
+    `crates/vm/tests/library.rs` holds 13 tests, and `crates/stdlib/tests/base.rs` 20.
   - Note (from M2.11): `pcall` and `xpcall` push their callee and its arguments and call
     `NativeCall::protected_call`, with the handler for `xpcall`; `error` raises `Error::Value`, with
     `NativeCall::position(level)` and `: ` before a string, as `luaB_error` does; and the argument
@@ -1825,9 +1862,17 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - `positions.lua` prints its written output, and a numeric string passed where a base function
       takes a number raises the wrong-type error.
     - `object_ids.lua` prints its written output, and no `tostring` result contains an address.
-  - Verify: `cargo test -p lunaferra --test conformance --locked`
+  - Verify: `cargo test -p lunaferra-vm -p lunaferra-stdlib --locked`
 
 - [ ] **M2.14 — lunaferra: a minimal embedding API and the conformance runner**
+  - Note (from M2.13): `lunaferra_stdlib::open_base` puts the base library in a `Vm`, and
+    `Vm::load_text(source, chunk, env)` compiles text with PUC-Rio's message for the first error in
+    `Error::Syntax`, so `Lua::load` builds on it (ADR-0054). `print` writes to the sink of
+    `Vm::set_output_sink`, a piece at a time, and `warn` to the warning sink, control messages
+    included. `crates/stdlib/tests/scripts.rs` runs `tests/conformance/base.lua`,
+    `tests/extensions/object_ids.lua`, and `tests/extensions/positions.lua`, names each chunk `@`
+    and its file name with `load_text`, keeps warnings out of the output, as `lua` writes them to
+    standard error, and checks that no output holds an address; the runner takes those over.
   - Note (from M2.11): `crates/vm/tests/scripts.rs` runs `tests/conformance/errors.lua` with
     test-written `pcall`, `xpcall`, `error`, and `select`, which only that script gets, and names
     each script's chunk `@` and its file name, as `lua` does, so that messages name `errors.lua`;
@@ -1979,6 +2024,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --locked`
 
 - [ ] **M3.24 — syntax: charge the memory of reading a source to a budget**
+  - Note (from M2.13): base `load` with a reader function joins the pieces in a buffer of its own,
+    in `read` of `crates/stdlib/src/base.rs`, before `Vm::load_text` reads them, so neither the
+    meter nor the source limit sees them until the reader returns `nil`; this task's budget should
+    count that buffer, or stop it at the state's source limit (ADR-0054).
   - Note: added on 2026-11-29, the owner's choice, when M1.11 set the budget for reading a source
     and the owner chose fixed charges to count it (ADR-0042). It is listed where it is to be done,
     before M3.2, which counts the charges in the memory limit.
@@ -2069,6 +2118,15 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.4 — stdlib: `string.format` and number formatting**
+  - Note (from M2.13): `Heap::object_id` gives IDs to tables, Lua and native functions, and threads;
+    `%p` needs them for strings, lists, tuples, and sets too, whose slots take the flag in the top
+    bit of `collector` as the others do, and whose freeing paths in `free_dying` and the loop
+    collector's `free_object` must forget the entry, as those of tables do (ADR-0054).
+    `Error::NotRunYet` now names its work as a string, `FORMAT instructions` for this task, and
+    stays for M3.15's text of collections. `REPR` writes a `!r` field when the field is evaluated
+    and `JOIN` the others when it joins them, so a later field's `!r` asks for its ID and calls its
+    `__tostring` before an earlier plain field: this task's `FORMAT`, or the compiler, may settle
+    the order Python gives, left to right.
   - Note (from M2.10): `__format` stays here (ADR-0048). `Event` in `crates/vm/src/meta.rs` lists
     the events the heap looks up, and takes a new one for it.
   - Note (from M2.9): 2026-12-02, the owner's choice (ADR-0047): `FORMAT` raises
@@ -2116,6 +2174,12 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.15 — stdlib: the `list`, `tuple`, and `set` libraries**
+  - Note (from M2.13): `pairs`, `ipairs`, `rawlen`, and `tostring` of a list, a tuple, or a set
+    stay with this task (ADR-0054): `tostring`, `print`, and f-strings raise
+    `Error::NotRunYet("tostring of a list")` and the like until it writes their elements, in
+    `default_text` of `crates/vm/src/vm/text.rs`, and then the kind can go. `rawlen` takes a table
+    or a string, `ipairs` reads a list's elements through `NativeCall::index`, which raises
+    `list index out of range` past the last, and `pairs` gives `next`, which takes tables only.
   - Note (from M2.18): A library goes in its type's shared metatable, through
     `Heap::set_metatable(Value::List(_), ..)` and the like, whose `__index` the interpreter follows
     for any key that isn't a number. A list grows only through `Heap::list_append`, a set through
@@ -2156,6 +2220,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.8 — stdlib: the `coroutine` library**
+  - Note (from M2.13): `tostring` already names a thread `thread: #1`. `pairs` calls `__pairs` by a
+    plain call, so a yield inside it raises `attempt to yield across a C-call boundary`, an
+    intended difference from PUC-Rio (ADR-0054), which `crates/stdlib/tests/base.rs` checks.
   - Note (from M2.12): the VM gives `Heap::create_thread`, `NativeCall::resume`, whose results are
     `coroutine.resume`'s, `NativeCall::yield_values`, `NativeCall::close_thread`, whose results are
     `coroutine.close`'s, and `NativeCall::thread_status` and `ThreadStatus::name` for
@@ -2205,16 +2272,26 @@ scripts within limits, and gets every standard library it grants.
     `cargo build -p lunaferra --target wasm32-unknown-unknown --locked`
 
 - [ ] **M3.9 — stdlib: `io` and `os`, under the file access policy**
+  - Note: 2026-12-03, the owner's choice (ADR-0054): `dofile` and `loadfile` moved here from M2.13,
+    to be built under the file access policy, as the sandbox spec gives them only to a state
+    granted file access.
   - Depends: M3.2, M3.16
   - Do:
     - Build §6.8 and §6.9, the file access policies of [`specs/sandbox.md`](specs/sandbox.md#file-access),
       and `os.exit` returning an exit error.
+    - Build the base functions `dofile` and `loadfile` under the file access policy, with the VM's
+      load of text that M2.13's `load` uses (ADR-0054).
     - Show file handles by their IDs in `tostring` (ADR-0019).
   - Accept:
     - Every escape path in the sandbox spec's tests is refused under a directory policy.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
 
 - [ ] **M3.10 — stdlib: `package` and `require`**
+  - Note (from M2.13): the registry's `_LOADED`, which `open_base` makes with `_G` naming the
+    table of globals, is `package.loaded`; argument errors already search its tables for a
+    function's name, as PUC-Rio's `pushglobalfuncname` does, so `string.rep` will be named
+    `string.rep` once `_LOADED.string` holds it (ADR-0054). The searchers can compile a module's
+    text with `NativeCall::load_text`.
   - Depends: M3.9
   - Do:
     - Build `require` with the preload and Lua searchers through the host's loader, and
@@ -2239,6 +2316,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --locked`
 
 - [ ] **M3.11 — stdlib: the `debug` library**
+  - Note (from M2.13): `Vm::registry` is the table `debug.getregistry` returns; it holds
+    `_LOADED` and the base library's `_NEXT` and `_IPAIRS`, the functions `pairs` and `ipairs`
+    return (ADR-0054). `Vm::load_text` copies the chunk's name into each prototype, so
+    `debug.getinfo(f).source` has the whole name, even a long source that `load` names itself.
   - Note (from M2.10): `debug.setmetatable` is `Heap::set_metatable`, which takes any value, and
     `debug.getmetatable` is `Heap::metatable`, without `__metatable`.
   - Depends: M2.12
@@ -2251,6 +2332,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.12 — bytecode: precompiled chunks and the verifier**
+  - Note (from M2.13): base `load` reads text only, and gives
+    `attempt to load a binary chunk (mode is 't')`, the mode without `b`, for a chunk that starts
+    with the byte 27 (ADR-0054); this task reads such a chunk when the mode and the host allow it.
   - Note (from M2.7): Every `goto` and `break` leaves a `CLOSE 0` after its `JMP` that never runs,
     as PUC-Rio's does, so the verifier must accept code that no path reaches. `check` in
     `crates/compiler/tests/generate.rs` also checks that each `FORPREP` skips to its `FORLOOP`, each
@@ -3452,6 +3536,7 @@ following the guide, on any of the six platforms.
 | Spreading the freeing of one large structure over several safe points | A benchmark measures a pause over 1 ms from freeing one value |
 | Deferred counting of register references, which changes when `__gc` runs and needs a new record | M5.1 shows count updates above ADR-0018's threshold after M11.2 |
 | Running lua.org's official 5.5.1 test suite, ported to Lunaferra; it isn't part of the platform today | The owner adds it to the platform in a decision record |
+| PUC-Rio's `bad extra argument #1` for an argument error in the object that a `__call` metamethod adds before a library function's arguments; Lunaferra counts it as argument #1 (M2.13) | A user reports the message, or a conformance script needs it |
 | An `Event` of 2 bytes, with the parser's errors in a list of their own and no span in `Event::Token`, which would halve the memory of reading most sources (ADR-0042) | A source that a host needs reads past 176 bytes per byte, or a host's memory limit refuses a source it needs |
 | A tool that ports Lua 5.5 scripts to Lunaferra's operators, indexes, and ranges, and reports what it can't change safely (ADR-0023) | A user reports porting a Lua library by hand, or a host asks for one |
 | Coverage-guided fuzzing; stable Rust can't read coverage counters while running | A stable rustc option exposes coverage counters in process |

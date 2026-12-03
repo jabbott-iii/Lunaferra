@@ -10,8 +10,8 @@ changes, each function returns what PUC-Rio Lua 5.5.1 returns and raises the err
 word for word, except for the intended differences in [`memory.md`](memory.md) (`collectgarbage`)
 and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), and object IDs
 where PUC-Rio prints addresses ([Object IDs in output](#object-ids-in-output)). Every function that
-can run long counts its work against the instruction limit. The base library lands in M2.13, and
-the rest in M3.
+can run long counts its work against the instruction limit. M2.13 built the base library, and the
+rest lands in M3.
 
 ## Why port behavior and never code
 
@@ -34,9 +34,32 @@ nothing:
 - `print`, `tostring`, and `string.format`'s `%s` still turn any value into a string, because that
   is what they are for, and `tonumber` still reads a number from a string.
 
-M2.13 records the message for each rejected argument here. Argument numbers in messages still
-count from 1, so `#1` is the first argument. A helper module gives every library the same checks,
-so the wording can't drift between them.
+Argument numbers in messages still count from 1, so `#1` is the first argument. A helper module,
+`crates/stdlib/src/arguments.rs` since M2.13, gives every library the same checks, so the wording
+can't drift between them. An argument error is an error value: the string of its message, with the
+chunk and line of the Lua function that called the library function before it, as PUC-Rio's
+`luaL_error` writes them, such as `main.lua:3: bad argument #1 to 'select' (number expected, got
+string)`, and with none when a native function or the host called it, as `pcall(select, "x")` does
+(ADR-0054: M2.13's choices). The message in the parentheses says what was wrong:
+
+| Argument | Message |
+| :- | :- |
+| Absent where any value goes | `value expected` |
+| Of the wrong type | `string expected, got number`: the type expected, then the type that came, named by the value's metatable's `__name` when that is a string, or `no value` past the last argument |
+| A float with an integer value, such as `3.0`, where an integer goes | `integer expected, got float` |
+| Any other float where an integer goes | `number has no integer representation`, as in PUC-Rio |
+| A string that names no option | `invalid option 'name'` |
+| Outside a range the function sets | The function's own, such as `base out of range` for `tonumber` or `index out of range` for `select` |
+
+The function is named as its call names it, as PUC-Rio's `getfuncname` finds it: by the variable
+the call reads, so `local s = select s("x")` names `s`; as `for iterator` for a generic `for`'s
+iterator; or by a metamethod's event without `__`, such as `index`. A method call, `t:f(...)`,
+counts its arguments from the one after `t`, and an error in `t` itself is
+`calling 'f' on bad self (message)`. A function that no call names, such as one that `pcall` calls,
+is named by its key in a table of the registry's `_LOADED`, after that table's own key and a `.`, as
+PUC-Rio's `pushglobalfuncname` finds it, without the `_G.` of the table of globals, or `?` when no
+table holds it. Lunaferra doesn't yet count the object that a `__call` metamethod adds before the
+arguments, which PUC-Rio's message calls `bad extra argument #1`.
 
 ## Positions and ranges
 
@@ -47,8 +70,8 @@ either end is cut to fit, as in Lua and Python
 
 | Function | What its positions name | Defaults |
 | :- | :- | :- |
-| `select(i, ...)` | The arguments from i on | None |
-| `ipairs(t)` | `t[0]`, `t[1]`, and so on, to the first `nil` | |
+| `select(i, ...)` | The arguments from i on; a negative i counts back from the last, and one before the first raises `index out of range` | None |
+| `ipairs(t)` | `t[0]`, `t[1]`, and so on, read through `__index`, to the first `nil`; it returns its iteration function, `t`, and -1, the position before the first | |
 | `string.sub(s, i, j)` | Bytes i to j − 1 | j is `#s` |
 | `string.byte(s, i, j)` | Bytes i to j − 1 | i is 0, j is i + 1 |
 | `string.find(s, p, init, plain)` | Searches from `init`, and returns the match's start and its end, so `s:sub(start, stop)` is the match | `init` is 0 |
@@ -73,7 +96,7 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 
 | Library | Notes |
 | :- | :- |
-| Base | `print` writes through the host's output sink; `load` and `loadfile` accept mode `"t"`, and `"b"` only when the host allows precompiled chunks; `collectgarbage` follows [`memory.md`](memory.md#collectgarbage); `_VERSION` is `"Lua 5.5"`; `assert` tests truth as [`language.md`](language.md#truth-adr-0025) defines it; `type` also returns `"list"`, `"tuple"`, and `"set"`; and `list`, `tuple`, `set`, and `format` are new |
+| Base | `print` writes through the host's output sink, each argument's text as soon as it is made, as PUC-Rio's does, and the sink drops it when the host set none; `warn` joins its arguments into one warning for the host's warning sink, control messages such as `@on` included, which the host decides on; `load` and `loadfile` accept mode `"t"`, and `"b"` only when the host allows precompiled chunks; `collectgarbage` follows [`memory.md`](memory.md#collectgarbage); `_VERSION` is `"Lua 5.5"`; `assert` tests truth as [`language.md`](language.md#truth-adr-0025) defines it; `type` also returns `"list"`, `"tuple"`, and `"set"`; and `list`, `tuple`, `set`, and `format` are new |
 | `coroutine` | Every function in §6.2, including `close` and `isyieldable` |
 | `package` | `require`, which exists in every state and finds the host's modules first (ADR-0036: modules a host adds for `require`), and, in a package, resolves each name in that package's namespaces (ADR-0038, proposed: packages and modules; [`package.md`](package.md#names-in-require)), `package.loaded`, `package.preload`, `package.path`, `package.searchpath`, and a Lua searcher that reads files through the host's loader; `package.loadlib` returns `nil` and an error message, and `package.cpath` has no searcher (ADR-0017) |
 | `string` | Patterns per §6.4.1, `format` with every conversion PUC-Rio supports, `pack`, `packsize`, and `unpack` with every format option, `dump` in Lunaferra's chunk format, and `join` (ADR-0026) |
@@ -85,6 +108,28 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 | `debug` | Every function in §6.10, working on Lunaferra's frames, locals, and upvalues; `upvalueid` returns an integer ID |
 
 | `list`, `tuple`, and `set` | The methods of [Lists, tuples, and sets](#lists-tuples-and-sets) |
+
+Built in M2.13 as `lunaferra_stdlib::open_base`, which puts the base library in a state, with every
+base function but `dofile` and `loadfile`, which M3.9 builds under the file access policy, and
+`list`, `tuple`, `set`, and `format`, which M3.15 and M3.4 build (ADR-0054). The code settled what
+the design left open:
+
+- `load` compiles text with the VM's `Vm::load_text`. It reads no precompiled chunk until M3.12,
+  which builds the chunk format: a chunk that starts with the byte 27, as a precompiled one does,
+  gives `attempt to load a binary chunk (mode is 't')`, naming the mode it was given, `bt` by
+  default, without its `b`. A reader's error, and `reader function must return a string` for a
+  piece that isn't a string, a number included, become `load`'s `nil` and message, as in PUC-Rio.
+- `pairs` calls `__pairs` by a plain call and keeps its first four results, so a coroutine can't
+  yield inside `__pairs`, which PUC-Rio Lua 5.5.1 allows: an intended difference. `tostring`,
+  `print`, and `ipairs` call `__tostring` and `__index` by plain calls, as PUC-Rio does.
+- `pairs` and `ipairs` return the same iteration function on every call, which the registry
+  keeps, so `pairs({}) == next`, as in PUC-Rio.
+- `tostring` returns what `__tostring` returns when that is a string or a number, as PUC-Rio does,
+  and raises `'__tostring' must return a string` for anything else.
+- `collectgarbage` returns `fail` for every option inside a finalizer, and -1 for `param`, as
+  PUC-Rio Lua 5.5.1's `lua_gc` makes it; a parameter's value above 4,294,967,295 is stored as that.
+- `pairs`, `ipairs`, `rawlen`, and `tostring` of a list, a tuple, or a set come with M3.15, which
+  builds the collections' libraries.
 
 ## Lists, tuples, and sets
 
@@ -159,8 +204,11 @@ The `#` keeps an ID from reading as a number or as an address.
 | `string.format("%p", v)` for a table, function, thread, userdata, or string | `0x5581f1a3c2a0` | `#42` |
 | `debug.upvalueid(f, n)` | A light userdata | The upvalue's ID, as an integer |
 
-- The text before the ID is the text PUC-Rio Lua 5.5.1 prints before the address, for every type
-  and for Lua and native functions alike. M2.13 records it here.
+- The text before the ID is the text PUC-Rio Lua 5.5.1 prints before the address: `table: `,
+  `function: ` for Lua and native functions alike, `thread: `, or a string `__name` and `: `.
+  PUC-Rio Lua 5.5.1's `lua`, run on 2026-12-03, printed `function: 0x...` for `print` and for a
+  Lua function alike. M2.13 built the IDs of `tostring` and `print`, which an f-string's fields
+  write too.
 - For a value with no address, such as `nil` or a number, `%p` prints what PUC-Rio Lua 5.5.1 prints,
   which M3.4 records here.
 
@@ -189,8 +237,11 @@ The `#` keeps an ID from reading as a number or as an address.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
 - Invariant 5: `tests/extensions/object_ids.lua` prints the formats in the table above, and a
   test runs every conformance script and checks that no output contains `0x` followed by 12 or
-  more hexadecimal digits.
+  more hexadecimal digits. Until M2.14's runner, `crates/stdlib/tests/scripts.rs` checks the
+  scripts it runs (ADR-0054).
 - Invariant 6: a test calls every library function with a numeric string where it takes a number,
-  and with a number where it takes a string, and checks that each call raises the wrong-type error.
+  and with a number where it takes a string, and checks that each call raises the wrong-type error:
+  `no_argument_converts_between_strings_and_numbers` in `crates/stdlib/tests/base.rs` for the base
+  library.
 - Invariant 7: `tests/extensions/format.lua` formats numbers and strings with each part of the
   mini-language, against output written from Python's documentation of it.

@@ -5,8 +5,6 @@
 use std::collections::TryReserveError;
 use std::fmt;
 
-use lunaferra_bytecode::Opcode;
-
 use crate::{Handle, Value};
 
 /// The most bytes of a chunk's name that a message shows: PUC-Rio Lua 5.5.1's `LUA_IDSIZE`, which
@@ -43,11 +41,11 @@ pub enum Error {
     /// A table was asked for an array part of more than 2^31 slots, or a hash part of more than
     /// 2^30 nodes. Its message is PUC-Rio Lua 5.5.1's.
     TableOverflow,
-    /// The interpreter met an instruction that a later task builds: an f-string field's with a
-    /// format spec, which M3.4 builds, or an f-string's `JOIN` or `REPR` of a value other than
-    /// `nil`, a boolean, a number, or a string, which M2.13 builds (ADR-0047). M3.4 removes this
-    /// kind.
-    NotRunYet(Opcode),
+    /// The interpreter met work that a later task builds, which the error names: an f-string
+    /// field's with a format spec, `FORMAT instructions`, which M3.4 builds (ADR-0047), or the text
+    /// of a list, a tuple, or a set, such as `tostring of a list`, which M3.15 builds (ADR-0054).
+    /// M3.15 removes this kind.
+    NotRunYet(&'static str),
     /// The interpreter met code that breaks a rule the bytecode verifier checks, such as a word
     /// that decodes to no instruction, a jump past the code's end, or an index past a prototype's
     /// constants or children. The compiler emits no such code, so this is an internal error.
@@ -152,6 +150,9 @@ pub enum Error {
     /// A `__bool` metamethod that returned a value other than a boolean, whose type the error
     /// names (ADR-0026: the details of truth).
     BoolNotBoolean(&'static str),
+    /// A `__tostring` metamethod that returned a value other than a string or a number. Its
+    /// message is PUC-Rio Lua 5.5.1's.
+    TostringNotString,
     /// An index of a list or a tuple, whose type the error names, outside `-#c` to `#c - 1`, in a
     /// read or an assignment. Its message is Python's `IndexError`'s (ADR-0050: Python's messages
     /// for collections).
@@ -193,6 +194,12 @@ pub enum Error {
     ResumeResults,
     /// A `close` of a coroutine that resumed the one running. Its message is PUC-Rio Lua 5.5.1's.
     CloseNormal,
+    /// A chunk of source text that [`Vm::load_text`](crate::Vm::load_text) couldn't compile. It
+    /// holds PUC-Rio Lua 5.5.1's message for the first error, as `load` returns it: the chunk's
+    /// name and the line before the message, such as `input:1: unexpected symbol near '='`, or
+    /// `C stack overflow` alone for nesting too deep. The message is bytes, since the text after
+    /// `near` is a copy of the source, which need not be valid UTF-8.
+    Syntax(Box<[u8]>),
 }
 
 impl Error {
@@ -215,8 +222,8 @@ impl Error {
 
     /// Returns whether an instruction that raises this error adds its position and variable to
     /// it: every kind but [`Error::OutOfMemory`], whose message PUC-Rio gives without a position,
-    /// and the internal errors. An error value or an error that has its context already gets no
-    /// more.
+    /// and the internal errors. An error value, an error that has its context already, and a
+    /// syntax error, whose message names its chunk and line, get no more.
     pub(crate) fn is_bare(&self) -> bool {
         !matches!(
             self,
@@ -226,6 +233,7 @@ impl Error {
                 | Self::Value(_)
                 | Self::Runtime(_)
                 | Self::ErrorInErrorHandling
+                | Self::Syntax(_)
         )
     }
 
@@ -316,7 +324,7 @@ impl fmt::Display for Position {
 
 /// Returns the name of the chunk `source` as PUC-Rio Lua 5.5.1's `luaO_chunkid` writes it into
 /// a buffer of 60 bytes.
-fn chunk_id(source: &[u8]) -> Vec<u8> {
+pub(crate) fn chunk_id(source: &[u8]) -> Vec<u8> {
     const MORE: &[u8] = b"...";
     match source.split_first() {
         Some((b'=', rest)) => rest[..rest.len().min(ID_SIZE - 1)].to_vec(),
@@ -447,9 +455,7 @@ impl fmt::Display for Error {
             Self::IndexIsNan => f.write_str("table index is NaN"),
             Self::InvalidKeyToNext => f.write_str("invalid key to 'next'"),
             Self::TableOverflow => f.write_str("table overflow"),
-            Self::NotRunYet(opcode) => {
-                write!(f, "{} instructions can't be run yet", opcode.name())
-            }
+            Self::NotRunYet(what) => write!(f, "{what} can't be run yet"),
             Self::InvalidCode => {
                 f.write_str("internal error: the code breaks a rule of the bytecode verifier")
             }
@@ -497,6 +503,7 @@ impl fmt::Display for Error {
             Self::BoolNotBoolean(name) => {
                 write!(f, "'__bool' must return a boolean, not a {name} value")
             }
+            Self::TostringNotString => f.write_str("'__tostring' must return a string"),
             Self::IndexOutOfRange(name) => write!(f, "{name} index out of range"),
             Self::Unhashable(name) => write!(f, "unhashable type: '{name}'"),
             Self::Value(value) => {
@@ -511,6 +518,7 @@ impl fmt::Display for Error {
             Self::ResumeArguments => f.write_str("too many arguments to resume"),
             Self::ResumeResults => f.write_str("too many results to resume"),
             Self::CloseNormal => f.write_str("cannot close a normal coroutine"),
+            Self::Syntax(message) => f.write_str(&String::from_utf8_lossy(message)),
         }
     }
 }
@@ -680,14 +688,26 @@ mod tests {
     }
 
     #[test]
+    fn a_tostring_metamethod_that_returns_no_string_has_lua_s_message() {
+        assert_eq!(
+            Error::TostringNotString.to_string(),
+            "'__tostring' must return a string"
+        );
+    }
+
+    #[test]
     fn the_interpreter_s_own_errors_name_what_went_wrong() {
         assert_eq!(
             Error::ReadBeforeAssignment(Box::from("total")).to_string(),
             "local 'total' read before assignment"
         );
         assert_eq!(
-            Error::NotRunYet(Opcode::Add).to_string(),
-            "ADD instructions can't be run yet"
+            Error::NotRunYet("FORMAT instructions").to_string(),
+            "FORMAT instructions can't be run yet"
+        );
+        assert_eq!(
+            Error::NotRunYet("tostring of a list").to_string(),
+            "tostring of a list can't be run yet"
         );
         assert_eq!(
             Error::InvalidCode.to_string(),
@@ -831,6 +851,12 @@ mod tests {
         );
         // Only a bare kind gets a native function's empty context.
         assert_eq!(Error::OutOfMemory.raised_by_native(), Error::OutOfMemory);
+        let syntax = Error::Syntax(Box::from(&b"input:1: unexpected symbol near '\x80'"[..]));
+        assert_eq!(syntax.clone().raised_by_native(), syntax);
+        assert_eq!(
+            syntax.to_string(),
+            "input:1: unexpected symbol near '\u{fffd}'"
+        );
         assert_eq!(
             Error::ForStepZero.raised_by_native(),
             Error::Runtime(Box::new(RuntimeError::new(Error::ForStepZero, None, None)))

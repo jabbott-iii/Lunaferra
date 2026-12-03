@@ -9,12 +9,12 @@ description = "The virtual machine of Lunaferra: its heap, loop collector, value
 
 [dependencies]
 lunaferra-bytecode.workspace = true
+lunaferra-compiler.workspace = true
 lunaferra-math.workspace = true
+lunaferra-syntax.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-lunaferra-compiler.workspace = true
-lunaferra-syntax.workspace = true
 lunaferra-testkit.workspace = true

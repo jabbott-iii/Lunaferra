@@ -6,7 +6,7 @@
 
 use super::metamethods::MAX_NESTED;
 use super::{FRAME_CHARGE, Frame, Kind, ThreadStatus, Vm, position_at_level};
-use crate::error::Position;
+use crate::error::{Position, RuntimeError, Variable};
 use crate::meter;
 use crate::stack::MAX_SLOTS;
 use crate::{Arenas, Error, Handle, Heap, Value};
@@ -123,6 +123,141 @@ impl NativeCall<'_> {
         settled.and(pushed)
     }
 
+    /// Returns the native function that this call runs, without a counted reference of its own.
+    #[must_use]
+    pub fn callee(&self) -> Value {
+        self.vm.stack.get(self.first - 1)
+    }
+
+    /// Returns the name that the Lua function that called this native function gave it, as
+    /// PUC-Rio Lua 5.5.1's `getfuncname` finds it for `luaL_argerror`: the variable a call read
+    /// it from, such as `(global 'select')` or `(method 'rep')`, `for iterator` for a generic
+    /// `for`'s iterator, or the event without `__` for a metamethod, such as `index`. Returns
+    /// `None` when the host, the VM, or a native function called it.
+    #[must_use]
+    pub fn called_as(&self) -> Option<Variable> {
+        self.vm.called_as(&self.caller)
+    }
+
+    /// Writes `bytes` to the state's output sink, which `print` writes to, or drops them when the
+    /// host set none ([`Vm::set_output_sink`]).
+    pub fn write_output(&mut self, bytes: &[u8]) {
+        self.vm.output.send(bytes);
+    }
+
+    /// Sends `message`, one whole warning, to the state's warning sink, or drops it when the host
+    /// set none ([`Vm::set_warning_sink`]), as `warn` does. A control message such as `@on` goes
+    /// to the sink too, which decides what it means, as PUC-Rio's warning function does.
+    pub fn warn(&mut self, message: &[u8]) {
+        self.vm.warn(message);
+    }
+
+    /// Returns the state's registry, as [`Vm::registry`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OutOfMemory`] when the system refuses the table's allocation.
+    pub fn registry(&mut self) -> Result<Value, Error> {
+        self.vm.registry()
+    }
+
+    /// Compiles `source`, a chunk of source text named `chunk`, and returns a Lua function of it,
+    /// with `env` as its `_ENV`, or the table of globals for `None`, as [`Vm::load_text`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Vm::load_text`], [`Error::Syntax`] among them.
+    pub fn load_text(
+        &mut self,
+        source: &[u8],
+        chunk: &[u8],
+        env: Option<Value>,
+    ) -> Result<Value, Error> {
+        self.vm.load_text(source, chunk, env)
+    }
+
+    /// Returns the Lua value of `error`, a counted reference that the native function owns, as a
+    /// protected call catches it: an error value's own value, or the string of any other error's
+    /// message. An internal error, [`Error::StaleHandle`] or [`Error::InvalidCode`], is returned
+    /// as an error instead, since no protected call catches one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error` itself when it is an internal error.
+    pub fn error_value(&mut self, error: Error) -> Result<Value, Error> {
+        if error.is_internal() {
+            Err(error)
+        } else {
+            Ok(self.vm.error_value(error))
+        }
+    }
+
+    /// Runs `run` with the state and the frame that called this native function, for an operation
+    /// that may make a plain call: as [`NativeCall::call`] does, it leaves the frames of a plain
+    /// call that failed before, and keeps those of one that fails now until the native returns.
+    fn calling<R>(
+        &mut self,
+        run: impl FnOnce(&mut Vm, &Frame) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let settled = self.settle();
+        let (at, frames) = (self.vm.stack.len(), self.vm.frames.len());
+        settled
+            .and_then(|()| run(self.vm, &self.caller))
+            .inspect_err(|_| self.failed = Some((at, frames)))
+    }
+
+    /// Returns what `tostring` gives for `value`, as PUC-Rio Lua 5.5.1's `luaL_tolstring` does, as
+    /// a counted reference that the native function owns: the first result of `value`'s
+    /// `__tostring`, called by a plain call, which must be a string or a number; a string itself;
+    /// or a new string of its text: `nil`, `true`, `false`, a number's, or for a table, a function,
+    /// or a thread, its metatable's `__name` or its type, then `: #` and its object ID, such as
+    /// `table: #1` (ADR-0019, ADR-0054).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `__tostring`'s call, [`Error::TostringNotString`], with the position
+    /// of the Lua function that called this native function, as PUC-Rio's `luaL_error` gives it,
+    /// when it returns another value, and [`Error::NotRunYet`] for a list, a tuple, or a set,
+    /// whose text M3.15 builds.
+    pub fn tostring(&mut self, value: Value) -> Result<Value, Error> {
+        let position = self.position(1);
+        self.calling(|vm, caller| vm.tostring(caller, value))
+            .map_err(|error| match error {
+                Error::TostringNotString => Error::Runtime(Box::new(RuntimeError::new(
+                    Error::TostringNotString,
+                    position,
+                    None,
+                ))),
+                other => other,
+            })
+    }
+
+    /// Returns `object[key]`, as a counted reference that the native function owns, as PUC-Rio
+    /// Lua 5.5.1's `lua_gettable` and `lua_geti` read it: a table's own value, or else its
+    /// metatable's `__index`, which is called by a plain call when it is a function and indexed in
+    /// turn when it is any other value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotIndexable`] for a value along the way that isn't a table and has no
+    /// `__index`, [`Error::IndexChain`] after 2,000 `__index` values that aren't functions, the
+    /// error of an `__index` function's call, and for a list or a tuple indexed by a number,
+    /// [`Error::IndexOutOfRange`] or [`Error::NoIntegerRepresentation`].
+    pub fn index(&mut self, object: Value, key: Value) -> Result<Value, Error> {
+        self.calling(|vm, caller| vm.index_plain(caller, object, key))
+    }
+
+    /// Returns the truth of `value`, as an `if` tests it (ADR-0025): what [`Heap::truth`] gives, or
+    /// the result of a table's `__bool`, called by a plain call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `__bool`'s call, and [`Error::BoolNotBoolean`] when it returns a value
+    /// that isn't a boolean.
+    pub fn truth(&mut self, value: Value) -> Result<bool, Error> {
+        self.calling(|vm, caller| vm.truth_plain(caller, value))
+    }
+
     /// Calls `function` with `arguments`, and returns its results, as counted references that the
     /// native function owns, as `lua_call` does (ADR-0053). The arguments are borrowed: the call
     /// counts its own references to them.
@@ -178,11 +313,7 @@ impl NativeCall<'_> {
     /// that drops the error instead has those frames left without their `__close` calls, the next
     /// time it pushes, calls, or makes a request, or when it returns.
     pub fn call(&mut self, function: Value, arguments: &[Value]) -> Result<Vec<Value>, Error> {
-        let settled = self.settle();
-        let (at, frames) = (self.vm.stack.len(), self.vm.frames.len());
-        settled
-            .and_then(|()| self.vm.plain_call(&self.caller, function, arguments))
-            .inspect_err(|_| self.failed = Some((at, frames)))
+        self.calling(|vm, caller| vm.plain_call(caller, function, arguments))
     }
 
     /// Makes `request` the one the call ends with, replacing the earlier one, whose message handler,
@@ -392,7 +523,7 @@ impl Vm {
     /// loop of the interpreter of its own, as [`NativeCall::call`] describes: the caller's frame
     /// waits in the list of suspended frames meanwhile, so that it stays a level of the positions
     /// inside the call.
-    fn plain_call(
+    pub(super) fn plain_call(
         &mut self,
         caller: &Frame,
         function: Value,

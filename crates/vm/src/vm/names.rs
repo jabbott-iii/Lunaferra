@@ -198,6 +198,13 @@ impl Code<'_> {
     }
 }
 
+/// Returns the metamethod of `event` as a message names it: by the event without `__`, such as
+/// `(metamethod 'index')`.
+fn metamethod(event: Event) -> Variable {
+    let key = String::from_utf8_lossy(event.key());
+    Variable::new(VariableKind::Metamethod, &key[2..])
+}
+
 /// Returns a variable of kind `kind` named `name`.
 fn variable(kind: VariableKind, name: Box<str>) -> Variable {
     Variable::new(kind, &name)
@@ -360,6 +367,33 @@ const fn event(instruction: Instruction) -> Option<Event> {
 type Operands = ([Option<u8>; 2], [Value; 2]);
 
 impl Vm {
+    /// Returns the name that the instruction `frame` runs, a Lua function's, gives the function it
+    /// calls, as PUC-Rio Lua 5.5.1's `funcnamefromcode` finds it: the variable a call or a tail
+    /// call reads the function from, `for iterator` for `TFORCALL`, or a metamethod's event for an
+    /// instruction that calls one. A frame of no function gives none.
+    pub(super) fn called_as(&self, frame: &Frame) -> Option<Variable> {
+        let pc = frame.pc.saturating_sub(1);
+        self.heap
+            .prototypes
+            .get(frame.proto)
+            .ok()
+            .and_then(|proto| {
+                let code = Code {
+                    heap: &self.heap,
+                    proto,
+                };
+                code.at(pc).and_then(|instruction| match instruction {
+                    Instruction::Call { func, .. } | Instruction::TailCall { func, .. } => {
+                        code.object(pc, func)
+                    }
+                    Instruction::TForCall { .. } => {
+                        Some(Variable::new(VariableKind::ForIterator, "for iterator"))
+                    }
+                    other => event(other).map(metamethod),
+                })
+            })
+    }
+
     /// Returns `error` with the context PUC-Rio Lua 5.5.1's message gives it, when the running
     /// instruction of `frame`, a Lua function's, raised it: wrapped in [`Error::Runtime`] with the
     /// chunk and line of the instruction and the variable or metamethod its message names
@@ -412,10 +446,7 @@ impl Vm {
             (Error::NotCallable(_), Instruction::TForCall { .. }) => {
                 Some(Variable::new(VariableKind::ForIterator, "for iterator"))
             }
-            (Error::NotCallable(_), _) => event.map(|event| {
-                let key = String::from_utf8_lossy(event.key());
-                Variable::new(VariableKind::Metamethod, &key[2..])
-            }),
+            (Error::NotCallable(_), _) => event.map(metamethod),
             (
                 Error::NotIndexable(_),
                 Instruction::GetTabUp { upvalue, .. } | Instruction::SetTabUp { upvalue, .. },

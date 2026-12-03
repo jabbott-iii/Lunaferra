@@ -41,6 +41,7 @@ lunaferra-compiler = { path = "crates/compiler", version = "0.1.0" }
 lunaferra-math = { path = "crates/math", version = "0.1.0" }
 lunaferra-syntax = { path = "crates/syntax", version = "0.1.0" }
 lunaferra-testkit = { path = "crates/testkit" }
+lunaferra-vm = { path = "crates/vm", version = "0.1.0" }
 
 # Every member has the workspace's version, and the release workflow publishes the crates at it
 # when the tag `v<version>` is pushed (`docs/05-release.md`). Version 0.1.0 reserves the crates'

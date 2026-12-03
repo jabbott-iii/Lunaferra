@@ -13,6 +13,8 @@
 
 use std::cmp::Ordering;
 
+use lunaferra_syntax::Number as Numeral;
+
 use crate::table::integer_of;
 use crate::{Error, Value};
 
@@ -405,6 +407,46 @@ pub(crate) fn text(value: Value) -> Option<String> {
         Value::Float(float) => Some(float_text(float)),
         _ => None,
     }
+}
+
+/// The decimal digits of 2^63, which PUC-Rio's `l_str2int` reads as the most negative integer
+/// after a `-`, though they don't fit in an integer alone.
+const MIN_INTEGER_DIGITS: &[u8] = b"9223372036854775808";
+
+/// Returns whether `byte` is a space as C's `isspace` finds one: a space, a tab, a line feed, a
+/// vertical tab, a form feed, or a carriage return.
+const fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// Returns the number `text` writes, as PUC-Rio Lua 5.5.1's `luaO_str2num` reads it, or `None`
+/// when the whole text isn't one number: spaces, a sign, and a numeral, as
+/// [`numeral_value`](lunaferra_syntax::numeral_value) reads one, then spaces.
+pub(crate) fn from_text(text: &[u8]) -> Option<Value> {
+    let start = text
+        .iter()
+        .position(|&byte| !is_space(byte))
+        .unwrap_or(text.len());
+    let end = text
+        .iter()
+        .rposition(|&byte| !is_space(byte))
+        .map_or(start, |last| last + 1);
+    let trimmed = text.get(start..end).unwrap_or_default();
+    let (negative, digits) = match trimmed.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, trimmed),
+    };
+    let significant = &digits[digits.iter().take_while(|&&digit| digit == b'0').count()..];
+    if negative && significant == MIN_INTEGER_DIGITS {
+        return Some(Value::Integer(i64::MIN));
+    }
+    lunaferra_syntax::numeral_value(digits).map(|number| match number {
+        Numeral::Integer(integer) if negative => Value::Integer(integer.wrapping_neg()),
+        Numeral::Integer(integer) => Value::Integer(integer),
+        Numeral::Float(float) if negative => Value::Float(-float),
+        Numeral::Float(float) => Value::Float(float),
+    })
 }
 
 /// Returns the text `tostring` gives for a float.
@@ -957,6 +999,49 @@ mod tests {
         assert_eq!(general(1.5, 1), "2");
         assert_eq!(general(0.000_099_99, 3), "0.0001");
         assert_eq!(general(1e-300, 15), "1e-300");
+    }
+
+    #[test]
+    fn text_reads_as_a_number_as_tonumber_reads_it() {
+        let cases: [(&[u8], Option<Value>); 28] = [
+            (b"10", Some(Value::Integer(10))),
+            (b" \t\n\x0b\x0c\r10 \r\n", Some(Value::Integer(10))),
+            (b"-10", Some(Value::Integer(-10))),
+            (b"+10", Some(Value::Integer(10))),
+            (b"0x10", Some(Value::Integer(16))),
+            (b"-0X1f", Some(Value::Integer(-31))),
+            (b"0xffffffffffffffff", Some(Value::Integer(-1))),
+            (b"1e1", Some(Value::Float(10.0))),
+            (b"-1.5", Some(Value::Float(-1.5))),
+            (b".5", Some(Value::Float(0.5))),
+            (b"0x1p4", Some(Value::Float(16.0))),
+            (b"-0x1p4", Some(Value::Float(-16.0))),
+            (b"9223372036854775807", Some(Value::Integer(i64::MAX))),
+            (
+                b"9223372036854775808",
+                Some(Value::Float(9.223_372_036_854_776e18)),
+            ),
+            (b"-9223372036854775808", Some(Value::Integer(i64::MIN))),
+            (b"-009223372036854775808", Some(Value::Integer(i64::MIN))),
+            (
+                b"-9223372036854775809",
+                Some(Value::Float(-9.223_372_036_854_776e18)),
+            ),
+            (b"", None),
+            (b"   ", None),
+            (b"-", None),
+            (b"1 2", None),
+            (b"inf", None),
+            (b"nan", None),
+            (b"- 1", None),
+            (b"--1", None),
+            (b"1\0", None),
+            (b"0x", None),
+            (b"1e", None),
+        ];
+        for (text, number) in cases {
+            assert_eq!(from_text(text), number, "{}", String::from_utf8_lossy(text));
+        }
     }
 
     #[test]

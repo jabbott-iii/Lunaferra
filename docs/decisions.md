@@ -3044,3 +3044,122 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** M3.22's host functions need to yield from inside a plain call, a benchmark
   shows the exchange of fields on `resume` and `yield` costs more than M5.1's budgets allow, or a
   target's threads can't hold 200 levels of plain calls (M3.18).
+
+## ADR-0054 — Check M2.13's scripts in the standard library's tests, compile `load`'s text in the VM, move `dofile` and `loadfile` to M3.9, and call `__pairs` by a plain call
+
+- **Status:** Accepted
+- **Date:** 2026-12-03
+- **Context:**
+  - M2.13 builds the base library of [`specs/stdlib.md`](specs/stdlib.md#libraries), object IDs
+    ([`specs/memory.md`](specs/memory.md#object-ids)), and their scripts. Its `Verify` line runs
+    `cargo test -p lunaferra --test conformance`, the runner that M2.14 builds, and M2.14 depends on
+    M2.13, so the runner can't exist first. ADR-0047 to ADR-0051 met the same problem for M2.9,
+    M2.10, M2.17, M2.18, and M2.11 by running their scripts in `crates/vm/tests/scripts.rs`.
+  - `load` compiles source text, with PUC-Rio Lua 5.5.1's message for the first syntax error,
+    which `lunaferra-syntax` gives (M1.6) and `tests/conformance/syntax_errors.lua` prints. The
+    crate map gives `lunaferra-stdlib` only `lunaferra-vm` and `lunaferra-math`, and plans a
+    dependency of `lunaferra-vm` on `lunaferra-compiler`, drawn dashed, which no task had built.
+  - `dofile` and `loadfile` read files. The sandbox spec gives them only to a state granted file
+    access, whose policies M3.9 builds.
+  - PUC-Rio's `pairs` calls `__pairs` with `lua_callk`, so a coroutine can yield inside it. A
+    native function calls Lua only by a plain call, inside which a yield raises
+    `attempt to yield across a C-call boundary` (ADR-0053: plain calls from native functions).
+    PUC-Rio's `tostring`, `ipairs`, and `assert` call `__tostring`, `__index`, and Lunaferra's
+    `__bool` through `lua_call`, where a yield raises the same error, so `pairs` is the one base
+    function where a plain call differs.
+  - PUC-Rio Lua 5.5.1's `lbaselib.c` and `lauxlib.c`, read on 2026-12-03, and its `lua`, run the
+    same day, gave the behavior the base library follows: each argument check and its message,
+    `tostring`'s text for each type, which writes `function: ` before the address of a Lua
+    function and a C function alike, `select`'s and `ipairs`'s rules, `load`'s reader, and
+    `collectgarbage`, which returns `fail` for every option inside a finalizer.
+  - On 2026-12-03 the agent asked the owner four questions: how M2.13 checks its scripts, where
+    `load`'s text is compiled, when `dofile` and `loadfile` are built, and how `pairs` calls
+    `__pairs`.
+- **Decision** (the owner chose the first answer to each of the four questions on 2026-12-03):
+  - **The scripts run in the standard library's tests.** `crates/stdlib/tests/scripts.rs` runs
+    `tests/conformance/base.lua`, `tests/extensions/object_ids.lua`, and
+    `tests/extensions/positions.lua` with the base library, compares what each prints with its
+    `.out` file, and checks `base.lua`'s stored collection log. M2.13's `Verify` line becomes
+    `cargo test -p lunaferra-vm -p lunaferra-stdlib --locked`, and M2.14's runner takes the scripts
+    over.
+  - **The VM compiles `load`'s text.** `lunaferra-vm` depends on `lunaferra-compiler`, as the crate
+    map plans, and on `lunaferra-syntax`, and loads a chunk of source text into a function with a
+    chosen `_ENV`, or gives PUC-Rio's message for its first error. Base `load` calls it, and
+    M2.14's `Lua::load` will.
+  - **`dofile` and `loadfile` move to M3.9,** which builds them under the file access policy. M2.13
+    builds every other base function.
+  - **`pairs` calls `__pairs` by a plain call,** and keeps its first four results, as PUC-Rio does.
+    A yield inside `__pairs` raises `attempt to yield across a C-call boundary`, where PUC-Rio
+    Lua 5.5.1 lets it yield: an intended difference.
+  - The agent chose the rest, as PUC-Rio does it where Lua 5.5 has the same behavior:
+  - **Object IDs.** The heap keeps a side table from an object to its ID, and a flag in the top bit
+    of the slot's `collector` field says that the object has an entry, so freeing the object
+    removes it. The slot has no padding left, and a native function's 24-byte charge is its whole
+    slot, so a field of its own would raise charges. The loop collector's entries stop below
+    2^31, which no state reaches. Each entry counts 32 bytes. M2.13 gives IDs to the objects that
+    `tostring` names: tables, Lua and native functions, and threads; M3.4 adds the rest for `%p`.
+  - **`tostring`'s text.** `table: #1`, `function: #2` for Lua and native functions alike, and
+    `thread: #3`, with the metatable's `__name` in place of the type when it is a string. A
+    `__tostring` is called by a plain call, and its result must be a string or a number, as
+    PUC-Rio's `luaL_tolstring` accepts one, or `'__tostring' must return a string` is raised.
+    `JOIN` and `REPR` write the same text, calling `__tostring` the same way, except that `JOIN`
+    writes a string's bytes, since the text between an f-string's fields is a string too.
+  - **Output.** `print` writes its text through an output sink the host sets on the state, a piece
+    at a time as PUC-Rio's `print` writes it, which drops the output when none is set, as the
+    sandbox spec's default does. `warn` joins its arguments into one warning for the warning sink
+    of ADR-0048, control messages such as `@on` included, which the host decides on, as PUC-Rio's
+    warning function does.
+  - **A registry.** A state has a registry, a table it makes the first time something asks for it,
+    as PUC-Rio's `LUA_REGISTRYINDEX` holds library data. The base library keeps `_LOADED` there,
+    with `_G` naming the table of globals, and the iteration functions that `pairs` and `ipairs`
+    return, so that each call returns the same function, as PUC-Rio's C functions are. M3.10's
+    `package.loaded` is `_LOADED`.
+  - **Argument errors.** A base function's argument error is an error value, the message string
+    that `luaL_argerror` writes, with the chunk and line of the Lua function that called it. The
+    function's name is the one its call names, as PUC-Rio's `getfuncname` finds it, or else its
+    key in a table of `_LOADED`, without `_G.`, or `?`. A float where an integer is expected raises
+    `number has no integer representation` when it has no integer value, as in PUC-Rio, and
+    `integer expected, got float` when it has one, such as `3.0`, which ADR-0024 rejects.
+  - **`load`** reads text only until M3.12: a chunk that starts with the byte 27, as a precompiled
+    chunk does, gives `attempt to load a binary chunk`, with the mode without its `b`. An error a
+    reader function raises, or a piece that isn't a string, becomes `load`'s `nil` and message.
+  - **Positions.** `select(i, ...)` gives the arguments from position i, counting from 0, and from
+    the end for a negative i, and `ipairs` gives `t[0]`, `t[1]`, and so on, starting from the
+    control value -1.
+  - **Collections.** `pairs`, `ipairs`, `rawlen`, and `tostring` of a list, a tuple, or a set stay
+    with M3.15, which builds the collection libraries; until then `tostring` of one raises
+    `Error::NotRunYet`.
+- **Consequences:**
+  - Good: M2.13 is checked and ticked in its milestone's order, and M2.14, M3.6, M3.7, and M3.8 are
+    unblocked.
+  - Good: one path compiles text for `load` and the host, with the state's limits and memory beside
+    it for M3.2 and M3.24.
+  - Good: no base function reads a file before the policy that guards files exists.
+  - Good: a state that never prints an object, never names an argument error, and never calls
+    `pairs` or `ipairs` counts the same bytes as before, so the stored collection logs of
+    `crates/vm/tests/scripts.rs` don't change.
+  - Bad: a coroutine can't yield inside `__pairs`. A host function that yields (M3.22) can't be
+    called from one.
+  - Bad: `lunaferra-vm` now builds the parser and the compiler, which a host that loads only
+    precompiled chunks (M3.12) doesn't need.
+  - Bad: the loop collector's table holds at most 2^31 − 2 entries, half what it held, which still
+    needs more memory than any state has.
+  - Follow-up: M2.14's runner runs `base.lua`, `object_ids.lua`, and `positions.lua`, and its
+    `Lua::load` uses the VM's load of text; M3.4 gives IDs to strings and collections for `%p`;
+    M3.9 builds `dofile` and `loadfile`; M3.10 builds `package.loaded` on `_LOADED`; M3.12 reads
+    precompiled chunks; M3.15 builds `pairs`, `ipairs`, `rawlen`, and `tostring` of collections.
+- **Alternatives considered:**
+  - For the checks, leaving M2.13 unticked until M2.14's runner, which M2.14's dependence on M2.13
+    rules out.
+  - For `load`, a `lunaferra-stdlib` that depends on the compiler, which leaves the VM's planned
+    dependency unbuilt and puts the limits of a source apart from the state's; or a compile hook
+    that the host installs, one more API that every state must wire up.
+  - For `dofile` and `loadfile`, reading files now with no policy, which M3.9 and M3.13 would
+    restrict later.
+  - For `__pairs`, a request that ends `pairs`' call by calling `__pairs` as a frame of the loop, so
+    a yield works, but `pairs` returns all of `__pairs`'s results instead of four, and `error(m, 2)`
+    inside it names `pairs`' caller.
+  - For the iteration functions, a new native function from each call of `pairs` and `ipairs`,
+    which allocates on every call, and makes `pairs({}) == next` false.
+- **Revisit when:** a host reports a `__pairs` that needs to yield, a host needs a state without the
+  compiler, or M3.4's `%p` needs IDs for objects whose slots can't hold the flag.

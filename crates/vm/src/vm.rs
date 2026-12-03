@@ -10,6 +10,7 @@ mod compare;
 mod finalizers;
 mod for_loop;
 mod interpreter;
+mod load;
 mod metamethods;
 mod names;
 mod native;
@@ -57,7 +58,15 @@ const PROTECTION_CHARGE: u64 = 48;
 /// and [`Vm::call`] calls a function with arguments and returns its results. The interpreter runs
 /// every instruction of the [bytecode spec] but an f-string field's format spec, which M3.4 builds:
 /// until then, it raises [`Error::NotRunYet`] (ADR-0047), as does an f-string field that holds a
-/// table, a collection, or a function, whose text M2.13 builds.
+/// list, a tuple, or a set, whose text M3.15 builds. [`Vm::load_text`] compiles source text and
+/// loads it the same way.
+///
+/// # What the standard library gets
+///
+/// [`Vm::set_output_sink`] sets where `print` writes, and [`Vm::registry`] gives a table the state
+/// keeps for the standard library's own values (ADR-0054). A native function's [`NativeCall`] gives
+/// it a value's text, an index and a test of truth through metamethods, the name its call gives it,
+/// and an error's Lua value, which the base library's functions build on.
 ///
 /// # Calls
 ///
@@ -190,6 +199,11 @@ pub struct Vm {
     waiting: Vec<compare::Waiting>,
     /// Where warnings go.
     warnings: Sink,
+    /// Where `print` writes (ADR-0054).
+    output: Sink,
+    /// The registry, a table the state makes the first time something asks for it, which holds
+    /// the standard library's own values (ADR-0054).
+    registry: Option<Handle>,
     /// The running coroutine, or `None` for the main thread.
     running: Option<Handle>,
     /// The main thread's stack, frames, and the rest while a coroutine runs, which hold their
@@ -197,12 +211,22 @@ pub struct Vm {
     main: State,
 }
 
-/// A closure that gets each whole warning a state raises.
-type Warn = dyn FnMut(&[u8]);
+/// A closure that gets each whole warning a state raises, or each line `print` writes.
+type Write = dyn FnMut(&[u8]);
 
-/// The host's warning sink: a closure that gets each warning, or none, when warnings are dropped.
+/// A sink the host sets: a closure that gets each warning or each line of output, or none, when
+/// they are dropped.
 #[derive(Default)]
-struct Sink(Option<Box<Warn>>);
+struct Sink(Option<Box<Write>>);
+
+impl Sink {
+    /// Sends `bytes` to the sink's closure, if the host set one.
+    fn send(&mut self, bytes: &[u8]) {
+        if let Some(sink) = &mut self.0 {
+            sink(bytes);
+        }
+    }
+}
 
 impl fmt::Debug for Sink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -446,6 +470,8 @@ impl Vm {
                 levels: Vec::new(),
                 waiting: Vec::new(),
                 warnings: Sink::default(),
+                output: Sink::default(),
+                registry: None,
                 running: None,
                 main: State::default(),
             }
@@ -465,8 +491,32 @@ impl Vm {
 
     /// Sends `message` to the warning sink, if the host set one.
     fn warn(&mut self, message: &[u8]) {
-        if let Some(sink) = &mut self.warnings.0 {
-            sink(message);
+        self.warnings.send(message);
+    }
+
+    /// Sends what `print` writes to `sink`, in place of the sink set before, if any, in the pieces
+    /// `print` writes: each argument's text, the tab before it, and the line feed at the end, as
+    /// PUC-Rio Lua 5.5.1's `lua_writestring` gets them. A state without a sink drops its output, as
+    /// the sandbox spec's default does (ADR-0054).
+    pub fn set_output_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
+        self.output = Sink(Some(Box::new(sink)));
+    }
+
+    /// Returns the registry, a table that the state makes the first time it is asked for, and
+    /// holds a counted reference to until it is dropped, as PUC-Rio Lua 5.5.1's registry holds the
+    /// standard library's own values. A caller that keeps it copies it with [`Heap::increment`].
+    /// Scripts can't reach it, until M3.11's `debug.getregistry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OutOfMemory`] when the system refuses the table's allocation.
+    pub fn registry(&mut self) -> Result<Value, Error> {
+        match self.registry {
+            Some(registry) => Ok(Value::Table(registry)),
+            None => self.heap.new_table(0, 0).map(|registry| {
+                self.registry = Some(registry);
+                Value::Table(registry)
+            }),
         }
     }
 
@@ -500,23 +550,7 @@ impl Vm {
     /// Returns [`Error::OutOfMemory`] when the system refuses an allocation. The objects made
     /// before it stay in the heap until it is dropped.
     pub fn load(&mut self, prototype: Prototype) -> Result<Value, Error> {
-        let upvalues = prototype.upvalues.len();
-        let globals = self.globals();
-        self.heap
-            .load(prototype)
-            .and_then(|proto| {
-                iter::once(globals)
-                    .chain(iter::repeat(Value::Nil))
-                    .take(upvalues)
-                    .map(|value| {
-                        self.heap
-                            .increment(value)
-                            .and_then(|()| self.heap.create_cell(Cell::Closed(value)))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .and_then(|cells| self.heap.create_closure(proto, cells))
-            })
-            .map(Value::Function)
+        self.load_with(prototype, self.globals())
     }
 
     /// Calls `function` with `arguments`, and returns its results, as counted references that the
@@ -551,6 +585,16 @@ impl Vm {
         self.stack.recover();
         self.run_finalizers();
         results
+    }
+
+    /// Returns the first of `results`, a counted reference that the caller owns, or `nil` when
+    /// there are none, releasing the others.
+    pub(super) fn keep_first(&mut self, results: Vec<Value>) -> Result<Value, Error> {
+        let mut results = results.into_iter();
+        let first = results.next().unwrap_or(Value::Nil);
+        results
+            .try_for_each(|other| self.heap.release(other))
+            .map(|()| first)
     }
 
     /// Releases the value of `error` when it is an [`Error::Value`], whose counted reference

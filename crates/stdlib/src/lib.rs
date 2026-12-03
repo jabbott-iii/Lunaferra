@@ -1,9 +1,54 @@
-//! `lunaferra-stdlib` will implement Lunaferra's standard libraries: those of Lua 5.5, with
-//! positions that count from 0, and the `list`, `tuple`, and `set` libraries that Lunaferra adds,
-//! as the [standard library spec] describes.
+//! `lunaferra-stdlib` implements Lunaferra's standard libraries: those of Lua 5.5, with positions
+//! that count from 0, and the `list`, `tuple`, and `set` libraries that Lunaferra adds, as the
+//! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
+//! writes, and the `lunaferra` crate, which hosts depend on, will put its libraries in each state.
 //!
-//! The crate holds no code yet. Task M2.13 of the [roadmap], which builds the base library, starts
-//! it.
+//! The base library is built (M2.13); the other libraries come in M3 of the [roadmap].
+//!
+//! # The parts
+//!
+//! - [`open_base`] puts the base library in a [`Vm`](lunaferra_vm::Vm): `assert`,
+//!   `collectgarbage`, `error`, `getmetatable`, `ipairs`, `load`, `next`, `pairs`, `pcall`,
+//!   `print`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`,
+//!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`. `dofile` and `loadfile` come in
+//!   M3.9, with the file access policy, and `list`, `tuple`, `set`, and `format` in M3.15 and M3.4
+//!   (ADR-0054).
+//!
+//! # Example
+//!
+//! ```
+//! use lunaferra_stdlib::open_base;
+//! use lunaferra_vm::{Error, Value, Vm};
+//!
+//! # fn main() -> Result<(), Error> {
+//! let mut vm = Vm::with_seed(1)?;
+//! open_base(&mut vm)?;
+//! let chunk = vm.load_text(b"return select('#', 1, 2, 3), select(0, 'a', 'b')", b"=demo", None)?;
+//! let results = vm.call(chunk, &[])?;
+//! assert_eq!(results[0], Value::Integer(3));
+//! assert_eq!(results.len(), 3);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What the libraries guarantee
+//!
+//! - Each function returns what PUC-Rio Lua 5.5.1's returns, and raises the errors it raises, word
+//!   for word, apart from the positions that count from 0, the arguments that convert nothing
+//!   between strings and numbers (ADR-0023), the floats that never stand in for integers
+//!   (ADR-0024), and the object IDs that stand in for addresses (ADR-0019).
+//! - An argument error is an error value: the string of PUC-Rio's message, such as
+//!   `main.lua:3: bad argument #1 to 'select' (number expected, got string)`.
+//! - `print` writes through the output sink the host sets with
+//!   [`Vm::set_output_sink`](lunaferra_vm::Vm::set_output_sink), and drops its output without one.
+//!   `warn` sends each warning to the warning sink.
+//! - No result contains a memory address: `tostring` names a table, a function, or a thread by its
+//!   object ID, as in `table: #1`.
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
+
+mod arguments;
+mod base;
+
+pub use base::open_base;

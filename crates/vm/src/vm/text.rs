@@ -1,49 +1,23 @@
-//! The text that f-strings write: `JOIN`, which joins the text of its parts, and `REPR`, which
-//! writes a field's `!r` form. A module of its own because both write values as text, which
-//! `tostring` and `string.format("%q")` will share (M2.13, M3.4).
+//! The text of values: what `tostring` gives for each value, which `print` writes, and what
+//! f-strings write: `JOIN`, which joins the text of its parts, and `REPR`, which writes a field's
+//! `!r` form. A module of its own because the base library and the f-string instructions share
+//! this text, and `string.format("%q")` will share its quoting (M3.4).
 //!
-//! A value's text is what `tostring` gives for it. Until M2.13 assigns object IDs and M2.10 adds
-//! `__tostring`, only `nil`, booleans, numbers, and strings have one, and `JOIN` and `REPR` raise
-//! [`Error::NotRunYet`] for any other value (ADR-0047).
+//! A value's text follows PUC-Rio Lua 5.5.1's `luaL_tolstring`: a `__tostring` metamethod gives
+//! it, called by a plain call; otherwise `nil`, a boolean, a number, and a string have their own,
+//! and a table, a function, and a thread are named by their type, or their metatable's `__name`,
+//! and their object ID, as in `table: #1` (ADR-0019: objects print as IDs, never addresses). A
+//! list, a tuple, or a set raises [`Error::NotRunYet`] until M3.15 writes its elements (ADR-0054).
 
-use lunaferra_bytecode::Opcode;
-
-use super::interpreter::slot;
 use super::{Frame, Vm};
-use crate::{Error, Heap, Value, number};
+use crate::meta::Event;
+use crate::{Arenas, Error, Value, number};
 
 /// Appends `bytes` to `out`.
 fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
     out.try_reserve(bytes.len())
         .map_err(Error::from)
         .map(|()| out.extend_from_slice(bytes))
-}
-
-/// Returns the text of a value that isn't a string: `nil`, `true`, `false`, or a number's, or
-/// `None` for a value with no text yet.
-fn plain_text(value: Value) -> Option<String> {
-    match value {
-        Value::Nil => Some("nil".to_owned()),
-        Value::Boolean(value) => Some(value.to_string()),
-        other => number::text(other),
-    }
-}
-
-/// Appends the text of `value` to `out`, as `tostring` writes it, for the instruction `opcode`.
-///
-/// # Errors
-///
-/// Returns [`Error::NotRunYet`] naming `opcode` for a value other than `nil`, a boolean, a number,
-/// or a string.
-fn append_text(heap: &Heap, value: Value, opcode: Opcode, out: &mut Vec<u8>) -> Result<(), Error> {
-    match value {
-        Value::String(handle) => heap
-            .string_bytes(handle)
-            .and_then(|bytes| extend(out, bytes)),
-        other => plain_text(other).map_or(Err(Error::NotRunYet(opcode)), |text| {
-            extend(out, text.as_bytes())
-        }),
-    }
 }
 
 /// Appends `bytes` to `out` in double quotes, as PUC-Rio Lua 5.5.1's `string.format("%q")` writes
@@ -79,26 +53,121 @@ fn escape(bytes: &[u8], index: usize, byte: u8, out: &mut Vec<u8>) -> Result<(),
 }
 
 impl Vm {
+    /// Returns what `tostring` gives for `value`, as a counted reference that the caller owns, for
+    /// the running Lua function `caller` or a native function it called: the result of `value`'s
+    /// `__tostring`, which must be a string or a number, as PUC-Rio's `luaL_tolstring` accepts
+    /// one; a string itself; or a new string of its text, as [`Vm::append_text`] writes it.
+    pub(super) fn tostring(&mut self, caller: &Frame, value: Value) -> Result<Value, Error> {
+        self.heap
+            .metamethod(value, Event::Tostring)
+            .and_then(|handler| match (handler, value) {
+                (Value::Nil, Value::String(_)) => self.heap.increment(value).map(|()| value),
+                (Value::Nil, other) => {
+                    let mut text = Vec::new();
+                    self.default_text(other, &mut text)
+                        .and_then(|()| self.heap.create_string(&text))
+                }
+                (handler, _) => self.call_tostring(caller, handler, value),
+            })
+    }
+
+    /// Appends the text of `value` to `out`, as `tostring` gives it, for the running Lua function
+    /// `caller` or a native function it called.
+    pub(super) fn append_text(
+        &mut self,
+        caller: &Frame,
+        value: Value,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.heap
+            .metamethod(value, Event::Tostring)
+            .and_then(|handler| {
+                if handler == Value::Nil {
+                    self.default_text(value, out)
+                } else {
+                    self.call_tostring(caller, handler, value).and_then(|text| {
+                        let appended = self.default_text(text, out);
+                        appended.and(self.heap.release(text))
+                    })
+                }
+            })
+    }
+
+    /// Calls `handler`, the `__tostring` of `value`, by a plain call, and returns its first result,
+    /// a counted reference that the caller owns, which must be a string or a number.
+    fn call_tostring(
+        &mut self,
+        caller: &Frame,
+        handler: Value,
+        value: Value,
+    ) -> Result<Value, Error> {
+        self.plain_call(caller, handler, &[value])
+            .and_then(|results| self.keep_first(results))
+            .and_then(|first| match first {
+                Value::String(_) | Value::Integer(_) | Value::Float(_) => Ok(first),
+                other => self.heap.release(other).and(Err(Error::TostringNotString)),
+            })
+    }
+
+    /// Appends the text of `value` without its `__tostring`: a string's bytes, `nil`, `true`,
+    /// `false`, or a number's text, or for a table, a function, or a thread, its metatable's
+    /// `__name` when that is a string, or its type, then `: #` and its object ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotRunYet`] for a list, a tuple, or a set, whose text M3.15 builds.
+    fn default_text(&mut self, value: Value, out: &mut Vec<u8>) -> Result<(), Error> {
+        match value {
+            Value::String(handle) => self
+                .heap
+                .string_bytes(handle)
+                .and_then(|bytes| extend(out, bytes)),
+            Value::Nil | Value::Unassigned => extend(out, b"nil"),
+            Value::Boolean(truth) => extend(out, if truth { b"true" } else { b"false" }),
+            Value::Integer(_) | Value::Float(_) => {
+                extend(out, number::text(value).unwrap_or_default().as_bytes())
+            }
+            Value::List(_) => Err(Error::NotRunYet("tostring of a list")),
+            Value::Tuple(_) => Err(Error::NotRunYet("tostring of a tuple")),
+            Value::Set(_) => Err(Error::NotRunYet("tostring of a set")),
+            Value::Table(_) | Value::Function(_) | Value::Native(_) | Value::Thread(_) => self
+                .heap
+                .metamethod(value, Event::Name)
+                .and_then(|name| {
+                    if let Value::String(handle) = name {
+                        self.heap
+                            .string_bytes(handle)
+                            .and_then(|bytes| extend(out, bytes))
+                    } else {
+                        extend(out, value.type_name().as_bytes())
+                    }
+                })
+                .and_then(|()| self.heap.object_id(value))
+                .and_then(|id| extend(out, format!(": #{}", id.unwrap_or_default()).as_bytes())),
+        }
+    }
+
     /// Runs `JOIN`: puts in register `first` one string, the text of each of the `count` registers
-    /// from `first`, joined in order.
+    /// from `first`, joined in order. A string is written as its bytes, since the text between an
+    /// f-string's fields is a string too, and any other value as `tostring` gives it.
     pub(super) fn join(&mut self, frame: &Frame, first: u8, count: u8) -> Result<(), Error> {
-        let start = slot(frame, first);
+        let start = super::interpreter::slot(frame, first);
         let mut joined = Vec::new();
         (0..usize::from(count))
-            .try_for_each(|index| {
-                append_text(
-                    &self.heap,
-                    self.stack.get(start + index),
-                    Opcode::Join,
-                    &mut joined,
-                )
+            .try_for_each(|index| match self.stack.get(start + index) {
+                Value::String(handle) => self
+                    .heap
+                    .string_bytes(handle)
+                    .and_then(|bytes| extend(&mut joined, bytes)),
+                other => self.append_text(frame, other, &mut joined),
             })
             .and_then(|()| self.heap.create_string(&joined))
             .and_then(|string| self.put(start, string))
     }
 
     /// Runs `REPR`: puts in register `dst` the text an f-string field's `!r` writes for register
-    /// `src`: a string quoted, as `string.format("%q")` quotes it, and any other value's text.
+    /// `src`: a string quoted, as `string.format("%q")` quotes it, and any other value's text, as
+    /// `tostring` gives it.
     pub(super) fn repr(&mut self, frame: &Frame, dst: u8, src: u8) -> Result<(), Error> {
         let mut text = Vec::new();
         let written = match self.register(frame, src) {
@@ -106,11 +175,11 @@ impl Vm {
                 .heap
                 .string_bytes(handle)
                 .and_then(|bytes| quote(bytes, &mut text)),
-            other => append_text(&self.heap, other, Opcode::Repr, &mut text),
+            other => self.append_text(frame, other, &mut text),
         };
         written
             .and_then(|()| self.heap.create_string(&text))
-            .and_then(|string| self.put(slot(frame, dst), string))
+            .and_then(|string| self.put(super::interpreter::slot(frame, dst), string))
     }
 }
 
