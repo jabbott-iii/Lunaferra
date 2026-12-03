@@ -3,8 +3,8 @@
 //! finalizer runs as a call of its own, apart from the instruction it follows, and turns its error
 //! into a warning instead of stopping the script.
 
-use super::Vm;
 use super::metamethods::MAX_NESTED;
+use super::{Kind, Vm};
 use crate::error::{RuntimeError, Variable, VariableKind};
 use crate::meta::Event;
 use crate::{Arenas, Error, Value};
@@ -56,7 +56,7 @@ impl Vm {
                         let function = self.stack.take(func + 1);
                         self.put(func, function).and(self.put(func + 1, argument))
                     })
-                    .and_then(|()| self.run(func, 1))
+                    .and_then(|()| self.run(func, 1, Kind::Host))
                     .and_then(|results| {
                         results
                             .into_iter()

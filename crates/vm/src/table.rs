@@ -135,13 +135,18 @@ impl Mode {
 }
 
 /// Returns whether `value` names an object that a weak table holds weakly: a table, a list, a set,
-/// or a function. A string is a value, not an object, for a weak table, as in Lua, and so is a
+/// a function, or a thread. A string is a value, not an object, for a weak table, as in Lua, and so is a
 /// tuple, which a table finds by its value: a node must read its key's hash for as long as it holds
 /// the key, which a freed tuple no longer has (ADR-0050).
 pub(crate) const fn collectable(value: Value) -> bool {
     matches!(
         value,
-        Value::Table(_) | Value::List(_) | Value::Set(_) | Value::Function(_) | Value::Native(_)
+        Value::Table(_)
+            | Value::List(_)
+            | Value::Set(_)
+            | Value::Function(_)
+            | Value::Native(_)
+            | Value::Thread(_)
     )
 }
 
@@ -221,7 +226,8 @@ impl Context<'_> {
             | Value::List(handle)
             | Value::Set(handle)
             | Value::Function(handle)
-            | Value::Native(handle) => low_bits(self.key.hash_handle(handle), mask),
+            | Value::Native(handle)
+            | Value::Thread(handle) => low_bits(self.key.hash_handle(handle), mask),
         }
     }
 

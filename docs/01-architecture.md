@@ -229,8 +229,10 @@ docs/                 these documents
 ## Threads
 
 No crate starts a thread or an async runtime. A Lua state is used from one thread at a time, and
-its coroutines run on the thread that resumes them. A host that needs scripts in parallel creates
-one state per thread; states share nothing. Whether a state can move between threads, that is,
+its coroutines run on the thread that resumes them, in the same loop of the interpreter, with no
+native stack of their own. A native function's plain calls do nest in Rust, so that thread needs
+about 600 KB of stack for their 200 levels in a release build (ADR-0053). A host that needs
+scripts in parallel creates one state per thread; states share nothing. Whether a state can move between threads, that is,
 whether `Lua` implements `Send`, is settled in M3.1. The debug server in a host (M10.4) waits for
 messages inside the VM's debug hook instead of on a thread of its own.
 

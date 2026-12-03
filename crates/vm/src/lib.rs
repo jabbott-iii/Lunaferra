@@ -4,8 +4,8 @@
 //! tuples, sets, and functions, with their metatables, and the deterministic loop collector, which
 //! frees the objects only loops of references keep alive. It holds the interpreter, which runs the
 //! prototypes the compiler emits, with the operators on numbers, strings, and collections,
-//! metamethods, finalizers, errors as values, and protected calls. Later tasks of the [roadmap] add
-//! coroutines, limits, and debug hooks, as the [VM spec] and the [memory spec] describe.
+//! metamethods, finalizers, errors as values, protected calls, and coroutines. Later tasks of the
+//! [roadmap] add limits and debug hooks, as the [VM spec] and the [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and contains no
 //! `unsafe` code (ADR-0011: the heap is safe Rust, with generational handles). The `lunaferra`
@@ -22,7 +22,9 @@
 //!   reads, runs finalizers at its safe points and when it is dropped, and sends their errors as
 //!   warnings to the host's sink (ADR-0048). It runs the protected calls native functions ask for,
 //!   as `pcall` and `xpcall` do, as frames of its one loop, with their message handlers and the
-//!   `__close` calls an error makes (ADR-0051).
+//!   `__close` calls an error makes (ADR-0051). It runs coroutines in the same loop, switching
+//!   between their stacks and frames when a native function resumes, yields, or closes one, and
+//!   [`Vm::thread_status`] gives a coroutine's [`ThreadStatus`] (ADR-0053).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
@@ -30,7 +32,8 @@
 //!   counts a work unit for each probe step past the first in a hash table. It holds lists and
 //!   tuples, which index from 0 with an exact length, and sets, which keep their members as a
 //!   table keeps its keys; a tuple used as a key is found by its values. It holds functions:
-//!   the prototypes of compiled code, Lua closures of them, and native functions. It gives values
+//!   the prototypes of compiled code, Lua closures of them, and native functions. It holds threads,
+//!   the coroutines [`Heap::create_thread`] makes. It gives values
 //!   metatables with [`Heap::set_metatable`], which also makes a table weak or marks it for
 //!   finalization. [`Heap::collect`] runs the loop collector, by trial deletion from the
 //!   [`Collectable`] objects whose counts a decrement left above 0, and logs each [`Collection`]
@@ -40,8 +43,9 @@
 //!   by Python's rule (ADR-0025), and [`Value::to_number_text`] writes a number as `tostring`
 //!   does.
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
-//!   arguments, the heap, the place for its results, a way to end its call with a protected call,
-//!   and the positions of the Lua functions that called it.
+//!   arguments, the heap, the place for its results, plain calls of functions, ways to end its call
+//!   with a protected call or a coroutine's resume, yield, or close, and the positions of the Lua
+//!   functions that called it.
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
 //!   each with a [`Handle`]. It counts the references to each object, and moves an object whose
 //!   count reaches 0 to its dying list.
@@ -122,6 +126,14 @@
 //!   [`Error::InvalidCode`], and its handler, its callee, and the `__close` calls of an error run
 //!   as frames of the one loop, so they nest without using the native stack; more than 200
 //!   protected calls nested at once end with `C stack overflow`.
+//! - A coroutine runs in the same loop, so it needs no native stack of its own, and yields across
+//!   protected calls and metamethods; a yield where a call that can't yield runs raises
+//!   [`Error::YieldAcrossBoundary`]. More than 200 resumes nested at once are refused with
+//!   `C stack overflow`.
+//! - A plain call, [`NativeCall::call`], runs a loop of the interpreter inside the native's call,
+//!   so it uses the native stack: on x86-64 Linux each of the 200 levels it may nest takes about
+//!   2.7 KB in a release build and 13.6 KB in a debug build, so a thread that runs a state needs
+//!   room for 200 of them.
 //! - A loop collection runs at a safe point, after the instruction whose allocations pass the
 //!   schedule's pause, or when a script or the host asks for one, never inside a finalizer.
 //!
@@ -151,8 +163,8 @@ pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
 pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::{Error, Position, RuntimeError, Variable, VariableKind};
-pub use function::{NativeCall, NativeFunction};
+pub use function::NativeFunction;
 pub use heap::Heap;
 pub use meter::Meter;
 pub use value::Value;
-pub use vm::Vm;
+pub use vm::{NativeCall, ThreadStatus, Vm};

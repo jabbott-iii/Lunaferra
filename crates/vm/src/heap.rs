@@ -13,15 +13,16 @@ use crate::meta::{EVENTS, Event, SHARED_METATABLES};
 use crate::number;
 use crate::string::Strings;
 use crate::table::{self, Context, KeyChange, Mode, Table};
+use crate::vm::Thread;
 use crate::work::Work;
 use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 
 /// The heap of one state: the objects its [`Value`]s refer to, the count of their bytes, the count
 /// of the work units its hash tables' probes take, and the seed that its hashes use.
 ///
-/// A heap holds strings, tables, lists, tuples, sets, and functions: the prototypes that hold
-/// compiled code, the Lua closures of them, native functions, and the cells of captured locals.
-/// The memory spec's other kinds of object join it from M2.12 on, each in an arena of its own. It
+/// A heap holds strings, tables, lists, tuples, sets, functions: the prototypes that hold compiled
+/// code, the Lua closures of them, native functions, and the cells of captured locals, and threads.
+/// The memory spec's other kinds of object join it from M3.1 on, each in an arena of its own. It
 /// implements [`Arenas`] with [`Value`] as its counted reference, so [`Arenas::release`] drops a
 /// value, and frees what only that value kept alive.
 ///
@@ -78,6 +79,11 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Value};
 /// [`Heap::create_native`] makes a native function, a Rust function that scripts call. A
 /// [`Vm`](crate::Vm) loads compiled code into its heap and makes Lua closures of it.
 ///
+/// # Threads
+///
+/// [`Heap::create_thread`] makes a coroutine of a function, which a [`Vm`](crate::Vm) runs when a
+/// native function resumes it (ADR-0053).
+///
 /// # Work units
 ///
 /// Each probe step past the first in a hash table, a table's hash part or the intern table of
@@ -128,6 +134,7 @@ pub struct Heap {
     pub(crate) closures: Arena<Closure>,
     pub(crate) natives: Arena<Native>,
     pub(crate) cells: Arena<Cell>,
+    pub(crate) threads: Arena<Thread>,
     pub(crate) meter: Meter,
     pub(crate) work: Work,
     seed: u64,
@@ -137,7 +144,7 @@ pub struct Heap {
     /// time a lookup needs it.
     pub(crate) events: [Option<Handle>; EVENTS],
     /// The metatable of every value of a type other than a table, a counted reference: one each
-    /// for `nil`, booleans, numbers, strings, functions, lists, tuples, and sets.
+    /// for `nil`, booleans, numbers, strings, functions, lists, tuples, sets, and threads.
     pub(crate) type_metatables: [Option<Handle>; SHARED_METATABLES],
     /// The objects marked for finalization, in the order they were marked. An entry whose object
     /// was since queued or freed stays until the list is next compacted; an object's entry is the
@@ -168,6 +175,7 @@ pub(crate) struct Live<'a> {
     sets: &'a Arena<Table>,
     closures: &'a Arena<Closure>,
     natives: &'a Arena<Native>,
+    threads: &'a Arena<Thread>,
 }
 
 impl Live<'_> {
@@ -180,6 +188,7 @@ impl Live<'_> {
             Value::Set(handle) => self.sets.is_live(handle),
             Value::Function(handle) => self.closures.is_live(handle),
             Value::Native(handle) => self.natives.is_live(handle),
+            Value::Thread(handle) => self.threads.is_live(handle),
             Value::Nil
             | Value::Boolean(_)
             | Value::Integer(_)
@@ -213,6 +222,7 @@ impl Heap {
             closures: Arena::new(),
             natives: Arena::new(),
             cells: Arena::new(),
+            threads: Arena::new(),
             meter: Meter::new(),
             work: Work::new(),
             seed,
@@ -351,6 +361,7 @@ impl Heap {
             Value::Set(handle) => self.sets.increment(handle),
             Value::Function(handle) => self.closures.increment(handle),
             Value::Native(handle) => self.natives.increment(handle),
+            Value::Thread(handle) => self.threads.increment(handle),
         }
     }
 
@@ -510,6 +521,7 @@ impl Heap {
             sets: &self.sets,
             closures: &self.closures,
             natives: &self.natives,
+            threads: &self.threads,
         }
     }
 
@@ -569,6 +581,7 @@ impl Heap {
                     sets: &self.sets,
                     closures: &self.closures,
                     natives: &self.natives,
+                    threads: &self.threads,
                 }),
                 dropped: Vec::new(),
             },
@@ -653,7 +666,8 @@ impl Heap {
     /// `nil`, `false`, a zero, `-0.0` included, the empty string, an empty list, tuple, or set, and
     /// a table with no entries and no metatable are false. A table whose metatable has `__bool` is
     /// false when `__bool` returns `false` (ADR-0026: the details of truth), and every other value
-    /// is true, a NaN, every function, and a table with a metatable but no `__bool` included.
+    /// is true, a NaN, every function and thread, and a table with a metatable but no `__bool`
+    /// included.
     /// [`Value::Unassigned`], which no script sees, is false, as `nil` is.
     ///
     /// # Errors
@@ -707,7 +721,7 @@ impl Heap {
                 self.elements(handle).map(|values| Ok(!values.is_empty()))
             }
             Value::Set(handle) => self.set_len(handle).map(|members| Ok(members > 0)),
-            Value::Function(_) | Value::Native(_) => Ok(Ok(true)),
+            Value::Function(_) | Value::Native(_) | Value::Thread(_) => Ok(Ok(true)),
         }
     }
 
@@ -798,11 +812,13 @@ impl Arenas for Heap {
     }
 
     /// Frees one dying object, taking from the arenas in the order of the memory spec's table of
-    /// them: strings, prototypes, tables, lists and tuples, sets, closures, native functions, then
-    /// cells. A string and a native function hold no references. A prototype drops its references
-    /// to its constants and its children; a table to every key and value it holds; a list or a
-    /// tuple to its values; a set to its members; a closure to its prototype and its cells; and a
-    /// closed cell to its value. Those whose count reaches 0 join their dying lists.
+    /// them: strings, prototypes, tables, lists and tuples, sets, closures, native functions, cells,
+    /// then threads. A string and a native function hold no references. A prototype drops its
+    /// references to its constants and its children; a table to every key and value it holds; a
+    /// list or a tuple to its values; a set to its members; a closure to its prototype and its
+    /// cells; a closed cell to its value, and an open one to its coroutine; and a thread to the
+    /// values of its stack and its comparisons in progress, and to its error. Those whose count
+    /// reaches 0 join their dying lists.
     ///
     /// Every reference an object held is dropped, even after one fails, so that no count is left
     /// high.
@@ -854,8 +870,16 @@ impl Arenas for Heap {
             return Ok(true);
         }
         match self.cells.take_dying(&mut self.meter) {
-            Some(Cell::Closed(value)) => self.decrement(value).map(|()| true),
-            Some(Cell::Open(_)) => Ok(true),
+            Some(Cell::Closed(value)) => return self.decrement(value).map(|()| true),
+            Some(Cell::Open { thread, .. }) => {
+                return thread
+                    .map_or(Ok(()), |thread| self.decrement(Value::Thread(thread)))
+                    .map(|()| true);
+            }
+            None => {}
+        }
+        match self.threads.take_dying(&mut self.meter) {
+            Some(thread) => self.free_thread(&thread).map(|()| true),
             None => Ok(false),
         }
     }

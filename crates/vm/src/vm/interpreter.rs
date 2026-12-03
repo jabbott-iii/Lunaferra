@@ -10,7 +10,8 @@ use std::mem;
 use lunaferra_bytecode::{Instruction, UpvalueDesc};
 
 use super::metamethods::{Callee, Then, is_number};
-use super::{FRAME_CHARGE, Flow, Frame, Kind, Vm, for_loop, operators};
+use super::native::Request;
+use super::{FRAME_CHARGE, Flow, Frame, Kind, Thread, Vm, for_loop, operators};
 use crate::collection;
 use crate::function::Cell;
 use crate::meta::Event;
@@ -89,19 +90,19 @@ fn back(pc: usize, count: u16) -> usize {
 }
 
 impl Vm {
-    /// Runs `frame`, and the frames it calls, until the host's call returns, and returns the
-    /// number of results it left at its function's slot. An error goes to the innermost protected
-    /// call from the protection `base` on, which [`Vm::catch`] runs, and stops the loop when none
-    /// catches it. After each instruction, a safe point, a loop collection runs when the schedule
-    /// by allocation count calls for one, and then the finalizers that wait run.
-    pub(super) fn execute(&mut self, mut frame: Frame, base: usize) -> Result<usize, Error> {
+    /// Runs `frame`, and the frames it calls, in the threads it resumes too, until the call that
+    /// started the loop returns, and returns the number of results it left at its function's slot.
+    /// An error goes to the innermost protected call that [`Vm::catch`] finds, and stops the loop
+    /// when none catches it. After each instruction, a safe point, a loop collection runs when the
+    /// schedule by allocation count calls for one, and then the finalizers that wait run.
+    pub(super) fn execute(&mut self, mut frame: Frame) -> Result<usize, Error> {
         loop {
             let stepped = self
                 .step(&mut frame)
                 .and_then(|done| self.collect_if_due().map(|()| done));
             let done = match stepped {
                 Ok(done) => done,
-                Err(error) => self.catch(&mut frame, error, base)?,
+                Err(error) => self.catch(&mut frame, error)?,
             };
             if let Some(results) = done {
                 return Ok(results);
@@ -681,9 +682,41 @@ impl Vm {
     fn upvalue(&self, frame: &Frame, upvalue: u8) -> Value {
         self.cell(frame, upvalue)
             .map_or(Value::Nil, |(_, cell)| match cell {
-                Cell::Open(slot) => self.stack.get(slot),
+                Cell::Open { thread, slot } => self.open_value(thread, slot),
                 Cell::Closed(value) => value,
             })
+    }
+
+    /// Returns the value in slot `slot` of the stack of the coroutine `thread`, or of the main
+    /// thread for `None`, without a reference of its own: the running thread's stack is the
+    /// state's own, and a waiting thread's is in its place.
+    fn open_value(&self, thread: Option<Handle>, slot: u32) -> Value {
+        let slot = usize::try_from(slot).unwrap_or(usize::MAX);
+        if thread == self.running {
+            self.stack.get(slot)
+        } else {
+            thread
+                .map_or(Some(&self.main), |thread| {
+                    self.heap.threads.get(thread).ok().map(Thread::state)
+                })
+                .map_or(Value::Nil, |state| state.stack.get(slot))
+        }
+    }
+
+    /// Puts `value`, a counted reference, in slot `slot` of the stack of the coroutine `thread`, or
+    /// of the main thread for `None`, and releases the value it held.
+    fn store_open(&mut self, thread: Option<Handle>, slot: u32, value: Value) -> Result<(), Error> {
+        let slot = usize::try_from(slot).unwrap_or(usize::MAX);
+        if thread == self.running {
+            return self.put(slot, value);
+        }
+        let old = match thread {
+            None => self.main.stack.replace(slot, value),
+            Some(thread) => self.heap.threads.get_mut(thread).map_or(value, |object| {
+                object.state_mut().stack.replace(slot, value)
+            }),
+        };
+        self.heap.release(old)
     }
 
     /// Sets the running function's upvalue `upvalue` to a copy of `value`: the local's slot while
@@ -691,7 +724,7 @@ impl Vm {
     fn set_upvalue(&mut self, frame: &Frame, upvalue: u8, value: Value) -> Result<(), Error> {
         let cell = self.cell(frame, upvalue);
         self.heap.increment(value).and_then(|()| match cell {
-            Some((_, Cell::Open(slot))) => self.put(slot, value),
+            Some((_, Cell::Open { thread, slot })) => self.store_open(thread, slot, value),
             Some((handle, Cell::Closed(old))) => self
                 .heap
                 .cells
@@ -763,8 +796,8 @@ impl Vm {
     /// Calls the value in slot `func` with the `count` arguments after it, through `__call`
     /// metamethods, for a return that does what `kind` says. A Lua function's frame becomes the
     /// running one, and `frame` waits for it to return, unless it is of no function; a native
-    /// function runs to its end, and its results are then delivered, or the protected call it
-    /// asked for starts. [`Vm::proceed`] goes on from the flow this returns.
+    /// function runs to its end, and its results are then delivered, or the request it made goes
+    /// on. [`Vm::proceed`] goes on from the flow this returns.
     pub(super) fn invoke(
         &mut self,
         frame: &mut Frame,
@@ -807,12 +840,32 @@ impl Vm {
                                 count: results,
                                 kind,
                             }),
-                            Some(request) => {
-                                self.protect(frame, func, results, request.handler, kind)
-                            }
+                            Some(request) => self.request(frame, func, results, request, kind),
                         })
                 }
             })
+    }
+
+    /// Goes on with `request`, which the native function in slot `func`, called by the running
+    /// frame `frame` for a return that does what `kind` says, made, with the `pushed` values it
+    /// pushed last. An error the request raises gets no position, as an error a native function
+    /// returns gets none (ADR-0051).
+    fn request(
+        &mut self,
+        frame: &mut Frame,
+        func: usize,
+        pushed: usize,
+        request: Request,
+        kind: Kind,
+    ) -> Result<Flow, Error> {
+        let lua = frame.kind != Kind::Base;
+        match request {
+            Request::Protected { handler } => self.protect(frame, func, pushed, handler, kind),
+            Request::Resume(thread) => self.resume_thread(frame, func, pushed, thread, kind),
+            Request::Yield => self.yield_values(frame, func, pushed, kind),
+            Request::Close(thread) => self.close_thread(frame, func, thread, kind),
+        }
+        .map_err(|error| if lua { error.raised_by_native() } else { error })
     }
 
     /// Runs `TAILCALL`: closes the running frame's cells, then calls the value in `func`, through
@@ -842,11 +895,10 @@ impl Vm {
                     self.call_native(frame, native, at, count)
                         .and_then(|(results, request)| match request {
                             None => self.leave(frame, at + 1 + count, results),
-                            // A protected call can't take the frame's place: the frame waits for it
-                            // with every result kept, and its `RETURN` after the `TAILCALL` returns
-                            // them.
+                            // A request can't take the frame's place: the frame waits for it with
+                            // every result kept, and its `RETURN` after the `TAILCALL` returns them.
                             Some(request) => {
-                                self.protect(frame, at, results, request.handler, Kind::Lua(None))
+                                self.request(frame, at, results, request, Kind::Lua(None))
                             }
                         })
                 }

@@ -54,6 +54,13 @@ pub(super) struct Level {
     base: usize,
 }
 
+impl Level {
+    /// Returns the two values the level holds counted references to.
+    pub(super) const fn values(&self) -> [Value; 2] {
+        [self.a, self.b]
+    }
+}
+
 /// A comparison that waits for a metamethod's result.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Waiting {

@@ -56,7 +56,11 @@ their place in the loop collector and weak tables (M2.18), and errors as values 
 calls: runtime errors that keep their kind, with the chunk and line and the variable PUC-Rio's
 message names, found by a symbolic execution of the bytecode, error values, the protected calls a
 native function hands the VM, as M2.13's `pcall` will, which run as frames of its one loop with
-their message handlers, and `__close` with the error's value when an error leaves a block (M2.11);
+their message handlers, and `__close` with the error's value when an error leaves a block (M2.11),
+and coroutines: threads that `resume`, `yield`, and `close` switch the one loop between, with
+PUC-Rio's errors for a yield across a plain call, a finalizer, a message handler, or the `__close`
+calls of an error, and plain calls, in which a native function calls a function and goes on with
+its results (M2.12);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -84,8 +88,8 @@ them in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.12, which
-builds coroutines.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.13, which
+builds the base library.
 
 ## Read before working
 

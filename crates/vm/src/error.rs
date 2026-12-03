@@ -173,6 +173,26 @@ pub enum Error {
     /// An error raised while `xpcall`'s message handler handled one, once 220 calls are nested:
     /// PUC-Rio Lua 5.5.1's `LUAI_MAXCCALLS / 10 * 11`. Its message is PUC-Rio Lua 5.5.1's.
     ErrorInErrorHandling,
+    /// A yield from a coroutine while a call that can't yield runs in it: a native function's plain
+    /// call, a finalizer, a message handler, or a `__close` that an error or a `close` called
+    /// (ADR-0053). Its message is PUC-Rio Lua 5.5.1's.
+    YieldAcrossBoundary,
+    /// A yield from the main thread, which no coroutine runs. Its message is PUC-Rio Lua 5.5.1's.
+    YieldOutsideCoroutine,
+    /// A resume of a coroutine that is running, or that resumed the one running. Its message is
+    /// PUC-Rio Lua 5.5.1's.
+    ResumeNonSuspended,
+    /// A resume of a coroutine that returned, or that an error ended. Its message is PUC-Rio Lua
+    /// 5.5.1's.
+    ResumeDead,
+    /// A resume with more values than the coroutine's stack can hold. Its message is PUC-Rio Lua
+    /// 5.5.1's.
+    ResumeArguments,
+    /// A coroutine that yielded or returned more values than its resumer's stack can hold. Its
+    /// message is PUC-Rio Lua 5.5.1's.
+    ResumeResults,
+    /// A `close` of a coroutine that resumed the one running. Its message is PUC-Rio Lua 5.5.1's.
+    CloseNormal,
 }
 
 impl Error {
@@ -484,6 +504,13 @@ impl fmt::Display for Error {
             }
             Self::Runtime(runtime) => runtime.fmt(f),
             Self::ErrorInErrorHandling => f.write_str("error in error handling"),
+            Self::YieldAcrossBoundary => f.write_str("attempt to yield across a C-call boundary"),
+            Self::YieldOutsideCoroutine => f.write_str("attempt to yield from outside a coroutine"),
+            Self::ResumeNonSuspended => f.write_str("cannot resume non-suspended coroutine"),
+            Self::ResumeDead => f.write_str("cannot resume dead coroutine"),
+            Self::ResumeArguments => f.write_str("too many arguments to resume"),
+            Self::ResumeResults => f.write_str("too many results to resume"),
+            Self::CloseNormal => f.write_str("cannot close a normal coroutine"),
         }
     }
 }

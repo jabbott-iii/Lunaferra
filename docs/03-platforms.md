@@ -111,7 +111,10 @@ holds on each, so code that only one operating system compiles is covered on tha
   prints it. `string.pack` still writes a NaN's bits as the processor made them, the one place
   they can differ (ADR-0028).
 - **Stacks.** Mobile threads and browsers give smaller stacks than desktop threads, so the
-  hostile-input tests at the nesting limit also run on a thread with a 256 KB stack.
+  hostile-input tests of the parser and the compiler at their nesting limit also run on a thread
+  with a 256 KB stack. A native function's plain calls nest in Rust, up to 200 levels, which took
+  about 541 KB of stack in a release build on x86-64 Linux, so a thread that runs a state needs
+  about 600 KB (ADR-0053).
 - **Precompiled chunks** are little-endian on every target, so a chunk written on one loads on
   another ([`specs/bytecode.md`](specs/bytecode.md)).
 

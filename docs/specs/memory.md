@@ -112,6 +112,7 @@ which has an arena of its own, so a handle alone doesn't say which arena it name
 assignment has reached yet. No script sees `Unassigned`: `CHECKASSIGNED` raises an error when it
 reads one ([`bytecode.md`](bytecode.md#function-wide-locals-and-global-declarations)), and it holds
 no object. M2.18 added `List`, `Tuple`, and `Set`; a list and a tuple name slots of the same arena.
+M2.12 added `Thread`, a coroutine (ADR-0053: coroutines as states the one loop switches between).
 Each later task adds the variant of the object it builds, so the enum is `#[non_exhaustive]` until
 the last one joins. `lunaferra_vm::Heap` implements `Arenas` with
 `Value` as its counted reference.
@@ -147,7 +148,11 @@ its last counted reference goes ([`vm.md`](vm.md#strings)). So does the list of 
 a cell that every closure let go of is freed while its local's frame still runs, and the next
 closure that captures the local gets a new cell (M2.8). Each closure holds a counted reference to
 its prototype and to each of its cells, and each prototype to its constants and to the prototypes
-of the functions nested in it. A count that would pass `u32::MAX`
+of the functions nested in it. Since M2.12, a cell open on a coroutine's local holds a counted
+reference to the coroutine, whose stack holds the local, so the coroutine lives while a closure can
+read it; a cell open on the main thread's local holds none (ADR-0053). A thread holds a counted
+reference to each value of its stack and of its comparisons in progress, and to the error that
+ended it, while it waits; the running thread's are the state's own. A count that would pass `u32::MAX`
 stays at `u32::MAX`, and that object is freed only when the state is dropped. The memory limit
 makes this unreachable in practice, because four billion references need at least 64 GB.
 
@@ -172,10 +177,13 @@ the same order. A dying object keeps its slot and its charge until the loop take
 to it is already stale.
 
 `lunaferra_vm::Heap` takes from its arenas in the order of the table in "Objects and arenas":
-strings, prototypes, tables, closures, native functions, then upvalue cells (M2.4, M2.8). A freed
-table decrements its metatable, each value it held, and the key of each entry it hadn't deleted,
-apart from the weak ones it never counted (M2.10); a freed prototype its constants and its
-children; a freed closure its prototype and its cells; and a freed cell that was closed its value.
+strings, prototypes, tables, closures, native functions, upvalue cells, then threads (M2.4, M2.8,
+M2.12). A freed table decrements its metatable, each value it held, and the key of each entry it
+hadn't deleted, apart from the weak ones it never counted (M2.10); a freed prototype its constants
+and its children; a freed closure its prototype and its cells; a freed cell that was closed its
+value, and one that was open its coroutine; and a freed thread the values of its stack and its
+comparisons, and its error. No cell is open on a thread its count freed, since each such cell held
+a reference to it.
 Each decrements them all even when one fails, and returns the first error.
 
 ### Finalizers
@@ -309,12 +317,16 @@ the host holds through the embedding API keeps its count, so the collector never
 Built in M2.17 as `Heap::collect` in `crates/vm/src/collector.rs`, as described here. The code
 settled what the design left open:
 
-- **Which objects.** Tables, lists, tuples, sets, Lua functions, native functions, and the cells of
-  captured locals can be in a loop, as `lunaferra_vm::Collectable` names them; a native function
-  holds nothing yet, but can be an ephemeron key. A list or a tuple refers to its values, and a set
+- **Which objects.** Tables, lists, tuples, sets, Lua functions, native functions, the cells of
+  captured locals, and threads can be in a loop, as `lunaferra_vm::Collectable` names them; a
+  native function holds nothing yet, but can be an ephemeron key. A list or a tuple refers to its values, and a set
   to its members, and a tuple, which never changes, is in a loop only through a list or a table
-  that holds it. Strings and prototypes are never visited. Userdata and threads join when M3.1 and
-  M2.12 build them.
+  that holds it. Strings and prototypes are never visited. Threads joined in M2.12: a thread refers
+  to its stack's values, its comparisons' values, and its error, while it waits, and a cell open on
+  a coroutine's local refers to the coroutine, so a coroutine whose function refers to the
+  coroutine is freed by a collection (ADR-0053). The running thread's parts are the state's own,
+  so its object refers to nothing, and its values live on through their counts. Userdata joins when
+  M3.1 builds it.
 - **The list of candidates.** A decrement that leaves an object's count above 0 records it, unless
   its `collector` field says it is already in the list, or its count stays at `u32::MAX`. A full
   list first drops the entries whose objects were freed, and grows by the memory spec's rule only
@@ -330,7 +342,8 @@ settled what the design left open:
   table and its key is visited, and the value survives through the entry only once its table and
   its key both do.
 - **Freeing.** The garbage is freed in the order of the memory spec's table of arenas, tables,
-  lists and tuples, sets, Lua functions, native functions, then cells, and by slot within each. Then the references it held to
+  lists and tuples, sets, Lua functions, native functions, cells, then threads, and by slot within
+  each. Then the references it held to
   objects that live on are released without recording them as candidates, because something
   outside reaches each of them; the strings and prototypes it held are freed by counting.
 - **Finalizers.** The tables marked for finalization among the garbage, and every garbage object
@@ -501,14 +514,15 @@ Each task that builds a kind of object or a buffer records its charges here:
 | A prototype | 232 bytes for its object; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, and 16 and its bytes for each upvalue's name | M2.8 |
 | A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
 | A native function | 24 bytes for its object | M2.8 |
-| An upvalue cell | 40 bytes for its object | M2.8 |
+| An upvalue cell | 40 bytes for its object; an open cell names its thread and a slot of 32 bits since M2.12, in the same slot | M2.8, M2.12 |
 | The register stack | 16 bytes for each slot of its capacity, which grows by the rule above, or to the slots a call needs when that is more, up to 1,000,000 slots, and 200 more while the error of an overflow is handled | M2.8, M2.11 |
 | The list of frames that wait for a call to return | 64 bytes for each frame of its capacity | M2.8 |
 | The list of open upvalue cells | 16 bytes for each entry of its capacity: a slot and a handle | M2.8 |
 | The list of objects marked for finalization | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The queue of pending finalizers | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The list of open `<close>` variables | 8 bytes for each entry of its capacity: a slot | M2.10 |
-| The list of protected calls in progress | 48 bytes for each entry of its capacity: the slots of the native function and its callee, how the native's call returns, the frames below, and the count of nested calls (ADR-0051) | M2.11 |
+| The list of protected calls in progress | 48 bytes for each entry of its capacity: the slots of the native function and its callee, how the native's call returns, the frames below, and the counts of nested calls and of calls that can't yield (ADR-0051, ADR-0053) | M2.11, M2.12 |
+| A thread | 304 bytes for its object; its register stack and its lists of frames, open cells, `<close>` variables, protected calls, levels, and waiting comparisons count by their capacities at the charges of the state's own, which a new thread's stack starts at 4 slots of (ADR-0053) | M2.12 |
 | The name of each metamethod event the heap looks up, such as `__index` | A string's charges, from the first lookup of the event until the heap is dropped | M2.10 |
 | The list of candidates for the loop collector | 16 bytes for each entry of its capacity, a value's charge for an object's kind and handle, until a collection frees the list (ADR-0049) | M2.17 |
 | The list of weak tables | 8 bytes for each entry of its capacity: a handle (ADR-0049) | M2.17 |

@@ -46,7 +46,7 @@ const FIRST_ENTRY: u32 = 2;
 const PARAMS: [u32; 6] = [20, 50, 70, 100, 200, 200 * 104];
 
 /// An object of a kind that can be in a loop: a table, a list, a tuple, a set, a Lua function, a
-/// native function, or the cell of a captured local. The loop collector looks only at these;
+/// native function, the cell of a captured local, or a thread. The loop collector looks only at these;
 /// strings and prototypes refer to nothing that refers back to them, so they are never in a loop.
 ///
 /// Its text, which the collection log writes, is the kind and the handle's slot and generation,
@@ -68,6 +68,9 @@ pub enum Collectable {
     Native(Handle),
     /// The cell of a local that a closure captured.
     Cell(Handle),
+    /// A thread: a coroutine, which refers to the values of its stack, and which each cell open on
+    /// one of its locals refers to.
+    Thread(Handle),
 }
 
 impl Collectable {
@@ -80,6 +83,7 @@ impl Collectable {
             Value::Set(handle) => Some(Self::Set(handle)),
             Value::Function(handle) => Some(Self::Function(handle)),
             Value::Native(handle) => Some(Self::Native(handle)),
+            Value::Thread(handle) => Some(Self::Thread(handle)),
             Value::Nil
             | Value::Boolean(_)
             | Value::Integer(_)
@@ -100,6 +104,7 @@ impl Collectable {
             Self::Function(handle) => ("function", 3, handle),
             Self::Native(handle) => ("native", 4, handle),
             Self::Cell(handle) => ("cell", 5, handle),
+            Self::Thread(handle) => ("thread", 6, handle),
         }
     }
 
@@ -537,6 +542,9 @@ impl Heap {
             Value::Native(handle) => {
                 self.decrement_object(Collectable::Native(handle), value, record)
             }
+            Value::Thread(handle) => {
+                self.decrement_object(Collectable::Thread(handle), value, record)
+            }
         }
     }
 
@@ -563,6 +571,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.decrement_counted(handle),
             Collectable::Native(handle) => self.natives.decrement_counted(handle),
             Collectable::Cell(handle) => self.cells.decrement_counted(handle),
+            Collectable::Thread(handle) => self.threads.decrement_counted(handle),
         };
         left.and_then(|left| match left {
             Left::Dying | Left::Held => Ok(()),
@@ -589,6 +598,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.collector(handle),
             Collectable::Native(handle) => self.natives.collector(handle),
             Collectable::Cell(handle) => self.cells.collector(handle),
+            Collectable::Thread(handle) => self.threads.collector(handle),
         }
     }
 
@@ -603,6 +613,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.set_collector(handle, value),
             Collectable::Native(handle) => self.natives.set_collector(handle, value),
             Collectable::Cell(handle) => self.cells.set_collector(handle, value),
+            Collectable::Thread(handle) => self.threads.set_collector(handle, value),
         }
     }
 
@@ -615,6 +626,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.count(handle),
             Collectable::Native(handle) => self.natives.count(handle),
             Collectable::Cell(handle) => self.cells.count(handle),
+            Collectable::Thread(handle) => self.threads.count(handle),
         }
     }
 
@@ -948,7 +960,9 @@ impl Heap {
     /// Puts the objects `object` refers to with a counted reference, and that can be in a loop,
     /// in `analysis.children`: a table's metatable, keys, and values, as [`Table::edges`] gives
     /// them, which leaves out an ephemeron table's values of object keys; a list's or a tuple's
-    /// values; a set's members; a Lua function's cells; and a closed cell's value.
+    /// values; a set's members; a Lua function's cells; a closed cell's value, or an open cell's
+    /// coroutine; and a thread's stack values, the values of its comparisons in progress, and its
+    /// error. A running thread's parts are the state's own, so its object refers to nothing.
     fn children(&self, object: Collectable, analysis: &mut Analysis) -> Result<(), Error> {
         let children = &mut analysis.children;
         children.clear();
@@ -977,11 +991,14 @@ impl Heap {
             }),
             Collectable::Native(handle) => self.natives.get(handle).map(drop),
             Collectable::Cell(handle) => self.cells.get(handle).and_then(|&cell| {
-                let value = match cell {
-                    Cell::Closed(value) => value,
-                    Cell::Open(_) => Value::Nil,
+                let child = match cell {
+                    Cell::Closed(value) => Collectable::of(value),
+                    Cell::Open { thread, .. } => thread.map(Collectable::Thread),
                 };
-                push_all(children, Collectable::of(value).into_iter())
+                push_all(children, child.into_iter())
+            }),
+            Collectable::Thread(handle) => self.threads.get(handle).and_then(|thread| {
+                push_all(children, thread.references().filter_map(Collectable::of))
             }),
         }
     }
@@ -1020,7 +1037,8 @@ impl Heap {
                     | Collectable::Set(_)
                     | Collectable::Function(_)
                     | Collectable::Native(_)
-                    | Collectable::Cell(_) => None,
+                    | Collectable::Cell(_)
+                    | Collectable::Thread(_) => None,
                 }),
         );
         marked
@@ -1136,13 +1154,21 @@ impl Heap {
             Collectable::Cell(handle) => {
                 self.cells
                     .take_live(handle, &mut self.meter)
-                    .and_then(|cell| match cell {
-                        Cell::Closed(value) => {
-                            push_all(dropped, std::iter::once(Reference::Value(value)))
-                        }
-                        Cell::Open(_) => Ok(()),
+                    .and_then(|cell| {
+                        let reference = match cell {
+                            Cell::Closed(value) => Some(value),
+                            Cell::Open { thread, .. } => thread.map(Value::Thread),
+                        };
+                        push_all(dropped, reference.into_iter().map(Reference::Value))
                     })
             }
+            Collectable::Thread(handle) => self
+                .threads
+                .take_live(handle, &mut self.meter)
+                .and_then(|thread| {
+                    self.meter.refund(thread.parts_charge());
+                    push_all(dropped, thread.references().map(Reference::Value))
+                }),
         }
     }
 
@@ -1252,6 +1278,7 @@ mod tests {
             Collectable::Function(handle),
             Collectable::Native(handle),
             Collectable::Cell(handle),
+            Collectable::Thread(handle),
         ]
         .map(|object| object.to_string());
         assert_eq!(
@@ -1263,7 +1290,8 @@ mod tests {
                 "set 3.1",
                 "function 3.1",
                 "native 3.1",
-                "cell 3.1"
+                "cell 3.1",
+                "thread 3.1"
             ]
         );
     }

@@ -192,7 +192,8 @@ fn element_word(
         | Value::List(handle)
         | Value::Set(handle)
         | Value::Function(handle)
-        | Value::Native(handle) => (6, key.hash_handle(handle)),
+        | Value::Native(handle)
+        | Value::Thread(handle) => (6, key.hash_handle(handle)),
     }
 }
 

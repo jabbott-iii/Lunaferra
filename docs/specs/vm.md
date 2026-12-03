@@ -312,10 +312,11 @@ settled what the design left open:
   gets a new one.
 - **A native function runs to its end.** A `NativeFunction` is a Rust `fn` that gets a
   `NativeCall`: its arguments, borrowed from the stack, and the heap. It pushes its results with
-  `NativeCall::push`, and an error it returns is raised where it was called. It can't call Lua and
-  go on afterward (ADR-0046), but since M2.11 it can end its call with a protected call, as
-  [Errors](#errors) describes, and `NativeCall::position` gives the chunk and line of the functions
-  that called it.
+  `NativeCall::push`, and an error it returns is raised where it was called. Since M2.11 it can end
+  its call with a protected call, as [Errors](#errors) describes, and `NativeCall::position` gives
+  the chunk and line of the functions that called it. Since M2.12 it can call a function and go on
+  with its results, in a plain call, and end its call with a coroutine's resume, yield, or close, as
+  [Coroutines](#coroutines) describes (ADR-0053).
 - **The loops.** `FORPREP` and `FORLOOP` keep PUC-Rio Lua 5.5.1's state in the loop's registers,
   as [`bytecode.md`](bytecode.md#loops) lays it out, with Lunaferra's half-open range: an integer
   loop counts its passes before the first from the last integer before the stop, so a stop of
@@ -627,6 +628,70 @@ call's instruction budget runs out, to go on in the next call (ADR-0037: scripts
 host). A library call that runs out partway still stops with the limit error, and so does the
 memory limit (M3.22).
 
+Built in M2.12, as ADR-0053 decided (coroutines as states the one loop switches between, and plain
+calls from native functions). `crates/vm/src/vm/thread.rs` holds threads, `resume`, `yield`, and
+`close`, and `crates/vm/src/vm/native.rs` holds `NativeCall`, its requests, and plain calls; the
+`coroutine` library comes in M3.8. The code settled what the design left open:
+
+- **Threads.** `Heap::create_thread` makes a coroutine of a function, a `Value::Thread` of type
+  `thread`, whose stack holds the function. The state holds the running thread's stack, frames,
+  open cells, `<close>` variables, protected calls, comparisons of collections, and counts in its
+  own fields, so the interpreter runs a coroutine as it runs the main thread. A coroutine's parts
+  wait in its object while it is suspended, dead, or resuming another, and the main thread's wait
+  in the state while a coroutine runs. `Vm::thread_status` and `NativeCall::thread_status` give
+  `suspended`, `running`, `normal`, or `dead`, as `coroutine.status` names them. The main thread
+  has no object yet: M3.8 decides how `coroutine.running` names it.
+- **Requests.** As a native function ends its call with a protected call (ADR-0051), it ends it
+  with `NativeCall::resume`, `NativeCall::yield_values`, or `NativeCall::close_thread`. A resume
+  moves the values the native pushed to the coroutine's stack, lets the resumer's frame wait, and
+  calls the coroutine's function, or returns them from the yield it waits in, which goes on as the
+  yielding native's call would have: a Lua caller's register, a protected call, a metamethod's
+  instruction, or the coroutine's end. A yield, a return, or an error that ends the coroutine moves
+  the values back, after `true` or `false`, as the resumer's native function's results.
+- **What a resume refuses.** A running or a normal coroutine gives `false` and
+  `cannot resume non-suspended coroutine`, a dead one `cannot resume dead coroutine`, a resumer
+  with 200 calls nested `C stack overflow`, and values the coroutine's stack or the resumer's can't
+  hold `too many arguments to resume` or `too many results to resume`, in PUC-Rio Lua 5.5.1's
+  order. A coroutine's count of nested calls starts from its resumer's plus one at each resume, as
+  `lua_resume` counts it, and a protected call keeps its count from that start, so a coroutine
+  resumed from a different depth goes on counting from the new one.
+- **The yield rule.** Each thread counts the calls running in it that can't yield, as PUC-Rio's
+  `nny` does: a host's call, a finalizer, a plain call, a message handler, and the `__close` calls
+  of an error or a `close`. A yield raises `attempt to yield from outside a coroutine` on the main
+  thread, and `attempt to yield across a C-call boundary` while the count is above 0, without a
+  position, as an error a C function raises gets none. A metamethod, a tail call, and a `__close`
+  on a normal exit yield, and the instruction that called them finishes on the next resume.
+- **Upvalues.** An open cell names its thread with the slot, so a closure reads and writes a
+  suspended coroutine's locals, and the main thread's while a coroutine runs. A cell open on a
+  coroutine holds a counted reference to it ([`memory.md`](memory.md#counting)).
+- **Errors.** An error that no protected call in a coroutine catches ends the coroutine, unless a
+  loop of the interpreter that a host's call, a finalizer, or a plain call started runs in it, which
+  the error leaves first. The coroutine keeps its frames, its open cells, its pending `<close>`
+  variables, and a copy of the error's value, with `nil` replaced by `<no error object>`, and its
+  resumer gets `false` and the value. An internal error passes through every resume to the host,
+  and leaves each coroutine it stopped dead.
+- **`close`.** Closing a suspended or dead coroutine switches to it, leaves its frames and
+  protected calls, closes the cells of its locals, drops its comparisons, and closes its pending
+  `<close>` variables inside a protected call of its own, which can't yield: each `__close` gets
+  the error that ended the coroutine, or `nil`, and an error in one replaces the error for the
+  rest, as PUC-Rio's `luaD_closeprotected` does. The results are `true`, or `false` and the error,
+  and the coroutine is dead with no error kept. Closing the running coroutine closes it the same
+  way and ends it, as PUC-Rio Lua 5.5.1's `coroutine.close` does: its resumer gets `true`, or
+  `false` and the error, which the coroutine then keeps for a later `close`. Closing a normal
+  coroutine raises `cannot close a normal coroutine`. Closing the running coroutine while a loop
+  that a host's call, a finalizer, or a plain call started runs in it raises
+  `attempt to yield across a C-call boundary`, where PUC-Rio's `longjmp`, C's jump out of nested
+  calls, leaves those C frames; a close can't leave Rust frames (ADR-0053).
+- **Plain calls.** `NativeCall::call` runs a function in a loop of the interpreter of its own,
+  inside the native's call, with the Lua function that called the native waiting below it, so
+  positions inside reach it. It counts as a nested call, and the 201st raises `C stack overflow`.
+  On the x86-64 Linux development machine each level takes 2,704 bytes of Rust stack in a release
+  build and 13,600 in a debug build, so 200 levels take about 541 KB and 2.7 MB. An error that no
+  protected call inside it catches leaves its frames on the stack for the protected call that
+  catches the error once the native returns it, which closes their `<close>` variables with the
+  error; a native function that drops the error has those frames left without their `__close`
+  calls before it pushes, calls, or asks again, or when it returns.
+
 ## Debug hooks
 
 The VM can call a hook on each new line, each call, each return, and every n instructions, as
@@ -677,6 +742,11 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
     no protected call, and no counted reference behind, whether it returns or catches an error.
 17. Every message in `tests/conformance/errors.lua` matches PUC-Rio Lua 5.5.1's, with its position
     and variable.
+18. A coroutine yields across `pcall`, `xpcall`, metamethods, tail calls, and a `__close` on a normal
+    exit, and a yield where a call that can't yield runs, or from the main thread, raises PUC-Rio
+    Lua 5.5.1's error and suspends no Rust frame.
+19. Coroutines that yield, return, fail, and close, and plain calls that fail, leave no counted
+    reference behind: the same script run twice ends with the same bytes after a collection.
 
 ## Tests
 
@@ -755,6 +825,17 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   nested protected calls and 220 for handlers, the 200 slots of a full stack, 20,001 `__close` calls
   on a 256 KiB stack, and two rounds of protected calls ending with the same bytes. Unit tests in
   `crates/vm/src/error.rs` check chunk names and each message's form.
+- Invariants 18 and 19, and the rest of [Coroutines](#coroutines): `crates/vm/tests/coroutines.rs`
+  runs scripts with test-written `create`, `resume`, `yield`, `status`, `close`, and a `sort` whose
+  comparator runs in plain calls (ADR-0053). They check the values passed both ways, each status,
+  yields across `pcall`, `xpcall`, metamethods, tail calls, and a normal `__close`, PUC-Rio's error
+  for a yield inside `sort`, a finalizer, a message handler, or the `__close` of an error, and from
+  the main thread, a coroutine an error ends and its `close`, closing a suspended, a fresh, a dead,
+  and a running coroutine, each refusal of a resume, 200 nested resumes, upvalues read and written
+  across threads, a coroutine a collection frees, weak tables of threads, an internal error passing
+  through to the host, plain calls nested 200 deep, positions inside a plain call, and the
+  `<close>` variables of a failed plain call, with two rounds of each kind ending with the same
+  bytes.
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

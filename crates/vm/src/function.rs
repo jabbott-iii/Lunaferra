@@ -8,14 +8,13 @@
 //! prototype holds a reference to it. A captured local lives in a cell. While the local's frame
 //! runs, the cell is *open* and names the local's stack slot; when the frame returns, or a `CLOSE`
 //! leaves the local's block, the cell is *closed* and holds the value itself, so closures made in
-//! one call share the local and keep it after the call returns.
+//! one call share the local and keep it after the call returns. An open cell names the thread
+//! whose stack holds the local, so a closure reads a suspended coroutine's locals too.
 
 use lunaferra_bytecode::{Constant, DebugInfo, Prototype, UpvalueDesc};
 
-use crate::error::Position;
 use crate::meter::charge;
-use crate::stack::Stack;
-use crate::vm::{Frame, position_at_level};
+use crate::vm::NativeCall;
 use crate::{Arenas, Error, Handle, Heap, Object, Value};
 
 /// The bytes each word of a prototype's code counts.
@@ -136,9 +135,11 @@ impl Closure {
 /// results by pushing them with [`NativeCall::push`]. An error it returns is raised where the
 /// script called it.
 ///
-/// A native function can't call Lua and go on afterward, but it can end its call with a protected
-/// call of a function, as `pcall` does, with [`NativeCall::protected_call`], whose outcome becomes
-/// its results (ADR-0051).
+/// It can call a function and go on with its results, with [`NativeCall::call`], as `lua_call`
+/// does (ADR-0053). It can also end its call with a protected call of a function, as `pcall` does,
+/// with [`NativeCall::protected_call`], whose outcome becomes its results (ADR-0051), or with a
+/// coroutine's [`NativeCall::resume`], [`NativeCall::yield_values`], or
+/// [`NativeCall::close_thread`].
 pub type NativeFunction = fn(&mut NativeCall<'_>) -> Result<(), Error>;
 
 /// A native function in the heap.
@@ -157,9 +158,17 @@ impl Object for Native {
 /// A cell that holds a local variable a closure captured.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Cell {
-    /// The local's frame still runs, and the local is in this slot of the register stack, which
-    /// holds the counted reference.
-    Open(usize),
+    /// The local's frame still runs, and the local is in slot `slot` of the register stack of the
+    /// coroutine `thread`, or of the main thread for `None`. The stack holds the local's counted
+    /// reference, and the cell holds one to the coroutine, so that the coroutine lives while a
+    /// closure can read its locals (ADR-0053).
+    Open {
+        /// The coroutine whose stack holds the local, or `None` for the main thread.
+        thread: Option<Handle>,
+        /// The local's slot: a stack has no more than 1,000,200 slots, so it fits 32 bits, and the
+        /// cell fits its charge.
+        slot: u32,
+    },
     /// The local's frame returned, or its block ended, and the cell holds its value, a counted
     /// reference.
     Closed(Value),
@@ -168,172 +177,6 @@ pub(crate) enum Cell {
 impl Object for Cell {
     /// The slot that holds a cell takes 40 bytes on a 64-bit target, and fewer on a 32-bit one.
     const CHARGE: u64 = 40;
-}
-
-/// What a native function gets when a script or the host calls it: its arguments, the heap, the
-/// place for its results, and the positions of the Lua functions that called it.
-///
-/// The arguments are borrowed: the call holds their counted references, so a native function that
-/// keeps one copies it with [`Heap::increment`]. A result pushed with [`NativeCall::push`] is a
-/// counted reference that the call takes over.
-///
-/// # Example
-///
-/// ```
-/// use lunaferra_vm::{Error, NativeCall, Value, Vm};
-///
-/// /// Returns its arguments in the opposite order.
-/// fn reverse(call: &mut NativeCall<'_>) -> Result<(), Error> {
-///     let arguments = call.arguments().to_vec();
-///     for &argument in arguments.iter().rev() {
-///         call.heap().increment(argument)?;
-///         call.push(argument)?;
-///     }
-///     Ok(())
-/// }
-///
-/// # fn main() -> Result<(), Error> {
-/// let mut vm = Vm::with_seed(1)?;
-/// let function = vm.heap_mut().create_native(reverse)?;
-/// let results = vm.call(function, &[Value::Integer(1), Value::Boolean(true)])?;
-/// assert_eq!(results, [Value::Boolean(true), Value::Integer(1)]);
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Debug)]
-pub struct NativeCall<'a> {
-    pub(crate) heap: &'a mut Heap,
-    pub(crate) stack: &'a mut Stack,
-    /// The stack slot of the first argument.
-    pub(crate) first: usize,
-    /// The number of arguments.
-    pub(crate) count: usize,
-    /// The frames of the Lua functions that wait for a call to return.
-    pub(crate) frames: &'a [Frame],
-    /// The frame of the Lua function that called the native function, or a frame of no function
-    /// when the host or the VM did.
-    pub(crate) caller: Frame,
-    /// The protected call the native function asked for, if any.
-    pub(crate) request: Option<Request>,
-}
-
-/// A protected call a native function asked for: the VM calls the first value it pushed with the
-/// others, and the native's results are the outcome.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Request {
-    /// The message handler, a counted reference, if any.
-    pub(crate) handler: Option<Value>,
-}
-
-impl NativeCall<'_> {
-    /// Returns the heap, to make values, read them, and count their references.
-    pub const fn heap(&mut self) -> &mut Heap {
-        self.heap
-    }
-
-    /// Returns the call's arguments, in order. The call holds their counted references.
-    #[must_use]
-    pub fn arguments(&self) -> &[Value] {
-        self.stack.slice(self.first, self.count)
-    }
-
-    /// Adds `value`, a counted reference that the call takes over, to the call's results, after
-    /// those pushed before it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::StackOverflow`] when the register stack already holds 1,000,000 slots, and
-    /// [`Error::OutOfMemory`] when it can't grow. The call releases `value` then.
-    pub fn push(&mut self, value: Value) -> Result<(), Error> {
-        self.stack.push(value, self.heap)
-    }
-
-    /// Ends the call with a protected call, as `pcall` and `xpcall` do (ADR-0051): once the native
-    /// function returns `Ok`, the VM calls the first value it pushed with the others as arguments,
-    /// and the call's results are then `true` and that call's results, or `false` and the error's
-    /// value when it raised an error that a protected call catches, which every error but
-    /// [`Error::StaleHandle`] and [`Error::InvalidCode`] is. Pushing no value calls `nil`.
-    ///
-    /// With `handler`, a counted reference that the call takes over, an error's value goes to it
-    /// first, as to `xpcall`'s message handler: it is called where the error was raised, before any
-    /// frame is left, and its first result is the error's new value. An error in the handler calls
-    /// it again with that error's value, until 220 calls are nested, when the value becomes
-    /// `error in error handling`, as in PUC-Rio Lua 5.5.1.
-    ///
-    /// A runtime error's value is its message string, with its position and variable, as PUC-Rio
-    /// Lua 5.5.1's is, or `nil` when the system refuses the string's allocation, and an error
-    /// value's is its own value, with `nil` replaced by `<no error object>` after the handler. The
-    /// callee runs as a frame of the interpreter's loop, and a protected call counts as a nested
-    /// call: the 201st nested at once ends with `false` and `C stack overflow`.
-    ///
-    /// Asking again replaces the earlier request, releasing its handler. An error the native
-    /// function returns cancels the request.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use lunaferra_vm::{Error, NativeCall, Value, Vm};
-    ///
-    /// /// Calls its first argument with the others in a protected call, as `pcall` does.
-    /// fn pcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
-    ///     let arguments = call.arguments().to_vec();
-    ///     for argument in arguments {
-    ///         call.heap().increment(argument)?;
-    ///         call.push(argument)?;
-    ///     }
-    ///     call.protected_call(None)
-    /// }
-    ///
-    /// /// Raises its argument as an error.
-    /// fn raise(call: &mut NativeCall<'_>) -> Result<(), Error> {
-    ///     let value = call.arguments().first().copied().unwrap_or(Value::Nil);
-    ///     call.heap().increment(value)?;
-    ///     Err(Error::Value(value))
-    /// }
-    ///
-    /// # fn main() -> Result<(), Error> {
-    /// let mut vm = Vm::with_seed(1)?;
-    /// let pcall = vm.heap_mut().create_native(pcall)?;
-    /// let raise = vm.heap_mut().create_native(raise)?;
-    /// let results = vm.call(pcall, &[raise, Value::Integer(42)])?;
-    /// assert_eq!(results, [Value::Boolean(false), Value::Integer(42)]);
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of releasing an earlier request's handler, which only a stale handle
-    /// gives, and [`Error::StackOverflow`] or [`Error::OutOfMemory`] when the native pushed nothing
-    /// and the stack can't hold the `nil` to call.
-    pub fn protected_call(&mut self, handler: Option<Value>) -> Result<(), Error> {
-        let earlier = self.request.replace(Request { handler });
-        let released = match earlier {
-            Some(Request {
-                handler: Some(handler),
-            }) => self.heap.release(handler),
-            _ => Ok(()),
-        };
-        // With nothing pushed, the function called is `nil`, in a slot of its own.
-        let pushed = self.stack.len() > self.first + self.count;
-        released.and_then(|()| {
-            if pushed {
-                Ok(())
-            } else {
-                self.push(Value::Nil)
-            }
-        })
-    }
-
-    /// Returns the chunk and line that the Lua function `level` levels up is running, as PUC-Rio
-    /// Lua 5.5.1's `luaL_where` finds them for `error` and the library's argument errors: level 1
-    /// is the function that called this native function, level 2 the one that called that, and so
-    /// on. Returns `None` for level 0, which is this function, for a level that is a native
-    /// function, such as `pcall` below the function it called, or the host, and past the last.
-    #[must_use]
-    pub fn position(&self, level: usize) -> Option<Position> {
-        position_at_level(self.heap, self.frames, &self.caller, level)
-    }
 }
 
 /// A prototype waiting for its children to load, with the handles of those loaded so far.
@@ -461,17 +304,19 @@ impl Heap {
     }
 
     /// Closes the open cell `cell` over `value`, the value of its slot, which it then holds a
-    /// counted reference to. A cell that no closure holds any more was freed, and closing it does
-    /// nothing.
+    /// counted reference to, and drops its reference to its coroutine. A cell that no closure holds
+    /// any more was freed, and closing it does nothing.
     pub(crate) fn close_cell(&mut self, cell: Handle, value: Value) -> Result<(), Error> {
-        if self.cells.get(cell).is_err() {
+        let Ok(&Cell::Open { thread, .. }) = self.cells.get(cell) else {
             return Ok(());
-        }
-        self.increment(value).and_then(|()| {
-            self.cells
-                .get_mut(cell)
-                .map(|place| *place = Cell::Closed(value))
-        })
+        };
+        self.increment(value)
+            .and_then(|()| {
+                self.cells
+                    .get_mut(cell)
+                    .map(|place| *place = Cell::Closed(value))
+            })
+            .and_then(|()| thread.map_or(Ok(()), |thread| self.release(Value::Thread(thread))))
     }
 
     /// Returns a new native function that calls `function`, as a counted reference that the

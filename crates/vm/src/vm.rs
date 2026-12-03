@@ -3,7 +3,8 @@
 //! and the protected calls in progress, and runs prototypes in its interpreter. It is a module of
 //! its own because calls, returns, errors, and closing cells change all of these together; the
 //! interpreter's loop, in a module inside this one, runs the instructions, and the metamethods,
-//! finalizers, protected calls, and names of errors are in modules of their own.
+//! finalizers, protected calls, native functions' calls, coroutines, and names of errors are in
+//! modules of their own.
 
 mod compare;
 mod finalizers;
@@ -11,9 +12,11 @@ mod for_loop;
 mod interpreter;
 mod metamethods;
 mod names;
+mod native;
 mod operators;
 mod protect;
 mod text;
+mod thread;
 
 use std::fmt;
 use std::iter;
@@ -21,13 +24,19 @@ use std::iter;
 use lunaferra_bytecode::Prototype;
 
 use crate::error::Position;
-use crate::function::{Cell, NativeCall, Request};
+use crate::function::Cell;
 use crate::meter;
 use crate::stack::{MAX_SLOTS, Stack};
 use crate::{Arenas, Error, Handle, Heap, Value};
 
 use metamethods::Finish;
+use native::Request;
 use protect::Protection;
+use thread::State;
+
+pub use native::NativeCall;
+pub(crate) use thread::Thread;
+pub use thread::ThreadStatus;
 
 /// The bytes each frame of the list of suspended frames counts.
 const FRAME_CHARGE: u64 = 64;
@@ -59,9 +68,23 @@ const PROTECTION_CHARGE: u64 = 48;
 /// tail calls of any length runs in the stack of one call. A call that would need more than
 /// 1,000,000 slots raises [`Error::StackOverflow`], as PUC-Rio Lua 5.5.1's does.
 ///
-/// A native function runs to its end before the call returns. It can end its call with a protected
-/// call, as `pcall` does ([`NativeCall::protected_call`]), which the interpreter runs as a frame of
-/// its loop too, so protected calls nest without using the native stack.
+/// A native function runs to its end before the call returns. It can call a function and go on
+/// with its results ([`NativeCall::call`]), which runs a loop of the interpreter inside its call,
+/// counted as a nested call. It can end its call with a protected call, as `pcall` does
+/// ([`NativeCall::protected_call`]), which the interpreter runs as a frame of its loop too, so
+/// protected calls nest without using the native stack.
+///
+/// # Coroutines
+///
+/// [`Heap::create_thread`] makes a coroutine, which a native function resumes with
+/// [`NativeCall::resume`], suspends with [`NativeCall::yield_values`], and closes with
+/// [`NativeCall::close_thread`], as the `coroutine` library will (ADR-0053). A coroutine has its own
+/// register stack and frames, and the interpreter runs it in the same loop, switching between the
+/// threads' stacks and frames, so a coroutine needs no native stack of its own. It yields across
+/// `pcall`, `xpcall`, and metamethods, but not across a plain call, a finalizer, a message handler,
+/// or the `__close` calls of an error or a `close`, where a yield raises
+/// [`Error::YieldAcrossBoundary`], as PUC-Rio Lua 5.5.1's does. [`Vm::thread_status`] gives a
+/// coroutine's [`ThreadStatus`].
 ///
 /// # Metamethods
 ///
@@ -133,8 +156,8 @@ const PROTECTION_CHARGE: u64 = 48;
 pub struct Vm {
     heap: Heap,
     stack: Stack,
-    /// The frames of the Lua functions that called the running one and wait for it to return,
-    /// the latest last. The running frame is the interpreter's own.
+    /// The frames of the running thread's Lua functions that called the running one and wait for it
+    /// to return, the latest last. The running frame is the interpreter's own.
     frames: Vec<Frame>,
     /// The open cells, by the stack slot each names, from the lowest.
     open: Vec<Open>,
@@ -145,9 +168,16 @@ pub struct Vm {
     top: usize,
     /// The table of globals, which each loaded chunk gets as its `_ENV`.
     globals: Handle,
-    /// The metamethods, finalizers, protected calls, and message handlers called and not yet
-    /// returned.
+    /// The metamethods, finalizers, protected calls, message handlers, plain calls, and resumes
+    /// called and not yet returned, in every thread that runs or resumed the running one.
     nested: usize,
+    /// The count of nested calls that the running thread's own start from.
+    nested_base: usize,
+    /// The calls running in the running thread that can't yield.
+    nny: usize,
+    /// The first protected call that the innermost loop of the interpreter running in the running
+    /// thread started, or `None` in a coroutine that no such loop runs in.
+    base: Option<usize>,
     /// The protected calls in progress, the innermost last.
     protections: Vec<Protection>,
     /// Whether the last [`Error::NotIndexable`] that an index or an assignment raised was about the
@@ -160,6 +190,11 @@ pub struct Vm {
     waiting: Vec<compare::Waiting>,
     /// Where warnings go.
     warnings: Sink,
+    /// The running coroutine, or `None` for the main thread.
+    running: Option<Handle>,
+    /// The main thread's stack, frames, and the rest while a coroutine runs, which hold their
+    /// defaults while the main thread runs.
+    main: State,
 }
 
 /// A closure that gets each whole warning a state raises.
@@ -201,13 +236,27 @@ enum Kind {
     /// No Lua function: the place of the host, or of the native function a protected call ended,
     /// below the frames that run. A frame of this kind never runs.
     Base,
+    /// A coroutine's function: its return ends the coroutine, and its resumer's native function
+    /// returns `true` and its results.
+    Coroutine,
+    /// A protected call's only: the close of a coroutine, whose end gives the native function that
+    /// closed it, or that resumed it when it closed itself, its results.
+    Closing,
+    /// A plain call that a native function called by a Lua function made: its return ends the loop
+    /// that runs it, as a host's call's does, and below it is the native function.
+    Plain,
 }
 
 impl Kind {
     /// Returns the number of results the caller keeps, or `None` for every result.
     const fn wanted(self) -> Option<u8> {
         match self {
-            Self::Host | Self::Protected | Self::Base => None,
+            Self::Host
+            | Self::Protected
+            | Self::Base
+            | Self::Coroutine
+            | Self::Closing
+            | Self::Plain => None,
             Self::Lua(wanted) => wanted,
             Self::Meta(Finish::Discard) | Self::Unwind => Some(0),
             Self::Meta(_) | Self::Handler => Some(1),
@@ -275,8 +324,9 @@ fn frame_position(heap: &Heap, frame: &Frame) -> Option<Position> {
 ///
 /// The levels go down from `caller`, or from a native function when the host or the VM called the
 /// native function, such as `pcall` calling `error`. Below a Lua function's frame is the frame
-/// that called it, and below a protected call's callee, or a `__close` an error called, the native
-/// function that made the protected call; a host's call has nothing below it.
+/// that called it, and below a protected call's callee, a `__close` an error called, or a plain
+/// call's callee, the native function that made the call; a host's call and a coroutine's function
+/// have nothing below them.
 pub(crate) fn position_at_level(
     heap: &Heap,
     frames: &[Frame],
@@ -308,8 +358,8 @@ pub(crate) fn position_at_level(
     for _ in 1..level {
         at = match at {
             Level::Lua(frame, below) => match frame.kind {
-                Kind::Host | Kind::Base => Level::End,
-                Kind::Protected | Kind::Unwind => Level::Native(below),
+                Kind::Host | Kind::Base | Kind::Coroutine | Kind::Closing => Level::End,
+                Kind::Protected | Kind::Unwind | Kind::Plain => Level::Native(below),
                 Kind::Lua(_) | Kind::Meta(_) | Kind::Handler => lua_below(below),
             },
             Level::Native(below) => lua_below(below),
@@ -388,11 +438,16 @@ impl Vm {
                 top: 0,
                 globals,
                 nested: 0,
+                nested_base: 0,
+                nny: 0,
+                base: None,
                 protections: Vec::new(),
                 operand_fault: false,
                 levels: Vec::new(),
                 waiting: Vec::new(),
                 warnings: Sink::default(),
+                running: None,
+                main: State::default(),
             }
         })
     }
@@ -490,7 +545,7 @@ impl Vm {
                     .increment(value)
                     .and_then(|()| self.stack.push(value, &mut self.heap))
             })
-            .and_then(|()| self.run(func, arguments.len()))
+            .and_then(|()| self.run(func, arguments.len(), Kind::Host))
             .or_else(|error| self.unwind(func, 0).and(Err(error)));
         self.nested = nested;
         self.stack.recover();
@@ -521,28 +576,33 @@ impl Vm {
         collected.map(drop)
     }
 
-    /// Calls the function in slot `func` with the `count` arguments after it, and returns its
-    /// results, leaving the stack as long as it was before the function went in. The call is a
-    /// host's call, whose return ends the interpreter's loop. Only the protected calls it starts
-    /// catch its errors; an error that none catches leaves its frames for the caller to abandon.
-    fn run(&mut self, func: usize, count: usize) -> Result<Vec<Value>, Error> {
+    /// Calls the function in slot `func` with the `count` arguments after it, in a loop of the
+    /// interpreter of its own, and returns its results, leaving the stack as long as it was before
+    /// the function went in. The call is of kind `kind`, a host's call or a plain call, whose return
+    /// ends the loop. It can't yield. Only the protected calls it starts catch its errors; an error
+    /// that none catches leaves its frames for the caller to abandon, and leaves each coroutine
+    /// that it resumed and that still runs dead.
+    fn run(&mut self, func: usize, count: usize, kind: Kind) -> Result<Vec<Value>, Error> {
+        let (start, outer, nny) = (self.running, self.base, self.nny);
         let base = self.protections.len();
+        self.base = Some(base);
+        self.nny += 1;
         let mut frame = Frame::base();
         let ran = self
-            .invoke(&mut frame, func, count, Kind::Host)
+            .invoke(&mut frame, func, count, kind)
             .and_then(|flow| self.proceed(&mut frame, flow))
-            .or_else(|error| self.catch(&mut frame, error, base))
+            .or_else(|error| self.catch(&mut frame, error))
             .and_then(|done| match done {
                 Some(kept) => Ok(kept),
-                None => self.execute(frame, base),
+                None => self.execute(frame),
             });
-        let kept = match ran {
-            Ok(kept) => kept,
-            Err(error) => {
-                self.protections.truncate(base);
-                return Err(error);
-            }
-        };
+        if ran.is_err() {
+            self.abandon_threads(start);
+            self.protections.truncate(base);
+        }
+        self.base = outer;
+        self.nny = nny;
+        let kept = ran?;
         let results = (func..func + kept)
             .map(|slot| self.stack.take(slot))
             .collect();
@@ -622,8 +682,9 @@ impl Vm {
 
     /// Calls the native function `native`, in slot `func`, with the `count` arguments after it,
     /// for the running frame `caller`, and returns the number of values it pushed after them and
-    /// the protected call it asked for, if any. An error it returns gets no position, as an error a
-    /// C function raises gets none in PUC-Rio (ADR-0051).
+    /// the request it made, if any. An error it returns gets no position, as an error a C function
+    /// raises gets none in PUC-Rio (ADR-0051). The frames of a plain call that failed, and whose
+    /// error the native dropped, are left before its results are counted.
     fn call_native(
         &mut self,
         caller: &Frame,
@@ -634,26 +695,22 @@ impl Vm {
         let first = func + 1;
         let end = first + count;
         let mut request = None;
+        let mut failed = None;
         let called = self
             .stack
             .truncate(end, &mut self.heap)
             .and_then(|()| self.heap.natives.get(native).map(|native| native.function))
             .and_then(|function| {
-                let mut call = NativeCall {
-                    heap: &mut self.heap,
-                    stack: &mut self.stack,
-                    first,
-                    count,
-                    frames: &self.frames,
-                    caller: *caller,
-                    request: None,
-                };
+                let mut call = NativeCall::new(self, first, count, *caller);
                 let called = function(&mut call);
                 request = call.request.take();
+                failed = call.failed.take();
                 called
             });
         match called {
-            Ok(()) => Ok((self.stack.len().saturating_sub(end), request)),
+            Ok(()) => failed
+                .map_or(Ok(()), |(at, frames)| self.unwind(at, frames))
+                .map(|()| (self.stack.len().saturating_sub(end), request)),
             Err(error) => {
                 let error = if caller.kind == Kind::Base {
                     error
@@ -662,7 +719,7 @@ impl Vm {
                 };
                 // The handler of a protected call the native asked for is the request's to release.
                 match request {
-                    Some(Request {
+                    Some(Request::Protected {
                         handler: Some(handler),
                     }) => self.heap.release(handler).and(Err(error)),
                     _ => Err(error),
@@ -708,7 +765,7 @@ impl Vm {
                 self.top = callee.func + kept;
                 match callee.kind {
                     // A frame of no function never runs, so it never returns.
-                    Kind::Host | Kind::Base => Ok(Flow::Done(kept)),
+                    Kind::Host | Kind::Base | Kind::Plain => Ok(Flow::Done(kept)),
                     // A Lua function's frame and a metamethod's always have a caller.
                     Kind::Lua(_) | Kind::Meta(_) => self
                         .frames
@@ -726,7 +783,11 @@ impl Vm {
                             _ => Ok(()),
                         })
                         .map(|()| Flow::Run),
-                    Kind::Protected | Kind::Handler | Kind::Unwind => Ok(Flow::Returned {
+                    Kind::Protected
+                    | Kind::Handler
+                    | Kind::Unwind
+                    | Kind::Coroutine
+                    | Kind::Closing => Ok(Flow::Returned {
                         func: callee.func,
                         first: callee.func,
                         count: kept,
@@ -750,7 +811,7 @@ impl Vm {
         let kept = self.place_results(func, first, count, kind.wanted());
         kept.and_then(|kept| match kind {
             // A frame of no function never calls, so no call returns to one.
-            Kind::Host | Kind::Base => {
+            Kind::Host | Kind::Base | Kind::Plain => {
                 self.top = func + kept;
                 Ok(Flow::Done(kept))
             }
@@ -786,6 +847,8 @@ impl Vm {
                     .truncate(func, &mut self.heap)
                     .map(|()| Flow::Unwind)
             }
+            Kind::Coroutine => self.end_coroutine(frame, func, kept),
+            Kind::Closing => self.end_close(frame, kept),
         })
     }
 
@@ -817,9 +880,10 @@ impl Vm {
             .try_for_each(|open| self.heap.close_cell(open.cell, self.stack.get(open.slot)))
     }
 
-    /// Returns the open cell that names `slot`, with one more counted reference, making a new one
-    /// when no closure holds one, as a counted reference that the caller owns. Closures made in
-    /// one frame that capture the same local share its cell.
+    /// Returns the open cell that names `slot` of the running thread's stack, with one more counted
+    /// reference, making a new one when no closure holds one, as a counted reference that the
+    /// caller owns. Closures made in one frame that capture the same local share its cell. A
+    /// coroutine's cell holds a counted reference to the coroutine.
     fn open_cell(&mut self, slot: usize) -> Result<Handle, Error> {
         let at = self.open.partition_point(|open| open.slot < slot);
         let len = self.open.len() + 1;
@@ -832,23 +896,32 @@ impl Vm {
             Some(cell) if self.heap.cells.increment(cell).is_ok() => Ok(cell),
             // The list doesn't hold its cells, so one that every closure let go of was freed, and
             // a new cell takes its place.
-            _ => self.heap.create_cell(Cell::Open(slot)).and_then(|cell| {
-                meter::reserve(
-                    &mut self.open,
-                    len,
-                    MAX_SLOTS,
-                    OPEN_CHARGE,
-                    &mut self.heap.meter,
-                )
-                .map(|()| {
-                    let open = Open { slot, cell };
-                    match self.open.get_mut(at).filter(|place| place.slot == slot) {
-                        Some(place) => *place = open,
-                        None => self.open.insert(at, open),
-                    }
-                    cell
+            _ => self
+                .running
+                .map_or(Ok(()), |thread| self.heap.threads.increment(thread))
+                .and_then(|()| {
+                    self.heap.create_cell(Cell::Open {
+                        thread: self.running,
+                        slot: u32::try_from(slot).unwrap_or(u32::MAX),
+                    })
                 })
-            }),
+                .and_then(|cell| {
+                    meter::reserve(
+                        &mut self.open,
+                        len,
+                        MAX_SLOTS,
+                        OPEN_CHARGE,
+                        &mut self.heap.meter,
+                    )
+                    .map(|()| {
+                        let open = Open { slot, cell };
+                        match self.open.get_mut(at).filter(|place| place.slot == slot) {
+                            Some(place) => *place = open,
+                            None => self.open.insert(at, open),
+                        }
+                        cell
+                    })
+                }),
         }
     }
 }
@@ -909,6 +982,7 @@ mod tests {
         assert!(size_of::<Frame>() as u64 <= FRAME_CHARGE);
         assert!(size_of::<Open>() as u64 <= OPEN_CHARGE);
         assert!(size_of::<usize>() as u64 <= CLOSE_CHARGE);
+        assert!(size_of::<Protection>() as u64 <= PROTECTION_CHARGE);
     }
 
     #[test]

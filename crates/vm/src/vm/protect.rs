@@ -13,6 +13,10 @@
 //! the last opened first, each `__close` called as a frame of [`Kind::Unwind`] with the variable's
 //! value and the error's value, as PUC-Rio's `luaD_closeprotected` calls them. An error in a
 //! handler or a `__close` is caught by the same protected call, and replaces the error's value.
+//!
+//! In a coroutine, an error that no protected call catches ends the coroutine instead (ADR-0053),
+//! and closing a coroutine closes its `<close>` variables inside a protected call of its own, which
+//! ends with [`Kind::Closing`]. A message handler and the `__close` calls of an error can't yield.
 
 use super::metamethods::MAX_NESTED;
 use super::{FRAME_CHARGE, Flow, Frame, Kind, PROTECTION_CHARGE, Vm};
@@ -45,8 +49,44 @@ pub(super) struct Protection {
     caller: bool,
     /// Whether the native's slot holds a message handler.
     handler: bool,
-    /// The count of nested calls before the protected call, which its end restores.
-    nested: usize,
+    /// Whether an error reached the protected call, so that it ends with `false`; only the close of
+    /// a coroutine that no error ended starts without one.
+    erred: bool,
+    /// The count of nested calls before the protected call, counted from the thread's base, which
+    /// its end restores.
+    nested: u32,
+    /// The count of calls that can't yield before the protected call, which its end restores.
+    nny: u32,
+}
+
+impl Protection {
+    /// Returns the protected call around the `<close>` variables of a coroutine that a `close`
+    /// closes, whose error's value waits in slot 0, and which ends with [`Kind::Closing`]: `erred`
+    /// says whether an error ended the coroutine.
+    pub(super) const fn closing(erred: bool) -> Self {
+        Self {
+            func: 0,
+            callee: 0,
+            returns: Kind::Closing,
+            frames: 0,
+            caller: false,
+            handler: false,
+            erred,
+            nested: 0,
+            nny: 0,
+        }
+    }
+}
+
+/// Returns `count`, a count of nested calls, as the 32 bits a protected call keeps it in: no more
+/// than 220 calls are ever nested.
+fn narrow(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// Returns `count`, a count a protected call kept, as a `usize`.
+fn widen(count: u32) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
 }
 
 impl Vm {
@@ -89,7 +129,9 @@ impl Vm {
                     frames: self.frames.len(),
                     caller,
                     handler: handler.is_some(),
-                    nested: self.nested,
+                    erred: true,
+                    nested: narrow(self.nested.saturating_sub(self.nested_base)),
+                    nny: narrow(self.nny),
                 });
                 if self.nested >= MAX_NESTED {
                     return Err(Error::CStackOverflow);
@@ -99,10 +141,10 @@ impl Vm {
             })
     }
 
-    /// Suspends the running frame `frame` while a protected call it made runs, unless it is of no
-    /// function: it waits in the list of suspended frames, and a frame of no function takes its
-    /// place.
-    fn suspend(&mut self, frame: &mut Frame) -> Result<(), Error> {
+    /// Suspends the running frame `frame` while a protected call, a resume, or a close it made runs,
+    /// or while its coroutine is suspended, unless it is of no function: it waits in the list of
+    /// suspended frames, and a frame of no function takes its place.
+    pub(super) fn suspend(&mut self, frame: &mut Frame) -> Result<(), Error> {
         if frame.kind == Kind::Base {
             return Ok(());
         }
@@ -120,27 +162,36 @@ impl Vm {
         })
     }
 
-    /// Handles `error`, raised while `frame` ran: the innermost protected call that the call of
-    /// [`Vm::run`] whose first was protection `base` started catches it, and the loop goes on as
-    /// [`Vm::proceed`] says. Returns the error when no protected call of that call catches it, or
-    /// when it is an internal error, which no protected call catches (ADR-0051).
+    /// Handles `error`, raised while `frame` ran: the innermost protected call of the running
+    /// thread that the innermost loop of the interpreter running in it started catches it, and the
+    /// loop goes on as [`Vm::proceed`] says. In a coroutine that no such loop runs in, an error that
+    /// no protected call catches ends the coroutine, and its resumer goes on. Returns the error when
+    /// no protected call of the loop catches it, or when it is an internal error, which no protected
+    /// call catches (ADR-0051).
     pub(super) fn catch(
         &mut self,
         frame: &mut Frame,
         error: Error,
-        base: usize,
     ) -> Result<Option<usize>, Error> {
         let mut error = self.describe(frame, error);
         loop {
-            let protection = match self.protections.get(base..).and_then(<[_]>::last) {
-                Some(&protection) if !error.is_internal() => protection,
-                _ => return Err(error),
+            if error.is_internal() {
+                return Err(error);
+            }
+            let caught = self
+                .protections
+                .get(self.base.unwrap_or(0)..)
+                .and_then(<[_]>::last)
+                .copied();
+            let flow = match (caught, self.base, self.running) {
+                (Some(protection), _, _) => {
+                    let value = self.error_value(error);
+                    self.handle(frame, protection, value)
+                }
+                (None, None, Some(thread)) => self.kill(frame, thread, error),
+                (None, _, _) => return Err(error),
             };
-            let value = self.error_value(error);
-            match self
-                .handle(frame, protection, value)
-                .and_then(|flow| self.proceed(frame, flow))
-            {
+            match flow.and_then(|flow| self.proceed(frame, flow)) {
                 Ok(done) => return Ok(done),
                 Err(next) => error = self.describe(frame, next),
             }
@@ -150,7 +201,7 @@ impl Vm {
     /// Returns the Lua value of `error`, a counted reference that the caller owns: an error value's
     /// own value, or the string of any other error's message, as PUC-Rio's runtime errors are.
     /// When the system refuses the string's allocation, the value is `nil`, which needs none.
-    fn error_value(&mut self, error: Error) -> Value {
+    pub(super) fn error_value(&mut self, error: Error) -> Value {
         match error {
             Error::Value(value) => value,
             other => self
@@ -181,8 +232,9 @@ impl Vm {
                 .and_then(|value| self.unwind_to(frame, protection, value));
         }
         // The call counts before it is set up, so that a handler that can't even be set up, such
-        // as one on a full stack, ends with `error in error handling` too.
+        // as one on a full stack, ends with `error in error handling` too. It can't yield.
         self.nested += 1;
+        self.nny += 1;
         let at = self.stack.len();
         let handler = self.stack.get(protection.func);
         let pushed = self
@@ -218,7 +270,13 @@ impl Vm {
             value => value,
         };
         self.frames.truncate(protection.frames);
-        self.nested = protection.nested + 1;
+        // Leaving the frames calls `__close` metamethods, which can't yield.
+        self.nested = self.nested_base + widen(protection.nested) + 1;
+        self.nny = widen(protection.nny) + 1;
+        self.protections
+            .last_mut()
+            .into_iter()
+            .for_each(|innermost| innermost.erred = true);
         *frame = Frame::base();
         let above = protection.callee + 1;
         self.put(protection.callee, value)
@@ -277,8 +335,9 @@ impl Vm {
 
     /// Ends the protected call `protection`, the innermost: with `true` and the `kept` results its
     /// callee left at its slot, or with `false` and the error's value, a counted reference it takes
-    /// over. The frame of the Lua function that called the native function runs again, and the
-    /// native's results go on as its call's kind says.
+    /// over; the close of a coroutine that no error reached ends with `true` alone. The frame of the
+    /// Lua function that called the native function runs again, and the native's results go on as
+    /// its call's kind says.
     pub(super) fn end_protection(
         &mut self,
         frame: &mut Frame,
@@ -297,6 +356,12 @@ impl Vm {
                     })
                 })
                 .map(|()| kept + 1),
+            // The value is `nil`, which needs no release.
+            Err(_) if !protection.erred => self
+                .stack
+                .ensure(func + 1, &mut self.heap.meter)
+                .and_then(|()| self.put(func, Value::Boolean(true)))
+                .map(|()| 1),
             Err(value) => self
                 .stack
                 .ensure(func + 2, &mut self.heap.meter)
@@ -304,7 +369,8 @@ impl Vm {
                 .and_then(|()| self.put(func + 1, value))
                 .map(|()| 2),
         };
-        self.nested = protection.nested;
+        self.nested = self.nested_base + widen(protection.nested);
+        self.nny = widen(protection.nny);
         self.frames.truncate(protection.frames);
         let resumed = if protection.caller {
             self.frames.pop().ok_or(Error::InvalidCode)

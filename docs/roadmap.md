@@ -1725,7 +1725,25 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - Every message in `tests/conformance/errors.lua` is unchanged.
   - Verify: `cargo test -p lunaferra-vm -p lunaferra --locked`
 
-- [ ] **M2.12 — vm: coroutines**
+- [x] **M2.12 — vm: coroutines**
+  - Note: 2026-12-02, the owner's choice (ADR-0053: coroutines as states the one loop switches
+    between, and plain calls from native functions): `table.sort` comes in M3.6 and a native
+    function couldn't call Lua, so this task builds `NativeCall::call`, and a test-written `sort`
+    in `crates/vm/tests/coroutines.rs` checks the second `Accept` line. The same day the owner kept
+    PUC-Rio's 200 levels of plain calls, which took 2,704 bytes of stack each in a release build and
+    13,600 in a debug build on x86-64 Linux, and narrowed ADR-0028's 256 KB rule to the parser and
+    the compiler.
+  - Note: Built on 2026-12-02 in `crates/vm/src/vm/thread.rs` and `crates/vm/src/vm/native.rs`, as
+    [`specs/vm.md`](specs/vm.md#coroutines) describes: `Heap::create_thread`, `Value::Thread`,
+    `NativeCall::resume`, `NativeCall::yield_values`, `NativeCall::close_thread`,
+    `NativeCall::call`, and `Vm::thread_status`. A thread counts 304 bytes, and its stack and lists
+    count as the state's own. Lua 5.5.1's source in the Lua team's repository on GitHub, read on
+    2026-12-02, gave the messages and `close` of the running coroutine. One intended difference
+    from PUC-Rio: closing the running coroutine while a host's call, a finalizer, or a plain call
+    runs inside it raises `attempt to yield across a C-call boundary`.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions, 8,670 lines and 11,555 regions
+    of `lunaferra-vm`, from 7,958 and 10,779 after M2.11. `crates/vm/tests/coroutines.rs` holds 33
+    tests.
   - Note (from M2.11): A protected call is a frame of the one loop (ADR-0051): `Vm::protections`
     lists them, each naming the slot of the native that asked for it, its callee's slot, the frames
     below, and how the native's call returns, and the callee, the message handler, and each
@@ -1758,6 +1776,10 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     Lua and go on afterward, so `assert` with `__bool` and `tostring` with `__tostring` need a way
     to: a continuation through a protected call, or plain calls from natives, which this task
     settles.
+  - Note (from M2.12): plain calls settle it: `NativeCall::call(function, arguments)` returns the
+    results, as counted references the native owns, or the error, which the native returns, so the
+    protected call that catches it closes the `<close>` variables of the frames it stopped
+    (ADR-0053). A yield inside one raises `attempt to yield across a C-call boundary`.
   - Note (from M2.18): `Value::type_name` gives `"list"`, `"tuple"`, and `"set"`. `setmetatable` on
     a collection raises an error (ADR-0026), while `Heap::set_metatable` on one sets its type's
     shared metatable, which M3.15's libraries use. `JOIN` and `REPR` of a list, a tuple, or a set
@@ -2081,6 +2103,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.6 — stdlib: the `table` library**
+  - Note (from M2.12): `table.sort` calls its comparator with `NativeCall::call`, where a yield
+    raises PUC-Rio's `attempt to yield across a C-call boundary`, as `crates/vm/tests/coroutines.rs`
+    checks with a test-written `sort` (ADR-0053).
   - Depends: M2.13
   - Do:
     - Build `table.create` and the rest of §6.6, with the positions of
@@ -2131,6 +2156,17 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.8 — stdlib: the `coroutine` library**
+  - Note (from M2.12): the VM gives `Heap::create_thread`, `NativeCall::resume`, whose results are
+    `coroutine.resume`'s, `NativeCall::yield_values`, `NativeCall::close_thread`, whose results are
+    `coroutine.close`'s, and `NativeCall::thread_status` and `ThreadStatus::name` for
+    `coroutine.status` (ADR-0053). The main thread has no `Value::Thread` yet, so this task decides
+    how `coroutine.running` and `isyieldable` name it, and gives `close` of the main thread its
+    `cannot close main thread`. `coroutine.wrap` raises the error instead of returning `false`,
+    closing the coroutine first and adding `luaL_where(L, 1)` before a string, which needs a way to
+    go on after the resume, such as a mode of the resume request. The VM raises
+    `cannot close a normal coroutine` without a position, where PUC-Rio's `luaL_error` adds one, so
+    `close` checks the status first. `crates/vm/tests/coroutines.rs` has test-written versions
+    without argument checks.
   - Depends: M2.12, M2.13
   - Do:
     - Build §6.2 on the VM's threads, and add `tests/conformance/coroutine.lua`.
@@ -2317,6 +2353,10 @@ scripts within limits, and gets every standard library it grants.
 - [ ] **M3.18 — ci: the interpreter on every target**
   - Note: added on 2026-11-24, when the owner chose all six platforms by the first release
     (ADR-0027).
+  - Note (from M2.12): 200 levels of plain calls took 2,704 bytes of stack each in a release build
+    and 13,600 in a debug build on x86-64 Linux on 2026-12-02, so a thread that runs a state needs
+    about 600 KB (ADR-0053); `crates/vm/tests/coroutines.rs` runs them on a 16 MB thread. Each
+    target's frames differ, so this task checks how much each takes there.
   - Note (from M1.8): At 197 levels of nesting, a debug build of the parser needs at most 170 KB of
     stack on x86-64 Linux, for local functions, as measured on 2026-12-01, and
     `crates/syntax/tests/hostile_syntax.rs` parses each construct at the limit on threads with a

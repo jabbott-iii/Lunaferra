@@ -63,7 +63,11 @@ order. A runtime error has PUC-Rio Lua 5.5.1's message, with the chunk and line 
 the variable it names, as in `attempt to index a nil value (global 'config')`, and any value can be
 raised as an error. A protected call, which a Rust function asks the VM for, as the base library's
 `pcall` will in M2.13, catches an error, runs its message handler where the error was raised, and
-closes the `<close>` variables the error leaves, each with the error's value. The compiler's crate
+closes the `<close>` variables the error leaves, each with the error's value. Coroutines run in
+the same loop of the interpreter: a Rust function resumes, yields, or closes one, as the
+`coroutine` library will in M3.8, and a coroutine yields across protected calls and metamethods,
+with PUC-Rio Lua 5.5.1's error for a yield where Lua 5.5 forbids one. A Rust function can also call
+a Lua function and go on with its results. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -87,8 +91,8 @@ the VM's tests run `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`
 the extension scripts, and compare the collection log of each of those five conformance scripts
 with the one stored for it. The continuous
 integration (CI) workflow runs every check on
-each pull request, and each of its jobs must pass before a merge. The next task is M2.12 in the
-[roadmap](docs/roadmap.md), which builds coroutines.
+each pull request, and each of its jobs must pass before a merge. The next task is M2.13 in the
+[roadmap](docs/roadmap.md), which builds the base library.
 
 ## What is planned
 

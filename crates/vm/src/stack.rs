@@ -104,11 +104,22 @@ impl Stack {
     /// Puts `value`, a counted reference that the stack takes over, in `slot`, and releases the
     /// value the slot held. A slot past the end can't hold it, so `value` is released instead.
     pub(crate) fn put(&mut self, slot: usize, value: Value, heap: &mut Heap) -> Result<(), Error> {
-        let old = match self.slots.get_mut(slot) {
+        heap.release(self.replace(slot, value))
+    }
+
+    /// Puts `value`, a counted reference that the stack takes over, in `slot`, and returns the
+    /// value the slot held, with its counted reference. A slot past the end can't hold `value`, so
+    /// it is returned instead.
+    pub(crate) fn replace(&mut self, slot: usize, value: Value) -> Value {
+        match self.slots.get_mut(slot) {
             Some(place) => mem::replace(place, value),
             None => value,
-        };
-        heap.release(old)
+        }
+    }
+
+    /// Returns the bytes the stack's capacity counts: 16 for each slot.
+    pub(crate) fn charge(&self) -> u64 {
+        meter::charge(self.slots.capacity(), SLOT_CHARGE)
     }
 
     /// Takes the value out of `slot`, leaving `nil`, with the counted reference it held: `nil`

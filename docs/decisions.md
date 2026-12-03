@@ -1272,7 +1272,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0028 — Settle the targets, host services, math, and tests of the six platforms
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0053 limits the rule that tests at a nesting limit also run on a 256 KB
+  stack to the parser and the compiler, since a native function's plain calls nest in Rust
 - **Date:** 2026-11-24
 - **Context:** ADR-0027 records the owner's choices. Writing them into
   [`03-platforms.md`](03-platforms.md) raised questions they don't answer: which processors each
@@ -2926,3 +2927,120 @@ it is `Proposed`, and no code may depend on it.
     third party.
 - **Revisit when:** M12's first release ends the reservation, or the owner moves publishing to
   trusted publishing once the crates exist.
+
+## ADR-0053 — Run coroutines as states the one loop switches between, and let native functions make plain calls
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Context:**
+  - M2.12 builds threads, `resume`, `yield`, and `close` inside the VM, and the rules for yielding
+    across a native function's call ([`specs/vm.md`](specs/vm.md#coroutines)). Its second `Accept`
+    line asks for PUC-Rio's error for a yield inside `table.sort`'s comparator. `table.sort` comes
+    in M3.6, and a native function can't call Lua and go on afterward: ADR-0046 (native functions
+    that can't call back) and ADR-0051 (protected calls as frames of the one loop) left these plain
+    calls to the tasks that need them, which are M2.13's `assert` with `__bool` and `tostring`
+    with `__tostring`, and M3.6's comparator.
+  - The interpreter runs Lua calls, metamethods, and protected calls as frames of one loop, without
+    recursion in Rust, so a coroutine can be suspended by saving its frames, with no native stack
+    of its own. PUC-Rio Lua 5.5.1 lets a coroutine yield across `pcall`, `xpcall`, metamethods, and
+    `__close` on a normal exit, and raises `attempt to yield across a C-call boundary` across any
+    other call a C function makes, a message handler, a finalizer, and a `__close` that an error or
+    `close` calls. Its main thread raises `attempt to yield from outside a coroutine`.
+  - PUC-Rio Lua 5.5.1's source, read on 2026-12-02 in the Lua team's repository on GitHub, whose
+    `lua.h` gives 5.5.1, gave the rest:
+    `lua_resume` refuses a running or normal coroutine with `cannot resume non-suspended coroutine`
+    and a finished one with `cannot resume dead coroutine`, and refuses with `C stack overflow` once
+    the resumer has 200 C calls nested, counting the coroutine's calls from the resumer's count plus
+    one; `coroutine.resume` adds `too many arguments to resume` and `too many results to resume`. A
+    coroutine that an error stops keeps its frames, its open upvalues, and its pending `<close>`
+    variables, and keeps a copy of the error, so that `coroutine.close` closes those variables with
+    the error and returns `false` and the error. `close` of a suspended coroutine gives each
+    `__close` a `nil` error, an error in a `__close` replaces the error for the rest, and
+    `close` of the running coroutine closes it and ends it, so its `resume` returns `true`, or
+    `false` and the error.
+  - On 2026-12-02 the agent asked the owner how M2.12 meets the `table.sort` line: build plain calls
+    from native functions now, or check the same error through the calls the VM already makes that
+    can't yield and move the `table.sort` check to M3.6.
+  - Built that way, a plain call ran a loop of the interpreter inside the native's call, which took
+    2,704 bytes of stack for each level in a release build and 13,600 in a debug build on the
+    x86-64 Linux development machine, so PUC-Rio's 200 levels need about 541 KB and 2.7 MB.
+    ADR-0028 (the six platforms' tests) runs the tests at each nesting limit on a 256 KB stack too.
+    The same day the agent asked the owner whether to keep the 200 levels and narrow that rule,
+    shrink each level's stack first, lower the limit on plain calls, or switch to continuations.
+- **Decision** (the owner chose the first answer to each question on 2026-12-02):
+  - **Plain calls.** `NativeCall::call` calls a function with arguments and gives the native
+    function its results, as `lua_call` does. It runs a loop of the interpreter inside the native's
+    call, in Rust, counts as a nested C call toward the limit of 200, and a yield inside it raises
+    `attempt to yield across a C-call boundary`. A test-written `sort` checks the `Accept` line.
+  - **Stacks.** Plain calls keep PUC-Rio's limit of 200 levels. The rule of ADR-0028 that the tests
+    at a nesting limit also run on a 256 KB stack covers the parser and the compiler, and a thread
+    that runs a state needs about 600 KB of stack for 200 levels of plain calls in a release build;
+    M3.18 checks that each target's threads hold them.
+  - The agent chose the rest, as PUC-Rio does it where Lua 5.5 has the same behavior:
+  - **Threads.** A thread is an object of the threads arena, `Value::Thread`, of type `thread`,
+    which `Heap::create_thread` makes from a function. It holds its register stack, its frames,
+    its open cells, its `<close>` variables, its protected calls, and its comparisons of
+    collections in progress. The state holds the running thread's in its own fields, so the
+    interpreter runs a coroutine exactly as it runs the main thread, and `resume` and `yield`
+    exchange the two sets. The main thread has no object yet; M3.8 decides how
+    `coroutine.running` names it.
+  - **Requests.** As `pcall` ends its call with a protected call (ADR-0051), a native function ends
+    its call with `NativeCall::resume`, `NativeCall::yield_values`, or `NativeCall::close_thread`.
+    `resume` passes the values it pushed to the coroutine, and its results become `true` and the
+    values the coroutine yields or returns, or `false` and the error. `yield_values` suspends the
+    running coroutine with the values it pushed, and its results become the values of the next
+    `resume`. `close_thread` closes a suspended or dead coroutine's pending `<close>` variables,
+    and its results become `true`, or `false` and the error; closing the running coroutine ends it,
+    and closing a normal one raises `cannot close a normal coroutine`.
+  - **The yield rule.** Each thread counts the calls running on it that can't yield, as PUC-Rio's
+    `nny` does: a host's call, a finalizer, a plain call, a message handler, and the `__close`
+    calls of an error or a `close`. A yield raises its error unless the running thread is a
+    coroutine and the count is 0.
+  - **Upvalues.** An open cell names its thread with the slot, so a closure reads and writes a
+    suspended coroutine's locals, and holds a counted reference to the coroutine, so the loop
+    collector frees a coroutine only with the cells open on it.
+  - **Errors.** An error that no protected call in a coroutine catches ends the coroutine: its
+    `resume` returns `false` and the error's value, and the coroutine keeps it for `close`. An
+    internal error passes through `resume` to the host, as through `pcall`, and leaves each
+    coroutine it stopped dead.
+  - **Plain calls that fail.** The frames that an error stops inside a plain call stay on the stack
+    when `call` returns the error, so that the protected call that catches it, once the native
+    function returns it, closes their `<close>` variables with the error, as PUC-Rio's `longjmp`
+    leaves them for `lua_pcall`. A native function that drops the error instead has those frames
+    left without their `__close` calls.
+  - **One difference from PUC-Rio.** Closing the running coroutine while a host's call, a finalizer,
+    or a plain call runs a loop of the interpreter inside it raises
+    `attempt to yield across a C-call boundary`, where PUC-Rio Lua 5.5.1's `longjmp` leaves those C
+    frames and closes it: a close can't leave the Rust frames of those loops.
+- **Consequences:**
+  - Good: a coroutine runs and yields in the one loop, across `pcall`, `xpcall`, and metamethods,
+    with no native stack of its own, and a switch moves no values but the ones passed.
+  - Good: M2.13's `assert` and `tostring`, and M3.6's `table.sort`, have the plain calls they need.
+  - Bad: a plain call uses the Rust stack, up to 200 loops of the interpreter deep, which ADR-0046
+    had avoided. On the x86-64 Linux development machine a level took 2,704 bytes in a release
+    build and 13,600 in a debug build on 2026-12-02, so 200 levels take about 541 KB and 2.7 MB:
+    more than the 512 KB that Apple's documentation gives an iOS secondary thread by default, so a
+    host there runs a state on a thread it sizes, and more than a debug build's 2 MB test thread, so
+    the VM's test of 200 levels runs on a thread of 16 MB.
+  - Bad: a state's fields for the running thread are exchanged with a thread's on every `resume` and
+    `yield`, and a thread's object counts 304 bytes, as many as the fields it holds. An open cell
+    names its thread in the same 40-byte slot, with its slot cut to 32 bits.
+  - Follow-up: M2.13 builds `assert` and `tostring` on plain calls; M3.6 builds `table.sort` on
+    them; M3.8 builds the `coroutine` library, with `wrap`, `running`, `isyieldable`, and the main
+    thread's value; M3.18 checks the stack that 200 levels of plain calls take on each target;
+    M3.22 builds host functions that yield and tasks on the same switch.
+- **Alternatives considered:**
+  - For the `table.sort` line, checking the error through the calls the VM already makes that can't
+    yield, and moving the `table.sort` check to M3.6: smaller, but M2.13 would still need plain
+    calls.
+  - For plain calls, a continuation that the native function gives the VM, as `lua_callk` takes:
+    no Rust recursion, but every library function that calls Lua would be written as steps.
+  - For threads, a register stack shared by every coroutine: coroutines suspend and resume in any
+    order, so their slots can't stay in one stack.
+  - For the stack that plain calls take, shrinking each level by moving the interpreter's handlers
+    out of its loop before deciding, which is a refactor of the hot loop and may still not fit a
+    debug build in 256 KB; a lower limit on plain calls than PUC-Rio's 200, which is a new
+    difference for deeply nested sorts and `__tostring` chains; and continuations, as above.
+- **Revisit when:** M3.22's host functions need to yield from inside a plain call, a benchmark
+  shows the exchange of fields on `resume` and `yield` costs more than M5.1's budgets allow, or a
+  target's threads can't hold 200 levels of plain calls (M3.18).
