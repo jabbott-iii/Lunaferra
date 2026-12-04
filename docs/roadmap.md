@@ -151,6 +151,13 @@ fuzzer, and the conformance recorder, on an empty workspace, locally and in CI.
   - Note: The saved `FUZZ` input stays in `fuzz/regressions/`, so `cargo test` replays it. Each
     target says how its saved inputs must replay: a fixture's must still fail as it is built to,
     and the input of a target that checks Lunaferra's code must pass.
+  - Note: 2026-12-03, the user's choice: on Linux, the time limit now counts the CPU time that a
+    child uses on an input, which the runner reads from `/proc/<pid>/stat`, in `fuzz/src/runner.rs`.
+    A child that makes no progress for 30 times the limit by the wall clock is stopped, and its
+    input is reported as `stalled`, which shrinks and replays as a hang. Wall-clock time had turned
+    other jobs' load and a disk busy with swap into false hangs in M2.16's million-run campaigns.
+    Other systems still count wall-clock time, because `std` can't read another process's CPU time
+    there.
   - Depends: M0.2
   - Do:
     - Build `lunaferra-fuzz` in `fuzz/` as [`04-quality.md`](04-quality.md#lunaferra-fuzz)

@@ -52,7 +52,9 @@ pub(crate) enum Kind {
     Passed,
     /// The target panicked.
     Panicked,
-    /// The target ran past the time limit.
+    /// The target ran past the time limit, or stalled, as [`Failure::Stall`] describes.
+    ///
+    /// [`Failure::Stall`]: crate::runner::Failure::Stall
     Hung,
     /// The process stopped with a status that isn't a caught panic, such as an abort.
     Crashed,

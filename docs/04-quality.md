@@ -184,6 +184,16 @@ only the child. The child writes a newline to a file before each input, so the p
 input was running when the child stopped, and the parent stops a child once one input runs past the
 time limit. Neither process needs a thread.
 
+On Linux, the time limit counts the processor (CPU) time that the child uses on an input, which the
+parent reads from `/proc/<pid>/stat` in steps of 10 ms. A child that the system pauses, while it
+waits for the disk or while other programs use every processor, uses none of its limit, so a busy
+machine doesn't turn a fast input into a hang. By the wall clock, fast inputs once failed while
+swap kept the disk busy, most likely because a write that grows the progress file waited more than
+a second (see M2.16 in the [roadmap](roadmap.md)). A child that makes no progress for 30 times the
+time limit by the wall clock, 30 s by default, is stopped too, and its input is reported as
+`stalled`, so a child that waits forever can't stop the fuzzer. On other systems the time limit
+counts wall-clock time, because `std` can't read another process's CPU time there.
+
 The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9) and
 `fuzz/src/compiler.rs` (M2.16), and each reads each input under the default limits of a sandbox:
 
