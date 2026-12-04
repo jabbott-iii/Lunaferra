@@ -92,8 +92,10 @@ the same way and warnings on with `-W`, with the conformance runner's binary pas
 and its hint (M2.21);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
-targets (M0.4) and the `lexer` and `parser` targets, which also run generated programs (M1.9), of
-which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6); and
+targets (M0.4), the `lexer` and `parser` targets, which also run generated programs (M1.9), of
+which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6), and the
+`compiler` target, which checks the code of each input that compiles by the verifier's rules, and
+that the VM loads exactly the inputs that compile (M2.16); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
 `tests/conformance/` holds ten scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
@@ -107,8 +109,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.16, which
-adds the fuzzer's compiler and interpreter targets.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.1, the full
+embedding API.
 
 ## Read before working
 

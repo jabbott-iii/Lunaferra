@@ -835,10 +835,10 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   tests in
   `crates/vm/src/table.rs` check node layouts, sizes after a rehash, each path of `#`, and the
   float hash against the values PUC-Rio Lua 5.5.1's code gives.
-- Invariant 2: the `interpreter` fuzz target runs generated programs under instruction and memory
-  limits (M2.16). `crates/vm/tests/hostile_code.rs` runs prototypes built by hand that break each
-  rule of the verifier that the interpreter meets, and checks that each raises
-  `Error::InvalidCode` or reads `nil`.
+- Invariant 2: the `interpreter` fuzz target will run generated programs under instruction and
+  memory limits (M3.25, once M3.2 builds the limits). `crates/vm/tests/hostile_code.rs` runs
+  prototypes built by hand that break each rule of the verifier that the interpreter meets, and
+  checks that each raises `Error::InvalidCode` or reads `nil`.
 - Invariant 3: `tests/conformance/tail_calls.lua`, once a task writes it for the conformance
   runner, and a unit test that measures the frame count. Built in M2.8:
   `a_chain_of_tail_calls_suspends_no_frame` in `crates/vm/src/vm.rs` runs a chain of 150 tail

@@ -53,9 +53,11 @@ version = "0.1.0"
 name = "lunaferra-fuzz"
 version = "0.1.0"
 dependencies = [
+ "lunaferra-bytecode",
  "lunaferra-compiler",
  "lunaferra-syntax",
  "lunaferra-testkit",
+ "lunaferra-vm",
 ]
 
 [[package]]

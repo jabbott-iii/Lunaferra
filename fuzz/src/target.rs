@@ -6,14 +6,15 @@
 //! inputs one after another, and the fuzzer runs a failing input again alone to shrink it.
 //!
 //! The targets that check Lunaferra's own code arrive with the code they check: today the lexer
-//! and the parser, in [`syntax`]. The two fixtures fail on purpose, so the fuzzer's own tests can
-//! check that it finds, shrinks, saves, and replays a failure.
+//! and the parser, in [`syntax`], and the compiler, in [`compiler`]. The two fixtures fail on
+//! purpose, so the fuzzer's own tests can check that it finds, shrinks, saves, and replays a
+//! failure.
 
 use std::fmt;
 
 use lunaferra_testkit::{Source, generate_program};
 
-use crate::syntax;
+use crate::{compiler, syntax};
 
 /// A function the fuzzer feeds inputs to.
 #[derive(Debug)]
@@ -85,6 +86,13 @@ pub(crate) const TARGETS: &[Target] = &[
         generate: Some(generate_program),
     },
     Target {
+        name: "compiler",
+        about: "compiles the input, checks its code by the verifier's rules, and loads it",
+        replays_as: Kind::Passed,
+        run: compiler::compiler,
+        generate: Some(generate_program),
+    },
+    Target {
         name: "fixture-panic",
         about: "panics on an input that starts with FUZZ, to test the fuzzer",
         replays_as: Kind::Panicked,
@@ -146,8 +154,8 @@ mod tests {
     }
 
     #[test]
-    fn lists_the_lexer_and_the_parser() {
-        assert_eq!(list(TARGETS), "lexer\nparser\n");
+    fn lists_the_lexer_the_parser_and_the_compiler() {
+        assert_eq!(list(TARGETS), "lexer\nparser\ncompiler\n");
     }
 
     #[test]

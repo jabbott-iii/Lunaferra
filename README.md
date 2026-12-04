@@ -100,17 +100,22 @@ generator, a property-test runner, and a generator of valid Lunaferra programs; 
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and
 `xtask`, whose `cargo xtask coverage` measures which lines and regions of code the tests run, whose
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
-prints for the Lua 5.5 twin of each conformance script. Two of the fuzzer's targets check the
-lexer and the parser, whose target also resolves and compiles each valid input, and two test the
-fuzzer itself. The conformance runner runs each of the ten conformance scripts, `hello.lua`,
-`lexer.lua`, `syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`,
-`metamethods.lua`, `gc.lua`, `errors.lua`, and `base.lua`, and the ten extension scripts through
+prints for the Lua 5.5 twin of each conformance script. Three of the fuzzer's targets check
+Lunaferra's code: the lexer, the parser, whose target also resolves and compiles each valid input,
+and the compiler. The compiler's target checks the bytecode of each input that compiles against the
+rules that the VM's verifier will enforce before it runs code, such as every register inside the
+function's frame and every jump inside its code. It also checks that the VM loads exactly the
+inputs that compile. Two more targets test the fuzzer itself. The conformance runner runs each of
+the ten conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
+`arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and `base.lua`, and the
+ten extension scripts through
 the embedding API, twice, compares what each prints with its twin's recorded output or its written
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M2.16 in the [roadmap](docs/roadmap.md): the fuzzer's compiler and interpreter
-targets, which compile and run generated programs.
+The next task is M3.1 in the [roadmap](docs/roadmap.md): the full embedding API, through which a
+host will hold a script's values, register its own Rust functions and types, and tune the loop
+collector.
 
 ## What is planned
 

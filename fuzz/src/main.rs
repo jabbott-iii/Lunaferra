@@ -42,6 +42,7 @@ mod batch;
 mod campaign;
 mod child;
 mod cli;
+mod compiler;
 mod error;
 mod folder;
 mod generate;

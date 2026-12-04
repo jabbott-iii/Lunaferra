@@ -222,9 +222,9 @@ fn stops_after_its_runs_when_they_end_before_its_seconds() {
 }
 
 #[test]
-fn lists_the_lexer_and_parser_targets_and_leaves_out_the_fixtures() {
+fn lists_the_lexer_parser_and_compiler_targets_and_leaves_out_the_fixtures() {
     let output = run(&mut fuzzer(&["--list"]));
-    assert_eq!(stdout(&output), "lexer\nparser\n");
+    assert_eq!(stdout(&output), "lexer\nparser\ncompiler\n");
     assert_eq!(stderr(&output), "");
     assert_eq!(output.status.code(), Some(0));
 }
@@ -461,6 +461,7 @@ past the time limit. Then it shrinks that input, saves it, and stops.
 targets:
   lexer          lexes the input both ways and checks that its tokens and trivia give it back
   parser         parses the input and checks its tree's round trip and its compact tree
+  compiler       compiles the input, checks its code by the verifier's rules, and loads it
   fixture-panic  panics on an input that starts with FUZZ, to test the fuzzer
   fixture-hang   loops forever when its input's bytes link back, to test the fuzzer
 "

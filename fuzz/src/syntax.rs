@@ -120,7 +120,7 @@ pub(crate) fn parser(input: &[u8]) {
 /// Lexes `input` as `origin` says, under the default limits. Returns `None` for an input longer
 /// than they allow, after checking that `lex` refused it for its length, and checks that `lex`
 /// reads every shorter input.
-fn lexed(input: &[u8], origin: Origin) -> Option<Lexed> {
+pub(crate) fn lexed(input: &[u8], origin: Origin) -> Option<Lexed> {
     let limits = Limits::default();
     let lexed = lex(input, SourceId::new(0), origin, &limits);
     // An input too long for a `u64` is far too long for the limit as well.
@@ -139,12 +139,12 @@ fn lexed(input: &[u8], origin: Origin) -> Option<Lexed> {
 }
 
 /// The length of `input`, which `lex` has read, so it fits in a `u32`.
-fn length(input: &[u8]) -> u32 {
+pub(crate) fn length(input: &[u8]) -> u32 {
     u32::try_from(input.len()).unwrap_or(u32::MAX)
 }
 
 /// Panics with `failure` unless `holds`, which fails the input.
-fn check(holds: bool, failure: fmt::Arguments<'_>) {
+pub(crate) fn check(holds: bool, failure: fmt::Arguments<'_>) {
     assert!(holds, "{failure}");
 }
 

@@ -9,9 +9,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+lunaferra-bytecode.workspace = true
 lunaferra-compiler.workspace = true
 lunaferra-syntax.workspace = true
 lunaferra-testkit.workspace = true
+lunaferra-vm.workspace = true
 
 [lints]
 workspace = true

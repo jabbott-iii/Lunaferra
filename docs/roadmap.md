@@ -2060,7 +2060,43 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
       "did you mean `print`?", and exits with 1.
   - Verify: `cargo test -p lunaferra-cli --locked`
 
-- [ ] **M2.16 — fuzz: compiler and interpreter targets**
+- [x] **M2.16 — fuzz: the compiler target**
+  - Note: 2026-12-03, the user's choice: the task is split, and its title, `Do`, `Accept`, and
+    `Verify` lines now cover the `compiler` target alone. It was "fuzz: compiler and interpreter
+    targets", which ran generated programs under memory and instruction limits, but the VM has
+    neither limit until M3.2 (vm: limits), and `generate_program` writes `while`, `repeat`, and
+    `goto` loops, so every program that loops forever would be reported as a hang. M3.25 builds
+    the `interpreter` target once M3.2 has built the limits.
+  - Note: built on 2026-12-03 in `fuzz/src/compiler.rs`, as the `compiler` entry of `TARGETS`,
+    after `parser`. The checks live in the fuzzer because the crate map gives `lunaferra-testkit`
+    no dependencies, and `lunaferra-fuzz` now depends on `lunaferra-bytecode` and `lunaferra-vm`
+    too. The target loads each input with `Vm::with_seed(0)` and `Vm::load_text`, as the chunk
+    `=fuzz`. Its rules are listed in [`04-quality.md`](04-quality.md#the-projects-own-test-tools).
+  - Note: `fuzz/corpus/compiler/` holds six sources. Four sit at the compiler's limits: 200
+    locals, 255 upvalues, 255 registers, and a return of 254 values. One item more in each gives
+    PUC-Rio's limit error. The other two hold constructors and an f-string long enough that
+    `SETLIST`, `APPEND`, and `JOIN` take their parts in more than one batch, and the statements
+    that control flow. The 37 unit tests in `fuzz/src/compiler.rs`
+    pass sources that compile to every opcode but `LOADKX`, 200 generated programs, and a
+    prototype built by hand. They also fail 32 prototypes built by hand, one for each way to
+    break a rule. Three tests changed because a target was added:
+    `lists_the_lexer_the_parser_and_the_compiler` in `fuzz/src/target.rs` and
+    `lists_the_lexer_parser_and_compiler_targets_and_leaves_out_the_fixtures` in
+    `fuzz/tests/fuzzer.rs` now expect `compiler` after `parser`, and
+    `prints_usage_and_exits_with_status_2_without_a_command` expects its line of the usage.
+  - Note: one million runs from seed 0 took 8 to 12 minutes in a debug build on x86-64 Linux, on
+    an Intel Core i7-11800H. Three campaigns on 2026-12-03 each stopped at one false hang, a run
+    past the 1,000 ms limit (runs 389,359, 886,275, and 601,012). Each input replayed in under
+    60 ms, its batch of 1,000 inputs in under 2 s, and the shrinker never shrank one. The first
+    ran beside workspace-wide `cargo clippy` and `cargo doc`. The other two ran while 6 GB sat in
+    swap on the same encrypted NVMe drive as `/tmp`, which is ext4. The likely cause: the runner
+    times each input by the growth of a progress file in the system's temporary folder, and on
+    ext4 a write that grows a file can wait for the journal's commit, which a busy disk can hold
+    up for over a second. With `TMPDIR` set to `/run/user/1000`, a tmpfs folder in memory, the
+    `Verify` command passed all million runs, though the disk stalled more than in the failed
+    runs. The three saved inputs were false, and were deleted.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions: 2,389 lines and 2,932 regions
+    of `lunaferra-fuzz`, and 25,902 lines and 32,521 regions in all.
   - Note (from M1.9): A target names its generator in `TARGETS` in `fuzz/src/target.rs`, as
     `generate: Some(generate_program)`, and `fuzz/src/generate.rs` then makes about a third of its
     inputs valid programs, a third edited programs, and a third mutated corpus inputs. The targets
@@ -2070,11 +2106,12 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     `nonlocal`, and `c` whatever they hold, so a program it writes may raise an error when it runs.
   - Depends: M1.9, M2.14
   - Do:
-    - Add the `compiler` and `interpreter` targets, which run generated programs under memory and
-      instruction limits.
+    - Add the `compiler` target, which compiles generated programs and checks each prototype
+      against the rules of the verifier in [`specs/bytecode.md`](specs/bytecode.md#verifier), each
+      span against the input, and that `Vm::load_text` loads exactly the inputs that compile.
   - Accept:
-    - One million runs of each from seed 0 find no crash.
-  - Verify: `cargo xtask fuzz interpreter --seed 0 --runs 1000000` (expect no new saved input)
+    - One million runs of the `compiler` target from seed 0 find no crash.
+  - Verify: `cargo xtask fuzz compiler --seed 0 --runs 1000000` (expect no new saved input)
 
 **Exit criteria (M2):** A person ports a few real Lua 5.5 scripts that use only the base library
 to Lunaferra, runs them with `lunaferra run`, and their output matches what `lua` prints for the
@@ -2221,6 +2258,23 @@ scripts within limits, and gets every standard library it grants.
     - A `Lua::collect` whose finalizers pass its limit stops at the limit; the host's next call
       runs none of the rest, and the next `Lua::collect` runs them first, in order.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
+
+- [ ] **M3.25 — fuzz: the interpreter target**
+  - Note: added on 2026-12-03, the user's choice, when M2.16 (fuzz: the compiler target) was split:
+    an `interpreter` target needs the memory and instruction limits that M3.2 builds, because
+    `generate_program` writes loops that never end. It is listed where it is to be done, after
+    M3.2.
+  - Note (from M2.16): `compiler` in `fuzz/src/compiler.rs` reads each input as `load` does and
+    loads it with `Vm::load_text`, so this target can start from there and call the function it
+    loads. Programs from `generate_program` name only `a`, `b`, `nonlocal`, and `c`, so they call
+    no library function unless an edit or a corpus input names one.
+  - Depends: M2.16, M3.2
+  - Do:
+    - Add the `interpreter` target, which runs generated programs under memory and instruction
+      limits.
+  - Accept:
+    - One million runs of the `interpreter` target from seed 0 find no crash.
+  - Verify: `cargo xtask fuzz interpreter --seed 0 --runs 1000000` (expect no new saved input)
 
 - [ ] **M3.3 — stdlib: strings and patterns**
   - Note (from M2.10): The string metatable is the one `Heap::set_metatable` gives the string type,
@@ -2461,6 +2515,13 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.12 — bytecode: precompiled chunks and the verifier**
+  - Note (from M2.16): `verify` in `fuzz/src/compiler.rs` checks the verifier's rules on every
+    prototype the `compiler` fuzz target compiles, and more than `check` in
+    `crates/compiler/tests/generate.rs` does: every constant an instruction names, a string where
+    it names a field or a variable, a `JMP` after each test, no skip past the end, and each child's
+    upvalues. The verifier can replace both, and both show where the compiler's code meets each
+    rule. A test's `JMP` and a `FORLOOP`'s `back` of `skip + 1` are rules the compiler keeps that
+    the spec's list doesn't name.
   - Note (from M2.20): `DebugInfo::spans` holds a `ByteRange` of byte offsets for each word of code,
     which a chunk must carry for an error to point inside a line; ADR-0029 says to revisit if the
     spans make the conformance scripts' chunks more than a quarter larger. A verifier that checks
@@ -2910,7 +2971,9 @@ with a message that names the manifest.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M4.8 — fuzz: the extensions in the generator**
-  - Depends: M4.5, M4.7
+  - Note: 2026-12-03, the user's choice: M3.25 builds the `interpreter` target, which M2.16 was to
+    build before it was split, so this task depends on M3.25 too.
+  - Depends: M3.25, M4.5, M4.7
   - Do:
     - Extend the program generator with every extension, and run the existing targets on it.
   - Accept:

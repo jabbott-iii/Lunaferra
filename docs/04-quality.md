@@ -163,9 +163,13 @@ counters while a program runs. It makes up for that in three ways:
   without a corpus starts from the empty input. The `parser` target's corpus holds five constructs
   nested at the parser's limit of 197 levels, so one edit can reach the error for nesting one level
   too deep, and the `lexer` target's holds a source of each kind of token and trivia (the spaces,
-  line breaks, and comments between tokens).
-- **Generation:** a target with a generator, which the `lexer` and `parser` targets have, makes
-  each run's input in one of three ways, each about as likely: a valid program that
+  line breaks, and comments between tokens). The `compiler` target's holds sources at four of the
+  compiler's limits: 200 locals in a function, 255 upvalues, 255 registers, and a return of 254
+  values. A run's edits can pass each limit and reach its error. The corpus also holds
+  constructors and an f-string long enough that `SETLIST`, `APPEND`, and `JOIN` take their parts
+  in more than one batch, and a source of the statements that control flow.
+- **Generation:** a target with a generator, which the `lexer`, `parser`, and `compiler` targets
+  have, makes each run's input in one of three ways, each about as likely: a valid program that
   `generate_program` writes, such a program changed by one to eight edits, or a mutated corpus
   input, as above. A valid program reaches what only valid input reaches, such as the compact
   tree that the compiler reads, and an edited one reaches the parser's recovery from each error.
@@ -180,8 +184,8 @@ only the child. The child writes a newline to a file before each input, so the p
 input was running when the child stopped, and the parent stops a child once one input runs past the
 time limit. Neither process needs a thread.
 
-The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9), and both read
-each input under the default limits of a sandbox:
+The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9) and
+`fuzz/src/compiler.rs` (M2.16), and each reads each input under the default limits of a sandbox:
 
 - `lexer` lexes the input both as a string and as a file, and checks that the spans of its tokens
   and trivia cover it in order, with no gap and no overlap, so that writing them out gives back
@@ -193,6 +197,18 @@ each input under the default limits of a sandbox:
   compact tree is built exactly when the input has no error, and that the compiler resolves the
   names of each compact tree it builds the same way twice (M2.5), and compiles it the same way
   twice (M2.6).
+- `compiler` lexes and parses the input as `parser` does, and compiles each input with no error.
+  It checks every prototype of the code against the rules of the verifier that M3.12 builds, as
+  [`specs/bytecode.md`](specs/bytecode.md#verifier) lists them: each word an instruction; each
+  register within the frame; each constant, upvalue, and child there, with a string constant for
+  each field's or variable's name; each jump and skip inside the code and never onto an `EXTRA`
+  word; an `EXTRA` word after exactly the instructions that take one; each test followed by its
+  `JMP`; each loop's instructions jumping to each other; and a return at the end. It also checks
+  that each upvalue has a name and each child's upvalues come from its parent, that each word has
+  a line and a span inside the input, and that each compile error's span lies inside it. Last, it
+  checks that `Vm::load_text` gives a function for each input that compiles and a syntax error for
+  any other. M3.25 will add the `interpreter` target, which runs the code under memory and
+  instruction limits, once M3.2 builds the limits.
 
 At the first input that fails, the fuzzer stops and shrinks the input. It runs each smaller
 candidate in a child process of its own: it deletes runs of bytes and lowers each byte toward 0,
@@ -328,7 +344,8 @@ failed:
 Each job installs the Rust version that `rust-toolchain.toml` pins, with its components, may only
 read the repository's contents, and fails if it runs longer than 30 minutes. Every action is pinned
 to a full commit hash. A target that checks Lunaferra's code joins the Fuzz job once it is in
-`TARGETS` in `fuzz/src/target.rs`; today those are the `lexer` and `parser` targets.
+`TARGETS` in `fuzz/src/target.rs`; today those are the `lexer`, `parser`, and `compiler`
+targets.
 
 From M3.18 on, a job for each target in [`03-platforms.md`](03-platforms.md#targets) runs
 `cargo xtask test` there, and coverage runs on Linux, Windows, and macOS (ADR-0027: six platforms);
