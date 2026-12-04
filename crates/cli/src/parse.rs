@@ -66,8 +66,8 @@ pub(crate) fn run(path: &Path, print_tree: bool, out: &mut impl Write) -> io::Re
     Ok(Report { status, errors })
 }
 
-/// Reads the file at `path`, as [`read_limited`] reads it.
-fn read(path: &Path, limit: u32) -> io::Result<Vec<u8>> {
+/// Reads the file at `path`, as [`read_limited`] reads it. `run` reads a script the same way.
+pub(crate) fn read(path: &Path, limit: u32) -> io::Result<Vec<u8>> {
     File::open(path).and_then(|file| read_limited(file, limit))
 }
 

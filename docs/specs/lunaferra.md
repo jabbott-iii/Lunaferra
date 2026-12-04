@@ -41,6 +41,9 @@ Built in M2.14, with the base library in every state, as the crate's documentati
   except a source that starts with `@`, whose message shows the end of its name.
   `Chunk::exec` compiles and runs the chunk, and `Chunk::eval` returns its first result, or `nil`
   for none, converted through `FromLua`.
+- `Chunk::args(values)`, which M2.15 added for `lunaferra run` (ADR-0057: a chunk's arguments),
+  gives the chunk the `Value`s it gets as `...`, in place of any given before; without it, a chunk
+  gets none. The API releases each string it made for them once the call ends.
 - `Value` holds `nil`, a boolean, an integer, a float, or a copy of a string's bytes, so the
   minimal API has no handles; a result of any other type fails to convert. `FromLua` converts to
   `Value`, `bool`, `i64`, `f64`, `String`, `Vec<u8>`, and `Option<T>`, and converts nothing between
@@ -184,9 +187,10 @@ assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
 ## Tests
 
 - The minimal API: `crates/lunaferra/tests/api.rs` checks each operation, output and warnings, the
-  name a chunk gets, each conversion of `FromLua` and each it refuses, each error, a state's drop,
-  and the collection log. `crates/lunaferra/tests/conformance.rs`, the conformance runner, runs every
-  script in `tests/conformance/` and `tests/extensions/` through it, as
+  name a chunk gets, its arguments of each type and their release, each conversion of `FromLua` and
+  each it refuses, each error, a state's drop, and the collection log.
+  `crates/lunaferra/tests/conformance.rs`, the conformance runner, runs every script in
+  `tests/conformance/` and `tests/extensions/` through it, as
   [`04-quality.md`](../04-quality.md#conformance-scripts) describes, and
   `crates/lunaferra/tests/numeric_for.rs` checks invariant 4 of
   [`language.md`](language.md#invariants) for the numeric `for`. `crates/lunaferra/tests/hints.rs`

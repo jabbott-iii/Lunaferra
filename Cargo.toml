@@ -36,6 +36,7 @@ members = [
 # version: it stays off crates.io, and Cargo drops a dev-dependency without a version from the
 # crates it publishes.
 [workspace.dependencies]
+lunaferra = { path = "crates/lunaferra", version = "0.1.0" }
 lunaferra-bytecode = { path = "crates/bytecode", version = "0.1.0" }
 lunaferra-compiler = { path = "crates/compiler", version = "0.1.0" }
 lunaferra-math = { path = "crates/math", version = "0.1.0" }

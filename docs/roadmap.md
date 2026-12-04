@@ -1987,7 +1987,7 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Verify: `cargo test -p lunaferra --test conformance --locked`;
     `cargo test -p lunaferra --locked`
 
-- [ ] **M2.15 — cli: `lunaferra run`**
+- [x] **M2.15 — cli: `lunaferra run`**
   - Note (from M2.14): `Lua::new`, `Lua::load(source).name(format!("@{file}")).exec()`, and
     `Lua::set_output_sink` and `Lua::set_warning_sink` give `run` what it needs. The conformance
     runner writes warnings into the output, starting on, but `lua` writes them to standard error and
@@ -1997,6 +1997,18 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     go to the script, so the rule of `parse` that reads any argument after `--` as the file doesn't
     fit it. Each command returns a `Report`, its status and its text for standard error, which
     `main.rs` writes once standard output is flushed.
+  - Note: 2026-12-03, the owner's choice (ADR-0057: `Chunk::args` gives a chunk its arguments, and
+    `run` builds `arg` with a chunk of its own). The minimal API that the note from M2.14 names
+    couldn't set `arg` or `...`: it has no tables, and it ran a chunk with no arguments.
+  - Note: Built on 2026-12-03 in `crates/cli/src/run.rs`, as
+    [`specs/cli.md`](specs/cli.md#lunaferra-run) describes, with `-W` and `Script` in
+    `crates/cli/src/args.rs` and `Chunk::args` in `crates/lunaferra/src/lua.rs`.
+    `crates/cli/tests/run.rs` holds the binary pass,
+    `every_conformance_script_prints_what_puc_rio_printed_for_its_twin`, and 18 more tests;
+    `tests/cli.rs` gained three and `crates/lunaferra/tests/api.rs` four. `run` with no script is
+    the usage error `no script to run` until M14.6.
+  - Note: A write to standard output that fails ends the binary at once, with status 2, from the
+    output sink, because the minimal API gives a sink no way to stop the script (ADR-0057).
   - Depends: M2.14
   - Do:
     - Build `lunaferra run <script> [args...]`, with the `arg` table set as PUC-Rio's `lua` sets it.
@@ -2014,6 +2026,11 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
   - Note (from M1.10): `text::render` in `crates/cli/src/text.rs` writes a `Diagnostic` in the text
     format, with the source line cut to 100 bytes and its control characters escaped. A runtime
     error isn't a `Diagnostic`, so it needs the part of `render` after the first line on its own.
+  - Note (from M2.15): `run::run` in `crates/cli/src/run.rs` loads the code from where `code` says
+    it starts, after a byte order mark and a `#` first line, so a `RuntimeError`'s `start` and
+    `end` count from there: take the source line from that slice, whose line numbers are the
+    file's. A script's error, or its syntax error, goes into the `Report` as `lunaferra: ` and the
+    `Error`'s `Display`, from the `Err` arm of the `match` in `run::run`.
   - Depends: M2.15, M2.20
   - Do:
     - Print runtime errors from `lunaferra run` in the text format of
@@ -2468,6 +2485,8 @@ scripts within limits, and gets every standard library it grants.
     its `trusted()` allows `MAX_SOURCE_LEN`, the most the lexer reads, so `Options::trusted()` maps
     to it. The nesting depth has no setting, so no limit error names one for it.
   - Note: 2026-11-24, the owner accepted ADR-0030 (finite limits by default).
+  - Note (from M2.15): `execute` in `crates/cli/src/run.rs` makes the state of `lunaferra run` with
+    `Options::default()`, which ADR-0030 replaces with `Options::trusted()`.
   - Depends: M3.2, M3.13
   - Do:
     - Set the default limits of ADR-0030, add `Options::trusted()` and `Limits::none()`, and name
@@ -2484,6 +2503,11 @@ scripts within limits, and gets every standard library it grants.
 - [ ] **M3.14 — cli: options for `lunaferra run`**
   - Note: 2026-11-24, the owner accepted ADR-0030 (finite limits by default): `lunaferra run` uses
     `Options::trusted()`, and `--sandbox` the defaults.
+  - Note (from M2.15): `run_command` in `crates/cli/src/args.rs` reads `run`'s options, `-W` so
+    far, into a `Script`. `-e`, `-l`, and `LUNAFERRA_INIT` run before the script and may change the
+    global `arg`, so the script's `...` should then come from `arg` as `lua`'s `pushargs` reads it,
+    not from `Script::args` (ADR-0057). The chunk that sets `arg` is `ARG` in
+    `crates/cli/src/run.rs`.
   - Depends: M3.13
   - Do:
     - Add `-e`, `-l`, and `--sandbox`, as PUC-Rio's `lua` handles them, and `LUNAFERRA_INIT` where

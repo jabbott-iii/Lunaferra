@@ -3167,7 +3167,7 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0055 — Run every script through the embedding API with the real base library, build `set` ahead of M3.15, give hosts the collection log, and write warnings into the runner's output as `lua -W` does
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0057 adds `Chunk::args` to the minimal API, for `lunaferra run`
 - **Date:** 2026-12-03
 - **Context:**
   - M2.14 builds a minimal embedding API and the conformance runner,
@@ -3361,3 +3361,84 @@ it is `Proposed`, and no code may depend on it.
     change again.
 - **Revisit when:** a user reports a hint that sent them the wrong way, a host needs hints for
   errors in coroutines, or searching the prototypes shows in a profile of a host's error path.
+
+## ADR-0057 — Give a chunk its arguments with `Chunk::args`, and run a script as `lua` runs one
+
+- **Status:** Accepted
+- **Date:** 2026-12-03
+- **Context:**
+  - M2.15 builds `lunaferra run <script> [args...]`, "with the `arg` table set as PUC-Rio's `lua`
+    sets it". PUC-Rio's `lua.c` sets the global `arg` to a table that holds each command-line
+    argument at its position less the script's (`createargtable`), and calls the script with the
+    arguments after it as `...` (`pushargs`). It reads the script with `luaL_loadfilex`, which skips
+    a UTF-8 byte order mark and a first line that starts with `#`, such as
+    `#!/usr/bin/env lua`.
+  - M2.14's minimal API (ADR-0055: every script runs through the embedding API) has no tables and
+    runs a chunk with no arguments, so a host can do neither. M3.1's full API, with handles to
+    tables and functions (ADR-0034: handles with no lifetime), will.
+  - On 2026-12-03 the agent asked the owner how M2.15 sets `arg` and `...`: with one new method,
+    `Chunk::args`, and a chunk of the command-line tool's own that builds `arg`; with `Chunk::args`
+    and a second method that sets a global to a table of strings; or with no change to the API,
+    building `arg` from a generated chunk of escaped string literals and leaving `...` empty until
+    M3.1.
+- **Decision** (the owner chose the first answer on 2026-12-03):
+  - **`Chunk::args(values)`** gives a chunk the values it gets as `...`, as `Value`s, in place of
+    any given before; without it, a chunk gets none. The VM's call counts its own references to
+    them, and the API releases each string it made for them once the call ends.
+  - **`run` builds `arg` with a chunk of its own,** which gets the script's position and every
+    command-line argument, the program's name first, as `...`, stores each argument at its position
+    less the script's, and sets the global with `global arg = t`. So `lunaferra run -W main.lua a`
+    puts the program's name at `arg[-3]`, `run` at `arg[-2]`, `-W` at `arg[-1]`, `main.lua` at
+    `arg[0]`, and `a` at `arg[1]`, as `lua -W main.lua a` fills `arg[-2]` to `arg[1]` (ADR-0024:
+    `arg` keeps Lua's layout). Each argument is a string of the bytes the operating system gives:
+    the bytes themselves on Unix, and WTF-8, which is UTF-8 for valid Unicode, on Windows.
+  - The agent chose the rest, as PUC-Rio's `lua` does it:
+  - **The script's file.** `run` reads it as `parse` does, so a file over 16 MB is one it can't
+    read, with status 2. It loads the code from after a UTF-8 byte order mark and a first line that
+    starts with `#`, keeping that line's line feed so that line numbers stay the file's, as
+    `luaL_loadfilex` does; a runtime error's location counts its offsets from there. The chunk's
+    name is `@` and the path as the command line gives it, so messages name the script as `lua`'s
+    do.
+  - **Output.** What the script prints goes to standard output, which writes each line once it
+    ends, so each `print` shows at once, as `lua` flushes after each. A write that fails, such as to
+    a pipe whose reader has closed, ends the binary at once with `lunaferra: cannot write the
+    output:`, the reason, and status 2, as `SIGPIPE` ends `lua`; the finalizers still waiting don't
+    run.
+  - **Warnings** start off and go to standard error, as `lua` writes them: `-W` turns them on, and
+    the warnings `@on` and `@off` turn them on and off (ADR-0048: warnings go to a sink the host
+    sets).
+  - **Errors.** A script that doesn't compile or raises an error ends with `lunaferra:` and the
+    message on standard error, as `lua` writes it without its traceback, and status 1. M2.21 adds
+    the source line, the carets, and the hint.
+  - **The options** come before the script, and every argument after the script goes to it, as in
+    `lua`. After `--`, the next argument is the script. A lone `-` names a file, not standard input,
+    as everywhere in `lunaferra`, where `lua` reads standard input for it.
+- **Consequences:**
+  - Good: `arg` and `...` hold what `lua` gives them, so a ported script that reads either prints
+    what it printed on `lua`.
+  - Good: the API grows by one method, which M3.1 can keep beside a function's `call`.
+  - Bad: the `arg` chunk runs before the script, so a run through the binary counts its
+    instructions and bytes, and logs other collections than the embedding API's run does. No log
+    of a run through the binary is stored.
+  - Bad: a script that goes on printing after its output closes stops without running its
+    finalizers, as `lua` does when `SIGPIPE` ends it.
+  - Bad: the bytes of a message that aren't valid UTF-8 show as U+FFFD on standard error, where
+    `lua` writes them as they are.
+  - Follow-up: M2.21 prints runtime errors in the text format; M3.14 adds `-e`, `-l`, and
+    `LUNAFERRA_INIT`, which run before the script, so `run` then reads the script's arguments back
+    from the global `arg`, as `lua`'s `pushargs` does; M3.20 gives `run` `Options::trusted()`.
+- **Alternatives considered:**
+  - `Chunk::args` and a method that sets a global to a table of strings at integer keys, so that
+    `run` builds `arg` in Rust as `lua.c` builds it in C: no Lua code runs before the script, but
+    the second method serves only the command-line tool until M3.1's handles replace it.
+  - No change to the API: `arg` from a generated chunk whose string literals escape each
+    argument's bytes, and `...` empty until M3.1, so a script that reads `...` prints something
+    other than what `lua` prints.
+  - For the file's first line, a file mode in `Chunk` and in the VM's `load_text`, so that the
+    lexer's `Origin::File` reads the whole file and offsets count from its first byte: a change to
+    the API of two published crates, for what loading the code from after that line does as well.
+  - For a failed write, going on with the output dropped and reporting it at the end, which never
+    ends a script that prints forever into a closed pipe.
+- **Revisit when:** M3.1 builds handles and function calls, a host needs a chunk's arguments in
+  another form, or a user reports that `run` stopped a script whose output closed before it was
+  done.

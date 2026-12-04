@@ -113,7 +113,7 @@ flowchart TB
   pkg["lunaferra-package<br/>(M14.1)"]:::planned
   math["lunaferra-math<br/>(M2.19)"]
 
-  cli -.-> api
+  cli --> api
   cli -.-> lsp
   cli -.-> dap
   cli -.-> lint

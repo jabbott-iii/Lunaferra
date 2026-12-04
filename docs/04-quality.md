@@ -61,6 +61,14 @@ runs each script with the JIT compiling every function on its first call. That r
 `lunaferra` crate's `jit` feature, which is off by default (ADR-0022: the JIT is an optional
 feature), so CI will run the runner with the feature on.
 
+The runner's binary pass, `every_conformance_script_prints_what_puc_rio_printed_for_its_twin` in
+`crates/cli/tests/run.rs` (M2.15), runs each conformance script through `lunaferra run` instead,
+from the script's folder under its file name, as `cargo xtask record` runs each twin. It passes
+when the binary prints the twin's `.out` file, writes nothing to standard error, and exits with 0.
+`run` starts with warnings off and writes them to standard error, as `lua` does, so the pass leaves
+out the extension scripts, whose written output can hold the warnings that the runner turns on, as
+`tests/extensions/gc/finalizers.out` does.
+
 A script's output must not depend on what Lua leaves unspecified, or the recorded output won't
 repeat:
 

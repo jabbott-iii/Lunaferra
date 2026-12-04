@@ -3,8 +3,9 @@
 //!
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base
 //! library each state gets, and hosts reach the rest of Lunaferra only through it. This is the
-//! minimal API of M2.14 in the [roadmap]: a state, its output, chunks of source text, and their
-//! results as `nil`, booleans, numbers, and strings. M3.1 builds the full API: handles to tables,
+//! minimal API of M2.14 in the [roadmap]: a state, its output, chunks of source text, their
+//! arguments, which M2.15 added for `lunaferra run`, and their results, each `nil`, a boolean, a
+//! number, or a string. M3.1 builds the full API: handles to tables,
 //! functions, and the other values, Rust functions that scripts call, userdata, the libraries and
 //! limits a host grants, and errors with their kinds.
 //!
@@ -12,8 +13,9 @@
 //!
 //! - [`Lua`] is a state, made with [`Options`]. Its output sink takes what `print` writes, and its
 //!   warning sink each warning.
-//! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names and
-//!   [`Chunk::exec`] or [`Chunk::eval`] runs.
+//! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names,
+//!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`] or [`Chunk::eval`]
+//!   runs.
 //! - [`Value`] is a result the host gets, and [`FromLua`] converts one into a Rust type.
 //! - [`Error`] is a syntax error, a runtime error, or a result the Rust type can't hold. A
 //!   [`RuntimeError`] has its message, the [`Location`] in the source it points at, and a hint,

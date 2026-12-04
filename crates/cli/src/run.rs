@@ -1,0 +1,277 @@
+//! `lunaferra run [-W] <script> [args...]`: runs a script as PUC-Rio's `lua` runs one, as the
+//! [command-line spec] describes. It reads the file as `lua` reads a script, sets the global `arg`
+//! to the command line, and runs the script with the arguments after it as `...`. What the script
+//! prints goes to standard output as it prints it, and its warnings, which `-W` turns on, to
+//! standard error.
+//!
+//! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md#lunaferra-run
+
+use std::ffi::OsStr;
+use std::io::{self, Write};
+use std::iter;
+use std::path::Path;
+use std::process;
+
+use lunaferra::{Error, Lua, Options, Value};
+use lunaferra_syntax::Limits;
+
+use crate::args::Script;
+use crate::{Report, Status, parse};
+
+/// The chunk that sets the global `arg` as PUC-Rio's `lua` sets it. It gets the script's position
+/// among the command-line arguments, then each argument, the program's name first, and puts each
+/// argument at its position less the script's: the script at 0, the arguments after it at 1 and
+/// up, and the program's name and the arguments before the script at -1 and down.
+const ARG: &str = "\
+local script, args, t = ..., {...}, {}
+for i = 1, #args do t[i - 1 - script] = args[i] end
+global arg = t
+";
+
+/// Runs `script`, which the binary, named `program` on the command line, was asked to run.
+///
+/// The report's status is [`Status::Success`] when the script ran to its end,
+/// [`Status::Failure`] when it didn't compile or raised an error, with `lunaferra:` and the
+/// message, and [`Status::Trouble`] when the file couldn't be read, with the reason. A file over
+/// the default [`Limits`], 16 MB, is one that couldn't be read, as `parse` reads it.
+///
+/// What the script prints goes to standard output as each `print` ends. A write there that fails,
+/// such as to a pipe whose reader has closed, ends the binary at once, as [`stop`] says.
+pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
+    let limit = Limits::default().source_len;
+    let path = script.path.display();
+    let source = match parse::read(&script.path, limit) {
+        Ok(source) => source,
+        Err(error) => {
+            return Report::trouble(format!("lunaferra: cannot read '{path}': {error}\n"));
+        }
+    };
+    if source.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
+        return Report::trouble(format!(
+            "lunaferra: cannot read '{path}': the file is longer than the limit of {limit} bytes\n"
+        ));
+    }
+    match execute(program, script, code(&source)) {
+        Ok(()) => Report {
+            status: Status::Success,
+            errors: String::new(),
+        },
+        Err(error) => Report {
+            status: Status::Failure,
+            errors: format!("lunaferra: {error}\n"),
+        },
+    }
+}
+
+/// Makes a state, sets `arg` in it, and runs `code`, the script's code, with the arguments after
+/// the script. Dropping the state at the end runs the finalizers still waiting, which may print
+/// too.
+fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
+    Lua::new(Options::default()).and_then(|mut lua| {
+        lua.set_output_sink(write_output);
+        let mut warnings = Warnings {
+            on: script.warnings,
+        };
+        lua.set_warning_sink(move |warning| {
+            // Standard error is the last place to report anything, so a warning that can't be
+            // written there is lost, as `lua` loses one.
+            let _ = warnings.warn(warning, &mut io::stderr());
+        });
+        lua.load(ARG)
+            .name("=arg")
+            .args(arg_values(program, script))
+            .exec()
+            .and_then(|()| {
+                lua.load(code)
+                    .name(chunk_name(&script.path))
+                    .args(script.args.iter().map(string))
+                    .exec()
+            })
+    })
+}
+
+/// Returns the part of `source`, a script's file, that is code, as PUC-Rio's `luaL_loadfilex`
+/// reads a file: after a UTF-8 byte order mark, and after a first line that starts with `#`, such
+/// as a `#!` line. The code starts at the line feed that ends that line, which keeps each line's
+/// number, as the lexer's `Origin::File` reads a file for `parse`.
+fn code(source: &[u8]) -> &[u8] {
+    let code = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
+    if code.first() == Some(&b'#') {
+        let end = code
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(code.len());
+        &code[end..]
+    } else {
+        code
+    }
+}
+
+/// Returns what the chunk [`ARG`] gets: the script's position among the command-line arguments,
+/// counted from the program's name at 0, then each argument, the program's name first.
+fn arg_values(program: &OsStr, script: &Script) -> Vec<Value> {
+    let position = i64::try_from(script.before.len()).map_or(i64::MAX, |before| before + 1);
+    iter::once(Value::Integer(position))
+        .chain(iter::once(string(program)))
+        .chain(script.before.iter().map(string))
+        .chain(iter::once(string(&script.path)))
+        .chain(script.args.iter().map(string))
+        .collect()
+}
+
+/// Returns `arg` as a Lua string of its bytes as the operating system gives them: on Unix, the
+/// bytes themselves, and on Windows, WTF-8, which is UTF-8 for any name that is valid Unicode.
+fn string(arg: impl AsRef<OsStr>) -> Value {
+    Value::String(arg.as_ref().as_encoded_bytes().to_vec())
+}
+
+/// Returns the chunk name of the script at `path`: `@` and the path, as `lua` names a script, so
+/// messages name it as the command line does, such as `main.lua:3:`.
+fn chunk_name(path: &Path) -> Vec<u8> {
+    [b"@", path.as_os_str().as_encoded_bytes()].concat()
+}
+
+/// Writes `text`, a piece of what `print` writes, to standard output. Standard output writes each
+/// line once it ends, and `print` ends each call with a line feed, so each `print` shows at once,
+/// as `lua` flushes after each.
+fn write_output(text: &[u8]) {
+    if let Err(error) = io::stdout().write_all(text) {
+        stop(&error);
+    }
+}
+
+/// Ends the binary at once with [`Status::Trouble`], after `lunaferra: cannot write the output:`
+/// and `error` on standard error, as `SIGPIPE` ends `lua` when its reader closes. The script can't
+/// be stopped any other way, and a script that went on would print to no one, or loop forever.
+/// The finalizers still waiting don't run.
+fn stop(error: &io::Error) -> ! {
+    // Standard error is the last place to report a failure, so a failure to write this there too
+    // goes unreported, and the status alone tells of it.
+    let _ = writeln!(io::stderr(), "lunaferra: cannot write the output: {error}");
+    process::exit(i32::from(Status::Trouble.code()));
+}
+
+/// Whether warnings are on, which `-W` and the warnings `@on` and `@off` decide, as `lua` decides.
+#[derive(Debug)]
+struct Warnings {
+    on: bool,
+}
+
+impl Warnings {
+    /// Takes `warning` as `lua` does: `@on` and `@off` turn warnings on and off, any other warning
+    /// that starts with `@` is ignored, and the rest go to `err` while warnings are on, after
+    /// `Lua warning: ` and before a line feed, in one write.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a write to `err` that fails.
+    fn warn(&mut self, warning: &[u8], err: &mut impl Write) -> io::Result<()> {
+        match warning {
+            b"@on" => self.on = true,
+            b"@off" => self.on = false,
+            [b'@', ..] => {}
+            _ if self.on => err.write_all(&[b"Lua warning: ", warning, b"\n"].concat())?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{OsStr, OsString};
+    use std::path::PathBuf;
+
+    use lunaferra::Value;
+
+    use super::{Script, Warnings, arg_values, chunk_name, code};
+
+    #[test]
+    fn reads_a_file_without_a_first_line_or_mark_whole() {
+        assert_eq!(code(b"print(1)\n"), b"print(1)\n");
+        assert_eq!(code(b""), b"");
+        assert_eq!(code(b" #x\n"), b" #x\n");
+    }
+
+    #[test]
+    fn skips_a_first_line_that_starts_with_a_hash_but_keeps_its_line_feed() {
+        assert_eq!(
+            code(b"#!/usr/bin/env lunaferra\nprint(1)\n"),
+            b"\nprint(1)\n"
+        );
+        assert_eq!(code(b"#\r\nprint(1)"), b"\nprint(1)");
+        assert_eq!(code(b"# no line feed"), b"");
+    }
+
+    #[test]
+    fn skips_a_byte_order_mark_and_then_a_first_line() {
+        assert_eq!(code(b"\xEF\xBB\xBFprint(1)"), b"print(1)");
+        assert_eq!(code(b"\xEF\xBB\xBF#!x\nprint(1)"), b"\nprint(1)");
+        assert_eq!(code(b"\xEF\xBB#x\n"), b"\xEF\xBB#x\n");
+    }
+
+    #[test]
+    fn gives_the_arg_chunk_the_script_s_position_and_every_argument() {
+        let script = Script {
+            warnings: true,
+            before: vec![OsString::from("run"), OsString::from("-W")],
+            path: PathBuf::from("main.lua"),
+            args: vec![OsString::from("a"), OsString::from("")],
+        };
+        let string = |text: &str| Value::String(text.as_bytes().to_vec());
+        assert_eq!(
+            arg_values(OsStr::new("lunaferra"), &script),
+            [
+                Value::Integer(3),
+                string("lunaferra"),
+                string("run"),
+                string("-W"),
+                string("main.lua"),
+                string("a"),
+                string(""),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_a_script_s_chunk_by_its_path() {
+        assert_eq!(chunk_name(&PathBuf::from("dir/main.lua")), b"@dir/main.lua");
+    }
+
+    #[test]
+    fn writes_warnings_as_lua_does() {
+        let mut err = Vec::new();
+        let mut warnings = Warnings { on: false };
+        for warning in [
+            &b"hidden"[..],
+            b"@on",
+            b"first",
+            b"@off",
+            b"hidden",
+            b"@on",
+            b"@other",
+            b"@",
+            b"second",
+        ] {
+            warnings
+                .warn(warning, &mut err)
+                .expect("a list takes any bytes");
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&err),
+            "Lua warning: first\nLua warning: second\n"
+        );
+    }
+
+    #[test]
+    fn returns_the_error_of_a_warning_that_cannot_be_written() {
+        let mut full: &mut [u8] = &mut [];
+        let mut warnings = Warnings { on: true };
+        assert_eq!(
+            warnings
+                .warn(b"lost", &mut full)
+                .map_err(|error| error.kind()),
+            Err(std::io::ErrorKind::WriteZero)
+        );
+    }
+}

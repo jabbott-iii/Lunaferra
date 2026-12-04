@@ -1,13 +1,14 @@
-//! The values a chunk gives the host, and their conversion into Rust types: [`Value`] and
-//! [`FromLua`]. They are a module of their own because every part of the API that hands the host a
-//! Lua value goes through them.
+//! The values a chunk gives the host or gets from it, and their conversion into Rust types:
+//! [`Value`] and [`FromLua`]. They are a module of their own because every part of the API that
+//! hands a Lua value across goes through them.
 
 use lunaferra_vm::Heap;
 
 use crate::Error;
 use crate::error::runtime;
 
-/// A Lua value that the minimal API gives the host: `nil`, a boolean, a number, or a string.
+/// A Lua value that the minimal API gives the host, or that the host gives a chunk with
+/// [`Chunk::args`](crate::Chunk::args): `nil`, a boolean, a number, or a string.
 ///
 /// A string's bytes are a copy, which the host owns. The minimal API holds no handles, so a table,
 /// a function, a collection, or a thread can't reach the host yet; M3.1 adds them, each a handle
@@ -63,6 +64,21 @@ impl Value {
                 from: other.type_name(),
                 to: "Value",
             }),
+        }
+    }
+
+    /// Returns the value as the VM's value, in `heap`: a string as a new counted reference that
+    /// the caller owns and releases.
+    pub(crate) fn to_vm(
+        &self,
+        heap: &mut Heap,
+    ) -> Result<lunaferra_vm::Value, lunaferra_vm::Error> {
+        match self {
+            Self::Nil => Ok(lunaferra_vm::Value::Nil),
+            Self::Boolean(boolean) => Ok(lunaferra_vm::Value::Boolean(*boolean)),
+            Self::Integer(integer) => Ok(lunaferra_vm::Value::Integer(*integer)),
+            Self::Float(float) => Ok(lunaferra_vm::Value::Float(*float)),
+            Self::String(bytes) => heap.create_string(bytes),
         }
     }
 }

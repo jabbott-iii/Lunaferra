@@ -23,8 +23,10 @@ and the span of each part; the limits on reading a source, 16 MB by default and 
 nesting, PUC-Rio Lua 5.5.1's limit for `load`, and a budget for the memory that reading takes, at
 most 176 bytes for each byte of source; and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
-binary, whose `lunaferra parse` reports each syntax error of a file with its source line and a caret
-under the mistake, and prints the file's lossless syntax tree with `--tree`. The bytecode crate
+binary, whose `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
+the same way and warnings on with `-W`, and whose `lunaferra parse` reports each syntax error of a
+file with its source line and a caret under the mistake, and prints the file's lossless syntax tree
+with `--tree`. The bytecode crate
 defines the instructions that the compiler will emit and the VM will run, each packed in a 32-bit
 word, and the prototypes that hold a compiled function's code. The math crate computes sine,
 cosine, tangent, their inverses, the exponential, the logarithms in every base, and float powers
@@ -79,9 +81,9 @@ library: Lua 5.5's base functions but `dofile` and `loadfile`, such as `print`, 
 word for word, apart from `select` and `ipairs`, which count positions from 0, arguments that never
 convert between strings and numbers, and object IDs in place of addresses, and `set`, which builds
 a set from a list, a tuple, a set, or a table's sequence. The embedding crate, `lunaferra`, makes a
-state with the base library, runs chunks of source text, sends what `print` writes and each warning
-to closures the host sets, returns a chunk's result as `nil`, a boolean, a number, or a string, and
-gives the state's log of loop collections. The compiler's crate
+state with the base library, runs chunks of source text with the arguments the host gives them,
+sends what `print` writes and each warning to closures the host sets, returns a chunk's result as
+`nil`, a boolean, a number, or a string, and gives the state's log of loop collections. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -103,10 +105,11 @@ fuzzer itself. The conformance runner runs each of the ten conformance scripts, 
 `lexer.lua`, `syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`,
 `metamethods.lua`, `gc.lua`, `errors.lua`, and `base.lua`, and the ten extension scripts through
 the embedding API, twice, compares what each prints with its twin's recorded output or its written
-output, and compares each conformance script's collection log with the one stored for it. The
-continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M2.20 in the [roadmap](docs/roadmap.md), which gives
-runtime errors the span of the expression that failed and a hint.
+output, and compares each conformance script's collection log with the one stored for it. Its
+binary pass runs each conformance script through `lunaferra run` too. The continuous integration
+(CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
+The next task is M2.21 in the [roadmap](docs/roadmap.md), which prints a runtime error from
+`lunaferra run` with its source line, carets under the expression at fault, and its hint.
 
 ## What is planned
 

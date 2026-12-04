@@ -107,17 +107,19 @@ impl Lua {
             lua: self,
             source: source.as_ref(),
             name: None,
+            args: Vec::new(),
         }
     }
 }
 
-/// A chunk of source text that [`Lua::load`] gives, to name and then run.
+/// A chunk of source text that [`Lua::load`] gives, to name, give arguments, and then run.
 #[derive(Debug)]
 #[must_use = "a chunk does nothing until `exec` or `eval` runs it"]
 pub struct Chunk<'lua> {
     lua: &'lua mut Lua,
     source: &'lua [u8],
     name: Option<Vec<u8>>,
+    args: Vec<Value>,
 }
 
 impl<'lua> Chunk<'lua> {
@@ -128,6 +130,30 @@ impl<'lua> Chunk<'lua> {
     pub fn name(self, name: impl AsRef<[u8]>) -> Self {
         Self {
             name: Some(name.as_ref().to_vec()),
+            ..self
+        }
+    }
+
+    /// Returns the chunk with `args` as the values it gets as `...`, in place of the ones given
+    /// before, as PUC-Rio's `lua` passes a script the arguments after its name (ADR-0057). Without
+    /// them, a chunk gets none.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let count: i64 = lua
+    ///     .load("return select('#', ...)")
+    ///     .args([Value::String(b"in.txt".to_vec()), Value::Integer(3)])
+    ///     .eval()?;
+    /// assert_eq!(count, 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn args(self, args: impl IntoIterator<Item = Value>) -> Self {
+        Self {
+            args: args.into_iter().collect(),
             ..self
         }
     }
@@ -166,7 +192,7 @@ impl<'lua> Chunk<'lua> {
             .and_then(|value| value.and_then(T::from_lua))
     }
 
-    /// Compiles the chunk and calls it with no arguments, and returns the state's VM with the
+    /// Compiles the chunk and calls it with its arguments, and returns the state's VM with the
     /// chunk's results, as counted references that the caller releases, or the error that stopped
     /// it.
     fn run(
@@ -176,9 +202,17 @@ impl<'lua> Chunk<'lua> {
         Result<Vec<lunaferra_vm::Value>, lunaferra_vm::Error>,
     ) {
         let name = self.name.unwrap_or_else(|| default_name(self.source));
+        let args = self.args;
         let vm = &mut self.lua.vm;
         let results = vm.load_text(self.source, &name, None).and_then(|function| {
-            let results = vm.call(function, &[]);
+            let results = args
+                .iter()
+                .map(|arg| arg.to_vm(vm.heap_mut()))
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|args| {
+                    let results = vm.call(function, &args);
+                    release_all(vm.heap_mut(), args).and(results)
+                });
             vm.heap_mut().release(function).and(results)
         });
         (vm, results)

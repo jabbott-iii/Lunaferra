@@ -108,6 +108,55 @@ fn the_state_s_globals_last_from_one_chunk_to_the_next() {
 }
 
 #[test]
+fn a_chunk_gets_its_arguments_as_varargs() {
+    let (mut lua, printed) = state();
+    let args = [
+        Value::Nil,
+        Value::Boolean(true),
+        Value::Integer(-3),
+        Value::Float(0.5),
+        Value::String(b"caf\xc3\xa9 \xff".to_vec()),
+    ];
+    assert_eq!(
+        lua.load("print(select('#', ...), ...)").args(args).exec(),
+        Ok(())
+    );
+    assert_eq!(
+        *printed.borrow(),
+        b"5\tnil\ttrue\t-3\t0.5\tcaf\xc3\xa9 \xff\n"
+    );
+}
+
+#[test]
+fn a_chunk_without_arguments_gets_none() {
+    assert_eq!(eval::<i64>("return select('#', ...)"), Ok(0));
+}
+
+#[test]
+fn the_arguments_given_last_replace_the_ones_before() {
+    let (mut lua, _) = state();
+    let chunk = lua
+        .load("return select('#', ...) * 10 + ...")
+        .args([Value::Integer(1), Value::Integer(2)])
+        .name("=input")
+        .args([Value::Integer(7)]);
+    assert_eq!(chunk.eval(), Ok(17_i64));
+}
+
+#[test]
+fn a_chunk_s_arguments_are_released_once_it_returns() {
+    let (mut lua, _) = state();
+    let count = "return collectgarbage('count')";
+    // The first chunk a state runs leaves 64 bytes that the state keeps, so the count runs once
+    // before the one the test compares.
+    assert_eq!(lua.load(count).exec(), Ok(()));
+    let before: Value = lua.load(count).eval().expect("a count");
+    let long = Value::String(vec![b'x'; 100_000]);
+    assert_eq!(lua.load("local s = ...").args([long]).exec(), Ok(()));
+    assert_eq!(lua.load(count).eval(), Ok(before));
+}
+
+#[test]
 fn a_chunk_that_doesn_t_compile_gives_the_syntax_error() {
     let (mut lua, _) = state();
     assert_eq!(

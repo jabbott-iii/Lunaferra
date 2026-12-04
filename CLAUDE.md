@@ -71,8 +71,9 @@ ahead of M3.15 (M2.14);
 `lunaferra`, which holds the minimal embedding API: `Lua`, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
 through `FromLua`, and its errors, and the conformance runner in its tests, which runs every
-conformance and extension script through it, and the numeric `for` property test (M2.14), and a
-runtime error's location and hint in `RuntimeError` (M2.20);
+conformance and extension script through it, and the numeric `for` property test (M2.14), a
+runtime error's location and hint in `RuntimeError` (M2.20), and `Chunk::args`, the values a chunk
+gets as `...` (M2.15);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -84,7 +85,10 @@ results (M2.6), and the statements that control flow, `goto`, labels, `break`, a
 variables, with PUC-Rio's errors for labels and `goto` statements (M2.7), and the span of each
 instruction (M2.20);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
-syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10);
+syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10),
+and its `run` command, which runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
+the same way and warnings on with `-W`, with the conformance runner's binary pass in its tests
+(M2.15);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4) and the `lexer` and `parser` targets, which also run generated programs (M1.9), of
@@ -102,8 +106,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.15, which
-builds `lunaferra run`.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.21, which
+prints runtime errors from `lunaferra run` with their source line, a caret, and a hint.
 
 ## Read before working
 

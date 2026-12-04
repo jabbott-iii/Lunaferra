@@ -19,6 +19,7 @@ doc = false
 workspace = true
 
 [dependencies]
+lunaferra.workspace = true
 lunaferra-syntax.workspace = true
 
 [dev-dependencies]

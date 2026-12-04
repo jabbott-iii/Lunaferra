@@ -1,6 +1,6 @@
 //! Runs the `lunaferra` binary the way a user would, and checks how it reads its command line:
 //! the help, each usage error, a closed standard output, and that no argument list makes it
-//! panic. `tests/parse.rs` checks the `parse` command itself.
+//! panic. `tests/parse.rs` and `tests/run.rs` check the `parse` and `run` commands themselves.
 //!
 //! Every test starts its processes, and closes the reading end of a pipe, under one lock,
 //! [`SPAWNING`], so that a pipe a test closes is closed in every process.
@@ -15,13 +15,16 @@ use lunaferra_testkit::{Config, Source};
 
 /// The help text the binary prints.
 const USAGE: &str = "\
-usage: lunaferra parse [--tree] <file>
+usage: lunaferra run [-W] <script> [args...]
+       lunaferra parse [--tree] <file>
        lunaferra --help
 
 commands:
+  run <script>  run a Lunaferra script, which gets the arguments after it
   parse <file>  report the syntax errors in a Lunaferra file
 
 options:
+  -W            with run, turn warnings on
   --tree        with parse, also print the file's lossless syntax tree
   -h, --help    print this help
 ";
@@ -152,12 +155,20 @@ fn prints_the_help_with_help_after_parse() {
 }
 
 #[test]
+fn prints_the_help_with_help_before_the_script_of_run() {
+    let output = run(&mut lunaferra(&["run", "-W", "--help", "missing.lua"]));
+    assert_eq!(stdout(&output), USAGE);
+    assert_eq!(stderr(&output), "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn rejects_an_unknown_command_with_status_2() {
-    let output = run(&mut lunaferra(&["run", "script.lua"]));
+    let output = run(&mut lunaferra(&["start", "script.lua"]));
     assert_eq!(stdout(&output), "");
     assert_eq!(
         stderr(&output),
-        format!("lunaferra: unknown command 'run'\n\n{USAGE}")
+        format!("lunaferra: unknown command 'start'\n\n{USAGE}")
     );
     assert_eq!(output.status.code(), Some(2));
 }
@@ -169,6 +180,28 @@ fn rejects_an_unknown_option_with_status_2() {
     assert_eq!(
         stderr(&output),
         format!("lunaferra: unknown option '--json'\n\n{USAGE}")
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn rejects_an_unknown_option_of_run_with_status_2() {
+    let output = run(&mut lunaferra(&["run", "-w", "script.lua"]));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        format!("lunaferra: unknown option '-w'\n\n{USAGE}")
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn rejects_run_without_a_script_with_status_2() {
+    let output = run(&mut lunaferra(&["run", "-W", "--"]));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        format!("lunaferra: no script to run\n\n{USAGE}")
     );
     assert_eq!(output.status.code(), Some(2));
 }
@@ -231,12 +264,14 @@ fn stops_with_status_2_when_the_tree_cannot_be_written() {
 }
 
 /// The pieces that the property test builds argument lists from: every command and option, and
-/// files of each kind the `parse` command meets.
+/// files of each kind the `parse` and `run` commands meet.
 fn pieces(folder: &Path) -> Vec<String> {
     let valid = folder.join("valid.lua");
     let broken = folder.join("broken.lua");
-    fs::write(&valid, "local x = 1\nprint(x)\n").expect("the file can be written");
+    let raising = folder.join("raising.lua");
+    fs::write(&valid, "local x = 1\nprint(x)\nwarn('x')\n").expect("the file can be written");
     fs::write(&broken, "if x\nprint(x ~= 1\n").expect("the file can be written");
+    fs::write(&raising, "print(arg[1], ...)\nerror('stop')\n").expect("the file can be written");
     let path = |path: &Path| {
         path.to_str()
             .expect("the test's paths are UTF-8")
@@ -253,8 +288,10 @@ fn pieces(folder: &Path) -> Vec<String> {
         String::from("--tree=1"),
         String::new(),
         String::from("run"),
+        String::from("-W"),
         path(&valid),
         path(&broken),
+        path(&raising),
         path(folder),
         path(&folder.join("missing.lua")),
     ]

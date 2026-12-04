@@ -6,7 +6,7 @@ packages, and starts the editor servers, for Linux, Windows, and macOS on x86-64
 own arguments, with no third-party parser (ADR-0002). It is the only crate that reads environment
 variables, writes to standard output and standard error, or starts another program: `git`, to fetch
 packages (ADR-0039, proposed: dependencies from paths and Git, pinned in a lock file). The first
-command, `parse`, came in M1.10, and each later command lands with its milestone.
+command, `parse`, came in M1.10, and `run` in M2.15; each later command lands with its milestone.
 
 ## Why one binary
 
@@ -20,7 +20,7 @@ the logic lives.
 | Command | Does | Lands in |
 | :- | :- | :- |
 | `lunaferra parse <file>` | Reports syntax errors; `--tree` prints the lossless tree | M1.10 |
-| `lunaferra run <script> [args...]` | Runs a Lunaferra script with every library, like PUC-Rio's `lua`, with `arg` set the same way; `-e`, `-l`, `--sandbox`, and `--jit`. With no script, inside a package, runs its `src/main.lua` | M2.15, M3.14, M14.6 |
+| `lunaferra run <script> [args...]` | Runs a Lunaferra script with every library, like PUC-Rio's `lua`, with `arg` set the same way; `-W`, `-e`, `-l`, `--sandbox`, and `--jit`. With no script, inside a package, runs its `src/main.lua` | M2.15, M3.14, M14.6 |
 | `lunaferra check [paths...]` | Type checks files and reports `P`, `C`, and `T` diagnostics | M6.10 |
 | `lunaferra lint [paths...]` | Runs the lint rules; `--fix` applies certain fixes | M7.6 |
 | `lunaferra fmt [paths...]` | Formats files in place; `--check` reports instead | M7.6 |
@@ -123,6 +123,57 @@ errors go to standard error once that output is written, as `rustc` and `luac` w
 is buffered, and a write to it that fails, such as to a pipe whose reader has closed, ends the
 command with `lunaferra: cannot write the output:` and the reason, and status 2.
 
+## `lunaferra run`
+
+Built in M2.15 as described here, in `crates/cli/src/run.rs` (ADR-0057: a chunk's arguments, and a
+script run as `lua` runs one). `lunaferra run [-W] <script> [args...]` runs a script as PUC-Rio's
+`lua` runs one, in a state with the base library, the only library built so far, made with the
+embedding API's `Options::default()`, which sets no limits until M3.2; M3.20 gives `run`
+`Options::trusted()`.
+
+- The options come before the script: `-W` turns warnings on, and `--help` prints the help. The
+  script's name ends them, and every argument after it goes to the script, whatever it looks like,
+  so `lunaferra run main.lua --help` gives `--help` to `main.lua`. After `--`, the next argument is
+  the script. Without a script, `run` is the usage error `no script to run`, until M14.6 makes it
+  run a package's `src/main.lua`. A lone `-` names a file, as the rule above says, where `lua` reads
+  standard input.
+- It reads the script as `parse` reads a file, so a file over 16 MB is one it can't read, with
+  status 2. As `lua` does, it skips a UTF-8 byte order mark and a first line that starts with `#`,
+  such as a `#!` line, and keeps that line's line feed, so line numbers stay the file's. The chunk's
+  name is `@` and the path as the command line gives it, so messages name the script as the user
+  wrote it: `lunaferra run src/main.lua` reports `src/main.lua:3:`.
+- The global `arg` holds the command line as `lua` sets it: the script at `arg[0]`, the arguments
+  after it at `arg[1]` and up, and the program's name and the arguments before the script at
+  `arg[-1]` and down (ADR-0024: `arg` keeps Lua's layout). The script also gets the arguments after
+  it as `...`. Each is a string of the bytes the operating system gives, so an argument that isn't
+  valid UTF-8 keeps its bytes on Unix. For `lunaferra run -W main.lua a b`, `...` holds `a` and
+  `b`, and `arg` holds:
+
+  ```text
+  arg[-3]  lunaferra
+  arg[-2]  run
+  arg[-1]  -W
+  arg[0]   main.lua
+  arg[1]   a
+  arg[2]   b
+  ```
+
+- What the script prints goes to standard output as each `print` ends, as `lua` flushes its output
+  after each, and the finalizers that run when the script ends print too. A write that fails, such
+  as to a pipe whose reader has closed, ends the binary at once with
+  `lunaferra: cannot write the output:`, the reason, and status 2, and the finalizers still waiting
+  don't run. `lua` stops there too: the signal `SIGPIPE`, which Unix sends a program that writes to
+  a pipe with no reader, ends it.
+- Warnings start off, as in `lua`. With `-W`, or after `warn("@on")`, each goes to standard error
+  as `Lua warning: ` and the warning, and `warn("@off")` turns them off again.
+- A script that doesn't compile, or raises an error that nothing catches, writes `lunaferra:` and
+  the message to standard error, after its output, and exits with 1. `lua` adds a stack traceback,
+  which `run` doesn't print, and M2.21 adds the source line, the carets, and the hint:
+
+  ```text
+  lunaferra: main.lua:3: attempt to index a nil value (local 't')
+  ```
+
 ## The interactive prompt (ADR-0033)
 
 ADR-0033 (an interactive prompt in M3) gives learners a place to try code before they write a file.
@@ -149,9 +200,9 @@ ADR-0033 (an interactive prompt in M3) gives learners a place to try code before
 
 ## Environment
 
-`lunaferra` reads `NO_COLOR`, which turns off colored output, and `LUNAFERRA_INIT` for
-`lunaferra run`, which works as `LUA_INIT` does for PUC-Rio's `lua`: a chunk of Lunaferra code, or
-`@` followed by a file name, run before the script. It doesn't read `LUA_INIT_5_5` or `LUA_INIT`,
+`lunaferra` reads `NO_COLOR`, which turns off colored output, and, from M3.14, `LUNAFERRA_INIT`
+for `lunaferra run`, which works as `LUA_INIT` does for PUC-Rio's `lua`: a chunk of Lunaferra code,
+or `@` followed by a file name, run before the script. It doesn't read `LUA_INIT_5_5` or `LUA_INIT`,
 which hold Lua 5.5 code (ADR-0024: the details Python's operators and 0-based indexes
 leave open). The package commands read `LUNAFERRA_HOME`, the folder of the package cache, and
 when it isn't set, `HOME`, or `USERPROFILE` on Windows, to find `.lunaferra` in the home folder.
@@ -176,16 +227,24 @@ They start `git` from the `PATH`. `lunaferra` reads no other environment variabl
   and without `--tree`, every script in `tests/conformance/`, a missing file, and a folder.
   `tests/hostile_parse.rs` gives it a file of exactly 16 MB and one a byte longer, `/dev/zero`, a
   file whose name isn't valid UTF-8, a file with a sequence that would clear a terminal, and one
-  line of 20,000 errors, whose text stays within a few hundred bytes for each. `tests/cli.rs`
-  checks the help, each usage error, and a standard output that is a closed pipe, both when the
-  buffer is flushed and while the tree is written. Unit tests beside the code check the argument
-  parser, the text format, the tree printer, and the bounded read.
+  line of 20,000 errors, whose text stays within a few hundred bytes for each. `tests/run.rs` runs
+  `run` on scripts that read `arg` and `...`, with an argument that isn't valid UTF-8, that warn
+  with and without `-W`, that raise an error or don't compile, that start with a `#` line or a byte
+  order mark, and that leave finalizers for the end; on a missing file, a folder, and a file of
+  exactly 16 MB and one a byte longer; and with a standard output that is a closed pipe. It also
+  checks that a line shows as soon as the script prints it. `tests/cli.rs` checks the help, each
+  usage error, and a standard output that is a closed pipe, both when the buffer is flushed and
+  while the tree is written. Unit tests beside the code check the argument parser, the text
+  format, the tree printer, the bounded read, and the parts of `run`: where a script's code starts,
+  what `arg` gets, the chunk's name, and the warnings.
 - Invariants 1 and 2: the property test `exits_with_a_status_from_the_table_for_every_argument_list`
   in `crates/cli/tests/cli.rs` runs the binary on 256 generated lists of up to five arguments, built
-  from every command and option and from files of each kind `parse` meets, and checks that each
-  exits with 0, 1, or 2, never with the 101 of a panic.
-- Invariant 3: the conformance runner also runs each conformance script through the binary, and
-  compares the output with its twin's `.out` file.
+  from every command and option and from files of each kind `parse` and `run` meet, and checks that
+  each exits with 0, 1, or 2, never with the 101 of a panic.
+- Invariant 3: the conformance runner's binary pass,
+  `every_conformance_script_prints_what_puc_rio_printed_for_its_twin` in `crates/cli/tests/run.rs`,
+  runs each conformance script through the binary from the script's folder, and checks that it
+  prints its twin's `.out` file, writes nothing to standard error, and exits with 0.
 - Invariant 4: an end-to-end test pipes lines into `lunaferra -i`, assigning in one line and reading
   in the next (M3.19).
 - Invariants 5 and 6: end-to-end tests run the package commands on local Git repositories that the

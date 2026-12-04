@@ -1,47 +1,53 @@
-//! `lunaferra-cli` builds `lunaferra`, the command that will run, check, lint, format, and scan
-//! Lunaferra scripts and start the editor servers, as the [command-line spec] describes. Its one
-//! command so far is `lunaferra parse`, which reports the syntax errors of a file and prints its
-//! lossless tree; the [roadmap] adds each later command with its milestone.
+//! `lunaferra-cli` builds `lunaferra`, the command that runs Lunaferra scripts, and will check,
+//! lint, format, and scan them and start the editor servers, as the [command-line spec] describes.
+//! Its commands so far are `lunaferra run`, which runs a script as PUC-Rio's `lua` runs one, and
+//! `lunaferra parse`, which reports the syntax errors of a file and prints its lossless tree; the
+//! [roadmap] adds each later command with its milestone.
 //!
 //! It reads its own arguments, with no third-party parser (ADR-0002, which rules out third-party
 //! code), and it is the only Lunaferra crate that writes to standard output and standard error.
-//! The parsing itself is `lunaferra-syntax`'s.
+//! Running a script is the embedding API's, `lunaferra`, and parsing is `lunaferra-syntax`'s.
 //!
 //! # The parts
 //!
 //! - [`args`] reads the command line into a command, or into the usage error that says what is
 //!   wrong with it, and holds the help text.
+//! - [`run`] runs `lunaferra run`.
 //! - [`parse`] runs `lunaferra parse`.
 //! - [`text`] writes a diagnostic in the text format, for people.
 //! - [`tree`] writes the lossless tree, one line for each node, token, and piece of trivia.
 //!
 //! # Output and exit status
 //!
-//! The command's output, such as the help text and the tree, goes to standard output. The
-//! diagnostics, a usage error with the help text after it, and every other error go to standard
-//! error, after the command's output. The binary exits with a [`Status`]: 0 for success, 1 when
-//! a diagnostic is an error, and 2 for a usage error, a file that couldn't be read, or output
-//! that couldn't be written.
+//! The command's output, such as the help text, the tree, and what a script prints, goes to
+//! standard output. The diagnostics, a usage error with the help text after it, and every other
+//! error go to standard error, after the command's output; a script's warnings go there as it
+//! warns. The binary exits with a [`Status`]: 0 for success, 1 when a diagnostic is an error or a
+//! script raised one, and 2 for a usage error, a file that couldn't be read, or output that
+//! couldn't be written.
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
 mod args;
 mod parse;
+mod run;
 mod text;
 mod tree;
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 use crate::args::{Command, USAGE};
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let mut args = env::args_os();
+    let program = args.next().unwrap_or_default();
+    let args: Vec<OsString> = args.collect();
     let mut out = BufWriter::new(io::stdout().lock());
-    let status = run(&args, &mut out, &mut io::stderr().lock());
+    let status = run(&program, &args, &mut out, &mut io::stderr().lock());
     ExitCode::from(status.code())
 }
 
@@ -52,7 +58,7 @@ fn main() -> ExitCode {
 enum Status {
     /// 0: the command did what it was asked, and found no error in the source.
     Success,
-    /// 1: a diagnostic is an error.
+    /// 1: a diagnostic is an error, or a script raised one.
     Failure,
     /// 2: a usage error, a file that couldn't be read, or output that couldn't be written.
     Trouble,
@@ -89,13 +95,15 @@ impl Report {
     }
 }
 
-/// Runs the command that `args`, the arguments after the program's name, ask for, with `out` as
-/// standard output and `err` as standard error, and returns the status to exit with.
+/// Runs the command that `args` ask for, the arguments after `program`, the program's name as the
+/// command line gives it, with `out` as standard output and `err` as standard error, and returns
+/// the status to exit with.
 ///
 /// It flushes `out` before it writes the report to `err`. When a write to `out` or `err` fails,
-/// it tries to say so on `err`, and returns [`Status::Trouble`].
-fn run(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> Status {
-    let reported = command(args, out)
+/// it tries to say so on `err`, and returns [`Status::Trouble`]. A script that `run` runs writes
+/// to the process's standard output and standard error themselves, as [`run::run`] says.
+fn run(program: &OsStr, args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> Status {
+    let reported = command(program, args, out)
         .and_then(|report| out.flush().map(|()| report))
         .and_then(|report| {
             err.write_all(report.errors.as_bytes())
@@ -117,7 +125,7 @@ fn run(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> Status 
 /// # Errors
 ///
 /// Returns the error of the first write to `out` that fails.
-fn command(args: &[OsString], out: &mut impl Write) -> io::Result<Report> {
+fn command(program: &OsStr, args: &[OsString], out: &mut impl Write) -> io::Result<Report> {
     match args::parse(args) {
         Ok(Command::Help) => {
             out.write_all(USAGE.as_bytes())?;
@@ -126,6 +134,7 @@ fn command(args: &[OsString], out: &mut impl Write) -> io::Result<Report> {
                 errors: String::new(),
             })
         }
+        Ok(Command::Run(script)) => Ok(run::run(program, &script)),
         Ok(Command::Parse { path, tree }) => parse::run(&path, tree, out),
         Err(usage) => Ok(Report::trouble(format!("lunaferra: {usage}\n\n{USAGE}"))),
     }
@@ -133,7 +142,7 @@ fn command(args: &[OsString], out: &mut impl Write) -> io::Result<Report> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
 
     use super::{Status, run};
     use crate::args::USAGE;
@@ -144,7 +153,7 @@ mod tests {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let status = run(&args, &mut out, &mut err);
+        let status = run(OsStr::new("lunaferra"), &args, &mut out, &mut err);
         (
             status,
             String::from_utf8(out).unwrap(),
@@ -174,7 +183,7 @@ mod tests {
             (
                 Status::Trouble,
                 String::new(),
-                format!("lunaferra: unknown command 'run'\n\n{USAGE}")
+                format!("lunaferra: no script to run\n\n{USAGE}")
             )
         );
     }
@@ -184,7 +193,12 @@ mod tests {
         // A full buffer takes no byte, so every write to it fails.
         let mut full: &mut [u8] = &mut [];
         let mut err = Vec::new();
-        let status = run(&[OsString::from("--help")], &mut full, &mut err);
+        let status = run(
+            OsStr::new("lunaferra"),
+            &[OsString::from("--help")],
+            &mut full,
+            &mut err,
+        );
         assert_eq!(status, Status::Trouble);
         assert_eq!(
             String::from_utf8(err).unwrap(),
@@ -197,7 +211,7 @@ mod tests {
         let mut out = Vec::new();
         let mut buffer = [0; 8];
         let mut err: &mut [u8] = &mut buffer;
-        let status = run(&[], &mut out, &mut err);
+        let status = run(OsStr::new("lunaferra"), &[], &mut out, &mut err);
         assert_eq!(status, Status::Trouble);
         assert_eq!(out, b"");
         // The usage error fills the buffer, and the report that the write failed finds no room.
