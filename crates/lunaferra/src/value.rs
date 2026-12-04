@@ -10,10 +10,10 @@ use lunaferra_vm::{Arenas, Heap};
 use crate::error::Fault;
 use crate::handle::Ref;
 use crate::state::{Shared, State};
-use crate::{Error, ErrorKind, Function, List, Set, Table, Thread, Tuple};
+use crate::{Error, ErrorKind, Function, List, Set, Table, Thread, Tuple, UserDataRef};
 
 /// A Lua value that the host gets from a state or gives one: `nil`, a boolean, a number, a
-/// string, or a handle to a table, a function, a list, a tuple, a set, or a thread.
+/// string, or a handle to a table, a function, a list, a tuple, a set, a userdata, or a thread.
 ///
 /// A string's bytes are a copy, which the host owns, as a string never changes. Any other object
 /// is a handle with no lifetime, which keeps the object alive and is checked against its state when
@@ -42,13 +42,15 @@ pub enum Value {
     Tuple(Tuple),
     /// A set.
     Set(Set),
+    /// A userdata: a host's Rust value of a [`UserData`](crate::UserData) type.
+    UserData(UserDataRef),
     /// A thread.
     Thread(Thread),
 }
 
 impl Value {
     /// Returns the name of the value's type, as `type` gives it: `nil`, `boolean`, `number`,
-    /// `string`, `table`, `function`, `list`, `tuple`, `set`, or `thread`.
+    /// `string`, `table`, `function`, `list`, `tuple`, `set`, `userdata`, or `thread`.
     ///
     /// ```
     /// use lunaferra::Value;
@@ -68,6 +70,7 @@ impl Value {
             Self::List(_) => "list",
             Self::Tuple(_) => "tuple",
             Self::Set(_) => "set",
+            Self::UserData(_) => "userdata",
             Self::Thread(_) => "thread",
         }
     }
@@ -96,6 +99,12 @@ impl Value {
             Vm::List(list) => Ok(Self::List(List(handle(list, Vm::List)))),
             Vm::Tuple(tuple) => Ok(Self::Tuple(Tuple(handle(tuple, Vm::Tuple)))),
             Vm::Set(set) => Ok(Self::Set(Set(handle(set, Vm::Set)))),
+            Vm::Userdata(userdata) => heap.userdata(userdata).map(|data| {
+                Self::UserData(UserDataRef::new(
+                    handle(userdata, Vm::Userdata),
+                    Rc::clone(data),
+                ))
+            }),
             Vm::Thread(thread) => Ok(Self::Thread(Thread(handle(thread, Vm::Thread)))),
             // `nil`, and the mark of an unassigned local, which no script or host sees.
             _ => Ok(Self::Nil),
@@ -127,7 +136,10 @@ impl Value {
             | Self::List(List(handle))
             | Self::Tuple(Tuple(handle))
             | Self::Set(Set(handle))
-            | Self::Thread(Thread(handle)) => handle.counted(shared, heap),
+            | Self::Thread(Thread(handle))
+            | Self::UserData(UserDataRef {
+                reference: handle, ..
+            }) => handle.counted(shared, heap),
         }
     }
 }
@@ -136,10 +148,10 @@ impl Value {
 /// chunk's result and a Rust function converts its arguments.
 ///
 /// It is implemented for [`Value`], `bool`, `i64`, `f64`, `String`, `Vec<u8>` for a string's
-/// bytes, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, and the handles. No conversion
-/// turns a string into a number or a number into a string (ADR-0023), or a float into an integer,
-/// even `3.0` (ADR-0024). An integer converts into an `f64` as Lua makes a float of it: the
-/// nearest float.
+/// bytes, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, the handles, and
+/// [`UserDataRef`]. No conversion turns a string into a number or a number into a string
+/// (ADR-0023), or a float into an integer, even `3.0` (ADR-0024). An integer converts into an `f64`
+/// as Lua makes a float of it: the nearest float.
 ///
 /// ```
 /// use lunaferra::{Error, Lua, Options};
@@ -170,7 +182,8 @@ pub trait FromLua: Sized {
 /// [`Function::call`](crate::Function::call) do.
 ///
 /// It is implemented for [`Value`], `bool`, `i64`, `f64`, `String`, `&str`, `Vec<u8>` and `&[u8]`
-/// for a string, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, and the handles.
+/// for a string, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, the handles, and every
+/// [`UserData`](crate::UserData) type, which becomes a new userdata.
 pub trait IntoLua {
     /// Converts the Rust value into a value of `lua`'s state, making a list, a set, or a table
     /// there for a collection.

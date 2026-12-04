@@ -51,6 +51,10 @@ pub enum Error {
     StateDropped,
     /// A handle used with a state other than its own.
     WrongState,
+    /// A userdata's Rust value, of the [`UserData`](crate::UserData) type with this
+    /// [`NAME`](crate::UserData::NAME), borrowed while it was borrowed already: mutably, or at
+    /// all for a mutable borrow, as a method that is running borrows it.
+    Borrowed(&'static str),
 }
 
 impl Error {
@@ -168,6 +172,7 @@ impl fmt::Display for Error {
             Self::FromLua { from, to } => write!(f, "can't convert a {from} value to {to}"),
             Self::StateDropped => f.write_str("the value's state was dropped"),
             Self::WrongState => f.write_str("the value belongs to another state"),
+            Self::Borrowed(name) => write!(f, "the {name} value is already borrowed"),
         }
     }
 }

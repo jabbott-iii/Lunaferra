@@ -10,10 +10,11 @@ use crate::collection::Sequence;
 use crate::collector::{Collectable, Collector};
 use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
-use crate::meta::{EVENTS, Event, SHARED_METATABLES};
+use crate::meta::{EVENTS, Event, Marked, SHARED_METATABLES};
 use crate::number;
 use crate::string::Strings;
 use crate::table::{self, Context, KeyChange, Mode, Table};
+use crate::userdata::Userdata;
 use crate::vm::Thread;
 use crate::work::Work;
 use crate::{Arena, Arenas, Error, Handle, Meter, Value};
@@ -26,17 +27,19 @@ const ID_CHARGE: u64 = 32;
 /// of the work units its hash tables' probes take, and the seed that its hashes use.
 ///
 /// A heap holds strings, tables, lists, tuples, sets, functions: the prototypes that hold compiled
-/// code, the Lua closures of them, native functions, and the cells of captured locals, and threads.
-/// The memory spec's other kinds of object join it from M3.1 on, each in an arena of its own. It
+/// code, the Lua closures of them, native functions, and the cells of captured locals, userdata,
+/// and threads. The memory spec's classes and instances will join it, each in an arena of its own
+/// (ADR-0007). It
 /// implements [`Arenas`] with [`Value`] as its counted reference, so [`Arenas::release`] drops a
 /// value, and frees what only that value kept alive.
 ///
 /// # Metatables
 ///
-/// [`Heap::set_metatable`] gives a table a metatable of its own, and every value of another type the
-/// metatable its type shares, and [`Heap::metatable`] reads it. A table whose metatable has `__gc`
-/// is marked for finalization: when its last reference goes, it waits in a queue for a
-/// [`Vm`](crate::Vm) to run its finalizer, instead of being freed. A table whose metatable's
+/// [`Heap::set_metatable`] gives a table or a userdata a metatable of its own, and every value of
+/// another type the metatable its type shares, and [`Heap::metatable`] reads it. A table or a
+/// userdata whose metatable has `__gc` is marked for finalization: when its last reference goes, it
+/// waits in a queue for a [`Vm`](crate::Vm) to run its finalizer, instead of being freed. A table
+/// whose metatable's
 /// `__mode` holds `k` or `v` is weak: it holds no count on the tables and functions of its weak keys
 /// or values, so an entry goes when nothing else holds its weak part.
 ///
@@ -83,6 +86,13 @@ const ID_CHARGE: u64 = 32;
 ///
 /// [`Heap::create_native`] makes a native function, a Rust function that scripts call. A
 /// [`Vm`](crate::Vm) loads compiled code into its heap and makes Lua closures of it.
+///
+/// # Userdata
+///
+/// [`Heap::create_userdata`] makes a userdata of a host's Rust value, which the heap holds but
+/// never reads, and [`Heap::userdata`] gives the value back. A userdata has a metatable of its own,
+/// and a fixed number of user values, which [`Heap::user_value`] and [`Heap::set_user_value`] read
+/// and write, for the Lua values the host's value needs.
 ///
 /// # Threads
 ///
@@ -139,6 +149,7 @@ pub struct Heap {
     pub(crate) closures: Arena<Closure>,
     pub(crate) natives: Arena<Native>,
     pub(crate) cells: Arena<Cell>,
+    pub(crate) userdata: Arena<Userdata>,
     pub(crate) threads: Arena<Thread>,
     pub(crate) meter: Meter,
     pub(crate) work: Work,
@@ -154,7 +165,7 @@ pub struct Heap {
     /// The objects marked for finalization, in the order they were marked. An entry whose object
     /// was since queued or freed stays until the list is next compacted; an object's entry is the
     /// one whose position its arena's slot names.
-    pub(crate) marks: Vec<Value>,
+    pub(crate) marks: Vec<Marked>,
     /// The number of objects marked for finalization.
     pub(crate) marked: usize,
     /// The objects whose finalizers wait to run, each with one counted reference, in the order
@@ -187,6 +198,7 @@ pub(crate) struct Live<'a> {
     sets: &'a Arena<Table>,
     closures: &'a Arena<Closure>,
     natives: &'a Arena<Native>,
+    userdata: &'a Arena<Userdata>,
     threads: &'a Arena<Thread>,
 }
 
@@ -200,6 +212,7 @@ impl Live<'_> {
             Value::Set(handle) => self.sets.is_live(handle),
             Value::Function(handle) => self.closures.is_live(handle),
             Value::Native(handle) => self.natives.is_live(handle),
+            Value::Userdata(handle) => self.userdata.is_live(handle),
             Value::Thread(handle) => self.threads.is_live(handle),
             Value::Nil
             | Value::Boolean(_)
@@ -234,6 +247,7 @@ impl Heap {
             closures: Arena::new(),
             natives: Arena::new(),
             cells: Arena::new(),
+            userdata: Arena::new(),
             threads: Arena::new(),
             meter: Meter::new(),
             work: Work::new(),
@@ -375,6 +389,7 @@ impl Heap {
             Value::Set(handle) => self.sets.increment(handle),
             Value::Function(handle) => self.closures.increment(handle),
             Value::Native(handle) => self.natives.increment(handle),
+            Value::Userdata(handle) => self.userdata.increment(handle),
             Value::Thread(handle) => self.threads.increment(handle),
         }
     }
@@ -385,8 +400,9 @@ impl Heap {
     /// objects are freed, so they depend only on the order of the requests. Each object with an ID
     /// counts 32 bytes more until it is freed.
     ///
-    /// Tables, Lua and native functions, and threads have IDs, which `tostring` names; any other
-    /// value gives `None`. Strings, lists, tuples, and sets get IDs in M3.4, which `%p` needs.
+    /// Tables, Lua and native functions, userdata, and threads have IDs, which `tostring` names;
+    /// any other value gives `None`. Strings, lists, tuples, and sets get IDs in M3.4, which `%p`
+    /// needs.
     ///
     /// # Errors
     ///
@@ -419,6 +435,10 @@ impl Heap {
                 self.closures.identify(handle),
             ),
             Value::Native(handle) => (Collectable::Native(handle), self.natives.identify(handle)),
+            Value::Userdata(handle) => (
+                Collectable::Userdata(handle),
+                self.userdata.identify(handle),
+            ),
             Value::Thread(handle) => (Collectable::Thread(handle), self.threads.identify(handle)),
             Value::Nil
             | Value::Boolean(_)
@@ -617,6 +637,7 @@ impl Heap {
             sets: &self.sets,
             closures: &self.closures,
             natives: &self.natives,
+            userdata: &self.userdata,
             threads: &self.threads,
         }
     }
@@ -677,6 +698,7 @@ impl Heap {
                     sets: &self.sets,
                     closures: &self.closures,
                     natives: &self.natives,
+                    userdata: &self.userdata,
                     threads: &self.threads,
                 }),
                 dropped: Vec::new(),
@@ -760,16 +782,17 @@ impl Heap {
     /// `None` when a call of its `__bool` metamethod decides, which only the interpreter makes.
     ///
     /// `nil`, `false`, a zero, `-0.0` included, the empty string, an empty list, tuple, or set, and
-    /// a table with no entries and no metatable are false. A table whose metatable has `__bool` is
-    /// false when `__bool` returns `false` (ADR-0026: the details of truth), and every other value
-    /// is true, a NaN, every function and thread, and a table with a metatable but no `__bool`
-    /// included.
-    /// [`Value::Unassigned`], which no script sees, is false, as `nil` is.
+    /// a table with no entries and no metatable are false. A table or a userdata whose metatable
+    /// has `__bool` is false when `__bool` returns `false` (ADR-0026: the details of truth), and
+    /// every other value is true, a NaN, every function, userdata, and thread, and a table with a
+    /// metatable but no `__bool` included. [`Value::Unassigned`], which no script sees, is false,
+    /// as `nil` is.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `value` refers to no live object, or a table whose
-    /// metatable names none, and [`Error::OutOfMemory`] when the name `__bool` can't be made.
+    /// Returns [`Error::StaleHandle`] when `value` refers to no live object, or a table or a
+    /// userdata whose metatable names none, and [`Error::OutOfMemory`] when the name `__bool` can't
+    /// be made.
     ///
     /// # Example
     ///
@@ -808,11 +831,9 @@ impl Heap {
             Value::String(handle) => self.string_bytes(handle).map(|bytes| Ok(!bytes.is_empty())),
             Value::Table(handle) => match self.tables.get(handle).map(Table::meta)? {
                 None => self.table_entries(handle).map(|entries| Ok(entries > 0)),
-                Some(_) => self.metamethod(value, Event::Bool).map(|bool| match bool {
-                    Value::Nil => Ok(true),
-                    bool => Err(bool),
-                }),
+                Some(_) => self.bool_metamethod(value),
             },
+            Value::Userdata(_) => self.bool_metamethod(value),
             Value::List(handle) | Value::Tuple(handle) => {
                 self.elements(handle).map(|values| Ok(!values.is_empty()))
             }
@@ -821,9 +842,18 @@ impl Heap {
         }
     }
 
+    /// Returns the truth of `value`, a table or a userdata, as its metatable's `__bool` decides it:
+    /// true without one, or else the metamethod to call.
+    fn bool_metamethod(&mut self, value: Value) -> Result<Result<bool, Value>, Error> {
+        self.metamethod(value, Event::Bool).map(|bool| match bool {
+            Value::Nil => Ok(true),
+            bool => Err(bool),
+        })
+    }
+
     /// Returns whether `a` and `b` are equal without metamethods, as `rawequal` and `is` compare
     /// them: numbers by value, so `1` equals `1.0`, strings by their bytes, booleans and `nil` by
-    /// value, and tables, lists, tuples, sets, and functions by identity.
+    /// value, and tables, lists, tuples, sets, functions, userdata, and threads by identity.
     ///
     /// # Errors
     ///
@@ -908,13 +938,14 @@ impl Arenas for Heap {
     }
 
     /// Frees one dying object, taking from the arenas in the order of the memory spec's table of
-    /// them: strings, prototypes, tables, lists and tuples, sets, closures, native functions, cells,
-    /// then threads. A string and a native function hold no references. A prototype drops its
-    /// references to its constants and its children; a table to every key and value it holds; a
-    /// list or a tuple to its values; a set to its members; a closure to its prototype and its
-    /// cells; a closed cell to its value, and an open one to its coroutine; and a thread to the
-    /// values of its stack and its comparisons in progress, and to its error. Those whose count
-    /// reaches 0 join their dying lists.
+    /// them: strings, prototypes, tables, lists and tuples, sets, closures, native functions,
+    /// cells, userdata, then threads. A string and a native function hold no references. A
+    /// prototype drops its references to its constants and its children; a table to every key and
+    /// value it holds; a list or a tuple to its values; a set to its members; a closure to its
+    /// prototype and its cells; a closed cell to its value, and an open one to its coroutine; a
+    /// userdata to its metatable and its user values, and it drops the host's value; and a thread
+    /// to the values of its stack and its comparisons in progress, and to its error. Those whose
+    /// count reaches 0 join their dying lists.
     ///
     /// Every reference an object held is dropped, even after one fails, so that no count is left
     /// high.
@@ -976,6 +1007,14 @@ impl Arenas for Heap {
                     .map(|()| true);
             }
             None => {}
+        }
+        if let Some((userdata, id)) = self.userdata.take_dying_identified(&mut self.meter) {
+            self.forget(id.map(Collectable::Userdata));
+            self.meter.refund(userdata.parts_charge());
+            for value in userdata.references() {
+                dropped = dropped.and(self.decrement(value));
+            }
+            return dropped.map(|()| true);
         }
         match self.threads.take_dying_identified(&mut self.meter) {
             Some((thread, id)) => {

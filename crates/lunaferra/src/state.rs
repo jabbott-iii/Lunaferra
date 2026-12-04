@@ -7,7 +7,9 @@
 //! reach the state only through what its call gives it. Every operation therefore takes the state
 //! it runs in as an argument: the `Lua` from the host, or the `Context` inside a Rust function.
 
+use std::any::TypeId;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -15,7 +17,10 @@ use lunaferra_vm::{Arenas, Heap, NativeCall, Vm};
 
 use crate::error::Fault;
 use crate::function::create;
-use crate::{Error, ErrorKind, FromLuaMulti, Function, IntoLuaMulti, Lua, Table, Value};
+use crate::userdata::{self, UserData};
+use crate::{
+    Error, ErrorKind, FromLuaMulti, Function, IntoLuaMulti, Lua, Table, UserDataRef, Value,
+};
 
 /// A state that handles are used with and values are made in: a [`Lua`] from the host, or the
 /// [`Context`] of a Rust function's call.
@@ -91,7 +96,8 @@ impl Access for NativeCall<'_> {
 }
 
 /// What a state shares with its handles, which keep a weak link to it: the values of the handles
-/// dropped since the state last ran an operation.
+/// dropped since the state last ran an operation, and the metatables of the userdata types it made
+/// values of.
 ///
 /// A handle can't release its value when it is dropped, because that needs the state's heap, which
 /// a running script has borrowed. It queues the value instead, and the state releases the queue at
@@ -100,6 +106,9 @@ impl Access for NativeCall<'_> {
 pub struct Shared {
     /// The values of dropped handles, each a counted reference.
     released: Cell<Vec<lunaferra_vm::Value>>,
+    /// The metatable of each userdata type, by the type's ID, which the state keeps until it is
+    /// dropped.
+    metatables: Cell<BTreeMap<TypeId, Table>>,
 }
 
 impl Shared {
@@ -107,7 +116,23 @@ impl Shared {
     pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
             released: Cell::new(Vec::new()),
+            metatables: Cell::new(BTreeMap::new()),
         })
+    }
+
+    /// Returns the metatable of the userdata type `id`, if the state has made one.
+    pub(crate) fn metatable(&self, id: TypeId) -> Option<Table> {
+        let metatables = self.metatables.take();
+        let found = metatables.get(&id).cloned();
+        self.metatables.set(metatables);
+        found
+    }
+
+    /// Keeps `table` as the metatable of the userdata type `id`.
+    pub(crate) fn keep_metatable(&self, id: TypeId, table: Table) {
+        let mut metatables = self.metatables.take();
+        metatables.insert(id, table);
+        self.metatables.set(metatables);
     }
 
     /// Queues `value`, a dropped handle's counted reference, for the state to release.
@@ -217,6 +242,15 @@ impl Context<'_> {
         F: Fn(&mut Context<'_>, A) -> Result<R, Error> + 'static,
     {
         create(self, function)
+    }
+
+    /// Returns a new userdata that holds `value`, as [`Lua::create_userdata`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    pub fn create_userdata<T: UserData>(&mut self, value: T) -> Result<UserDataRef, Error> {
+        userdata::create(self, value)
     }
 }
 

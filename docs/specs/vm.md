@@ -519,11 +519,11 @@ added `__close` when an error closes a variable, as [Errors](#errors) describes.
 `crates/vm/src/collector.rs` and which runs at the same safe points as finalizers, after the
 instruction whose allocations call for it. The code settled what the design left open:
 
-- **Which metatable.** A table has its own. Every other value shares its type's: one each for `nil`,
-  booleans, numbers, strings, and functions, as PUC-Rio's `G(L)->mt` keeps them, which the string
-  library and `debug.setmetatable` will set. `Heap::set_metatable` sets either, and
-  `Heap::metatable` reads it. A metamethod is a metatable's field, read without metamethods, and
-  `nil` means none.
+- **Which metatable.** A table has its own, and so does a userdata, since M3.26. Every other value
+  shares its type's: one each for `nil`, booleans, numbers, strings, and functions, as PUC-Rio's
+  `G(L)->mt` keeps them, which the string library and `debug.setmetatable` will set.
+  `Heap::set_metatable` sets either, and `Heap::metatable` reads it. A metamethod is a metatable's
+  field, read without metamethods, and `nil` means none.
 - **Calls without native recursion.** A metamethod that is a Lua function runs in a frame of its
   own, as any call does, and the frame records how its result finishes the instruction that called
   it: stored in a register, tested for truth, or dropped, as PUC-Rio's `luaV_finishOp` finishes an
@@ -539,15 +539,17 @@ instruction whose allocations call for it. The code settled what the design left
   integer, a float included, and raises the error of the table above when neither has one. Unary
   `-`, `~`, and `#` pass their operand twice. `#` of a string never calls `__len`, and `#` of a table
   without `__len` gives its border. Unary `+` has no metamethod (ADR-0024).
-- **Comparisons.** `==` calls `__eq` only for two tables that aren't the same table. `<` and `<=`
-  call `__lt` and `__le` for any pair that isn't two numbers or two strings, with `>` and `>=` and
-  the immediate forms passing the operands in the order of the comparison they run as, as PUC-Rio's
-  do; there is no `__le` from `__lt`. `k in v` calls `v`'s `__contains` with `v` and then `k`, as
-  Python's `v.__contains__(k)` takes them. The truth of the first result, by Python's rule, `__bool`
-  included, decides each of them (ADR-0026).
-- **`__bool`.** A truth test of a table whose metatable has `__bool` calls it with the table, and
-  it must return a boolean, or the test raises `'__bool' must return a boolean, not a number
-  value`, naming the type it returned. Only tables have `__bool` until userdata are built.
+- **Comparisons.** `==` calls `__eq` only for two tables that aren't the same table, or, since
+  M3.26, two userdata that aren't the same userdata; a table and a userdata are never equal. `<` and
+  `<=` call `__lt` and `__le` for any pair that isn't two numbers or two strings, with `>` and `>=`
+  and the immediate forms passing the operands in the order of the comparison they run as, as
+  PUC-Rio's do; there is no `__le` from `__lt`. `k in v` calls `v`'s `__contains` with `v` and then
+  `k`, as Python's `v.__contains__(k)` takes them. The truth of the first result, by Python's rule,
+  `__bool` included, decides each of them (ADR-0026).
+- **`__bool`.** A truth test of a table or a userdata whose metatable has `__bool` calls it with
+  the object, and it must return a boolean, or the test raises `'__bool' must return a boolean, not
+  a number value`, naming the type it returned. Userdata joined in M3.26; no other type's truth
+  reads `__bool`.
 - **`__index` and `__newindex`.** An index of a table that has a value for the key gives it;
   otherwise the table's `__index`, or for any other value its type's, is called with the object and
   the key when it is a function, and indexed in turn when it is any other value. An assignment

@@ -11,7 +11,10 @@ use crate::error::{Fault, bare};
 use crate::function::create;
 use crate::multi::{counted_all, owned_all, release_all};
 use crate::state::{Access, Shared, create_table, enter, sealed};
-use crate::{Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Thread, Value, Values};
+use crate::userdata::{self, UserData};
+use crate::{
+    Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Thread, UserDataRef, Value, Values,
+};
 
 /// The most bytes of a chunk's name that a message shows: PUC-Rio Lua 5.5.1's `LUA_IDSIZE`, which
 /// counts the C string's terminating zero.
@@ -260,6 +263,17 @@ impl Lua {
         F: Fn(&mut Context<'_>, A) -> Result<R, Error> + 'static,
     {
         create(self, function)
+    }
+
+    /// Returns a new userdata that holds `value`, a Rust value whose type's
+    /// [`UserData::add_methods`] gives it its methods, fields, and metamethods, as [`UserData`]
+    /// describes. The first value of a type that a state makes builds the type's metatable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    pub fn create_userdata<T: UserData>(&mut self, value: T) -> Result<UserDataRef, Error> {
+        userdata::create(self, value)
     }
 
     /// Returns a new thread, a coroutine whose body is `function`, which a script resumes with

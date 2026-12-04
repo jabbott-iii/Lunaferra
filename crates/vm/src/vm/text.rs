@@ -110,8 +110,8 @@ impl Vm {
     }
 
     /// Appends the text of `value` without its `__tostring`: a string's bytes, `nil`, `true`,
-    /// `false`, or a number's text, or for a table, a function, or a thread, its metatable's
-    /// `__name` when that is a string, or its type, then `: #` and its object ID.
+    /// `false`, or a number's text, or for a table, a function, a userdata, or a thread, its
+    /// metatable's `__name` when that is a string, or its type, then `: #` and its object ID.
     ///
     /// # Errors
     ///
@@ -130,7 +130,11 @@ impl Vm {
             Value::List(_) => Err(Error::NotRunYet("tostring of a list")),
             Value::Tuple(_) => Err(Error::NotRunYet("tostring of a tuple")),
             Value::Set(_) => Err(Error::NotRunYet("tostring of a set")),
-            Value::Table(_) | Value::Function(_) | Value::Native(_) | Value::Thread(_) => self
+            Value::Table(_)
+            | Value::Function(_)
+            | Value::Native(_)
+            | Value::Userdata(_)
+            | Value::Thread(_) => self
                 .heap
                 .metamethod(value, Event::Name)
                 .and_then(|name| {

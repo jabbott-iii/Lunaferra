@@ -265,7 +265,7 @@ impl Vm {
                     }
                 }
                 (Value::Set(p), Value::Set(q)) => self.heap.sets_equal(p, q).map(Settled::Known),
-                (Value::Table(_), Value::Table(_)) => {
+                (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_)) => {
                     self.binary_handler(x, y, Event::Eq).and_then(|handler| {
                         if handler == Value::Nil {
                             Ok(Settled::Known(false))

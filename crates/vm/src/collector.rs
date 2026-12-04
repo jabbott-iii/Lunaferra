@@ -15,6 +15,7 @@ use std::mem;
 
 use crate::arena::{IDENTIFIED, Left};
 use crate::function::Cell;
+use crate::meta::Marked;
 use crate::meter;
 use crate::table::{Mode, Table};
 use crate::{Error, Handle, Heap, Value};
@@ -46,7 +47,8 @@ const FIRST_ENTRY: u32 = 2;
 const PARAMS: [u32; 6] = [20, 50, 70, 100, 200, 200 * 104];
 
 /// An object of a kind that can be in a loop: a table, a list, a tuple, a set, a Lua function, a
-/// native function, the cell of a captured local, or a thread. The loop collector looks only at these;
+/// native function, the cell of a captured local, a userdata, or a thread. The loop collector looks
+/// only at these;
 /// strings and prototypes refer to nothing that refers back to them, so they are never in a loop.
 ///
 /// Its text, which the collection log writes, is the kind and the handle's slot and generation,
@@ -68,6 +70,8 @@ pub enum Collectable {
     Native(Handle),
     /// The cell of a local that a closure captured.
     Cell(Handle),
+    /// A userdata, which refers to its metatable and its user values.
+    Userdata(Handle),
     /// A thread: a coroutine, which refers to the values of its stack, and which each cell open on
     /// one of its locals refers to.
     Thread(Handle),
@@ -83,6 +87,7 @@ impl Collectable {
             Value::Set(handle) => Some(Self::Set(handle)),
             Value::Function(handle) => Some(Self::Function(handle)),
             Value::Native(handle) => Some(Self::Native(handle)),
+            Value::Userdata(handle) => Some(Self::Userdata(handle)),
             Value::Thread(handle) => Some(Self::Thread(handle)),
             Value::Nil
             | Value::Boolean(_)
@@ -104,7 +109,8 @@ impl Collectable {
             Self::Function(handle) => ("function", 3, handle),
             Self::Native(handle) => ("native", 4, handle),
             Self::Cell(handle) => ("cell", 5, handle),
-            Self::Thread(handle) => ("thread", 6, handle),
+            Self::Userdata(handle) => ("userdata", 6, handle),
+            Self::Thread(handle) => ("thread", 7, handle),
         }
     }
 
@@ -405,8 +411,8 @@ impl Heap {
             .and(found)
             .and_then(|(marked, garbage)| {
                 let mut queued = Ok(());
-                for table in marked {
-                    queued = queued.and(self.queue_for_finalizer(table));
+                for object in marked {
+                    queued = queued.and(self.queue_for_finalizer(object));
                 }
                 queued
                     .and_then(|()| self.free_objects(&garbage))
@@ -522,9 +528,9 @@ impl Heap {
     }
 
     /// Takes one from the count of `value`'s object, and settles what that left: a short string
-    /// whose last reference goes leaves the intern table, a marked table goes to the queue of
-    /// pending finalizers, and an object whose count stays above 0 becomes a candidate when
-    /// `record` is set.
+    /// whose last reference goes leaves the intern table, a marked table or userdata goes to the
+    /// queue of pending finalizers, and an object whose count stays above 0 becomes a candidate
+    /// when `record` is set.
     pub(crate) fn decrement_value(&mut self, value: Value, record: bool) -> Result<(), Error> {
         match value {
             Value::Nil
@@ -549,6 +555,9 @@ impl Heap {
             }
             Value::Native(handle) => {
                 self.decrement_object(Collectable::Native(handle), value, record)
+            }
+            Value::Userdata(handle) => {
+                self.decrement_object(Collectable::Userdata(handle), value, record)
             }
             Value::Thread(handle) => {
                 self.decrement_object(Collectable::Thread(handle), value, record)
@@ -579,6 +588,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.decrement_counted(handle),
             Collectable::Native(handle) => self.natives.decrement_counted(handle),
             Collectable::Cell(handle) => self.cells.decrement_counted(handle),
+            Collectable::Userdata(handle) => self.userdata.decrement_counted(handle),
             Collectable::Thread(handle) => self.threads.decrement_counted(handle),
         };
         left.and_then(|left| match left {
@@ -606,6 +616,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.collector(handle),
             Collectable::Native(handle) => self.natives.collector(handle),
             Collectable::Cell(handle) => self.cells.collector(handle),
+            Collectable::Userdata(handle) => self.userdata.collector(handle),
             Collectable::Thread(handle) => self.threads.collector(handle),
         }
     }
@@ -621,6 +632,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.set_collector(handle, value),
             Collectable::Native(handle) => self.natives.set_collector(handle, value),
             Collectable::Cell(handle) => self.cells.set_collector(handle, value),
+            Collectable::Userdata(handle) => self.userdata.set_collector(handle, value),
             Collectable::Thread(handle) => self.threads.set_collector(handle, value),
         }
     }
@@ -634,6 +646,7 @@ impl Heap {
             Collectable::Function(handle) => self.closures.count(handle),
             Collectable::Native(handle) => self.natives.count(handle),
             Collectable::Cell(handle) => self.cells.count(handle),
+            Collectable::Userdata(handle) => self.userdata.count(handle),
             Collectable::Thread(handle) => self.threads.count(handle),
         }
     }
@@ -967,12 +980,13 @@ impl Heap {
         done
     }
 
-    /// Puts the objects `object` refers to with a counted reference, and that can be in a loop,
-    /// in `analysis.children`: a table's metatable, keys, and values, as [`Table::edges`] gives
-    /// them, which leaves out an ephemeron table's values of object keys; a list's or a tuple's
-    /// values; a set's members; a Lua function's cells; a closed cell's value, or an open cell's
-    /// coroutine; and a thread's stack values, the values of its comparisons in progress, and its
-    /// error. A running thread's parts are the state's own, so its object refers to nothing.
+    /// Puts the objects `object` refers to with a counted reference, and that can be in a loop, in
+    /// `analysis.children`: a table's metatable, keys, and values, as [`Table::edges`] gives them,
+    /// which leaves out an ephemeron table's values of object keys; a list's or a tuple's values; a
+    /// set's members; a Lua function's cells; a closed cell's value, or an open cell's coroutine; a
+    /// userdata's metatable and user values; and a thread's stack values, the values of its
+    /// comparisons in progress, and its error. A running thread's parts are the state's own, so its
+    /// object refers to nothing.
     fn children(&self, object: Collectable, analysis: &mut Analysis) -> Result<(), Error> {
         let children = &mut analysis.children;
         children.clear();
@@ -1007,6 +1021,9 @@ impl Heap {
                 };
                 push_all(children, child.into_iter())
             }),
+            Collectable::Userdata(handle) => self.userdata.get(handle).and_then(|userdata| {
+                push_all(children, userdata.references().filter_map(Collectable::of))
+            }),
             Collectable::Thread(handle) => self.threads.get(handle).and_then(|thread| {
                 push_all(children, thread.references().filter_map(Collectable::of))
             }),
@@ -1024,31 +1041,35 @@ impl Heap {
         done
     }
 
-    /// Returns the garbage `analysis` found, sorted in the order to free it, and the tables marked
-    /// for finalization among it, in the reverse of the order they were marked. Those tables, and
-    /// every garbage object they reach, are kept for the finalizers instead of freed.
+    /// Returns the garbage `analysis` found, sorted in the order to free it, and the tables and
+    /// userdata marked for finalization among it, in the reverse of the order they were marked.
+    /// Those objects, and every garbage object they reach, are kept for the finalizers instead of
+    /// freed.
     fn find_garbage(
         &self,
         analysis: &mut Analysis,
-    ) -> Result<(Vec<Handle>, Vec<Collectable>), Error> {
+    ) -> Result<(Vec<Marked>, Vec<Collectable>), Error> {
         let marked = gather(
             analysis
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| entry.state == State::Visited)
-                .filter_map(|(position, entry)| match entry.object {
-                    Collectable::Table(table) => self
-                        .tables
-                        .mark_of(table)
-                        .map(|mark| (mark, position, table)),
-                    Collectable::List(_)
-                    | Collectable::Tuple(_)
-                    | Collectable::Set(_)
-                    | Collectable::Function(_)
-                    | Collectable::Native(_)
-                    | Collectable::Cell(_)
-                    | Collectable::Thread(_) => None,
+                .filter_map(|(position, entry)| {
+                    let object = match entry.object {
+                        Collectable::Table(table) => Some(Marked::Table(table)),
+                        Collectable::Userdata(userdata) => Some(Marked::Userdata(userdata)),
+                        Collectable::List(_)
+                        | Collectable::Tuple(_)
+                        | Collectable::Set(_)
+                        | Collectable::Function(_)
+                        | Collectable::Native(_)
+                        | Collectable::Cell(_)
+                        | Collectable::Thread(_) => None,
+                    };
+                    object.and_then(|object| {
+                        self.mark_of(object).map(|mark| (mark, position, object))
+                    })
                 }),
         );
         marked
@@ -1062,7 +1083,7 @@ impl Heap {
                     }
                 }
                 marked.sort_unstable_by_key(|&(mark, _, _)| std::cmp::Reverse(mark));
-                done.map(|()| marked.into_iter().map(|(_, _, table)| table).collect())
+                done.map(|()| marked.into_iter().map(|(_, _, object)| object).collect())
             })
             .and_then(|marked| {
                 gather(
@@ -1079,15 +1100,13 @@ impl Heap {
             })
     }
 
-    /// Moves the marked table `table`, which a collection keeps for its finalizer, to the queue
-    /// of pending finalizers, with a counted reference of its own.
-    fn queue_for_finalizer(&mut self, table: Handle) -> Result<(), Error> {
-        self.tables.unmark(table).and_then(|()| {
-            self.tables.increment(table).map(|()| {
-                self.marked -= 1;
-                // The queue has room for every marked object, so this doesn't allocate.
-                self.finalizers.push_back(Value::Table(table));
-            })
+    /// Moves the marked `object`, which a collection keeps for its finalizer, to the queue of
+    /// pending finalizers, with a counted reference of its own.
+    fn queue_for_finalizer(&mut self, object: Marked) -> Result<(), Error> {
+        self.unmark_for_queue(object).map(|()| {
+            self.marked -= 1;
+            // The queue has room for every marked object, so this doesn't allocate.
+            self.finalizers.push_back(object.value());
         })
     }
 
@@ -1175,6 +1194,14 @@ impl Heap {
                         push_all(dropped, reference.into_iter().map(Reference::Value))
                     })
             }
+            Collectable::Userdata(handle) => self
+                .userdata
+                .take_live(handle, &mut self.meter)
+                .and_then(|(userdata, identified)| {
+                    self.forget(identified.then_some(object));
+                    self.meter.refund(userdata.parts_charge());
+                    push_all(dropped, userdata.references().map(Reference::Value))
+                }),
             Collectable::Thread(handle) => self
                 .threads
                 .take_live(handle, &mut self.meter)

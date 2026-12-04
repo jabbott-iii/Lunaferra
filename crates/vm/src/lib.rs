@@ -1,11 +1,12 @@
 //! `lunaferra-vm` runs Lunaferra's bytecode. It holds the heap: the arenas of counted slots that
 //! hold objects, the handles that name them, the counts of references to them, the count of the
 //! bytes they take, and the values that refer to them, with the heap's strings, tables, lists,
-//! tuples, sets, and functions, with their metatables, and the deterministic loop collector, which
-//! frees the objects only loops of references keep alive. It holds the interpreter, which runs the
-//! prototypes the compiler emits, with the operators on numbers, strings, and collections,
-//! metamethods, finalizers, errors as values, protected calls, and coroutines. Later tasks of the
-//! [roadmap] add limits and debug hooks, as the [VM spec] and the [memory spec] describe.
+//! tuples, sets, functions, userdata, and threads, with their metatables, and the deterministic
+//! loop collector, which frees the objects only loops of references keep alive. It holds the
+//! interpreter, which runs the prototypes the compiler emits, with the operators on numbers,
+//! strings, and collections, metamethods, finalizers, errors as values, protected calls, and
+//! coroutines. Later tasks of the [roadmap] add limits and debug hooks, as the [VM spec] and the
+//! [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and on
 //! `lunaferra-syntax` and `lunaferra-compiler`, with which it compiles source text, and contains no
@@ -14,41 +15,43 @@
 //!
 //! # The parts
 //!
-//! - [`Vm`] is a state that runs code: it loads a compiled [`Prototype`](lunaferra_bytecode::Prototype)
-//!   into its heap as a function, or compiles source text with [`Vm::load_text`], which uses
-//!   `lunaferra-syntax` and `lunaferra-compiler` (ADR-0054), and calls functions with [`Vm::call`].
-//!   Its interpreter runs every instruction but an f-string field's format spec, which M3.4 builds
-//!   (ADR-0047); until then, it raises [`Error::NotRunYet`]. An f-string writes a value's text as
-//!   `tostring` gives it, with a table, a function, or a thread named by its object ID, as in
-//!   `table: #1`, never by an address (ADR-0019). Its operators give Python's results on numbers, `+` joins strings,
-//!   and nothing converts between strings and numbers (ADR-0023). Lists and tuples compare element
-//!   by element, calling their elements' metamethods (ADR-0050). It calls the metamethods the VM
+//! - [`Vm`] is a state that runs code: it loads a compiled
+//!   [`Prototype`](lunaferra_bytecode::Prototype) into its heap as a function, or compiles source
+//!   text with [`Vm::load_text`], which uses `lunaferra-syntax` and `lunaferra-compiler`
+//!   (ADR-0054), and calls functions with [`Vm::call`]. Its interpreter runs every instruction but
+//!   an f-string field's format spec, which M3.4 builds (ADR-0047); until then, it raises
+//!   [`Error::NotRunYet`]. An f-string writes a value's text as `tostring` gives it, with a table,
+//!   a function, a userdata, or a thread named by its object ID, as in `table: #1`, never by an
+//!   address (ADR-0019). Its operators give Python's results on numbers, `+` joins strings, and
+//!   nothing converts between strings and numbers (ADR-0023). Lists and tuples compare element by
+//!   element, calling their elements' metamethods (ADR-0050). It calls the metamethods the VM
 //!   reads, runs finalizers at its safe points and when it is dropped, and sends their errors as
 //!   warnings to the host's sink (ADR-0048). It runs the protected calls native functions ask for,
 //!   as `pcall` and `xpcall` do, as frames of its one loop, with their message handlers and the
 //!   `__close` calls an error makes (ADR-0051). It runs coroutines in the same loop, switching
 //!   between their stacks and frames when a native function resumes, yields, or closes one, and
-//!   [`Vm::thread_status`] gives a coroutine's [`ThreadStatus`] (ADR-0053). It sends `print`'s output
-//!   to the sink [`Vm::set_output_sink`] sets, and keeps a registry for the standard library's own
-//!   values ([`Vm::registry`]).
+//!   [`Vm::thread_status`] gives a coroutine's [`ThreadStatus`] (ADR-0053). It sends `print`'s
+//!   output to the sink [`Vm::set_output_sink`] sets, and keeps a registry for the standard
+//!   library's own values ([`Vm::registry`]).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
 //!   hash part is laid out as PUC-Rio Lua 5.5.1's, so that `#` gives PUC-Rio's border, and it
 //!   counts a work unit for each probe step past the first in a hash table. It holds lists and
-//!   tuples, which index from 0 with an exact length, and sets, which keep their members as a
-//!   table keeps its keys; a tuple used as a key is found by its values. It holds functions:
-//!   the prototypes of compiled code, Lua closures of them, and native functions. It holds threads,
-//!   the coroutines [`Heap::create_thread`] makes. It gives values
-//!   metatables with [`Heap::set_metatable`], which also makes a table weak or marks it for
+//!   tuples, which index from 0 with an exact length, and sets, which keep their members as a table
+//!   keeps its keys; a tuple used as a key is found by its values. It holds functions: the
+//!   prototypes of compiled code, Lua closures of them, and native functions. It holds userdata, a
+//!   host's Rust values that [`Heap::create_userdata`] makes, with their user values. It holds
+//!   threads, the coroutines [`Heap::create_thread`] makes. It gives values metatables with
+//!   [`Heap::set_metatable`], which also makes a table weak or marks a table or a userdata for
 //!   finalization. [`Heap::collect`] runs the loop collector, by trial deletion from the
 //!   [`Collectable`] objects whose counts a decrement left above 0, and logs each [`Collection`]
 //!   when [`Heap::record_collections`] asks; [`CollectorMode`] and [`CollectorParam`] are what
 //!   `collectgarbage` sets. [`Value`] is what a register or a table holds: a number, a boolean,
-//!   `nil`, or a counted reference to an object in a heap. [`Heap::truth`] tests a value's truth
-//!   by Python's rule (ADR-0025), [`Value::to_number_text`] writes a number as `tostring`
-//!   does, and [`Value::from_number_text`] reads one as `tonumber` does. [`Heap::object_id`] gives
-//!   a table, a function, or a thread the ID that its text shows, and [`Heap::metamethod`] reads a
+//!   `nil`, or a counted reference to an object in a heap. [`Heap::truth`] tests a value's truth by
+//!   Python's rule (ADR-0025), [`Value::to_number_text`] writes a number as `tostring` does, and
+//!   [`Value::from_number_text`] reads one as `tonumber` does. [`Heap::object_id`] gives a table, a
+//!   function, a userdata, or a thread the ID that its text shows, and [`Heap::metamethod`] reads a
 //!   value's metamethod for an [`Event`].
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
 //!   arguments, the heap, the place for its results, plain calls of functions, ways to end its call
@@ -128,9 +131,10 @@
 //!   breaks the bytecode's rules raises [`Error::InvalidCode`] or reads `nil`.
 //! - A metamethod that is a Lua function runs in a frame of its own, so metamethods nest without
 //!   using the native stack; more than 200 waiting at once raise [`Error::CStackOverflow`].
-//! - Finalizers run only at safe points, one at a time, in the order their tables were queued, and
-//!   an error in one becomes a warning instead of stopping the script. A loop collection queues the
-//!   finalizers of the marked tables it finds in the reverse of the order they were marked.
+//! - Finalizers run only at safe points, one at a time, in the order their objects were queued,
+//!   and an error in one becomes a warning instead of stopping the script. A loop collection queues
+//!   the finalizers of the marked tables and userdata it finds in the reverse of the order they
+//!   were marked.
 //! - A protected call catches every error raised inside it but [`Error::StaleHandle`] and
 //!   [`Error::InvalidCode`], and its handler, its callee, and the `__close` calls of an error run
 //!   as frames of the one loop, so they nest without using the native stack; more than 200
@@ -164,6 +168,7 @@ mod number;
 mod stack;
 mod string;
 mod table;
+mod userdata;
 mod value;
 mod vm;
 mod work;

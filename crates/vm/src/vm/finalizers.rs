@@ -1,7 +1,7 @@
-//! Finalizers: running the `__gc` metamethods of the tables queued for finalization, at the safe
-//! points of the memory spec, and when the state is dropped. It is a module of its own because a
-//! finalizer runs as a call of its own, apart from the instruction it follows, and turns its error
-//! into a warning instead of stopping the script.
+//! Finalizers: running the `__gc` metamethods of the tables and userdata queued for finalization,
+//! at the safe points of the memory spec, and when the state is dropped. It is a module of its own
+//! because a finalizer runs as a call of its own, apart from the instruction it follows, and turns
+//! its error into a warning instead of stopping the script.
 
 use super::metamethods::MAX_NESTED;
 use super::{Kind, Vm};

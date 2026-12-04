@@ -7,13 +7,14 @@ use crate::number;
 /// A value of Lunaferra's language.
 ///
 /// A number, a boolean, or `nil` is held whole. A string, a table, a list, a tuple, a set, a
-/// function, or a thread is an object in a [`Heap`], and the value holds its [`Handle`]. Each place
-/// that holds a value that refers to an object holds one counted reference to it: copying the value
-/// into another place calls [`Heap::increment`], and dropping it calls [`Arenas::release`] (see the
-/// [memory spec]).
+/// function, a userdata, or a thread is an object in a [`Heap`], and the value holds its
+/// [`Handle`]. Each place that holds a value that refers to an object holds one counted reference
+/// to it: copying the value into another place calls [`Heap::increment`], and dropping it calls
+/// [`Arenas::release`] (see the [memory spec]).
 ///
-/// The userdata of the memory spec joins as a variant when M3.1 builds its objects, so the enum is
-/// `#[non_exhaustive]` until then. A `Value` takes 16 bytes, as PUC-Rio Lua's does.
+/// The classes and instances of the memory spec join as variants once ADR-0007 settles how `type`
+/// reports them, so the enum is `#[non_exhaustive]` until then. A `Value` takes 16 bytes, as
+/// PUC-Rio Lua's does.
 ///
 /// `==` on two `Value`s compares their variants and what they hold, so it isn't the language's
 /// equality: `Integer(1)` and `Float(1.0)` differ, and so do two long strings with the same
@@ -52,6 +53,9 @@ pub enum Value {
     Function(Handle),
     /// A native function: a Rust function that scripts call as they call a Lua function.
     Native(Handle),
+    /// A userdata: a host's Rust value, which scripts reach only through its metatable, with user
+    /// values that hold Lua values for it (ADR-0058).
+    Userdata(Handle),
     /// A thread: a coroutine, with its own stack and frames, which `resume` runs and `yield`
     /// suspends (ADR-0053).
     Thread(Handle),
@@ -70,8 +74,8 @@ impl Value {
     /// Returns the name of the value's type, as `type` gives it and as error messages such as
     /// `attempt to call a nil value` show it: `"nil"`, `"boolean"`, `"number"`, `"string"`,
     /// `"table"`, `"list"`, `"tuple"`, `"set"`, `"function"`, which names Lua and native functions
-    /// alike, or `"thread"`. [`Value::Unassigned`] is `"no value"`, the name PUC-Rio Lua gives a
-    /// stack slot that holds nothing.
+    /// alike, `"userdata"`, or `"thread"`. [`Value::Unassigned`] is `"no value"`, the name PUC-Rio
+    /// Lua gives a stack slot that holds nothing.
     ///
     /// # Examples
     ///
@@ -94,6 +98,7 @@ impl Value {
             Self::Tuple(_) => "tuple",
             Self::Set(_) => "set",
             Self::Function(_) | Self::Native(_) => "function",
+            Self::Userdata(_) => "userdata",
             Self::Thread(_) => "thread",
             Self::Unassigned => "no value",
         }
@@ -182,6 +187,7 @@ mod tests {
             Value::Set(handle),
             Value::Function(handle),
             Value::Native(handle),
+            Value::Userdata(handle),
             Value::Thread(handle),
             Value::Unassigned,
         ]
@@ -190,7 +196,7 @@ mod tests {
             names,
             [
                 "nil", "boolean", "number", "number", "string", "table", "list", "tuple", "set",
-                "function", "function", "thread", "no value"
+                "function", "function", "userdata", "thread", "no value"
             ]
         );
     }

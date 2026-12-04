@@ -8,8 +8,9 @@ which it is not by default (ADR-0022: the JIT is an optional feature of `lunafer
 default). It adds no third-party crate to the host's build. Its API holds Rust's guarantees: a
 value can't outlive its state or be used with another state. M2.14 built a minimal API, which
 [The minimal API](#the-minimal-api) describes, and M3.1 built the core of the full one, which
-[The API as M3.1 built it](#the-api-as-m31-built-it) describes; later tasks build the rest of what
-[The API](#the-api) sketches.
+[The API as M3.1 built it](#the-api-as-m31-built-it) describes, and M3.26 built userdata, which
+[Userdata as M3.26 built it](#userdata-as-m326-built-it) describes; later tasks build the rest of
+what [The API](#the-api) sketches.
 
 ## Why handles with no lifetime, checked against their state
 
@@ -92,8 +93,9 @@ it.
 ### Values and handles
 
 - `Value` is `Nil`, `Boolean`, `Integer`, `Float`, `String`, or a handle: `Table`, `Function`,
-  `List`, `Tuple`, `Set`, or `Thread`. A string crosses as a copy of its bytes, as in the minimal
-  API, because a string never changes and a copy can be read without its state.
+  `List`, `Tuple`, `Set`, or `Thread`, and since M3.26 `UserData`, which holds a `UserDataRef`. A
+  string crosses as a copy of its bytes, as in the minimal API, because a string never changes and
+  a copy can be read without its state.
 - A handle holds a counted reference to its object, which keeps it alive, and a weak link to its
   state. Clones share the one reference, and `==` is true for handles to the same object of the
   same state.
@@ -137,6 +139,8 @@ number or a number into a string (ADR-0023), or a float into an integer (ADR-002
 | `HashSet<T>` | a set | a new set |
 | `HashMap<K, V>` | a table | a new table |
 | `Table`, `Function`, `List`, `Tuple`, `Set`, `Thread` | a value of its type | itself |
+| `UserDataRef`, since M3.26 | a userdata | itself |
+| A `UserData` type, since M3.26 | none | a new userdata |
 
 - `Vec<u8>` is a string's bytes, as in Rust's own byte strings, so a host that wants a list of
   small integers converts a `Vec<i64>`.
@@ -182,6 +186,80 @@ number or a number into a string (ADR-0023), or a float into an integer (ADR-002
   `kind()`, the VM's error for one that an instruction or the VM raised, and `None` for an error
   value.
 
+## Userdata as M3.26 built it
+
+Built in M3.26, which ADR-0058 (a state stays on one thread) split from M3.1, as the crate's
+documentation on docs.rs describes item by item. A userdata is a host's Rust value that scripts
+use as a Lua value, such as a window or an entity: `type` gives `userdata`, and `tostring` writes
+it with its type's name and its object ID, as in `Point: #1` (ADR-0019: objects print as IDs,
+never addresses). [`memory.md`](memory.md) gives its charge and its place in the loop collector.
+
+### Types and their metatables
+
+- A host makes a Rust type a userdata type by implementing the `UserData` trait. `NAME` is the
+  type's name, which its metatable holds as `__name`. `USER_VALUES` is how many user values each
+  value has, none by default: slots, each `nil` at first, where the host keeps the Lua values that
+  the Rust value needs, as [User values](#user-values) describes. `add_methods` adds what scripts
+  use to a `UserDataMethods<Self>`:
+  - `add_method(name, f)` and `add_method_mut(name, f)` add a method that scripts call as
+    `value:name(...)`, with `f: Fn(&mut Context<'_>, &T, A) -> Result<R, Error>`, or `&mut T`, and
+    the arguments after the userdata converted into `A`, as a Rust function's are.
+  - `add_getter(name, f)` and `add_setter(name, f)` add a field that scripts read as `value.name`
+    and write as `value.name = x`.
+  - `add_meta_method(event, f)` and `add_meta_method_mut(event, f)` add a metamethod that borrows
+    the Rust value of its first argument, and `add_meta_function(event, f)` one that takes all its
+    arguments, for an operator whose userdata may be either operand, as in `1 + point`. The event
+    is a `MetaMethod`, which is `lunaferra_vm::Event`.
+- `Lua::create_userdata(value)` and `Context::create_userdata(value)` move a value into the state
+  and return a `UserDataRef`. Every `UserData` type implements `IntoLua` too, so a Rust function
+  can return the value itself.
+- A state builds a type's metatable the first time it makes a value of the type, and keeps it, by
+  the type's `TypeId`, until the state is dropped, so every value of the type shares one metatable
+  and each method is one function. The metatable holds:
+  - `__name`, the type's `NAME`.
+  - When the type has a getter, a method, or an `__index` metamethod, an `__index` Rust function.
+    It reads a field through its getter, or else returns the method of that name, or else calls the
+    type's `__index` metamethod, or else gives `nil`.
+  - When the type has a setter or a `__newindex` metamethod, a `__newindex` Rust function. It
+    writes a field through its setter, or else calls the type's `__newindex` metamethod, or else
+    raises `Point has no field 'z' to set`, or `Point has no field to set at a number key` for a key
+    that isn't a string.
+  - Every other metamethod, under its event's key.
+
+  A type with no `__index` keeps Lua's error for an index, `attempt to index a userdata value`.
+
+### The Rust value
+
+- The VM's userdata holds the Rust value as an `Rc<dyn Any>` of a `RefCell<T>`, and each
+  `UserDataRef` holds another `Rc` to it. The value isn't counted in the state's bytes, as a Rust
+  function's closure isn't, and it is dropped once the userdata is freed and the last handle to it
+  is dropped.
+- A method, a getter, a setter, or a metamethod borrows the value for its call only, so it can call
+  back into the script. One that borrows a value that a running method holds, mutably or, for a
+  mutable borrow, at all, raises `the Point value is already borrowed`, the message of
+  `Error::Borrowed(name)`, an error that M3.26 added.
+- `UserDataRef::borrow::<T>()` and `UserDataRef::borrow_mut::<T>()` give the host the value, with
+  the same rule. They take no state, because the value isn't in the heap, so they read it even after
+  the state is dropped. A value of another type returns `Error::FromLua { from: "userdata", to }`,
+  with the type's `NAME`.
+- A method called on a value that isn't of its type raises PUC-Rio's argument error, such as
+  `calling 'length' on bad self (Point expected, got table)`, or
+  `bad argument #1 to 'f' (Point expected, got number)` for a call that isn't a method call. A
+  userdata of another type is `got userdata`, not its `__name` as PUC-Rio's `luaL_checkudata`
+  writes, because `Error::FromLua` names types with `&'static str`. A setter whose value its type
+  can't hold raises `bad value for field 'x' of Point (`, the conversion's message, and `)`.
+
+### User values
+
+- `UserDataRef::user_value(lua, n)` reads user value `n`, counted from 0, and
+  `UserDataRef::set_user_value(lua, n, value)` writes it and returns `true`. Past the last user
+  value, the first gives `nil` and the second returns `false` and changes nothing, as
+  `lua_getiuservalue` and `lua_setiuservalue` do. Both check the handle against their state.
+- The userdata holds a counted reference to each user value, which the loop collector sees, unlike
+  a handle inside the Rust value. `Lua::collect` therefore frees a loop through a user value, such
+  as a table in a user value that holds the userdata, once the host drops its handles: the first
+  collection runs the userdata's `__gc` once, and the next frees the loop.
+
 ## The API
 
 The sketch below shows the shape of the full API, with the names M3.1 settled; the crate's
@@ -216,7 +294,8 @@ assert_eq!(result, "hello, world");
   list's `xs[i]`, since both count from 0, and a `HashMap` to and from a table (ADR-0025: lists,
   tuples, and sets beside tables; ADR-0026). `FromLua` also reads a `Vec` from a table's
   keys 0 to `#t - 1`. None converts between strings and numbers.
-- `UserData` lets a Rust type become userdata with methods, fields, and metamethods (M3.26).
+- Built in M3.26: `UserData` lets a Rust type become userdata with methods, fields, and
+  metamethods, as [Userdata as M3.26 built it](#userdata-as-m326-built-it) describes.
 - An `Api` builder describes the functions, modules, and userdata types a host gives scripts, each
   once, with its doc comment and parameter names (ADR-0035: the host's API described once). The
   types come from the Rust signatures through a `TypeInfo` trait, which every `FromLua` and
@@ -329,13 +408,22 @@ assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
   argument errors, each kind of error they return, their calls back into the state, and what their
   closures capture. `crates/vm/tests/interpreter.rs` checks that a native closure keeps what it
   captures until the VM frees it.
+- Userdata, built in M3.26: `crates/lunaferra/tests/userdata.rs` checks that scripts read and write
+  fields, call methods, and use metamethods, and that `type` gives `userdata`; the `__index` and
+  `__newindex` metamethods of a type; each error a method, a field, or a borrow raises; the host's
+  borrows; user values; and that `Lua::collect` frees a loop through a user value that the host
+  dropped and runs its `__gc` once. `crates/vm/tests/userdata.rs` checks the VM's userdata: its
+  charges, metatable, user values, metamethods, truth, equality, finalizers, weak tables, and loops.
 - Invariant 1: `using_a_handle_after_its_state_is_dropped_returns_state_dropped` in
   `crates/lunaferra/tests/handles.rs` keeps a value, a table, a function, a list, and a set, drops
   their state, and checks that each use returns `Error::StateDropped` and each drop does nothing.
-  M3.22 adds a task.
+  M3.22 adds a task. `a_userdata_handle_is_checked_against_its_state` in
+  `crates/lunaferra/tests/userdata.rs` does the same for a userdata's user values.
 - Invariant 2: `using_a_handle_with_another_state_returns_wrong_state` in
   `crates/lunaferra/tests/handles.rs` uses handles, keys, values, and arguments with a second
   state, and `crates/lunaferra/tests/conversions.rs` and `functions.rs` convert and return them.
+  `a_userdata_handle_is_checked_against_its_state` in `crates/lunaferra/tests/userdata.rs` uses a
+  userdata and a user value with a second state.
 - Invariant 3: the `api` fuzz target calls API functions with generated values and scripts.
 - Invariant 4: the `cargo tree` check in [`../04-quality.md`](../04-quality.md#automated-checks).
 - Invariant 5: `cargo tree -p lunaferra --edges normal --prefix none` lists no `lunaferra-jit`, a

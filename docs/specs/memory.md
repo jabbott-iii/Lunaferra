@@ -117,6 +117,7 @@ assignment has reached yet. No script sees `Unassigned`: `CHECKASSIGNED` raises 
 reads one ([`bytecode.md`](bytecode.md#function-wide-locals-and-global-declarations)), and it holds
 no object. M2.18 added `List`, `Tuple`, and `Set`; a list and a tuple name slots of the same arena.
 M2.12 added `Thread`, a coroutine (ADR-0053: coroutines as states the one loop switches between).
+M3.26 added `Userdata`, which holds a host's Rust value.
 Each later task adds the variant of the object it builds, so the enum is `#[non_exhaustive]` until
 the last one joins. `lunaferra_vm::Heap` implements `Arenas` with
 `Value` as its counted reference.
@@ -187,14 +188,15 @@ the same order. A dying object keeps its slot and its charge until the loop take
 to it is already stale.
 
 `lunaferra_vm::Heap` takes from its arenas in the order of the table in "Objects and arenas":
-strings, prototypes, tables, closures, native functions, upvalue cells, then threads (M2.4, M2.8,
-M2.12). A freed table decrements its metatable, each value it held, and the key of each entry it
-hadn't deleted, apart from the weak ones it never counted (M2.10); a freed prototype its constants
-and its children; a freed closure its prototype and its cells; a freed cell that was closed its
-value, and one that was open its coroutine; and a freed thread the values of its stack and its
-comparisons, and its error. No cell is open on a thread its count freed, since each such cell held
-a reference to it.
-Each decrements them all even when one fails, and returns the first error.
+strings, prototypes, tables, lists and tuples, sets, closures, native functions, upvalue cells,
+userdata, then threads (M2.4, M2.8, M2.12, M2.18, M3.26). A freed table decrements its metatable,
+each value it held, and the key of each entry it hadn't deleted, apart from the weak ones it never
+counted (M2.10); a freed prototype its constants and its children; a freed closure its prototype and
+its cells; a freed cell that was closed its value, and one that was open its coroutine; a freed
+userdata its metatable and its user values, and drops its hold on the host's Rust value; and a freed
+thread the values of its stack and its comparisons, and its error. No cell is open on a thread its
+count freed, since each such cell held a reference to it. Each decrements them all even when one
+fails, and returns the first error.
 
 ### Finalizers
 
@@ -233,10 +235,11 @@ nothing stops a call between a collection and its finalizers; M3.2 keeps those a
 the next collection. The code settled what the design left open:
 
 - **Marking.** `Heap::set_metatable` marks a table when the metatable's `__gc` isn't `nil` at that
-  moment, unless the table is marked already or the state is being dropped. The heap keeps a list of
-  the marked objects in the order they were marked, which dropping the state reads, and M2.17's
-  collector will. An entry whose object was since queued or freed stays until the list is full, when the list
-  drops such entries, if they are at least half of it, before it grows.
+  moment, unless the table is marked already or the state is being dropped, and since M3.26 a
+  userdata the same way. The heap keeps a list of the marked objects in the order they were marked,
+  which dropping the state reads, and M2.17's collector will. An entry whose object was since queued
+  or freed stays until the list is full, when the list drops such entries, if they are at least half
+  of it, before it grows.
 - **The queue.** An object marked for finalization whose count reaches 0 loses its mark and goes to
   the queue of pending finalizers, which takes over its last reference. Marking an object makes room
   in the queue for it, so queueing never allocates and never fails.
@@ -335,8 +338,10 @@ settled what the design left open:
   to its stack's values, its comparisons' values, and its error, while it waits, and a cell open on
   a coroutine's local refers to the coroutine, so a coroutine whose function refers to the
   coroutine is freed by a collection (ADR-0053). The running thread's parts are the state's own,
-  so its object refers to nothing, and its values live on through their counts. Userdata joins when
-  M3.26 builds it.
+  so its object refers to nothing, and its values live on through their counts. Userdata joined in
+  M3.26: a userdata refers to its metatable and its user values, but never to a handle inside the
+  host's Rust value, which the collector can't see, so a host keeps the Lua values its Rust value
+  needs in user values.
 - **The list of candidates.** A decrement that leaves an object's count above 0 records it, unless
   its `collector` field says it is already in the list, or its count stays at `u32::MAX`. A full
   list first drops the entries whose objects were freed, and grows by the memory spec's rule only
@@ -351,16 +356,16 @@ settled what the design left open:
 - **Ephemerons.** An ephemeron entry's reference to its value counts once, when the first of its
   table and its key is visited, and the value survives through the entry only once its table and
   its key both do.
-- **Freeing.** The garbage is freed in the order of the memory spec's table of arenas, tables,
-  lists and tuples, sets, Lua functions, native functions, cells, then threads, and by slot within
-  each. Then the references it held to
-  objects that live on are released without recording them as candidates, because something
-  outside reaches each of them; the strings and prototypes it held are freed by counting.
-- **Finalizers.** The tables marked for finalization among the garbage, and every garbage object
-  they reach, through ephemeron entries too, are kept; the marked ones lose their marks and go to the
-  queue of pending finalizers, each with a counted reference, in the reverse of the order they were
-  marked. Once their finalizers have run, the next collection frees the loop, without a finalizer
-  unless `setmetatable` marked a table again.
+- **Freeing.** The garbage is freed in the order of the memory spec's table of arenas, tables, lists
+  and tuples, sets, Lua functions, native functions, cells, userdata, then threads, and by slot
+  within each. Then the references it held to objects that live on are released without recording
+  them as candidates, because something outside reaches each of them; the strings and prototypes it
+  held are freed by counting.
+- **Finalizers.** The tables and userdata marked for finalization among the garbage, and every
+  garbage object they reach, through ephemeron entries too, are kept; the marked ones lose their
+  marks and go to the queue of pending finalizers, each with a counted reference, in the reverse of
+  the order they were marked. Once their finalizers have run, the next collection frees the loop,
+  without a finalizer unless `setmetatable` marked a table or a userdata again.
 
 ### Schedule
 
@@ -444,11 +449,12 @@ left open:
 - **Changing the mode.** A `setmetatable` that changes a table's mode first deletes its dead
   entries, then counts the parts that become strong and stops counting those that become weak, so
   an object that only the table held is freed at once.
-- **What counts as weak.** Tables, lists, sets, and functions, Lua and native, are weak in a weak
-  part, and every later kind of object will be. A tuple isn't: a table finds a tuple key by its
-  value, so a node must read its key's hash for as long as it holds it, and a freed tuple's is gone.
-  A weak table holds a tuple as it holds a string, counted (ADR-0050). Each operation of a weak table checks the handles of its weak parts,
-  so `next`, `#`, a lookup, and the count of entries skip a dead entry.
+- **What counts as weak.** Tables, lists, sets, functions, Lua and native, userdata, and threads are
+  weak in a weak part, and every later kind of object will be. A tuple isn't: a table finds a tuple
+  key by its value, so a node must read its key's hash for as long as it holds it, and a freed
+  tuple's is gone. A weak table holds a tuple as it holds a string, counted (ADR-0050). Each
+  operation of a weak table checks the handles of its weak parts, so `next`, `#`, a lookup, and the
+  count of entries skip a dead entry.
 - **Removal.** A dead entry is deleted when the table rehashes, before it counts its keys, so the new
   sizes are those PUC-Rio gives after its collector cleared the entry, and the counted part of the
   entry, a string key or a strong value, is released then.
@@ -534,6 +540,7 @@ Each task that builds a kind of object or a buffer records its charges here:
 | The queue of pending finalizers | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The list of open `<close>` variables | 8 bytes for each entry of its capacity: a slot | M2.10 |
 | The list of protected calls in progress | 48 bytes for each entry of its capacity: the slots of the native function and its callee, how the native's call returns, the frames below, and the counts of nested calls and of calls that can't yield (ADR-0051, ADR-0053) | M2.11, M2.12 |
+| A userdata | 64 bytes for its object, and 16 for each of its user values, a number fixed when it is made; the host's Rust value, which the object holds through an `Rc`, isn't counted, as a native function's closure isn't | M3.26 |
 | A thread | 304 bytes for its object; its register stack and its lists of frames, open cells, `<close>` variables, protected calls, levels, and waiting comparisons count by their capacities at the charges of the state's own, which a new thread's stack starts at 4 slots of (ADR-0053) | M2.12 |
 | The name of each metamethod event the heap looks up, such as `__index` | A string's charges, from the first lookup of the event until the heap is dropped | M2.10 |
 | The list of candidates for the loop collector | 16 bytes for each entry of its capacity, a value's charge for an object's kind and handle, until a collection frees the list (ADR-0049) | M2.17 |
@@ -640,7 +647,9 @@ under what limit these finalizers run.
   native functions, open and closed cells, and ephemerons. Since M2.18,
   `crates/vm/tests/collections.rs` frees a list that holds itself with one collection, and loops
   through tuples and sets, checks the collection log's names for each kind, and checks that a weak
-  table lets go of lists and sets but keeps tuples.
+  table lets go of lists and sets but keeps tuples. Since M3.26, `crates/vm/tests/userdata.rs`
+  frees loops through a userdata's user values and its metatable, and
+  `crates/lunaferra/tests/userdata.rs` frees one that the host dropped with `Lua::collect`.
 - Invariant 4: a property test builds random graphs of tables, holds random parts from registers,
   the registry, and the host, collects, and checks that exactly the unreachable objects are gone.
   Built in M2.17 in `crates/vm/tests/collector.rs`, with tables of every weak mode: one collection
@@ -672,7 +681,10 @@ under what limit these finalizers run.
   each kind, their errors
   and warnings, a table marked twice, the list of marks that drops what it no longer needs, and the
   order at state drop. `tests/extensions/gc/weak.lua` and `crates/vm/tests/metatables.rs` check
-  weak tables of each mode, a mode set after `setmetatable`, and the removal of dead entries.
+  weak tables of each mode, a mode set after `setmetatable`, and the removal of dead entries. Since
+  M3.26, `crates/vm/tests/userdata.rs` and `crates/lunaferra/tests/userdata.rs` check that a
+  userdata's finalizer runs once, whether counting or a collection finds it, or the state is
+  dropped, and `crates/vm/tests/userdata.rs` that a weak table lets go of a userdata.
 - Invariant 11: the workspace lint `unsafe_code = "forbid"` applies to `lunaferra-vm`.
 - Invariant 12: a property test creates, names, and frees objects in generated orders, and
   checks that every ID it saw is distinct.
@@ -683,7 +695,8 @@ under what limit these finalizers run.
   comparison, which runs on x86-64 Linux (ADR-0049, ADR-0055).
 - Invariant 14: `Arena::new` checks each object's charge against its slot at compile time, and the
   `compile_fail` example in its docs shows a charge that is too small failing to build. A unit test
-  in `lunaferra-vm` compares each buffer element's charge with `size_of` of its type.
+  in `lunaferra-vm` compares each buffer element's charge with `size_of` of its type, and one in
+  `crates/vm/src/userdata.rs` a user value's.
 - Invariant 15: `crates/lunaferra/tests/hostile_sandbox.rs` stops a collection at its instruction
   limit partway through its finalizers, and checks where the rest run
   ([`sandbox.md`](sandbox.md#tests)).

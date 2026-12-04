@@ -13,6 +13,22 @@ use crate::multi::{borrowed_all, counted_all};
 use crate::state::{Shared, State, within};
 use crate::{Context, Error, ErrorKind, FromLuaMulti, Function, IntoLuaMulti, Value, Values};
 
+/// A Rust function as the VM runs it, before a state holds it: what it does with a call in the
+/// state that the link it gets names. Its type is the same for every Rust function, so a
+/// userdata type can keep its methods before it has a state to make them in.
+pub(crate) type Raw = Box<dyn Fn(&Rc<Shared>, &mut NativeCall<'_>) -> Result<(), ErrorKind>>;
+
+/// Returns `function` as the VM runs it: converting each call's arguments into `A`, and its results
+/// from `R`.
+pub(crate) fn raw<A, R, F>(function: F) -> Raw
+where
+    A: FromLuaMulti,
+    R: IntoLuaMulti,
+    F: Fn(&mut Context<'_>, A) -> Result<R, Error> + 'static,
+{
+    Box::new(move |shared, call| run(shared, call, &function))
+}
+
 /// Returns a new function in `state` that runs `function`.
 pub(crate) fn create<S, A, R, F>(state: &mut S, function: F) -> Result<Function, Error>
 where
@@ -21,12 +37,20 @@ where
     R: IntoLuaMulti,
     F: Fn(&mut Context<'_>, A) -> Result<R, Error> + 'static,
 {
+    create_raw(state, raw(function))
+}
+
+/// Returns a new function in `state` that runs `function`, a Rust function as the VM runs it.
+pub(crate) fn create_raw<S: State + ?Sized>(
+    state: &mut S,
+    function: Raw,
+) -> Result<Function, Error> {
     within(state, |shared, access| {
         // The VM holds the closure, and the state holds the VM, so the closure's link to the state
         // keeps nothing alive longer than the state.
         let link = Rc::clone(shared);
         let heap = access.heap();
-        heap.create_native_closure(move |call| run(&link, call, &function))
+        heap.create_native_closure(move |call| function(&link, call))
             .and_then(|native| Value::from_owned(shared, heap, native))
             .map_err(Fault::Vm)
             .and_then(|native| Function::of(native).map_err(Fault::Api))

@@ -89,8 +89,11 @@ through handles that keep them alive, with no lifetime, and that return an error
 their state is gone or with another state. Values convert between Rust and Lua types, a `Vec` to
 and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a table among them.
 Scripts call the host's Rust functions, which get their arguments converted, raise PUC-Rio's
-argument errors, and can call back into the script. The host reads and writes the globals and the
-registry, sets the loop collector's schedule, and runs a collection when it chooses. The compiler's crate
+argument errors, and can call back into the script. A host gives scripts values of its own Rust
+types as userdata, with the methods, fields, and metamethods each type describes, and keeps the
+Lua values such a value needs in its user values, which the loop collector sees, so a loop through
+them is freed and finalized once. The host reads and writes the globals and the registry, sets the
+loop collector's schedule, and runs a collection when it chooses. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -119,8 +122,8 @@ the embedding API, twice, compares what each prints with its twin's recorded out
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.26 in the [roadmap](docs/roadmap.md): userdata, through which a host will give
-scripts values of its own Rust types, with methods, fields, and metamethods.
+The next task is M3.21 in the [roadmap](docs/roadmap.md): the host's API described once, an `Api`
+that will install a host's functions, modules, and userdata types and give the type of each.
 
 ## What is planned
 

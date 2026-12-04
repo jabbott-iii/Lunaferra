@@ -46,8 +46,8 @@
 //! - `print` writes through the output sink the host sets with
 //!   [`Vm::set_output_sink`](lunaferra_vm::Vm::set_output_sink), and drops its output without one.
 //!   `warn` sends each warning to the warning sink.
-//! - No result contains a memory address: `tostring` names a table, a function, or a thread by its
-//!   object ID, as in `table: #1`.
+//! - No result contains a memory address: `tostring` names a table, a function, a userdata, or a
+//!   thread by its object ID, as in `table: #1`.
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md

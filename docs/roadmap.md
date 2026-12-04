@@ -2197,7 +2197,7 @@ scripts within limits, and gets every standard library it grants.
     - Using a value with another state returns an error.
   - Verify: `cargo test -p lunaferra --locked`
 
-- [ ] **M3.26 — lunaferra: userdata**
+- [x] **M3.26 — lunaferra: userdata**
   - Note: added on 2026-12-04, the owner's choice, when M3.1 was split (ADR-0058: a state stays on
     one thread, limits move to M3.2, and userdata gets a task of its own). It is listed where it is
     to be done, after M3.1 and before M3.21, whose `Api` registers userdata types.
@@ -2211,6 +2211,28 @@ scripts within limits, and gets every standard library it grants.
     `lunaferra_vm::Value` stays `#[non_exhaustive]` until its variant joins.
   - Note (from M2.10): A userdata takes `__gc` and `__bool` as a table does, so
     `Heap::set_metatable` marks one and `Heap::decide` tests one.
+  - Note: Built on 2026-12-04. `crates/vm/src/userdata.rs` holds the VM's side:
+    `Heap::create_userdata`, which takes the Rust value as an `Rc<dyn Any>` and a number of user
+    values fixed for the userdata's life, as in Lua 5.5, and `Heap::userdata`, `Heap::user_value`,
+    and `Heap::set_user_value`. A userdata counts 64 bytes and 16 for each user value, and the Rust
+    value isn't counted. `lunaferra_vm::Value::Userdata` and `Collectable::Userdata` joined, and
+    the heap's list of marks for finalization names a table or a userdata (`Marked` in
+    `crates/vm/src/meta.rs`). `lunaferra_vm::Value` stays `#[non_exhaustive]`, because classes and
+    instances join it once ADR-0007 settles how `type` reports them. The heap and the collector
+    free userdata after cells and before threads; weak tables hold userdata weakly; and `__eq` runs
+    for two userdata, never for a userdata and a table.
+  - Note: `crates/lunaferra/src/userdata.rs` holds `UserData`, `UserDataMethods`, `UserDataRef`,
+    and `MetaMethod`, which is `lunaferra_vm::Event`. Each state builds a type's metatable the first
+    time it makes a value of the type, and keeps it by `TypeId` beside the queue of dropped handles;
+    its `__index` and `__newindex` are Rust functions that try the fields, then the methods, then
+    the type's own `__index` or `__newindex`. `Error::Borrowed` is new, for a Rust value borrowed
+    while a method holds it. `crates/lunaferra/src/function.rs` makes a Rust function in two steps,
+    `raw` and `create_raw`, so a type's methods exist before a state does.
+    [`specs/lunaferra.md`](specs/lunaferra.md#userdata-as-m326-built-it) lists what the code
+    settled.
+  - Note: `crates/vm/tests/userdata.rs` (17 tests) and `crates/lunaferra/tests/userdata.rs` (16) are
+    new, and no existing test changed. Coverage stays at 100% of lines and regions: `lunaferra`
+    counts 1,301 lines and 1,504 regions, and `lunaferra-vm` 9,627 lines and 12,711 regions.
   - Depends: M3.1
   - Do:
     - Add userdata to the VM, as [`specs/memory.md`](specs/memory.md#objects-and-arenas) lists it:
@@ -2235,6 +2257,11 @@ scripts within limits, and gets every standard library it grants.
     `Error::FromLua`'s `to` does, such as `bad argument #1 to 'greet' (String expected, got
     number)`; `TypeInfo` could name the Lunaferra type instead. `FromLua` and `IntoLua` are
     implemented in `crates/lunaferra/src/value.rs`, `collections.rs`, and `handle.rs`.
+  - Note (from M3.26): `UserDataMethods` in `crates/lunaferra/src/userdata.rs` keeps a userdata
+    type's methods, getters, setters, and metamethods by name, so an `Api` can keep each one's doc
+    comment and parameter names beside it. A method called on another value names the type's
+    `UserData::NAME`, and a userdata of another type as `userdata`, not its `__name`, because
+    `Error::FromLua` names types with a `&'static str`; `TypeInfo` could name both.
   - Depends: M3.1, M3.26
   - Do:
     - Build `Api`, the `TypeInfo` trait for every `FromLua` and `IntoLua` type, and
@@ -2314,6 +2341,8 @@ scripts within limits, and gets every standard library it grants.
   - Note (from M1.11): The memory limit counts the memory of reading a source by the charges M3.24
     builds: `Lua::load` and `load` pass the bytes the state has left as the budget, and report a
     refusal as the memory limit's error (ADR-0042).
+  - Note (from M3.26): A userdata counts 64 bytes and 16 for each user value. The host's Rust value
+    isn't counted, as a Rust function's closure isn't, so a memory limit doesn't see it.
   - Depends: M3.1, M3.24
   - Decide first: the owner accepts ADR-0014 (the VM is the sandbox), and decides whether pending
     finalizers and `<close>` variables run with a reserve after a limit stops a script, and under
@@ -2548,6 +2577,10 @@ scripts within limits, and gets every standard library it grants.
     granted file access.
   - Note: 2026-12-04, the owner's choice (ADR-0058): userdata moved from M3.1 to M3.26, and file
     handles are userdata, so this task depends on M3.26.
+  - Note (from M3.26): `lunaferra-stdlib` reaches userdata through the VM, not through `lunaferra`:
+    `Heap::create_userdata` takes the Rust value as an `Rc<dyn Any>` and a number of user values,
+    `Heap::userdata` gives the `Rc` back to downcast, and `Heap::set_metatable` gives a userdata its
+    own metatable and marks it for finalization when the metatable has `__gc`.
   - Depends: M3.2, M3.16, M3.26
   - Do:
     - Build §6.8 and §6.9, the file access policies of [`specs/sandbox.md`](specs/sandbox.md#file-access),
@@ -2595,6 +2628,10 @@ scripts within limits, and gets every standard library it grants.
     `debug.getinfo(f).source` has the whole name, even a long source that `load` names itself.
   - Note (from M2.10): `debug.setmetatable` is `Heap::set_metatable`, which takes any value, and
     `debug.getmetatable` is `Heap::metatable`, without `__metatable`.
+  - Note (from M3.26): `Heap::user_value` and `Heap::set_user_value` in `crates/vm/src/userdata.rs`
+    count user values from 0; past the last, the first gives `None` and the second returns `false`
+    and changes nothing, as `lua_getiuservalue` and `lua_setiuservalue` report one a userdata lacks,
+    which `debug.getuservalue` and `debug.setuservalue` need.
   - Depends: M2.12
   - Do:
     - Build §6.10 on Lunaferra's frames, with locals and upvalues numbered from 0 (ADR-0024), and

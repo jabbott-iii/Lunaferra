@@ -264,11 +264,11 @@ impl Vm {
         )
     }
 
-    /// Runs `EQ` on `a` and `b`, skipping the next instruction unless their equality is
-    /// `jump_if`: two tables that aren't the same table are equal when the `__eq` metamethod of the
-    /// first that has one says so; two lists or two tuples when they have the same length and each
-    /// pair of elements is equal, by `==`; two sets when they have the same members; and every
-    /// other pair compares without metamethods.
+    /// Runs `EQ` on `a` and `b`, skipping the next instruction unless their equality is `jump_if`:
+    /// two tables, or two userdata, that aren't the same object are equal when the `__eq`
+    /// metamethod of the first that has one says so; two lists or two tuples when they have the
+    /// same length and each pair of elements is equal, by `==`; two sets when they have the same
+    /// members; and every other pair compares without metamethods.
     pub(super) fn equal(
         &mut self,
         frame: &mut Frame,
@@ -288,7 +288,11 @@ impl Vm {
                 .map(|equal| branch_on(frame, equal, jump_if));
         }
         let handler = match (a, b) {
-            (Value::Table(x), Value::Table(y)) if x != y => self.binary_handler(a, b, Event::Eq),
+            (Value::Table(x), Value::Table(y)) | (Value::Userdata(x), Value::Userdata(y))
+                if x != y =>
+            {
+                self.binary_handler(a, b, Event::Eq)
+            }
             _ => Ok(Value::Nil),
         };
         handler.and_then(|handler| {

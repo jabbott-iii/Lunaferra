@@ -3,9 +3,9 @@
 //!
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base
 //! library each state gets, and hosts reach the rest of Lunaferra only through it. M2.14 in the
-//! [roadmap] built a minimal API, and M3.1 the handles, the conversions, Rust functions, and the
-//! errors with their kinds. Later tasks add the limits and libraries a host grants (M3.2, M3.13),
-//! userdata (M3.26), and host functions that yield (M3.22).
+//! [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust functions, and the
+//! errors with their kinds, and M3.26 userdata. Later tasks add the limits and libraries a host
+//! grants (M3.2, M3.13), and host functions that yield (M3.22).
 //!
 //! # The parts
 //!
@@ -16,17 +16,22 @@
 //!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or
 //!   [`Chunk::into_function`] runs or compiles.
 //! - [`Value`] is a value the host gets or gives: `nil`, a boolean, a number, a copy of a string's
-//!   bytes, or a handle: a [`Table`], a [`Function`], a [`List`], a [`Tuple`], a [`Set`], or a
-//!   [`Thread`]. A handle keeps its object alive until dropped. [`Lua::globals`] and
-//!   [`Lua::registry`] give the state's two tables.
+//!   bytes, or a handle: a [`Table`], a [`Function`], a [`List`], a [`Tuple`], a [`Set`], a
+//!   [`UserDataRef`], or a [`Thread`]. A handle keeps its object alive until dropped.
+//!   [`Lua::globals`] and [`Lua::registry`] give the state's two tables.
 //! - [`FromLua`] and [`IntoLua`] convert one value from and into a Rust type, and
 //!   [`FromLuaMulti`] and [`IntoLuaMulti`] the values of a call, with tuples and [`Variadic`].
 //! - [`Lua::create_function`] makes a function of a Rust closure, which gets its call's
 //!   [`Context`] to use handles with and make values in. Every operation of a handle takes the
 //!   [`State`] it runs in: the `Lua`, or the `Context`.
+//! - [`UserData`] makes a Rust type a userdata type, whose methods, fields, and metamethods, each
+//!   for a [`MetaMethod`], scripts use, as [`UserDataMethods`] adds them. [`Lua::create_userdata`]
+//!   moves a value of the type into a state, and its [`UserDataRef`] borrows the Rust value and
+//!   reads and writes the userdata's user values.
 //! - [`Error`] is a syntax error, a [`RuntimeError`] with its message, [`Location`], hint, Lua
 //!   value, and [`ErrorKind`], a refused allocation, an internal error, a value a Rust type can't
-//!   hold, or a handle used with a state other than its own.
+//!   hold, a handle used with a state other than its own, or a userdata's Rust value borrowed while
+//!   it was borrowed already.
 //! - [`Lua::record_collections`] and [`Lua::collections`] give the state's log of [`Collection`]s,
 //!   each loop collection and the [`Collectable`] objects it freed.
 //!
@@ -82,8 +87,9 @@
 //! - A handle names its object in one state. Using it after the state is dropped returns
 //!   [`Error::StateDropped`], and with another state [`Error::WrongState`] (ADR-0034). Dropping
 //!   the last clone of a handle lets the state release the object at its next operation.
-//! - A handle that a Rust function's closure captures is a reference that the loop collector
-//!   can't see, so a loop through it lives until the state is dropped.
+//! - A handle that a Rust function's closure or a userdata's Rust value holds is a reference that
+//!   the loop collector can't see, so a loop through it lives until the state is dropped. A
+//!   userdata keeps the Lua values it needs in its user values instead, which the collector sees.
 //! - No limit on memory or instructions exists yet (M3.2), so a script that loops forever or
 //!   allocates without end isn't stopped: run only trusted scripts until then. A source is read
 //!   with the parser's default limits: 16 MB of text and 197 levels of nesting.
@@ -100,6 +106,7 @@ mod handle;
 mod lua;
 mod multi;
 mod state;
+mod userdata;
 mod value;
 
 pub use error::{Error, Location, RuntimeError};
@@ -109,4 +116,5 @@ pub use lunaferra_vm::Error as ErrorKind;
 pub use lunaferra_vm::{Collectable, Collection};
 pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
 pub use state::{Context, State};
+pub use userdata::{MetaMethod, UserData, UserDataMethods, UserDataRef};
 pub use value::{FromLua, IntoLua, Value};

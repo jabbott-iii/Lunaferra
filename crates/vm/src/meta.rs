@@ -1,13 +1,13 @@
 //! Metatables: which metatable each value has, the names of the events the interpreter looks up in
-//! them, and what `setmetatable` does to a table besides storing its metatable: reading the weak
-//! mode its `__mode` gives, and marking the table for finalization when the metatable has `__gc`.
-//! It is a module of its own because those rules belong to the memory spec and the VM spec's
-//! "Metamethods" rather than to any one kind of object.
+//! them, and what `setmetatable` does to a table or a userdata besides storing its metatable:
+//! reading a table's weak mode from its `__mode`, and marking the object for finalization when the
+//! metatable has `__gc`. It is a module of its own because those rules belong to the memory spec
+//! and the VM spec's "Metamethods" rather than to any one kind of object.
 //!
-//! A table has a metatable of its own. Every value of another type shares its type's metatable,
-//! one each for `nil`, booleans, numbers, strings, functions, lists, tuples, sets, and threads,
-//! which the string library, the collections' libraries, and `debug.setmetatable` set, as PUC-Rio
-//! Lua 5.5.1's `G(L)->mt` does.
+//! A table and a userdata have a metatable of their own. Every value of another type shares its
+//! type's metatable, one each for `nil`, booleans, numbers, strings, functions, lists, tuples,
+//! sets, and threads, which the string library, the collections' libraries, and
+//! `debug.setmetatable` set, as PUC-Rio Lua 5.5.1's `G(L)->mt` does.
 
 use crate::meter;
 use crate::table::{Meta, Mode};
@@ -132,12 +132,32 @@ impl Event {
     }
 }
 
+/// An object that can be marked for finalization: a table or a userdata, the two kinds with a
+/// metatable of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Marked {
+    /// A table.
+    Table(Handle),
+    /// A userdata.
+    Userdata(Handle),
+}
+
+impl Marked {
+    /// Returns the object as a value.
+    pub(crate) const fn value(self) -> Value {
+        match self {
+            Self::Table(handle) => Value::Table(handle),
+            Self::Userdata(handle) => Value::Userdata(handle),
+        }
+    }
+}
+
 /// The number of types whose values share a metatable: [`type_index`] gives each its position.
 pub(crate) const SHARED_METATABLES: usize = 9;
 
 /// Returns the position of the metatable that `value`'s type shares, for a value that isn't a
-/// table: `nil`, booleans, numbers, strings, functions, lists, tuples, sets, then threads.
-/// [`Value::Unassigned`] has none.
+/// table or a userdata: `nil`, booleans, numbers, strings, functions, lists, tuples, sets, then
+/// threads. [`Value::Unassigned`] has none.
 const fn type_index(value: Value) -> Option<usize> {
     match value {
         Value::Nil => Some(0),
@@ -149,31 +169,33 @@ const fn type_index(value: Value) -> Option<usize> {
         Value::Tuple(_) => Some(6),
         Value::Set(_) => Some(7),
         Value::Thread(_) => Some(8),
-        Value::Table(_) | Value::Unassigned => None,
+        Value::Table(_) | Value::Userdata(_) | Value::Unassigned => None,
     }
 }
 
 impl Heap {
-    /// Returns the metatable of `value`, without a counted reference of its own: a table's own,
-    /// or the one its type shares for any other value, or `None` when it has none. A caller that
-    /// keeps it counts a reference with [`Heap::increment`].
+    /// Returns the metatable of `value`, without a counted reference of its own: a table's or a
+    /// userdata's own, or the one its type shares for any other value, or `None` when it has none.
+    /// A caller that keeps it counts a reference with [`Heap::increment`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `value` is a table that names no live table.
+    /// Returns [`Error::StaleHandle`] when `value` is a table or a userdata that names no live
+    /// object.
     pub fn metatable(&self, value: Value) -> Result<Option<Handle>, Error> {
         match value {
             Value::Table(handle) => self
                 .tables
                 .get(handle)
                 .map(|table| table.meta().map(|meta| meta.table)),
+            Value::Userdata(handle) => self.userdata.get(handle).map(|object| object.metatable),
             other => Ok(type_index(other).and_then(|index| self.type_metatables[index])),
         }
     }
 
     /// Gives `value` the metatable `metatable`, or none for `None`, as `lua_setmetatable` does: a
-    /// table its own, and any other value the one its type shares, which every value of the type
-    /// then has. The table or the type holds a counted reference to it.
+    /// table or a userdata its own, and any other value the one its type shares, which every value
+    /// of the type then has. The object or the type holds a counted reference to it.
     ///
     /// For a table, it also does what §2.5 of the Lua 5.5 manual has `setmetatable` do:
     ///
@@ -187,12 +209,15 @@ impl Heap {
     ///   table goes to the queue of pending finalizers, instead of being freed, when its count
     ///   reaches 0.
     ///
+    /// A userdata is marked for finalization the same way, and is never weak.
+    ///
     /// [`Value::Unassigned`] has no metatable, so giving it one does nothing.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `value` is a table that names no live table, or when
-    /// `metatable` names none, and [`Error::OutOfMemory`] when a list the change needs can't grow.
+    /// Returns [`Error::StaleHandle`] when `value` is a table or a userdata that names no live
+    /// object, or when `metatable` names no live table, and [`Error::OutOfMemory`] when a list the
+    /// change needs can't grow.
     /// The value keeps its metatable after an error.
     ///
     /// # Example
@@ -225,6 +250,7 @@ impl Heap {
         self.increment(reference).and_then(|()| {
             let set = match value {
                 Value::Table(table) => self.set_table_metatable(table, metatable),
+                Value::Userdata(userdata) => self.set_userdata_metatable(userdata, metatable),
                 other => {
                     let old = type_index(other).map_or(metatable, |index| {
                         std::mem::replace(&mut self.type_metatables[index], metatable)
@@ -250,10 +276,7 @@ impl Heap {
                     Value::String(handle) => self.string_bytes(handle).map(Mode::of),
                     _ => Ok(Mode::Strong),
                 };
-                mode.and_then(|mode| {
-                    self.field(metatable, Event::Gc)
-                        .map(|gc| (mode, gc != Value::Nil))
-                })
+                mode.and_then(|mode| self.has_gc(metatable).map(|gc| (mode, gc)))
             })
         });
         fields.and_then(|(mode, gc)| {
@@ -294,8 +317,20 @@ impl Heap {
                         .and(old.and_then(|old| self.release(old)))
                         .and(self.free_pending())
                 })
-                .and_then(|()| if gc { self.mark(table) } else { Ok(()) })
+                .and_then(|()| {
+                    if gc {
+                        self.mark(Marked::Table(table))
+                    } else {
+                        Ok(())
+                    }
+                })
         })
+    }
+
+    /// Returns whether the metatable `metatable` has a `__gc` field that isn't `nil`, which marks
+    /// the object that gets it for finalization.
+    pub(crate) fn has_gc(&mut self, metatable: Handle) -> Result<bool, Error> {
+        self.field(metatable, Event::Gc).map(|gc| gc != Value::Nil)
     }
 
     /// Returns the field of the metatable `metatable` for `event`, without a counted reference of
@@ -352,10 +387,10 @@ impl Heap {
         }
     }
 
-    /// Marks the table `table` for finalization, unless it is already marked or the state is
-    /// being dropped, and keeps room in the queue of pending finalizers for it.
-    fn mark(&mut self, table: Handle) -> Result<(), Error> {
-        if self.closing || self.tables.mark_of(table).is_some() {
+    /// Marks `object` for finalization, unless it is already marked or the state is being
+    /// dropped, and keeps room in the queue of pending finalizers for it.
+    pub(crate) fn mark(&mut self, object: Marked) -> Result<(), Error> {
+        if self.closing || self.mark_of(object).is_some() {
             return Ok(());
         }
         let queued = self.marked + self.finalizers.len() + 1;
@@ -382,11 +417,43 @@ impl Heap {
         })
         .and_then(|()| {
             let position = u32::try_from(self.marks.len()).unwrap_or(u32::MAX);
-            self.tables.mark(table, position).map(|()| {
-                self.marks.push(Value::Table(table));
+            self.set_mark(object, position).map(|()| {
+                self.marks.push(object);
                 self.marked += 1;
             })
         })
+    }
+
+    /// Returns the position of `object`'s entry in the list of marks, or `None` when it names no
+    /// live object or one that isn't marked for finalization.
+    pub(crate) fn mark_of(&self, object: Marked) -> Option<u32> {
+        match object {
+            Marked::Table(handle) => self.tables.mark_of(handle),
+            Marked::Userdata(handle) => self.userdata.mark_of(handle),
+        }
+    }
+
+    /// Marks the live `object` for finalization, with its entry at `position` in the list of marks.
+    fn set_mark(&mut self, object: Marked, position: u32) -> Result<(), Error> {
+        match object {
+            Marked::Table(handle) => self.tables.mark(handle, position),
+            Marked::Userdata(handle) => self.userdata.mark(handle, position),
+        }
+    }
+
+    /// Takes away the mark for finalization of the live `object`, and gives the queue of pending
+    /// finalizers a counted reference to it, for an object that a finalizer runs for next.
+    pub(crate) fn unmark_for_queue(&mut self, object: Marked) -> Result<(), Error> {
+        match object {
+            Marked::Table(handle) => self
+                .tables
+                .unmark(handle)
+                .and_then(|()| self.tables.increment(handle)),
+            Marked::Userdata(handle) => self
+                .userdata
+                .unmark(handle)
+                .and_then(|()| self.userdata.increment(handle)),
+        }
     }
 
     /// Removes from the list of marks every entry whose object is no longer marked there, and
@@ -395,32 +462,19 @@ impl Heap {
         let mut kept = 0;
         for position in 0..self.marks.len() {
             let entry = self.marks[position];
-            if let Some(table) = self.marked_at(entry, position) {
+            if self.marked_at(entry, position) {
                 self.marks[kept] = entry;
-                // The table was just found marked, so it is live.
-                let _ = self
-                    .tables
-                    .mark(table, u32::try_from(kept).unwrap_or(u32::MAX));
+                // The object was just found marked, so it is live.
+                let _ = self.set_mark(entry, u32::try_from(kept).unwrap_or(u32::MAX));
                 kept += 1;
             }
         }
         self.marks.truncate(kept);
     }
 
-    /// Returns the table `entry` names when it is marked at `position` of the list of marks.
-    fn marked_at(&self, entry: Value, position: usize) -> Option<Handle> {
-        match entry {
-            Value::Table(table)
-                if self
-                    .tables
-                    .mark_of(table)
-                    .and_then(|at| usize::try_from(at).ok())
-                    == Some(position) =>
-            {
-                Some(table)
-            }
-            _ => None,
-        }
+    /// Returns whether the object `entry` names is marked at `position` of the list of marks.
+    fn marked_at(&self, entry: Marked, position: usize) -> bool {
+        self.mark_of(entry).and_then(|at| usize::try_from(at).ok()) == Some(position)
     }
 
     /// Moves every object still marked for finalization to the queue of pending finalizers, in
@@ -430,13 +484,12 @@ impl Heap {
         self.closing = true;
         let marks = std::mem::take(&mut self.marks);
         for (position, &entry) in marks.iter().enumerate().rev() {
-            if let Some(table) = self.marked_at(entry, position) {
-                // The table was just found marked, so it is live, and neither can fail.
-                let _ = self.tables.unmark(table);
-                let _ = self.tables.increment(table);
+            if self.marked_at(entry, position) {
+                // The object was just found marked, so it is live, and this can't fail.
+                let _ = self.unmark_for_queue(entry);
                 self.marked -= 1;
                 // The queue has room for every marked object, so this doesn't allocate.
-                self.finalizers.push_back(entry);
+                self.finalizers.push_back(entry.value());
             }
         }
         // The list is gone, and with it the capacity it counted.
