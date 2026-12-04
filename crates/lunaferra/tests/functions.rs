@@ -7,7 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use lunaferra::{
-    Context, Error, ErrorKind, FromLua, Function, Lua, Options, State, Table, Value, Variadic,
+    Context, Error, ErrorKind, FromLua, Function, Lua, Options, State, Table, Type, TypeInfo,
+    Value, Variadic,
 };
 
 /// Returns a state with seed 0.
@@ -124,6 +125,12 @@ fn an_argument_its_type_can_t_hold_raises_luas_argument_error() {
 /// An even integer, whose conversion fails with an error of its own for an odd one.
 #[derive(Debug)]
 struct Even(i64);
+
+impl TypeInfo for Even {
+    fn type_info() -> Type {
+        Type::Integer
+    }
+}
 
 impl FromLua for Even {
     fn from_lua<S: State>(value: Value, lua: &mut S) -> Result<Self, Error> {

@@ -8,9 +8,10 @@ which it is not by default (ADR-0022: the JIT is an optional feature of `lunafer
 default). It adds no third-party crate to the host's build. Its API holds Rust's guarantees: a
 value can't outlive its state or be used with another state. M2.14 built a minimal API, which
 [The minimal API](#the-minimal-api) describes, and M3.1 built the core of the full one, which
-[The API as M3.1 built it](#the-api-as-m31-built-it) describes, and M3.26 built userdata, which
-[Userdata as M3.26 built it](#userdata-as-m326-built-it) describes; later tasks build the rest of
-what [The API](#the-api) sketches.
+[The API as M3.1 built it](#the-api-as-m31-built-it) describes, M3.26 built userdata, which
+[Userdata as M3.26 built it](#userdata-as-m326-built-it) describes, and M3.21 built the host's API
+described once, which [The host's API as M3.21 built it](#the-hosts-api-as-m321-built-it)
+describes; later tasks build the rest of what [The API](#the-api) sketches.
 
 ## Why handles with no lifetime, checked against their state
 
@@ -260,6 +261,91 @@ never addresses). [`memory.md`](memory.md) gives its charge and its place in the
   as a table in a user value that holds the userdata, once the host drops its handles: the first
   collection runs the userdata's `__gc` once, and the next frees the loop.
 
+## The host's API as M3.21 built it
+
+Built in M3.21, as ADR-0035 (the host's API described once) decided and as the crate's
+documentation on docs.rs describes item by item. A host describes what it gives scripts once, in
+an `Api`, and the same description makes the bindings now and is meant to write the declaration
+file (M6.12) and give strict mode the host's globals (M4.6). On 2026-12-04 the owner chose three
+points the design left open, which the roadmap's note on M3.21 records: `TypeInfo` is a supertrait
+of the conversion traits, installing a userdata type sets no global, and the doc comments of a
+userdata type's methods and fields wait for M6.12.
+
+### Types from Rust signatures
+
+- `TypeInfo::type_info()` gives a Rust type's Lunaferra type, a `Type`, and
+  `TypeInfoMulti::type_info_multi()` the types of a call's values, a `Types`: the type of each
+  value, and the type of every value after them for a Rust type that takes or gives any number
+  more. `TypeInfo` is a supertrait of `FromLua` and `IntoLua`, and `TypeInfoMulti` of
+  `FromLuaMulti` and `IntoLuaMulti`: a type must implement it to implement them. So every type
+  that converts has its type, and a host type that implements a conversion implements `TypeInfo`
+  too. The other design, a separate trait that
+  only `Api` asks for, would let a host type convert without a type, and then an `Api` couldn't
+  describe a function that takes it.
+- `Type` is `#[non_exhaustive]`, and `Display` writes it in the syntax of the type annotations in
+  [`language.md`](language.md#type-annotations-adr-0006):
+
+  | Rust type | Lunaferra type |
+  | :- | :- |
+  | `Value` | `any` |
+  | `bool` | `boolean` |
+  | `i64` | `integer` |
+  | `f64` | `number`, since an integer converts into an `f64` too |
+  | `String`, `&str`, `Vec<u8>`, and `&[u8]` | `string` |
+  | `Option<T>` | `T?`, or `T` when `T` already holds `nil`: `Option<Value>` is `any` |
+  | `Vec<T>` | `list<T>` |
+  | `HashSet<T>` | `set<T>` |
+  | `HashMap<K, V>` | `{[K]: V}` |
+  | `Table`, `Function`, and `Thread` | `table`, `function`, and `thread` |
+  | `List`, `Set`, and `Tuple` | `list<any>`, `set<any>`, and `tuple` |
+  | `UserDataRef` | `userdata` |
+  | A `UserData` type | its `NAME`, such as `Point` |
+
+- A `Vec<T>` also converts from a table's values at the keys 0 to `#t - 1`, which `list<T>`
+  doesn't show, as ADR-0035's consequences expect of a type read from a Rust signature.
+- For the values of a call, a `TypeInfo` type is one value of its type, a tuple of up to 8 of them
+  one value of each, `()` no value, and `Variadic<T>` any number of values of `T`'s type.
+
+### `Api` and its items
+
+- `Api::new()` starts an empty description, and each builder method adds an item at the end and
+  returns the `Api`:
+  - `function(name, f)` adds a function, with `f` as `Lua::create_function` takes it. Its
+    `Signature` holds its parameter types, `A`'s, and its result types, `R`'s, from
+    `TypeInfoMulti`.
+  - `constant(name, value)` adds a constant, of any `IntoLua + Clone` type, with that type's
+    `TypeInfo`.
+  - `module(name, api)` adds a module, which holds what another `Api` describes.
+  - `userdata::<T>()` adds the userdata type `T`, under its `NAME`.
+- `doc(text)` gives the item added last its doc comment, and `params(names)` names the parameters
+  of the function added last. Each replaces what was there. With no item, or after an item that
+  isn't a function for `params`, they change nothing, since a builder that returns the `Api` can't
+  report an error and no API call panics.
+- An item with the name of an earlier function, constant, or module replaces it, and a userdata
+  type replaces the same type added before, so each name is described once. A module and a
+  userdata type may share a name, as `Point` the constructor's module and `Point` the type do.
+- `Api::items()` gives the items in order. An `Item` has its `name()`, its `doc()`, and its
+  `kind()`, an `ItemKind`: `Function(&Signature)`, `Constant(&Type)`, `Module(&Api)`, or
+  `UserData`. `Signature` holds `param_names`, `params`, and `results`.
+
+### Installing
+
+- `Lua::install(&api)` installs the items in order: each function as a global that runs it, each
+  constant as a global with its value, each module as a global table that holds its items, under
+  their names, and each userdata type's metatable, which the state builds as making the type's
+  first value would. A module's own modules become tables in its table.
+  A userdata type sets no global; a function that makes values of it, such as `Point.new`, goes in
+  a module. A global of the same name is replaced, and the others stay.
+- One `Api` installs in any number of states. Each state gets a native function of its own for
+  each function, and all of them run the same Rust closure, shared through an `Rc`, so what the
+  closure captures is shared between states. Each state converts a clone of a constant's value,
+  so a `Vec` becomes a new list in each.
+- Install stops at the first item that fails and returns its error, and the items before it stay
+  installed: `Error::WrongState` or `Error::StateDropped` for a constant that is a handle of
+  another state, or `Error::Memory`.
+- An installed function raises the argument errors of a Rust function: a function in a module is
+  named by its field, as in `bad argument #2 to 'spawn' (f64 expected, got no value)`.
+
 ## The API
 
 The sketch below shows the shape of the full API, with the names M3.1 settled; the crate's
@@ -296,14 +382,15 @@ assert_eq!(result, "hello, world");
   keys 0 to `#t - 1`. None converts between strings and numbers.
 - Built in M3.26: `UserData` lets a Rust type become userdata with methods, fields, and
   metamethods, as [Userdata as M3.26 built it](#userdata-as-m326-built-it) describes.
-- An `Api` builder describes the functions, modules, and userdata types a host gives scripts, each
-  once, with its doc comment and parameter names (ADR-0035: the host's API described once). The
-  types come from the Rust signatures through a `TypeInfo` trait, which every `FromLua` and
-  `IntoLua` type implements: `String` is `string`, `Vec<T>` is `list<T>`, and `Option<T>` is `T?`.
-  `lua.install(&api)` registers the bindings, and `api.declarations()` writes the declaration file
-  that the type checker and the language server read (M3.21, M6.12). Strict mode and the type
-  checker take the host's globals from the names an installed `Api` defines. `create_function`
-  stays, for functions a host makes on the fly.
+- Built in M3.21: an `Api` builder describes the functions, constants, modules, and userdata
+  types a host gives scripts, each once, with its doc comment and parameter names (ADR-0035: the
+  host's API described once). The types come from the Rust signatures through a `TypeInfo` trait,
+  which every `FromLua` and `IntoLua` type implements: `String` is `string`, `Vec<T>` is
+  `list<T>`, and `Option<T>` is `T?`. `lua.install(&api)` registers the bindings, as
+  [The host's API as M3.21 built it](#the-hosts-api-as-m321-built-it) describes. Planned:
+  `api.declarations()` writes the declaration file that the type checker and the language server
+  read (M6.12), and strict mode and the type checker take the host's globals from the names an
+  installed `Api` defines (M4.6). `create_function` stays, for functions a host makes on the fly.
 - `Lua::add_module(name, value)` and `Lua::add_source_module(name, source)` add modules that
   `require` finds in every state, even without `package`, and that load once per state (ADR-0036:
   modules a host adds for `require`; M3.23).
@@ -358,7 +445,7 @@ A host function that makes a script wait, and the task that runs it, look like t
 use lunaferra::{Api, Lua, Options, Poll, Yield};
 
 let api = Api::new()
-    .function("wait", |seconds: f64| Yield((seconds,)))
+    .function("wait", |_, seconds: f64| Ok(Yield((seconds,))))
     .doc("Pauses the script until the host resumes it.")
     .params(["seconds"]);
 let mut lua = Lua::new(Options::default())?;
@@ -414,6 +501,17 @@ assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
   borrows; user values; and that `Lua::collect` frees a loop through a user value that the host
   dropped and runs its `__gc` once. `crates/vm/tests/userdata.rs` checks the VM's userdata: its
   charges, metatable, user values, metamethods, truth, equality, finalizers, weak tables, and loops.
+- The host's API, built in M3.21: `crates/lunaferra/tests/install.rs` checks that an `Api` with a
+  function, a constant, a module, and a userdata type installs bindings that scripts use; the
+  argument errors and raised errors of installed functions; that a userdata type's metatable is
+  built once for each state; that one `Api` installs in several states, which share its
+  functions' closures and convert its constants anew; that a failed install returns its error and
+  keeps the items before it; nested modules; replaced globals and replaced items; `doc` and
+  `params`; and each item's kind, types, and `Debug` form. `crates/lunaferra/tests/type_info.rs`
+  checks the `Type` of every type in [the table of types](#types-from-rust-signatures), the
+  `Types` of a call's values for tuples of every size, `()`, and `Variadic`, and that each type
+  admits the value its conversion makes, which converts back unchanged. A unit test in
+  `crates/lunaferra/src/userdata.rs` checks that a method's types start with its userdata type.
 - Invariant 1: `using_a_handle_after_its_state_is_dropped_returns_state_dropped` in
   `crates/lunaferra/tests/handles.rs` keeps a value, a table, a function, a list, and a set, drops
   their state, and checks that each use returns `Error::StateDropped` and each drop does nothing.

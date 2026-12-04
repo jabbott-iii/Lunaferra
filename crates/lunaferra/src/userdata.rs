@@ -16,7 +16,8 @@ use crate::function::{Raw, create_raw, raw};
 use crate::handle::Ref;
 use crate::state::{State, create_table, within};
 use crate::{
-    Context, Error, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Table, Value, Values,
+    Context, Error, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Table, Type, TypeInfo,
+    TypeInfoMulti, Types, Value, Values,
 };
 
 /// A Rust type whose values scripts use as userdata, with the methods, fields, and metamethods
@@ -38,6 +39,9 @@ use crate::{
 /// A value's Rust data isn't counted in the state's bytes, as a Rust function's closure isn't, and
 /// the loop collector can't see a handle inside it: a value keeps the Lua values it needs in its
 /// [user values](UserData::USER_VALUES) instead.
+///
+/// Its Lunaferra type, as [`TypeInfo`] gives it, is its [`NAME`](UserData::NAME), and an
+/// [`Api`](crate::Api) lists the type with [`Api::userdata`](crate::Api::userdata).
 ///
 /// ```
 /// use lunaferra::{Error, Lua, MetaMethod, Options, UserData, UserDataMethods};
@@ -307,6 +311,15 @@ struct This<T, A> {
     args: A,
 }
 
+impl<T: UserData, A: TypeInfoMulti> TypeInfoMulti for This<T, A> {
+    /// Returns the type `T`, then `A`'s types.
+    fn type_info_multi() -> Types {
+        let Types { mut values, rest } = A::type_info_multi();
+        values.insert(0, T::type_info());
+        Types::new(values, rest)
+    }
+}
+
 impl<T: UserData, A: FromLuaMulti> FromLuaMulti for This<T, A> {
     /// Converts the first value, which must be a userdata of the type `T`, and then the rest.
     fn from_lua_multi<S: State>(values: &mut Values, lua: &mut S) -> Result<Self, Error> {
@@ -544,6 +557,13 @@ impl UserDataRef {
     }
 }
 
+impl TypeInfo for UserDataRef {
+    /// Returns `userdata`: a userdata of any type.
+    fn type_info() -> Type {
+        Type::Userdata
+    }
+}
+
 impl FromLua for UserDataRef {
     /// Converts a userdata; any other value fails.
     fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
@@ -555,6 +575,13 @@ impl IntoLua for UserDataRef {
     /// Returns the handle as a value.
     fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
         Ok(Value::UserData(self))
+    }
+}
+
+impl<T: UserData> TypeInfo for T {
+    /// Returns the type's [`NAME`](UserData::NAME).
+    fn type_info() -> Type {
+        Type::Named(T::NAME)
     }
 }
 
@@ -590,7 +617,7 @@ pub(crate) fn create<T: UserData, S: State>(state: &mut S, value: T) -> Result<U
 
 /// Returns the metatable of the type `T` in `state`: the one the state keeps, or else a new one,
 /// which the state then keeps.
-fn metatable<T: UserData, S: State>(state: &mut S) -> Result<Table, Error> {
+pub(crate) fn metatable<T: UserData, S: State>(state: &mut S) -> Result<Table, Error> {
     let shared = Rc::clone(state.parts().0);
     let id = TypeId::of::<T>();
     shared.metatable(id).map_or_else(
@@ -667,4 +694,35 @@ fn install<S: State>(
     function.map_or(Ok(()), |function| {
         create_raw(state, function).and_then(|function| table.raw_set(state, event.key(), function))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A userdata type with no methods.
+    struct Point;
+
+    impl UserData for Point {
+        const NAME: &'static str = "Point";
+    }
+
+    #[test]
+    fn a_method_s_types_start_with_its_userdata_type() {
+        assert_eq!(
+            This::<Point, (i64, Option<String>)>::type_info_multi(),
+            Types::new(
+                vec![
+                    Type::Named("Point"),
+                    Type::Integer,
+                    Type::Optional(Box::new(Type::String)),
+                ],
+                None,
+            )
+        );
+        assert_eq!(
+            This::<Point, crate::Variadic<f64>>::type_info_multi(),
+            Types::new(vec![Type::Named("Point")], Some(Type::Number))
+        );
+    }
 }

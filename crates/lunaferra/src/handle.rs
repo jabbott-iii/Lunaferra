@@ -10,7 +10,7 @@ use lunaferra_vm::{Arenas, Handle, Heap};
 use crate::error::Fault;
 use crate::multi::call;
 use crate::state::{Shared, State, within};
-use crate::{Error, FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Value, Values};
+use crate::{Error, FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Type, TypeInfo, Value, Values};
 
 /// A counted reference to an object in a state's heap, with a weak link to the state. Clones share
 /// the one reference, which the last of them queues for its state to release when dropped.
@@ -99,7 +99,7 @@ impl Eq for Ref {}
 
 /// Defines a handle type that holds a [`Ref`], with its conversions.
 macro_rules! handle {
-    ($(#[$doc:meta])* $name:ident, $variant:ident) => {
+    ($(#[$doc:meta])* $name:ident, $variant:ident, $type:expr) => {
         $(#[$doc])*
         ///
         /// Clones refer to the same object, and `==` is true for handles to the same object. The
@@ -118,6 +118,13 @@ macro_rules! handle {
                         to: stringify!($name),
                     }),
                 }
+            }
+        }
+
+        impl TypeInfo for $name {
+            /// Returns the Lunaferra type of the handle's values.
+            fn type_info() -> Type {
+                $type
             }
         }
 
@@ -141,35 +148,41 @@ macro_rules! handle {
 handle!(
     /// A table in a state.
     Table,
-    Table
+    Table,
+    Type::Table
 );
 handle!(
     /// A function in a state: a Lua function, or a native function such as `print` or a Rust
     /// function that [`Lua::create_function`](crate::Lua::create_function) made.
     Function,
-    Function
+    Function,
+    Type::Function
 );
 handle!(
     /// A list in a state: a sequence of values, `nil` included, that can grow and change
     /// (ADR-0025: lists, tuples, and sets beside tables).
     List,
-    List
+    List,
+    Type::List(Box::new(Type::Any))
 );
 handle!(
     /// A tuple in a state: a sequence of values, `nil` included, that never changes.
     Tuple,
-    Tuple
+    Tuple,
+    Type::Tuple
 );
 handle!(
     /// A set in a state: distinct values, in an order the hash seed fixes.
     Set,
-    Set
+    Set,
+    Type::Set(Box::new(Type::Any))
 );
 handle!(
     /// A thread in a state: a coroutine, which
     /// [`Lua::create_thread`](crate::Lua::create_thread) makes.
     Thread,
-    Thread
+    Thread,
+    Type::Thread
 );
 
 impl Table {

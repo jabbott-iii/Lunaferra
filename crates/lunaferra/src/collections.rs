@@ -14,7 +14,15 @@ use crate::handle::store;
 use crate::multi::owned_all;
 use crate::state::{Shared, State, within};
 use crate::value::mismatch;
-use crate::{Error, ErrorKind, FromLua, IntoLua, List, Set, Table, Value};
+use crate::{Error, ErrorKind, FromLua, IntoLua, List, Set, Table, Type, TypeInfo, Value};
+
+impl<T: TypeInfo> TypeInfo for Vec<T> {
+    /// Returns `list<T>`. A `Vec` converts from a table's sequence too, which the type doesn't
+    /// show.
+    fn type_info() -> Type {
+        Type::List(Box::new(T::type_info()))
+    }
+}
 
 impl<T: FromLua> FromLua for Vec<T> {
     /// Converts a list, item by item, or a table's values at the keys 0 to `#t - 1`, as a list's
@@ -98,6 +106,13 @@ impl<T: IntoLua> IntoLua for Vec<T> {
     }
 }
 
+impl<T: TypeInfo, H> TypeInfo for HashSet<T, H> {
+    /// Returns `set<T>`.
+    fn type_info() -> Type {
+        Type::Set(Box::new(T::type_info()))
+    }
+}
+
 impl<T, H> FromLua for HashSet<T, H>
 where
     T: FromLua + Eq + Hash,
@@ -158,6 +173,13 @@ impl<T: IntoLua, H> IntoLua for HashSet<T, H> {
                     })
             })
         })
+    }
+}
+
+impl<K: TypeInfo, V: TypeInfo, H> TypeInfo for HashMap<K, V, H> {
+    /// Returns `{[K]: V}`.
+    fn type_info() -> Type {
+        Type::Map(Box::new(K::type_info()), Box::new(V::type_info()))
     }
 }
 

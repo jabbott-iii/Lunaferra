@@ -4,8 +4,9 @@
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base
 //! library each state gets, and hosts reach the rest of Lunaferra only through it. M2.14 in the
 //! [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust functions, and the
-//! errors with their kinds, and M3.26 userdata. Later tasks add the limits and libraries a host
-//! grants (M3.2, M3.13), and host functions that yield (M3.22).
+//! errors with their kinds, M3.26 userdata, and M3.21 the host's API described once. Later tasks
+//! add the limits and libraries a host grants (M3.2, M3.13), host functions that yield (M3.22),
+//! and the declaration file an [`Api`] writes (M6.12).
 //!
 //! # The parts
 //!
@@ -21,6 +22,8 @@
 //!   [`Lua::globals`] and [`Lua::registry`] give the state's two tables.
 //! - [`FromLua`] and [`IntoLua`] convert one value from and into a Rust type, and
 //!   [`FromLuaMulti`] and [`IntoLuaMulti`] the values of a call, with tuples and [`Variadic`].
+//!   Each such type has its Lunaferra [`Type`], which [`TypeInfo`] gives, and a call's values
+//!   their [`Types`], which [`TypeInfoMulti`] gives: `Vec<i64>` is `list<integer>`.
 //! - [`Lua::create_function`] makes a function of a Rust closure, which gets its call's
 //!   [`Context`] to use handles with and make values in. Every operation of a handle takes the
 //!   [`State`] it runs in: the `Lua`, or the `Context`.
@@ -28,6 +31,11 @@
 //!   for a [`MetaMethod`], scripts use, as [`UserDataMethods`] adds them. [`Lua::create_userdata`]
 //!   moves a value of the type into a state, and its [`UserDataRef`] borrows the Rust value and
 //!   reads and writes the userdata's user values.
+//! - [`Api`] describes, once, the functions, constants, modules, and userdata types a host gives
+//!   scripts, each with its doc comment, and each function with its parameters' names and its
+//!   [`Signature`]'s types, read from its Rust signature. [`Lua::install`] makes the bindings in a
+//!   state, and [`Api::items`] gives each [`Item`] and its [`ItemKind`] (ADR-0035: the host's API
+//!   described once).
 //! - [`Error`] is a syntax error, a [`RuntimeError`] with its message, [`Location`], hint, Lua
 //!   value, and [`ErrorKind`], a refused allocation, an internal error, a value a Rust type can't
 //!   hold, a handle used with a state other than its own, or a userdata's Rust value borrowed while
@@ -99,6 +107,7 @@
 //! [embedding spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/lunaferra.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
+mod api;
 mod collections;
 mod error;
 mod function;
@@ -106,9 +115,11 @@ mod handle;
 mod lua;
 mod multi;
 mod state;
+mod type_info;
 mod userdata;
 mod value;
 
+pub use api::{Api, Item, ItemKind, Signature};
 pub use error::{Error, Location, RuntimeError};
 pub use handle::{Function, List, Set, Table, Thread, Tuple};
 pub use lua::{Chunk, Gc, Lua, Options};
@@ -116,5 +127,6 @@ pub use lunaferra_vm::Error as ErrorKind;
 pub use lunaferra_vm::{Collectable, Collection};
 pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
 pub use state::{Context, State};
+pub use type_info::{Type, TypeInfo, TypeInfoMulti, Types};
 pub use userdata::{MetaMethod, UserData, UserDataMethods, UserDataRef};
 pub use value::{FromLua, IntoLua, Value};

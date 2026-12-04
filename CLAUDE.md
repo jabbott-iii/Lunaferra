@@ -80,7 +80,10 @@ against their state, `IntoLua` and `FromLua`, with `Vec`, `HashSet`, and `HashMa
 and their `Context`, the globals and the registry, `Lua::collect` and the loop collector's options,
 and errors with their kinds (M3.1), and `UserData`, which makes a Rust type a userdata type with
 methods, fields, and metamethods, and `UserDataRef`, which borrows a userdata's Rust value and
-reads and writes its user values (M3.26);
+reads and writes its user values (M3.26), and `Api`, which describes the functions, constants,
+modules, and userdata types a host gives scripts, with their docs, parameter names, and types,
+`Lua::install`, which installs one in a state, and `TypeInfo` and `TypeInfoMulti`, supertraits of
+the conversion traits, which give each Rust type its Lunaferra type (M3.21);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -116,8 +119,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.21,
-the host's API described once.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.24,
+the syntax crate's budget for the memory of reading a source.
 
 ## Read before working
 

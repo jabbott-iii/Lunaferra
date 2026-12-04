@@ -2247,7 +2247,7 @@ scripts within limits, and gets every standard library it grants.
       its `__gc` once.
   - Verify: `cargo test -p lunaferra-vm --locked`; `cargo test -p lunaferra --locked`
 
-- [ ] **M3.21 — lunaferra: the host's API described once**
+- [x] **M3.21 — lunaferra: the host's API described once**
   - Note: added on 2026-11-24, when the owner asked for four embedding improvements to draft
     (ADR-0035). It is listed where it is to be done, after M3.1.
   - Note: 2026-11-24, the owner accepted ADR-0035 (the host's API described once).
@@ -2262,6 +2262,31 @@ scripts within limits, and gets every standard library it grants.
     comment and parameter names beside it. A method called on another value names the type's
     `UserData::NAME`, and a userdata of another type as `userdata`, not its `__name`, because
     `Error::FromLua` names types with a `&'static str`; `TypeInfo` could name both.
+  - Note: 2026-12-04, the owner's choices, asked before the work began: `TypeInfo` is a
+    supertrait of `FromLua` and `IntoLua`, and `TypeInfoMulti` of `FromLuaMulti` and
+    `IntoLuaMulti`, so every conversion has its Lunaferra type; installing a userdata type builds
+    its metatable in the state and sets no global, so a constructor such as `Point.new` goes in a
+    module; and the doc comments and parameter names of a userdata type's methods and fields are
+    left to M6.12.
+  - Note: Built on 2026-12-04. `crates/lunaferra/src/type_info.rs` holds `Type`, whose `Display`
+    writes a type annotation, `Types`, `TypeInfo`, and `TypeInfoMulti`;
+    `crates/lunaferra/src/api.rs` holds `Api`, `Item`, `ItemKind`, and `Signature`; and
+    `Lua::install` is in `lua.rs`. A handle
+    to a list or a set is `list<any>` or `set<any>`, a tuple is `tuple`, and `Option<T>` is `T`
+    when `T` already holds `nil`. `Api` has `constant` too, as ADR-0035 lists constants, and an item
+    with the name of an earlier one replaces it. One `Api` installs in any number of states, whose
+    functions share each Rust closure through an `Rc`.
+    [`specs/lunaferra.md`](specs/lunaferra.md#the-hosts-api-as-m321-built-it) lists what the code
+    settled.
+  - Note: A Rust function's argument error still names the Rust type, as in
+    `bad argument #1 to 'greet' (String expected, got number)`. `TypeInfo` could name the
+    Lunaferra type instead, as PUC-Rio's `luaL_checklstring` writes `string expected`, but that
+    changes the messages scripts see, so no task does it yet.
+  - Note: `crates/lunaferra/tests/install.rs` (12 tests) and `tests/type_info.rs` (7) are new, and a
+    unit test in `crates/lunaferra/src/userdata.rs` checks a method's types. The `Even` type in
+    `tests/functions.rs` gained the `TypeInfo` impl that the supertrait requires, and no assertion
+    changed. Coverage stays at 100% of lines and regions: `lunaferra` counts 1,522 lines and 1,744
+    regions, from 1,301 and 1,504.
   - Depends: M3.1, M3.26
   - Do:
     - Build `Api`, the `TypeInfo` trait for every `FromLua` and `IntoLua` type, and
@@ -3072,6 +3097,9 @@ with a message that names the manifest.
 - [ ] **M4.6 — compiler: strict mode and undeclared-variable errors**
   - Note: 2026-11-24, the owner accepted ADR-0035 (the host's API described once): the host's
     globals are the names its installed `Api` defines, which settles how a host lists them.
+  - Note (from M3.21): The names an `Api` defines are its items' names, as `Api::items` gives
+    them, except a userdata type's, which sets no global. `Lua::install` keeps no record of the `Api`s
+    a state installed, so this task needs the state to keep their names.
   - Depends: M4.1
   - Decide first: the owner accepts ADR-0008 (strict mode with `--!strict` or a host option).
   - Do:
@@ -3416,6 +3444,15 @@ annotations, LuaCATS comments, and declarations for the standard library.
 
 - [ ] **M6.12 — types: declarations from a host's API**
   - Note: added on 2026-11-24 with M3.21 (ADR-0035).
+  - Note (from M3.21): 2026-12-04, the owner's choice: the doc comments and parameter names of a
+    userdata type's methods and fields are this task's to add, so that its declarations can show
+    them; M3.21 keeps only the type's name and doc comment.
+  - Note (from M3.21): `Api::items` gives each item's name, doc comment, and `ItemKind`, and a
+    function's `Signature` its parameters' names and the `Types` of its parameters and results.
+    `Display` of a `Type` writes it as a type annotation, but `Types::rest`, the type of any number
+    of values that `Variadic` takes or gives, has no syntax yet in a result type, which M6.6's
+    declaration syntax settles. A userdata type's members and their types would come from
+    `UserDataMethods`, whose arguments' types every `FromLuaMulti` type already gives.
   - Depends: M6.6, M3.21
   - Do:
     - Build `api.declarations()`, which writes an installed `Api` as a declaration file in the

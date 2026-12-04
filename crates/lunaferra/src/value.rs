@@ -10,7 +10,9 @@ use lunaferra_vm::{Arenas, Heap};
 use crate::error::Fault;
 use crate::handle::Ref;
 use crate::state::{Shared, State};
-use crate::{Error, ErrorKind, Function, List, Set, Table, Thread, Tuple, UserDataRef};
+use crate::{
+    Error, ErrorKind, Function, List, Set, Table, Thread, Tuple, Type, TypeInfo, UserDataRef,
+};
 
 /// A Lua value that the host gets from a state or gives one: `nil`, a boolean, a number, a
 /// string, or a handle to a table, a function, a list, a tuple, a set, a userdata, or a thread.
@@ -151,7 +153,8 @@ impl Value {
 /// bytes, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, the handles, and
 /// [`UserDataRef`]. No conversion turns a string into a number or a number into a string
 /// (ADR-0023), or a float into an integer, even `3.0` (ADR-0024). An integer converts into an `f64`
-/// as Lua makes a float of it: the nearest float.
+/// as Lua makes a float of it: the nearest float. Every `FromLua` type has its Lunaferra type, as
+/// [`TypeInfo`] gives it.
 ///
 /// ```
 /// use lunaferra::{Error, Lua, Options};
@@ -168,7 +171,7 @@ impl Value {
 /// # Ok(())
 /// # }
 /// ```
-pub trait FromLua: Sized {
+pub trait FromLua: TypeInfo + Sized {
     /// Converts `value`, a value of `lua`'s state, into the Rust type.
     ///
     /// # Errors
@@ -183,8 +186,9 @@ pub trait FromLua: Sized {
 ///
 /// It is implemented for [`Value`], `bool`, `i64`, `f64`, `String`, `&str`, `Vec<u8>` and `&[u8]`
 /// for a string, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, the handles, and every
-/// [`UserData`](crate::UserData) type, which becomes a new userdata.
-pub trait IntoLua {
+/// [`UserData`](crate::UserData) type, which becomes a new userdata. Every `IntoLua` type has its
+/// Lunaferra type, as [`TypeInfo`] gives it.
+pub trait IntoLua: TypeInfo {
     /// Converts the Rust value into a value of `lua`'s state, making a list, a set, or a table
     /// there for a collection.
     ///
@@ -203,6 +207,13 @@ pub(crate) const fn mismatch<T>(value: &Value, to: &'static str) -> Result<T, Er
     })
 }
 
+impl TypeInfo for Value {
+    /// Returns `any`.
+    fn type_info() -> Type {
+        Type::Any
+    }
+}
+
 impl FromLua for Value {
     /// Returns `value` itself.
     fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
@@ -214,6 +225,13 @@ impl IntoLua for Value {
     /// Returns the value itself.
     fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
         Ok(self)
+    }
+}
+
+impl TypeInfo for bool {
+    /// Returns `boolean`.
+    fn type_info() -> Type {
+        Type::Boolean
     }
 }
 
@@ -234,6 +252,13 @@ impl IntoLua for bool {
     }
 }
 
+impl TypeInfo for i64 {
+    /// Returns `integer`.
+    fn type_info() -> Type {
+        Type::Integer
+    }
+}
+
 impl FromLua for i64 {
     /// Converts an integer; a float fails, even one with an integer value (ADR-0024).
     fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
@@ -248,6 +273,13 @@ impl IntoLua for i64 {
     /// Returns the integer.
     fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
         Ok(Value::Integer(self))
+    }
+}
+
+impl TypeInfo for f64 {
+    /// Returns `number`, since an integer converts into an `f64` too.
+    fn type_info() -> Type {
+        Type::Number
     }
 }
 
@@ -273,6 +305,13 @@ impl IntoLua for f64 {
     }
 }
 
+impl TypeInfo for String {
+    /// Returns `string`.
+    fn type_info() -> Type {
+        Type::String
+    }
+}
+
 impl FromLua for String {
     /// Converts a string whose bytes are valid UTF-8; a number fails (ADR-0023).
     fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
@@ -293,10 +332,24 @@ impl IntoLua for String {
     }
 }
 
+impl TypeInfo for &str {
+    /// Returns `string`.
+    fn type_info() -> Type {
+        Type::String
+    }
+}
+
 impl IntoLua for &str {
     /// Returns a string of the text's bytes.
     fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
         Ok(Value::String(self.as_bytes().to_vec()))
+    }
+}
+
+impl TypeInfo for Vec<u8> {
+    /// Returns `string`, since a `Vec<u8>` is a string's bytes.
+    fn type_info() -> Type {
+        Type::String
     }
 }
 
@@ -318,10 +371,24 @@ impl IntoLua for Vec<u8> {
     }
 }
 
+impl TypeInfo for &[u8] {
+    /// Returns `string`, since a `&[u8]` is a string's bytes.
+    fn type_info() -> Type {
+        Type::String
+    }
+}
+
 impl IntoLua for &[u8] {
     /// Returns a string of the bytes.
     fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
         Ok(Value::String(self.to_vec()))
+    }
+}
+
+impl<T: TypeInfo> TypeInfo for Option<T> {
+    /// Returns `T?`, or `T`'s type itself when it already holds `nil`, as `any` and `T?` do.
+    fn type_info() -> Type {
+        T::type_info().optional()
     }
 }
 

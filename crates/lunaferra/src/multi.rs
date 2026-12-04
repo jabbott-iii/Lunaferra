@@ -9,7 +9,7 @@ use lunaferra_vm::{Arenas, Heap};
 
 use crate::error::Fault;
 use crate::state::{Access, Shared, State};
-use crate::{Error, ErrorKind, FromLua, IntoLua, Value};
+use crate::{Error, ErrorKind, FromLua, IntoLua, TypeInfo, TypeInfoMulti, Types, Value};
 
 /// The values of a call's arguments or results, which [`FromLuaMulti`] takes in order.
 ///
@@ -72,7 +72,8 @@ impl Values {
 ///
 /// Any [`FromLua`] type takes the first value, or `nil` when there is none, and drops the rest. A
 /// tuple of up to 8 [`FromLua`] types takes one value for each, `nil` past the last; `()` takes
-/// none; and [`Variadic`] takes all that are left.
+/// none; and [`Variadic`] takes all that are left. Every `FromLuaMulti` type has the Lunaferra
+/// types of the values it takes, as [`TypeInfoMulti`] gives them.
 ///
 /// ```
 /// use lunaferra::{Error, Lua, Options, Variadic};
@@ -86,7 +87,7 @@ impl Values {
 /// # Ok(())
 /// # }
 /// ```
-pub trait FromLuaMulti: Sized {
+pub trait FromLuaMulti: TypeInfoMulti + Sized {
     /// Converts the values it takes from `values` into the Rust type, in `lua`.
     ///
     /// # Errors
@@ -99,8 +100,9 @@ pub trait FromLuaMulti: Sized {
 /// [`Function::call`](crate::Function::call), or its results, for a Rust function.
 ///
 /// Any [`IntoLua`] type gives one value, a tuple of up to 8 [`IntoLua`] types one for each, `()`
-/// none, and [`Variadic`] one for each of its items.
-pub trait IntoLuaMulti {
+/// none, and [`Variadic`] one for each of its items. Every `IntoLuaMulti` type has the Lunaferra
+/// types of the values it gives, as [`TypeInfoMulti`] gives them.
+pub trait IntoLuaMulti: TypeInfoMulti {
     /// Converts the Rust value into values in `lua`.
     ///
     /// # Errors
@@ -121,6 +123,13 @@ impl<T: IntoLua> IntoLuaMulti for T {
     }
 }
 
+impl TypeInfoMulti for () {
+    /// Returns no types: `()` takes and gives no value.
+    fn type_info_multi() -> Types {
+        Types::default()
+    }
+}
+
 impl FromLuaMulti for () {
     fn from_lua_multi<S: State>(_values: &mut Values, _lua: &mut S) -> Result<Self, Error> {
         Ok(())
@@ -137,6 +146,13 @@ impl IntoLuaMulti for () {
 /// a call's results, or a value for each of its items.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Variadic<T>(pub Vec<T>);
+
+impl<T: TypeInfo> TypeInfoMulti for Variadic<T> {
+    /// Returns `T`'s type as the type of every value.
+    fn type_info_multi() -> Types {
+        Types::new(Vec::new(), Some(T::type_info()))
+    }
+}
 
 impl<T: FromLua> FromLuaMulti for Variadic<T> {
     fn from_lua_multi<S: State>(values: &mut Values, lua: &mut S) -> Result<Self, Error> {
@@ -176,9 +192,16 @@ macro_rules! give {
     };
 }
 
-/// Implements [`FromLuaMulti`] and [`IntoLuaMulti`] for a tuple of the types named.
+/// Implements [`TypeInfoMulti`], [`FromLuaMulti`], and [`IntoLuaMulti`] for a tuple of the types
+/// named.
 macro_rules! tuple {
     ($($name:ident $var:ident),+) => {
+        impl<$($name: TypeInfo),+> TypeInfoMulti for ($($name,)+) {
+            fn type_info_multi() -> Types {
+                Types::new(vec![$($name::type_info()),+], None)
+            }
+        }
+
         impl<$($name: FromLua),+> FromLuaMulti for ($($name,)+) {
             fn from_lua_multi<S: State>(values: &mut Values, lua: &mut S) -> Result<Self, Error> {
                 take!(values, lua; ; $($name $var)+)

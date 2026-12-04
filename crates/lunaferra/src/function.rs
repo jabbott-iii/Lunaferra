@@ -15,8 +15,12 @@ use crate::{Context, Error, ErrorKind, FromLuaMulti, Function, IntoLuaMulti, Val
 
 /// A Rust function as the VM runs it, before a state holds it: what it does with a call in the
 /// state that the link it gets names. Its type is the same for every Rust function, so a
-/// userdata type can keep its methods before it has a state to make them in.
-pub(crate) type Raw = Box<dyn Fn(&Rc<Shared>, &mut NativeCall<'_>) -> Result<(), ErrorKind>>;
+/// userdata type can keep its methods, and an [`Api`](crate::Api) its functions, before there is
+/// a state to make them in.
+pub(crate) type Run = dyn Fn(&Rc<Shared>, &mut NativeCall<'_>) -> Result<(), ErrorKind>;
+
+/// A Rust function as the VM runs it, which one state's native function will own.
+pub(crate) type Raw = Box<Run>;
 
 /// Returns `function` as the VM runs it: converting each call's arguments into `A`, and its results
 /// from `R`.

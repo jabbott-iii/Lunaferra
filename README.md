@@ -92,8 +92,13 @@ Scripts call the host's Rust functions, which get their arguments converted, rai
 argument errors, and can call back into the script. A host gives scripts values of its own Rust
 types as userdata, with the methods, fields, and metamethods each type describes, and keeps the
 Lua values such a value needs in its user values, which the loop collector sees, so a loop through
-them is freed and finalized once. The host reads and writes the globals and the registry, sets the
-loop collector's schedule, and runs a collection when it chooses. The compiler's crate
+them is freed and finalized once. A host describes the functions, constants, modules, and
+userdata types it gives scripts once, in an `Api`, with each one's doc comment and each function's
+parameter names, and installs that description in any number of states. Each Rust type that
+converts to or from a Lua value has a Lunaferra type, such as `list<integer>` for a `Vec<i64>`, so
+the `Api` reads each function's parameter and result types from its Rust signature. The host reads
+and writes the globals and the registry, sets the loop collector's schedule, and runs a collection
+when it chooses. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -122,8 +127,8 @@ the embedding API, twice, compares what each prints with its twin's recorded out
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.21 in the [roadmap](docs/roadmap.md): the host's API described once, an `Api`
-that will install a host's functions, modules, and userdata types and give the type of each.
+The next task is M3.24 in the [roadmap](docs/roadmap.md): a budget of bytes for the memory that
+reading a source takes, charged as the lexer, the parser, and the compact tree fill their lists.
 
 ## What is planned
 

@@ -7,13 +7,15 @@ use std::rc::Rc;
 use lunaferra_stdlib::open_base;
 use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Vm};
 
+use crate::api;
 use crate::error::{Fault, bare};
 use crate::function::create;
 use crate::multi::{counted_all, owned_all, release_all};
 use crate::state::{Access, Shared, create_table, enter, sealed};
 use crate::userdata::{self, UserData};
 use crate::{
-    Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Thread, UserDataRef, Value, Values,
+    Api, Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Thread, UserDataRef, Value,
+    Values,
 };
 
 /// The most bytes of a chunk's name that a message shows: PUC-Rio Lua 5.5.1's `LUA_IDSIZE`, which
@@ -274,6 +276,37 @@ impl Lua {
     /// Returns [`Error::Memory`] when the system refuses an allocation.
     pub fn create_userdata<T: UserData>(&mut self, value: T) -> Result<UserDataRef, Error> {
         userdata::create(self, value)
+    }
+
+    /// Installs what `api` describes, item by item in the order it lists them: each function as a
+    /// global that runs it, each constant as a global with its value, each module as a global
+    /// table that holds its items, and each userdata type's metatable, as [`Api`] describes. A
+    /// global of the same name that a script or the host set before is replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error an item gives, and leaves the items before it installed:
+    /// [`Error::StateDropped`] or [`Error::WrongState`] for a constant that is a handle of another
+    /// state, and [`Error::Memory`] when the system refuses an allocation.
+    ///
+    /// ```
+    /// use lunaferra::{Api, Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let api = Api::new()
+    ///     .function("double", |_, n: i64| Ok(n * 2))
+    ///     .doc("Returns twice `n`.")
+    ///     .params(["n"])
+    ///     .module("limits", Api::new().constant("MAX", 99));
+    /// let mut lua = Lua::new(Options::default())?;
+    /// lua.install(&api)?;
+    /// assert_eq!(lua.load("return double(limits.MAX)").eval::<i64>()?, 198);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn install(&mut self, api: &Api) -> Result<(), Error> {
+        self.globals()
+            .and_then(|globals| api::install(self, &globals, api.items()))
     }
 
     /// Returns a new thread, a coroutine whose body is `function`, which a script resumes with
