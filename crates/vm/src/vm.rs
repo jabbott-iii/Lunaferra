@@ -152,7 +152,7 @@ const PROTECTION_CHARGE: u64 = 48;
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let source = b"local function swap(a, b) return b, a end return swap(1, 2)";
 /// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-/// let tree = CompactTree::build(source, &lexed, &parse(source, &lexed))?;
+/// let tree = CompactTree::build(source, &lexed, &parse(source, &lexed)?)?;
 ///
 /// let mut vm = Vm::with_seed(7)?;
 /// let chunk = vm.load(compile(source, &lexed, &tree)?)?;
@@ -989,7 +989,12 @@ mod tests {
     fn run(vm: &mut Vm, source: &str) -> usize {
         let bytes = source.as_bytes();
         let lexed = lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).unwrap();
-        let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).unwrap();
+        let tree = CompactTree::build(
+            bytes,
+            &lexed,
+            &parse(bytes, &lexed).expect("the source reads within the budget"),
+        )
+        .unwrap();
         let chunk = vm.load(compile(bytes, &lexed, &tree).unwrap()).unwrap();
         let results = vm.call(chunk, &[]).unwrap();
         let count = results.len();

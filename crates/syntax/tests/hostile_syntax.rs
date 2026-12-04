@@ -1,6 +1,7 @@
 //! Hostile-input tests of the lexer and the parser: the limit on a source's length, the limit on
 //! nesting, which stops each construct one level past PUC-Rio Lua 5.5.1's limit with its message,
-//! input nested far past that limit, and the time to parse inputs of every kind as they grow.
+//! input nested far past that limit, and the time to read inputs of every kind as they grow,
+//! within the budget for the memory of reading them.
 //!
 //! Each count of levels in `PUC_RIO_LIMITS` is the deepest nesting that `load(source, "=input")`
 //! accepted for the same source, called from a script's main chunk, on PUC-Rio Lua 5.5.1 on
@@ -25,7 +26,7 @@ fn lexed(source: &[u8]) -> Lexed {
 /// its syntax errors.
 fn errors(source: &[u8]) -> Vec<ParseError> {
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let tree = SyntaxTree::build(source, &lexed, &events).expect("the parser's events make a tree");
     assert!(
         tree.root().text() == source,
@@ -200,7 +201,7 @@ fn reports_c_stack_overflow_at_the_first_token_too_deep_to_read() {
     // The 196th `(` would start the 198th level, so the error is at the `1` after it.
     let source = format!("return {}1{}", "(".repeat(196), ")".repeat(196));
     let lexed = lexed(source.as_bytes());
-    let events = parse(source.as_bytes(), &lexed);
+    let events = parse(source.as_bytes(), &lexed).expect("the source reads within the budget");
     let found: Vec<&ParseError> = events
         .iter()
         .filter_map(|event| match event {
@@ -246,7 +247,7 @@ fn reports_c_stack_overflow_at_the_first_token_too_deep_to_read() {
 fn goes_on_after_nesting_too_deep_at_the_next_statement() {
     let source = format!("x = {}1{}\ny = 2\n", "(".repeat(300), ")".repeat(300));
     let lexed = lexed(source.as_bytes());
-    let events = parse(source.as_bytes(), &lexed);
+    let events = parse(source.as_bytes(), &lexed).expect("the source reads within the budget");
     let kinds: Vec<ParseErrorKind> = events
         .iter()
         .filter_map(|event| match event {
@@ -367,7 +368,7 @@ fn refuses_a_source_longer_than_max_source_len_under_a_higher_limit() {
 
 #[test]
 fn parses_a_source_of_16_mb_at_the_limit() {
-    // A long comment fills the source, so it has few tokens. The timing test below parses 16 MB
+    // A long comment fills the source, so it has few tokens. The timing test below reads 16 MB
     // of each kind of denser input.
     const LIMIT: usize = 16 * 1024 * 1024;
     let mut source = b"x = [[a\r\nb]] --[==[".to_vec();
@@ -376,7 +377,7 @@ fn parses_a_source_of_16_mb_at_the_limit() {
     source.extend_from_slice(close);
     assert_eq!(source.len(), LIMIT);
     let lexed = lexed(&source);
-    let events = parse(&source, &lexed);
+    let events = parse(&source, &lexed).expect("the source reads within the budget");
     let tree = CompactTree::build(&source, &lexed, &events).expect("a valid source");
     assert_eq!(tree[tree.block()].len(), 1);
 }
@@ -387,38 +388,43 @@ fn repeated(unit: &str, len: usize) -> Vec<u8> {
     unit.repeat(count).into_bytes()
 }
 
-/// Returns the shortest of `runs` times to lex and parse `source`.
-fn parse_time(source: &[u8], runs: usize) -> Duration {
-    (0..runs)
-        .map(|_| {
-            let start = Instant::now();
-            let lexed = lexed(source);
-            let events = parse(source, &lexed);
-            let time = start.elapsed();
-            drop(events);
-            time
-        })
-        .min()
-        .expect("at least one run")
+/// Returns the shortest of `runs` times to read `source` under a budget of 176 bytes for each of
+/// its bytes, as ADR-0042 sets it: to lex it, parse it, and build its compact tree, which a source
+/// with an error doesn't have. Returns [`Error::OverBudget`] if a step passes the budget.
+fn read_time(source: &[u8], runs: usize) -> Result<Duration, Error> {
+    let mut limits = Limits::default();
+    limits.memory = 176 * u64::try_from(source.len()).expect("a source of 16 MB at most");
+    let mut shortest = Duration::MAX;
+    for _ in 0..runs {
+        let start = Instant::now();
+        let lexed = lex(source, SourceId::new(0), Origin::String, &limits)?;
+        let events = parse(source, &lexed)?;
+        let tree = CompactTree::build(source, &lexed, &events);
+        shortest = shortest.min(start.elapsed());
+        if let Err(Error::OverBudget { budget }) = tree {
+            return Err(Error::OverBudget { budget });
+        }
+    }
+    Ok(shortest)
 }
 
 #[test]
-fn parses_inputs_of_each_kind_in_time_proportional_to_their_size() {
-    // An input 16 times as large takes about 16 times as long to parse if parsing is linear, and
-    // 256 times as long if it is quadratic. The large input is 16 MB, the default source limit.
-    // On the x86-64 Linux machine where this was written, each kind took 17 to 19 times as long,
-    // in a debug build and under `cargo xtask coverage` alike, the rest from caches that the
-    // larger input outgrows. The bound of 64 times, four times linear and a quarter of quadratic,
-    // leaves room for that and for a machine's noise, whatever its speed, and still catches a
-    // quadratic step. The small input's time is the shortest of five runs, which leaves out a run
-    // that other work slowed.
+fn reads_inputs_of_each_kind_within_their_budget_in_time_proportional_to_their_size() {
+    // An input 16 times as large takes about 16 times as long to read if reading is linear, and
+    // 256 times as long if it is quadratic. The large input is 16 MB, the default source limit,
+    // and each input is read under a budget of 176 bytes for each of its bytes. On the x86-64
+    // Linux machine where this was written, each kind took 16 to 19 times as long in a debug
+    // build, the rest from caches that the larger input outgrows. The bound of 64 times, four
+    // times linear and a quarter of quadratic, leaves room for that and for a machine's noise,
+    // whatever its speed, and still catches a quadratic step. The small input's time is the
+    // shortest of five runs, which leaves out a run that other work slowed.
     //
-    // The large input is parsed once, on a thread of its own, and the test fails once that bound
+    // The large input is read once, on a thread of its own, and the test fails once that bound
     // has passed, so a quadratic step fails it in less than a minute instead of running for days.
     // The deadline covers every run the thread makes, so a second run would halve the bound for
     // each. With two runs, load that began after the small input's runs and slowed the large
-    // input's by about 1.7 times was enough to fail the test. A debug build parses about 2.5 MB of
-    // dense code a second on that machine, so the test takes about 50 s there.
+    // input's by about 1.7 times was enough to fail the test. A debug build reads about 1.25 MB of
+    // dense code a second into a compact tree on that machine, so the test takes about 80 s there.
     const SMALL: usize = 1024 * 1024;
     const LARGE: usize = 16 * SMALL;
     let nested = format!("x = {}1{}\n", "(".repeat(195), ")".repeat(195));
@@ -433,15 +439,16 @@ fn parses_inputs_of_each_kind_in_time_proportional_to_their_size() {
     ]
     .map(|(name, unit)| (name, repeated(unit, SMALL), repeated(unit, LARGE)));
     for (name, small, large) in kinds {
-        let small = parse_time(&small, 5);
+        let small = read_time(&small, 5).unwrap_or_else(|error| panic!("{name}: {error}"));
         let (sender, receiver) = mpsc::channel();
         // The thread may still run when the test fails; the process ends it when it exits.
-        thread::spawn(move || sender.send(parse_time(&large, 1)));
-        let large = receiver.recv_timeout(small * 64);
-        assert!(
-            large.is_ok(),
-            "{name}: {small:?} for {SMALL} bytes, and more than {:?} for {LARGE}",
-            small * 64
-        );
+        thread::spawn(move || sender.send(read_time(&large, 1)));
+        match receiver.recv_timeout(small * 64) {
+            Ok(read) => assert_eq!(read.map(|_| ()), Ok(()), "{name}: {LARGE} bytes"),
+            Err(_) => panic!(
+                "{name}: {small:?} for {SMALL} bytes, and more than {:?} for {LARGE}",
+                small * 64
+            ),
+        }
     }
 }

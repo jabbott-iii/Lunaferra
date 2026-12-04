@@ -93,7 +93,7 @@ impl fmt::Display for SourceError<'_> {
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let source = b"x = = 1\ny = 0x\nz = = 3\n";
 /// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-/// let events = parse(source, &lexed);
+/// let events = parse(source, &lexed)?;
 /// let errors: Vec<String> = source_errors(&lexed, &events)
 ///     .iter()
 ///     .map(|error| format!("input:{}: {error}", error.line()))
@@ -154,7 +154,7 @@ pub fn source_errors<'a>(lexed: &'a Lexed, events: &'a [Event]) -> Vec<SourceErr
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let source = b"if x ~= 1 then\n  y = 1\n";
 /// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-/// let found = diagnostics(&lexed, &parse(source, &lexed));
+/// let found = diagnostics(&lexed, &parse(source, &lexed)?);
 /// let codes: Vec<String> = found.iter().map(|found| found.code.to_string()).collect();
 /// assert_eq!(codes, ["P0026", "P0014"]);
 /// assert_eq!(found[0].message, "'~=' is not an operator: use '!=' to test inequality");

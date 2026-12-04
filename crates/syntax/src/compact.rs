@@ -32,7 +32,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let source = b"x = 1 + 2\n";
 //! let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-//! let tree = CompactTree::build(source, &lexed, &parse(source, &lexed))?;
+//! let tree = CompactTree::build(source, &lexed, &parse(source, &lexed)?)?;
 //!
 //! let [statement] = tree[tree.block()] else {
 //!     return Err("the chunk has one statement".into());
@@ -144,6 +144,11 @@ impl CompactTree {
     /// - [`Error::MalformedNode`] for a node that doesn't hold the parts of its kind, which
     ///   includes every [`NodeKind::Error`](crate::NodeKind::Error) node, and for a root that
     ///   isn't a [`NodeKind::Chunk`](crate::NodeKind::Chunk).
+    /// - [`Error::OverBudget`] if the tokens, the events, the tree's lists, and the builder's own
+    ///   would hold more than the budget of the [`Limits`](crate::Limits) that `lexed` was lexed
+    ///   under, by the budget's charges. The events are charged by their length. Building stops as
+    ///   soon as a charge would pass the budget, before it allocates, and this error comes before
+    ///   any other that the same event gives.
     pub fn build(source: &[u8], lexed: &Lexed, events: &[Event]) -> Result<Self, Error> {
         build::build(source, lexed, events)
     }

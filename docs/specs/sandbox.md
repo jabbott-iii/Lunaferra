@@ -74,10 +74,13 @@ process (ADR-0041: 197 levels of nesting everywhere, and a host's limit on a sou
 
 Reading a source takes memory of its own, at most 176 bytes for each byte of source, so reading a
 16 MB chunk takes at most 2.75 GiB (ADR-0042: reading a source takes at most 176 bytes per byte,
-counted by a state's memory limit; [`syntax.md`](syntax.md#the-memory-of-reading-a-source)). The
-memory limit doesn't count it yet. M3.24 makes `lunaferra-syntax` charge it by fixed charges, as
-the heap is counted, against the bytes the state has left, and refuse a source that would pass
-them, and M3.2 reports that refusal as the memory limit's error.
+counted by a state's memory limit; [`syntax.md`](syntax.md#the-memory-of-reading-a-source)).
+`lunaferra-syntax` counts it by fixed charges, as the heap is counted, against a budget of bytes,
+and refuses a source whose reading would pass it
+([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)). The memory limit
+doesn't use that budget yet: `load` reads a source under the syntax crate's default budget, 176
+bytes for each byte of the longest source, until M3.2 passes the bytes the state has left as the
+budget and reports a refusal as the memory limit's error.
 
 Library functions that can run long count their work against the instruction limit: one unit per
 byte that `string.rep`, `table.concat`, `string.format`, `string.join`, `format`, and f-string

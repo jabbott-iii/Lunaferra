@@ -175,7 +175,12 @@ fn weak_parts_let_go_of_tables_and_functions_but_not_strings() {
     let bytes = vm.heap().bytes();
     let source = b"return 1";
     let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default()).expect("lexes");
-    let tree = CompactTree::build(source, &lexed, &parse(source, &lexed)).expect("parses");
+    let tree = CompactTree::build(
+        source,
+        &lexed,
+        &parse(source, &lexed).expect("the source reads within the budget"),
+    )
+    .expect("parses");
     let closure = vm
         .load(compile(source, &lexed, &tree).expect("compiles"))
         .expect("loads");

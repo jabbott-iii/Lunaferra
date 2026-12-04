@@ -16,6 +16,15 @@ pub enum Error {
         /// The limit, in bytes.
         limit: u32,
     },
+    /// Reading the source would hold more memory than the budget it was read under, the
+    /// [`memory`](crate::Limits::memory) of the [`Limits`](crate::Limits) given to
+    /// [`lex`](crate::lex). [`lex`](crate::lex), [`parse`](crate::parse), and
+    /// [`CompactTree::build`](crate::CompactTree::build) each refuse the source as soon as one of
+    /// their charges would pass it, before they allocate.
+    OverBudget {
+        /// The budget, in bytes.
+        budget: u64,
+    },
     /// An event falls outside the root node: a [`Start`](crate::Event::Start) after the root
     /// is finished, or a [`Token`](crate::Event::Token), a [`Finish`](crate::Event::Finish), or
     /// an [`Error`](crate::Event::Error) with no node open.
@@ -55,6 +64,10 @@ impl fmt::Display for Error {
             Self::SourceTooLong { len, limit } => write!(
                 f,
                 "source of {len} bytes is longer than the limit of {limit} bytes"
+            ),
+            Self::OverBudget { budget } => write!(
+                f,
+                "reading the source takes more memory than the budget of {budget} bytes"
             ),
             Self::EventOutsideRoot { event } => {
                 write!(f, "event {event} falls outside the root node")

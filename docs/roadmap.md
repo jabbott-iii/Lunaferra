@@ -2296,7 +2296,7 @@ scripts within limits, and gets every standard library it grants.
       and `TypeInfo` gives the Lunaferra type of every type `FromLua` and `IntoLua` support.
   - Verify: `cargo test -p lunaferra --locked`
 
-- [ ] **M3.24 — syntax: charge the memory of reading a source to a budget**
+- [x] **M3.24 — syntax: charge the memory of reading a source to a budget**
   - Note (from M2.14): `Lua::load` compiles through `Vm::load_text`, as base `load` does, so the
     budget goes to that function with the source limit, and `Lua::load` needs nothing of its own
     (ADR-0055).
@@ -2315,6 +2315,36 @@ scripts within limits, and gets every standard library it grants.
   - Note (from M2.2): The heap's growth rule is in
     [`specs/memory.md`](specs/memory.md#charges-and-growth): twice the capacity, at least 4,
     reserved exactly. `lunaferra-syntax` can't depend on `lunaferra-vm`, so it writes its own.
+  - Note: 2026-12-04, the owner's choices: `parse` returns `Result<Vec<Event>, Error>`, so a
+    refusal is an `Err` from each of the three steps, rather than an error event; and
+    `Limits::default()` gives a budget of 176 bytes for each byte of its 16 MB source limit,
+    2,952,790,016 bytes, while `Limits::trusted()` gives none, `u64::MAX`. Version 0.1.x only
+    reserves the crate's name, so the new signature breaks no published API (ADR-0052).
+  - Note: Built on 2026-12-04 in `crates/syntax/src/budget.rs`, as
+    [`specs/syntax.md`](specs/syntax.md#the-budget-for-the-memory-of-reading-a-source) describes.
+    The lexer's and the parser's lists double, as the heap's buffers do; the compact tree's lists
+    and the builder's items and statements grow by a quarter, as M1.11 made them; and the lists a
+    step reserves from what it counts grow exactly. A refusal sticks, so each step stops adding to
+    its lists at once and checks the meter at one point: the lexer before it returns, the parser
+    when it turns its events into `Event`s, and the builder after each event. The lexer makes room
+    for an escape's 6 bytes before it reads one, so `escape::push_utf8` writes a code point's bytes
+    into an array, not a temporary `Vec`.
+  - Note: Measuring 16 MB of each input by bisection found a bug: under some budgets, a charge
+    refused in one of the builder's steps left a list of expressions empty, and the step reported
+    `Error::MalformedNode` before the budget's check. The builder now checks the budget before a
+    step's own error, and `crates/syntax/tests/budget.rs` reads 26 short sources under every budget
+    below their peaks, which fails without the fix.
+  - Note: Measured on 2026-12-04 by bisecting the budget in a release build, 16 MB of each input
+    of [`specs/syntax.md`](specs/syntax.md#the-budget-for-the-memory-of-reading-a-source) peaks at
+    25.45 to 164.89 bytes per byte, `f{}` the highest, each within one byte per byte of the heap's
+    peak that M1.11 measured.
+  - Note: `crates/syntax/tests/hostile_syntax.rs`'s timing test now reads each input under a
+    budget of 176 bytes for each of its bytes, and builds the compact tree of each kind with no
+    error, so it takes about 80 s in a debug build, where it took 50 s; 16 MB of each kind took
+    16–19 times as long as 1 MB.
+  - Note: The reader buffer of base `load`, which M2.13's note names, is left for M3.2, as its
+    note says: the budget starts when `lex` reads the joined source, and no state has a source
+    limit to stop the buffer at until M3.2 gives each state one.
   - Depends: M1.11, M2.2
   - Do:
     - Add a budget of bytes to `Limits`, charge a fixed amount for each element of each list that
@@ -2368,6 +2398,12 @@ scripts within limits, and gets every standard library it grants.
     refusal as the memory limit's error (ADR-0042).
   - Note (from M3.26): A userdata counts 64 bytes and 16 for each user value. The host's Rust value
     isn't counted, as a Rust function's closure isn't, so a memory limit doesn't see it.
+  - Note (from M3.24): The budget is `Limits::memory` in `lunaferra-syntax`, and a refusal is
+    `lunaferra_syntax::Error::OverBudget { budget }`, from `lex`, `parse`, or `CompactTree::build`.
+    `compile_text` in `crates/vm/src/vm/load.rs` still reads with `Limits::default()`, a budget of
+    2,952,790,016 bytes, and reports a refusal as `Error::Syntax` with the syntax crate's message.
+    The reader buffer that base `load` joins in `read` of `crates/stdlib/src/base.rs` isn't counted
+    yet, as M2.13 noted: this task's source limit should stop it, or its memory limit count it.
   - Depends: M3.1, M3.24
   - Decide first: the owner accepts ADR-0014 (the VM is the sandbox), and decides whether pending
     finalizers and `<close>` variables run with a reserve after a limit stops a script, and under

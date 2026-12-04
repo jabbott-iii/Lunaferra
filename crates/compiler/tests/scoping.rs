@@ -268,8 +268,12 @@ fn agrees(chunk: &Func) -> Result<(), String> {
     let bytes = program.source.as_bytes();
     let lexed = lex(bytes, SourceId::new(0), Origin::String, &Limits::default())
         .map_err(|error| error.to_string())?;
-    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed))
-        .map_err(|error| format!("{error} in\n{}", program.source))?;
+    let tree = CompactTree::build(
+        bytes,
+        &lexed,
+        &parse(bytes, &lexed).expect("the source reads within the budget"),
+    )
+    .map_err(|error| format!("{error} in\n{}", program.source))?;
     let resolution =
         resolve(bytes, &lexed, &tree).map_err(|error| format!("{error} in\n{}", program.source))?;
     for (offset, expected, declared) in program.assignments {

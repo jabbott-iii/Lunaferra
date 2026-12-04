@@ -93,7 +93,7 @@ impl LineMap {
     /// Returns [`Error::SourceTooLong`] if `source` is longer than [`MAX_SOURCE_LEN`] bytes.
     pub fn new(source: &[u8]) -> Result<Self, Error> {
         let len = checked_len(source.len(), MAX_SOURCE_LEN)?;
-        Ok(Self::counting_from(source, 0, len))
+        Ok(Self::counting_from(source, 0, len, count_lines(source, 0)))
     }
 
     /// Builds the line map of `source`, whose length `len` [`checked_len`] gave, as
@@ -103,11 +103,19 @@ impl LineMap {
     /// PUC-Rio Lua 5.5.1 reads a file whose first line starts with `#` as if that line, up to
     /// its first `\n`, were empty, so a lone `\r` in it ends no line. The lexer builds the line
     /// map of such a file with `from` at that `\n`. `from` past the end counts no line breaks.
-    pub(crate) fn counting_from(source: &[u8], from: usize, len: u32) -> Self {
-        Self {
-            starts: line_starts(source, from, len),
-            len,
-        }
+    ///
+    /// `lines` must be what [`count_lines`] gives for `source` and `from`: the map holds exactly
+    /// that many line starts, so the lexer can charge them before they are allocated.
+    pub(crate) fn counting_from(source: &[u8], from: usize, len: u32, lines: usize) -> Self {
+        let mut starts = Vec::with_capacity(lines);
+        starts.push(0);
+        starts.extend(line_breaks(source, from, len));
+        Self { starts, len }
+    }
+
+    /// Returns the number of lines, which is the number of line starts the map holds.
+    pub(crate) fn line_count(&self) -> usize {
+        self.starts.len()
     }
 
     /// Returns the line and the column of the byte at `offset`, both counted from 1, with the
@@ -141,23 +149,30 @@ pub(crate) fn checked_len(len: usize, limit: u32) -> Result<u32, Error> {
     }
 }
 
-/// Returns the offset where each line of `source` starts, from line 1 at offset 0, counting
-/// only the line breaks that start at offset `from` or after it. `len` is the length of
-/// `source`.
-fn line_starts(source: &[u8], from: usize, len: u32) -> Vec<u32> {
-    let mut starts = vec![0];
+/// Returns the number of lines of `source`, counting only the line breaks that start at offset
+/// `from` or after it, as [`LineMap::counting_from`] counts them.
+pub(crate) fn count_lines(source: &[u8], from: usize) -> usize {
+    line_breaks(source, from, 0).count().saturating_add(1)
+}
+
+/// Returns the offset where each line of `source` after the first starts, counting only the line
+/// breaks that start at offset `from` or after it. `len` is the length of `source`, where a line
+/// that a line break at the end starts begins.
+fn line_breaks(source: &[u8], from: usize, len: u32) -> impl Iterator<Item = u32> {
     // The source comes first in the zip, so the offsets stop at the last byte's, which
     // `MAX_SOURCE_LEN` keeps within a `u32`.
     let mut bytes = source.iter().copied().zip(0_u32..).skip(from).peekable();
-    while let Some((byte, _)) = bytes.next() {
-        if let Some(partner) = partner(byte) {
-            // `\r\n` and `\n\r` end one line, because `inclinenumber` takes the other byte of
-            // the pair along, but `\n\n` and `\r\r` end two.
-            bytes.next_if(|&(next, _)| next == partner);
-            starts.push(bytes.peek().map_or(len, |&(_, offset)| offset));
+    std::iter::from_fn(move || {
+        while let Some((byte, _)) = bytes.next() {
+            if let Some(partner) = partner(byte) {
+                // `\r\n` and `\n\r` end one line, because `inclinenumber` takes the other byte
+                // of the pair along, but `\n\n` and `\r\r` end two.
+                bytes.next_if(|&(next, _)| next == partner);
+                return Some(bytes.peek().map_or(len, |&(_, offset)| offset));
+            }
         }
-    }
-    starts
+        None
+    })
 }
 
 /// Returns the byte that joins `byte` in a two-byte line break, if `byte` ends a line.

@@ -160,14 +160,18 @@ fn push_utf8(out: &mut Vec<u8>, value: u32) {
         out.push(low);
         return;
     }
-    let mut continuation = Vec::with_capacity(5);
+    // The continuation bytes, last first, in an array rather than a list of their own, so that
+    // an escape allocates nothing but the room the lexer has charged for in `out`.
+    let mut continuation = [0_u8; 5];
+    let mut count = 0;
     let mut rest = value;
     // The largest value that still fits in the first byte, which loses one bit for each
     // continuation byte.
     let mut first_max = 0x3F;
-    loop {
+    for slot in &mut continuation {
         let [low, ..] = rest.to_le_bytes();
-        continuation.push(0x80 | (low & 0x3F));
+        *slot = 0x80 | (low & 0x3F);
+        count += 1;
         rest >>= 6;
         first_max >>= 1;
         if rest <= first_max {
@@ -176,7 +180,7 @@ fn push_utf8(out: &mut Vec<u8>, value: u32) {
     }
     let [first, ..] = ((!first_max << 1) | rest).to_le_bytes();
     out.push(first);
-    out.extend(continuation.iter().rev());
+    out.extend(continuation.iter().take(count).rev());
 }
 
 /// Reads the up to three digits of `\ddd` from `at`, and returns their value and the offset

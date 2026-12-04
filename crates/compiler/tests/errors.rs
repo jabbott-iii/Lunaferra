@@ -10,8 +10,12 @@ fn error(source: &str) -> Error {
     let bytes = source.as_bytes();
     let lexed =
         lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
-    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed))
-        .expect("the source has no syntax error");
+    let tree = CompactTree::build(
+        bytes,
+        &lexed,
+        &parse(bytes, &lexed).expect("the source reads within the budget"),
+    )
+    .expect("the source has no syntax error");
     resolve(bytes, &lexed, &tree).expect_err("the source has a compile error")
 }
 
@@ -195,8 +199,12 @@ fn a_use_in_a_nested_function_comes_before_no_declaration() {
     let bytes = b"global function a() return b() end\nglobal function b() return a() end";
     let lexed =
         lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
-    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed))
-        .expect("the source has no syntax error");
+    let tree = CompactTree::build(
+        bytes,
+        &lexed,
+        &parse(bytes, &lexed).expect("the source reads within the budget"),
+    )
+    .expect("the source has no syntax error");
     assert!(resolve(bytes, &lexed, &tree).is_ok());
 }
 

@@ -52,8 +52,10 @@ impl Vm {
     /// Returns [`Error::Syntax`] with PUC-Rio's message for the source's first lexical, syntax, or
     /// compile error, such as `input:1: unexpected symbol near '='`, or `C stack overflow` for
     /// nesting too deep, which PUC-Rio writes with no chunk name or line, and with the lexer's
-    /// message for a source longer than the limit; [`Error::StaleHandle`] when `env` refers to no
-    /// live object; and [`Error::OutOfMemory`] when the system refuses an allocation.
+    /// message for a source longer than the limit or one whose reading would take more memory than
+    /// the budget of the default [`Limits`](lunaferra_syntax::Limits), until M3.2 reports that as
+    /// the memory limit's error; [`Error::StaleHandle`] when `env` refers to no live object; and
+    /// [`Error::OutOfMemory`] when the system refuses an allocation.
     pub fn load_text(
         &mut self,
         source: &[u8],
@@ -90,13 +92,16 @@ impl Vm {
 /// Returns the main prototype of `source`, a chunk named `chunk`, with the name in the debug
 /// information of each of its prototypes, or [`Error::Syntax`] with the message of its first error.
 fn compile_text(source: &[u8], chunk: &[u8]) -> Result<Prototype, Error> {
-    let lexed =
-        lex(source, SourceId::new(0), Origin::String, &Limits::default()).map_err(syntax)?;
-    let events = parse(source, &lexed);
+    // `lex` refuses a source longer than the limit, and `lex` and `parse` one whose reading would
+    // take more memory than the budget.
+    let (lexed, events) = lex(source, SourceId::new(0), Origin::String, &Limits::default())
+        .and_then(|lexed| parse(source, &lexed).map(|events| (lexed, events)))
+        .map_err(syntax)?;
     if let Some(first) = source_errors(&lexed, &events).first() {
         return Err(source_error(chunk, first));
     }
-    // A source with no error builds a tree, so the tree's error is the lexer's kind of error.
+    // A source with no error builds a tree, unless the budget refuses it, so the tree's error is
+    // one of the syntax crate's own, as the lexer's is.
     CompactTree::build(source, &lexed, &events)
         .map_err(syntax)
         .and_then(|tree| {

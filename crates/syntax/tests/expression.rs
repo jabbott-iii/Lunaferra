@@ -26,7 +26,7 @@ fn lexed(source: &[u8]) -> Lexed {
 /// Parses `source` and builds its tree, which the parser's events must always make.
 fn parsed(source: &[u8]) -> (SyntaxTree, Lexed, Vec<ParseError>) {
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let tree = SyntaxTree::build(source, &lexed, &events).expect("the events make a tree");
     let errors = events
         .into_iter()
@@ -43,7 +43,7 @@ fn parsed(source: &[u8]) -> (SyntaxTree, Lexed, Vec<ParseError>) {
 /// no error.
 fn first_error(source: &[u8]) -> String {
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     source_errors(&lexed, &events)
         .first()
         .map(|error| format!("input:{}: {error}", error.line()))

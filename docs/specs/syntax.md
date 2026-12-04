@@ -76,7 +76,7 @@ Built in M1.2 as described here:
 ```rust
 pub enum Origin { File, String }   // a file skips its byte order mark and `#` line
 pub fn lex(source: &[u8], id: SourceId, origin: Origin, limits: &Limits)
-    -> Result<Lexed, Error>;   // Error::SourceTooLong { len, limit }
+    -> Result<Lexed, Error>;   // Error::SourceTooLong { len, limit }, Error::OverBudget { budget }
 
 pub struct Lexed { /* tokens, trivia, errors, and the line map */ }
 impl Lexed {
@@ -177,10 +177,11 @@ node that is open, `Token` adds the source's next token to the node that is open
 closes it, and `Error` reports a syntax error.
 
 Built in M1.4 as described here, with the statements and the expressions that statements are built
-from; M1.5 added the rest of the expressions:
+from; M1.5 added the rest of the expressions, and M3.24 the `Result`, for a reading that passes its
+budget ([the memory of reading a source](#the-memory-of-reading-a-source)):
 
 ```rust
-pub fn parse(source: &[u8], lexed: &Lexed) -> Vec<Event>;
+pub fn parse(source: &[u8], lexed: &Lexed) -> Result<Vec<Event>, Error>;   // Error::OverBudget
 
 pub enum Event {
     Start(NodeKind),
@@ -337,23 +338,30 @@ error it gives is the one PUC-Rio reports, so `x = 1 0x` gives `malformed number
 
 ### Limits
 
-Reading a source is bounded twice, as [`sandbox.md`](sandbox.md#limits) asks (ADR-0041: 197 levels
-of nesting everywhere, and a host's limit on a source's length). Built in M1.8 as described here:
+Reading a source is bounded three times, as [`sandbox.md`](sandbox.md#limits) asks (ADR-0041: 197
+levels of nesting everywhere, and a host's limit on a source's length; ADR-0042: reading a source
+takes at most 176 bytes per byte, counted by a state's memory limit). Built in M1.8 as described
+here, with `memory` added in M3.24:
 
 ```rust
 pub const MAX_DEPTH: u32 = 197;   // levels of nesting, which no host can raise
 
 #[non_exhaustive]
-pub struct Limits { pub source_len: u32 }   // the longest source, in bytes
-impl Default for Limits { /* source_len: 16 MB, 16,777,216 bytes */ }
-impl Limits { pub const fn trusted() -> Limits; /* source_len: MAX_SOURCE_LEN */ }
+pub struct Limits {
+    pub source_len: u32,   // the longest source, in bytes
+    pub memory: u64,       // the most bytes that reading a source may hold at once, by its charges
+}
+impl Default for Limits { /* source_len: 16 MB, 16,777,216 bytes; memory: 176 bytes for each */ }
+impl Limits { pub const fn trusted() -> Limits; /* source_len: MAX_SOURCE_LEN; memory: u64::MAX */ }
 ```
 
 `lex` refuses a source longer than `limits.source_len` bytes, or than `MAX_SOURCE_LEN` when the
 limit is higher, with `Error::SourceTooLong { len, limit }`, before it reads a byte (the owner's
 choice, 2026-11-26, of a `Limits` argument over a second function). Reading a source also takes
-memory in proportion to its length, which a budget bounds, as
-[the memory of reading a source](#the-memory-of-reading-a-source) describes.
+memory in proportion to its length, which `limits.memory` bounds, as
+[the memory of reading a source](#the-memory-of-reading-a-source) describes. The default budget is
+176 bytes for each byte of the default source limit, 2,952,790,016 bytes (2.75 GiB), and
+`Limits::trusted()` sets none (the owner's choice, 2026-12-04).
 
 The parser counts levels of nesting where PUC-Rio Lua 5.5.1's `lparser.c` calls `enterlevel`, so
 each construct of Lua's syntax nests as deeply as it does there: one level for each statement,
@@ -401,9 +409,10 @@ at most 176 bytes of heap at its peak for each byte of source, measured on the x
 development machine (ADR-0042: reading a source takes at most 176 bytes per byte, counted by a
 state's memory limit). So 16 MB, the default source limit, takes at most 2.75 GiB. The peak comes
 at the end of a parse, when the tokens, the parser's own lists, and the events it returns are all
-held, or at the end of building the tree, when the tokens, the events, and the tree are. A state's
-memory limit doesn't count this memory yet. M3.24 adds a budget of bytes to `Limits`, and charges
-each of these lists against it.
+held, or at the end of building the tree, when the tokens, the events, and the tree are. Since
+M3.24, reading counts this memory against `limits.memory`, as
+[the budget](#the-budget-for-the-memory-of-reading-a-source) describes, and M3.2 makes a state's
+memory limit pass what the state has left as that budget.
 
 Built in M1.11. Each entry of the lists takes, on a 64-bit target:
 
@@ -449,6 +458,99 @@ tree's statements and expressions alone take 163 bytes per byte, so only a chang
 types, such as an `Event` of 2 bytes, would cut it much further. The budget leaves out the lossless
 tree: lexing, parsing, and building it takes 119 bytes per byte for
 dense code and 237 for `f{}`.
+
+#### The budget for the memory of reading a source
+
+`lex`, `parse`, and `CompactTree::build` count the memory of reading a source against
+`limits.memory`, a budget of bytes, and refuse the source with `Error::OverBudget { budget }` as
+soon as a charge would pass it. They count by a fixed charge for each element of each list that
+reading fills, not by what the allocator returns, so the same source counts the same bytes on
+every target, as ADR-0021 (bytes counted alike on all targets) counts the heap. A state's memory
+limit can then refuse a `load` before the host allocates past it, which M3.2 does by passing the
+bytes the state has left. Built in M3.24 as described here.
+
+Each charge is the size of what it stands for on a 64-bit target, which unit tests check there, and
+the build fails on any target where a type is larger than its charge:
+
+| Charge | Bytes | What it counts |
+| :- | -: | :- |
+| A byte | 1 | The short string being read, the text of each error's `near`, an unknown attribute's name, and the tree's names, strings, and f-strings' text |
+| A line start | 4 | The line map's starts, and the compact tree's copy of them |
+| A `Token` | 28 | The lexer's tokens |
+| A `Trivia` | 16 | The lexer's trivia |
+| A `LexError` | 48 | The lexer's errors |
+| An f-string's place | 40 | The lexer's stack of the f-strings, fields, and format specs it is inside |
+| A position | 8 | The parser's list of the tokens that hold a lexical error, and the builder's positions of an assignment's targets, while it counts the events |
+| The parser's own event | 8 | The parser's events, and those of an `if` that it keeps aside |
+| The parser's node | 16 | The parser's nodes |
+| A function's place | 8 | The parser's stack of the functions inside the main chunk that it is inside |
+| A `ParseError` | 64 | Each syntax error, behind its `Box`, and 8 for its place in the parser's list of errors |
+| A `NodeKind` | 1 | The kinds of the nodes that start at one event, which the parser writes together |
+| An `Event` | 16 | The events that `parse` returns |
+| The builder's open node | 40, or 24 | Its stack of the nodes that are open, and the one it counts the events with |
+| The builder's item | 24 | Its items |
+| A `StatId` or an `ExprId` | 4 | Its statements, and the tree's lists of statements and of expressions |
+| A part of the compact tree | 12–64 | Each other list of the tree: 60 for a `Stat`, 64 for an `Expr`, 52 for a `Function`, 20 for a `Name`, 40 for a `Target`, 24 for an `AttName`, 12 for a `Branch`, 28 for a `TableField`, 20 for a `Comparison`, and 32 for an `FStringPart` |
+
+A list is charged for its capacity, not its length, because the room it holds is memory taken. So
+each list grows by a rule of Lunaferra's own and reserves exactly the capacity the rule gives,
+with `Vec::reserve_exact`:
+
+- **Doubling**, to twice its capacity and to at least 4 elements, as the heap's buffers grow
+  ([`memory.md`](memory.md#charges-and-growth)): the lexer's lists and the parser's.
+- **By a quarter**, to its capacity plus a quarter of it plus 8 elements: the compact tree's lists,
+  and the builder's items and statements, so a list holds at most about a quarter more room than
+  it needs.
+- **Exactly**, to the length it must hold: the lists that a step reserves before it fills them,
+  which are the parser's events, 2 for each token, and nodes, 1 for each token, the events `parse`
+  returns, and the builder's reservations that it counts from the events.
+
+A list grows to more than its rule gives when one addition needs more, such as the bytes of a long
+string's value. Giving back a list's spare room, or freeing it, takes its charge off the count.
+
+The count is charged before each list grows, so a refusal comes before the allocation. A refusal
+sticks: once the count has refused a charge, it refuses every later one, so no list grows again.
+The lexer then reads no further token, and the parser moves to the end of the source, so each
+construct that is open finishes there at once. The compact tree's builder checks the count after
+each event, and the refusal comes before any error of that event's own, since a refused part can
+leave a node without a part it needs. Each of the three steps returns `Error::OverBudget` when it
+ends. The one charge that comes after its allocation is a syntax error's `near` text, which the
+parser counts once the error holds it, and which is at most one token.
+
+Each step starts from what the steps before it hold. `lex` starts from nothing, and `Lexed` keeps
+its charge and the budget it was lexed under. `parse` starts from that charge, and
+`CompactTree::build` from it and the charge of the events it is given, by their length and the
+errors they hold. So the parser and the builder read under the budget that the source was lexed
+under, and the peak that a budget must hold is the highest count of any step. The source's own
+bytes and the lossless tree aren't counted: the host holds the source, and only the tools build
+the lossless tree.
+
+`x = 1` shows the count: lexing peaks at 180 bytes, the line start, 4 tokens in a list of 4, and 2
+spaces of trivia in a list of 4, and keeps 148 once it gives back the trivia's spare room. Parsing
+peaks at 696, at its end, with the 18 events it returns, and building the tree at 1,072, so a
+budget of 1,071 refuses `x = 1` and one of 1,072 reads it. `crates/syntax/tests/budget.rs` works
+out each sum from the charges.
+
+Measured on 2026-12-04 by bisecting the budget, in a release build on the development machine,
+16 MB of each input above reads within the budget of 176 bytes per byte. Each charged peak, in
+bytes for each byte of source, is within one byte per byte of the heap's peak that M1.11 measured,
+because each charge is its type's size there and the lists grow much as they did then:
+
+| Input, repeated to 16 MB | Charged peak | Heap's peak |
+| :- | -: | -: |
+| Lines of `x = f(a, "s") + t.k[1] * 2` | 83.76 | 84 |
+| Lines of `x = = 1`, an error in each | 86.63 | 87 |
+| Lines of 195 parentheses around `1`, nested at the limit | 91.94 | 92 |
+| `(`, far past the limit | 60.00 | 60 |
+| `do `, far past the limit | 44.00 | 44 |
+| Lines of `x = f"a{b}{{c}}"` | 60.81 | 61 |
+| Lines of `x = [[s]] --[==[c]==]` | 25.45 | 26 |
+| `f{}` | 164.89 | 165 |
+| `f(a)` | 148.00 | 148 |
+| `a=b;` | 148.00 | 148 |
+| `1,` in one table | 146.00 | 146 |
+
+`f{}` comes closest to the budget, with 11 bytes per byte to spare.
 
 ## Lossless tree
 
@@ -694,7 +796,9 @@ node that doesn't hold the parts of its kind, in order and with every keyword an
 [Statement nodes](#statement-nodes) and [Expression nodes](#expression-nodes) list them,
 `Error::MalformedNode`, with the position of its `Start` event. An `Error` node is always
 malformed, and so is a root that isn't a chunk. So `build` accepts the events of every source
-`source_errors` finds no error in, and never panics on others.
+`source_errors` finds no error in, and never panics on others. It also refuses a tree whose
+reading would pass its budget, with `Error::OverBudget`
+([the budget](#the-budget-for-the-memory-of-reading-a-source)).
 
 The enums of the compact tree, `StatKind`, `ExprKind`, and the kinds of their parts, are
 exhaustive, unlike `NodeKind`, `TokenKind`, and the views of `ast` (the owner's choice,
@@ -794,6 +898,11 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
     source, wherever the syntax is Lua's.
 12. `lex` refuses a source one byte longer than its limit, before it reads a byte, and accepts one
     at the limit.
+13. Reading a source charges each element of each list it fills no less than the element's size,
+    and a source's peak charge is the sum of the charges it holds at once. Every budget below that
+    peak refuses the source with `Error::OverBudget`, and a budget at the peak reads it with the
+    same events and tree as no budget. 16 MB of each kind of input that `hostile_syntax.rs` times
+    reads within 176 bytes for each byte of source.
 
 ## Tests
 
@@ -802,11 +911,12 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   [`04-quality.md`](../04-quality.md#lunaferra-fuzz) describes. The lexer target checks that the
   spans of the tokens and trivia cover the input in order, with no gap and no overlap, lexed both
   as a string and as a file, and the parser target that the lossless tree gives back the input.
-  `crates/syntax/tests/hostile_syntax.rs` checks that the time to lex and parse grows in proportion
-  to the size, from 1 MB to 16 MB, the default source limit, for seven kinds of input: ordinary
-  code, a broken line repeated, nesting at the limit, parentheses and blocks far past it,
-  f-strings, and long strings and comments. The 16 MB input must finish within 64 times the 1 MB
-  input's time: linear parsing takes about 16 times, and quadratic parsing 256 times. The same
+  `crates/syntax/tests/hostile_syntax.rs` checks that the time to read a source, to lex and parse
+  it and build its compact tree when it has no error, grows in proportion to the size, from 1 MB to
+  16 MB, the default source limit, for seven kinds of input: ordinary code, a broken line repeated,
+  nesting at the limit, parentheses and blocks far past it, f-strings, and long strings and
+  comments. The 16 MB input must finish within 64 times the 1 MB input's time: linear parsing
+  takes about 16 times, and quadratic parsing 256 times. The same
   file also parses a 16 MB source of few tokens, and each construct nested 25,000 levels
   deep, and checks each tree's round trip. `crates/syntax/tests/lexer.rs` also checks the lexer's
   half of invariant 1: a property test writes out the tokens and trivia of 5,000 generated
@@ -872,6 +982,17 @@ does, and `ParseError::line` gives the line, both as PUC-Rio's `lparser.c` and `
   and refuses a source longer than `MAX_SOURCE_LEN` under a higher limit. Each source of 4 GB in the
   tests is a file whose `#` line is all of it, so a lexer that failed to refuse it would read one
   skipped line, not exhaust memory.
+- Invariant 13: the build checks each charge against its type's size, and unit tests in
+  `crates/syntax/src/budget.rs`, `lexer.rs`, `parser.rs`, and `compact/build.rs` check that each
+  charge is its type's size on a 64-bit target. `crates/syntax/tests/budget.rs` checks the peak of
+  each step of reading `x = 1`, worked out by hand from the charges, and that a budget one byte
+  below each peak refuses the source in that step. It reads 26 short sources, which use each part
+  of the syntax, each kind of escape, and lexical and syntax errors with their `near` text, under
+  every budget from 0 to the peak, and checks that each budget below the peak is refused with
+  `Error::OverBudget` and that the peak reads the source as no budget does. It finds the peak of
+  256 generated programs by bisection, and checks the same at the peak, one byte below it, and
+  eight budgets spread below it. `hostile_syntax.rs` reads each 16 MB input of the timing test
+  under a budget of 176 bytes for each of its bytes.
 - Invariant 8: unit tests in `crates/syntax/src/lexer/numeral.rs` compare 19 hexadecimal floats
   near the limits and ties of rounding with the bits PUC-Rio Lua 5.5.1 gave them, read back 2,000
   floats written exactly in hexadecimal, and compare 2,000 more of 65 to 128 bits, half of them

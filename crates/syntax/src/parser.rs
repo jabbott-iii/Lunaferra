@@ -56,8 +56,11 @@ pub use error::{ParseError, ParseErrorKind};
 
 use std::num::NonZeroUsize;
 
+use crate::budget::{
+    Charged, Growth, Meter, error_charge, extend, make_room, push, release, shrink,
+};
 use crate::source_error::token_of;
-use crate::{Event, LexErrorKind, Lexed, MAX_DEPTH, Near, NodeKind, Span, Token, TokenKind};
+use crate::{Error, Event, LexErrorKind, Lexed, MAX_DEPTH, Near, NodeKind, Span, Token, TokenKind};
 
 /// Reads the tokens of `source`, which `lexed` holds, and returns the events of its tree.
 ///
@@ -77,6 +80,14 @@ use crate::{Event, LexErrorKind, Lexed, MAX_DEPTH, Near, NodeKind, Span, Token, 
 /// syntactic, is the one it reports. [`source_errors`](crate::source_errors) puts the two kinds
 /// in the order PUC-Rio would meet them.
 ///
+/// # Errors
+///
+/// Returns [`Error::OverBudget`] if the parser's lists, the events it returns, and what `lexed`
+/// holds would hold more than the budget of the [`Limits`](crate::Limits) that `lexed` was lexed
+/// under, by the budget's charges. The parser stops as soon as a charge would pass the budget,
+/// before it allocates, except for the text of an error's `near`, which is charged once it is
+/// made and is at most one token long.
+///
 /// # Examples
 ///
 /// ```
@@ -85,13 +96,13 @@ use crate::{Event, LexErrorKind, Lexed, MAX_DEPTH, Near, NodeKind, Span, Token, 
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let source = b"local x = 1\nif x then print(x) end\n";
 /// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-/// let events = parse(source, &lexed);
+/// let events = parse(source, &lexed)?;
 /// let tree = SyntaxTree::build(source, &lexed, &events)?;
 /// assert_eq!(tree.root().text(), source);
 ///
 /// let broken = b"if x then\nprint(x\nend\ny = = 1\n";
 /// let lexed = lex(broken, SourceId::new(1), Origin::String, &Limits::default())?;
-/// let errors: Vec<String> = parse(broken, &lexed)
+/// let errors: Vec<String> = parse(broken, &lexed)?
 ///     .iter()
 ///     .filter_map(|event| match event {
 ///         Event::Error(error) => Some(format!("{}: {error}", error.line)),
@@ -108,8 +119,7 @@ use crate::{Event, LexErrorKind, Lexed, MAX_DEPTH, Near, NodeKind, Span, Token, 
 /// # Ok(())
 /// # }
 /// ```
-#[must_use]
-pub fn parse(source: &[u8], lexed: &Lexed) -> Vec<Event> {
+pub fn parse(source: &[u8], lexed: &Lexed) -> Result<Vec<Event>, Error> {
     let mut parser = Parser::new(source, lexed);
     parser.chunk();
     parser.into_events()
@@ -146,8 +156,11 @@ struct Parser<'s> {
     /// The errors reported, in the order reported, which the [`Raw`] events of errors refer to.
     /// [`Parser::into_events`] moves each into its event.
     errors: Vec<Option<Box<ParseError>>>,
-    /// One entry for each function the parser is inside, the innermost last. The first is the
-    /// main chunk's.
+    /// The main chunk's entry: it is a vararg function, with the loops that hold the current
+    /// token outside any function inside it.
+    main: Function,
+    /// One entry for each function inside the main chunk that the parser is inside, the
+    /// innermost last.
     functions: Vec<Function>,
     /// The `if` statement that starts with the `if` and the condition read last after an
     /// expression, until the statement that holds the expression is finished.
@@ -158,6 +171,9 @@ struct Parser<'s> {
     /// limit since, so that one nesting too deep gets one error, not one for each statement or
     /// operand past the limit.
     too_deep: bool,
+    /// The charges of what `lexed` holds and of the lists above, against the budget. Once it
+    /// refuses a charge, the parser stops: see [`Parser::stop`].
+    meter: Meter,
 }
 
 /// The start of an `if` statement that the parser read after an expression, as the start of a
@@ -264,6 +280,18 @@ struct Node {
     written: bool,
 }
 
+impl Charged for Raw {
+    const CHARGE: u64 = 8;
+}
+
+impl Charged for Node {
+    const CHARGE: u64 = 16;
+}
+
+impl Charged for Function {
+    const CHARGE: u64 = 8;
+}
+
 /// A node that is started but not completed.
 #[must_use = "a started node must be completed or abandoned"]
 #[derive(Debug)]
@@ -339,14 +367,24 @@ const fn closes(kind: TokenKind) -> bool {
 }
 
 impl<'s> Parser<'s> {
+    /// Returns a parser at the start of `source`, with its lists reserved: room for twice as many
+    /// events as tokens, and as many nodes. When the budget refuses them, the parser has stopped
+    /// before it starts.
     fn new(source: &'s [u8], lexed: &'s Lexed) -> Self {
+        let mut meter = Meter::new(lexed.charge(), lexed.budget());
         let tokens = lexed.tokens();
         let eof = tokens.len().saturating_sub(1);
-        let mut lexical: Vec<usize> = lexed
-            .errors()
-            .iter()
-            .map(|error| token_of(tokens, error))
-            .collect();
+        let mut lexical = Vec::new();
+        make_room(
+            &mut lexical,
+            lexed.errors().len(),
+            Growth::Exact,
+            &mut meter,
+        );
+        // The list has room for every error's position, or for none when the budget refused it.
+        let room = lexical.capacity();
+        let positions = lexed.errors().iter().map(|error| token_of(tokens, error));
+        lexical.extend(positions.take(room));
         // What an unfinished string or comment at the end swallowed can't be found missing.
         let end = tokens.get(eof).map_or(0, |token| token.span.start);
         let swallows_rest = lexed.errors().iter().any(|error| {
@@ -359,29 +397,41 @@ impl<'s> Parser<'s> {
             unfinished && error.span.end >= end
         });
         if swallows_rest {
-            lexical.push(eof);
+            push(&mut lexical, eof, Growth::Double, &mut meter);
         }
         lexical.sort_unstable();
         lexical.dedup();
+        let mut events = Vec::new();
+        make_room(
+            &mut events,
+            tokens.len().saturating_mul(2),
+            Growth::Exact,
+            &mut meter,
+        );
+        let mut nodes = Vec::new();
+        make_room(&mut nodes, tokens.len(), Growth::Exact, &mut meter);
+        let pos = if meter.is_over() { eof } else { 0 };
         Self {
             source,
             lexed,
-            pos: 0,
+            pos,
             eof,
             lexical,
             unwinding: false,
             recovered_at: None,
             in_brackets: false,
-            events: Vec::with_capacity(tokens.len().saturating_mul(2)),
-            nodes: Vec::with_capacity(tokens.len()),
+            events,
+            nodes,
             errors: Vec::new(),
-            functions: vec![Function {
+            main: Function {
                 vararg: true,
                 loops: 0,
-            }],
+            },
+            functions: Vec::new(),
             pending_if: None,
             depth: 0,
             too_deep: false,
+            meter,
         }
     }
 
@@ -404,7 +454,7 @@ impl<'s> Parser<'s> {
             self.error_skipping(ParseErrorKind::Expected(TokenKind::Eof));
         }
         self.complete(block, NodeKind::Block);
-        self.events.push(Raw::token(self.eof));
+        self.push_event(Raw::token(self.eof));
         self.complete(chunk, NodeKind::Chunk);
     }
 
@@ -465,7 +515,7 @@ impl<'s> Parser<'s> {
     /// The grammar calls it only once the current token has matched a kind other than
     /// [`TokenKind::Eof`], so it never adds the `Eof` token, which only the chunk holds.
     fn bump(&mut self) {
-        self.events.push(Raw::token(self.pos));
+        self.push_event(Raw::token(self.pos));
         self.pos = self.pos.saturating_add(1);
     }
 
@@ -521,14 +571,32 @@ impl<'s> Parser<'s> {
 
     /// Returns the innermost function the parser is inside.
     fn function(&self) -> Function {
-        // The main chunk's entry is never removed.
-        self.functions[self.functions.len().saturating_sub(1)]
+        self.functions.last().copied().unwrap_or(self.main)
     }
 
-    /// Returns the innermost function's entry, to change it.
-    fn function_mut(&mut self) -> &mut Function {
-        let last = self.functions.len().saturating_sub(1);
-        &mut self.functions[last]
+    /// Enters a function, which is a vararg function when `vararg` says so, and returns whether
+    /// its entry was added, which [`Parser::leave_function`] needs: the budget may refuse it.
+    fn enter_function(&mut self, vararg: bool) -> bool {
+        let function = Function { vararg, loops: 0 };
+        push(
+            &mut self.functions,
+            function,
+            Growth::Double,
+            &mut self.meter,
+        )
+    }
+
+    /// Leaves the function that [`Parser::enter_function`] entered, if its entry was added.
+    fn leave_function(&mut self, entered: bool) {
+        let len = self.functions.len().saturating_sub(usize::from(entered));
+        self.functions.truncate(len);
+    }
+
+    /// Changes the number of loops of the innermost function that hold the current token to what
+    /// `change` gives for it.
+    fn count_loops(&mut self, change: impl FnOnce(u32) -> u32) {
+        let function = self.functions.last_mut().unwrap_or(&mut self.main);
+        function.loops = change(function.loops);
     }
 
     // Markers.
@@ -536,13 +604,17 @@ impl<'s> Parser<'s> {
     /// Starts a node, whose kind [`Parser::complete`] gives.
     fn start(&mut self) -> Marker {
         let node = self.nodes.len();
-        self.nodes.push(Node {
+        let added = Node {
             kind: None,
             parent: None,
             wraps: false,
             written: false,
-        });
-        self.events.push(Raw::start(node));
+        };
+        if push(&mut self.nodes, added, Growth::Double, &mut self.meter) {
+            self.push_event(Raw::start(node));
+        } else {
+            self.stop();
+        }
         Marker(node)
     }
 
@@ -565,15 +637,18 @@ impl<'s> Parser<'s> {
             Lacking::IfUnwinding => self.unwinding,
             Lacking::IfEmpty => true,
         };
-        // Every marker comes from `start`, which pushed its node.
-        let node = &mut self.nodes[marker.0];
+        // Every marker comes from `start`, which pushed its node, unless the budget refused it,
+        // and the parser has stopped.
+        let Some(node) = self.nodes.get_mut(marker.0) else {
+            return done;
+        };
         let empty = self.events.last() == Some(&Raw::start(marker.0));
         if lacking && empty && !node.wraps {
             self.events.pop();
             return done;
         }
         node.kind = Some(kind);
-        self.events.push(Raw::FINISH);
+        self.push_event(Raw::FINISH);
         done
     }
 
@@ -587,10 +662,15 @@ impl<'s> Parser<'s> {
     /// Starts a node before `done`, a node already completed, so that the new node holds it.
     fn precede(&mut self, done: Done) -> Marker {
         let marker = self.start();
-        // `done` comes from `complete`, and `marker` from `start`, so their nodes exist, and the
-        // new node, started after the root, isn't at position zero.
-        self.nodes[done.node].parent = NonZeroUsize::new(marker.0);
-        self.nodes[marker.0].wraps = true;
+        // `done` comes from `complete`, and `marker` from `start`, so their nodes exist, unless the
+        // budget refused one, and the parser has stopped. The new node, started after the root,
+        // isn't at position zero.
+        if let Some(node) = self.nodes.get_mut(done.node) {
+            node.parent = NonZeroUsize::new(marker.0);
+        }
+        if let Some(node) = self.nodes.get_mut(marker.0) {
+            node.wraps = true;
+        }
         marker
     }
 
@@ -680,8 +760,19 @@ impl<'s> Parser<'s> {
 
     /// Reports `error` at this point of the events.
     fn push_error(&mut self, error: ParseError) {
-        self.events.push(Raw::error(self.errors.len()));
-        self.errors.push(Some(Box::new(error)));
+        let at = self.errors.len();
+        let held = self.meter.charge(error_charge(&error))
+            && push(
+                &mut self.errors,
+                Some(Box::new(error)),
+                Growth::Double,
+                &mut self.meter,
+            );
+        if held {
+            self.push_event(Raw::error(at));
+        } else {
+            self.stop();
+        }
     }
 
     /// Returns whether the token at `pos` holds a lexical error, which the lexer has reported.
@@ -734,8 +825,7 @@ impl<'s> Parser<'s> {
         if reported || stop > self.pos {
             let skipped = self.start();
             while self.pos < stop {
-                self.events.push(Raw::token(self.pos));
-                self.pos = self.pos.saturating_add(1);
+                self.bump();
             }
             self.complete(skipped, NodeKind::Error);
         }
@@ -824,24 +914,57 @@ impl<'s> Parser<'s> {
 
     // The events.
 
+    /// Adds `raw` to the events, or stops the parser when the budget refuses it.
+    fn push_event(&mut self, raw: Raw) {
+        if !push(&mut self.events, raw, Growth::Double, &mut self.meter) {
+            self.stop();
+        }
+    }
+
+    /// Stops the parser once the budget has refused a charge: the cursor moves to the end of the
+    /// source, so each construct that is open finishes as it would there, and the parse ends at
+    /// once. The meter refuses every later charge, so nothing more is added to any list, and
+    /// [`Parser::into_events`] returns [`Error::OverBudget`].
+    fn stop(&mut self) {
+        self.pos = self.eof;
+    }
+
     /// Turns the parser's events into [`Event`]s, writing each node's `Start` where its first
-    /// child, or the first node it precedes, starts.
-    fn into_events(self) -> Vec<Event> {
+    /// child, or the first node it precedes, starts, or returns [`Error::OverBudget`] if the
+    /// budget refused a charge.
+    fn into_events(self) -> Result<Vec<Event>, Error> {
         let Self {
             lexed,
             mut events,
             mut nodes,
             mut errors,
+            lexical,
+            functions,
+            mut meter,
             ..
         } = self;
+        meter.check()?;
+        // No `if` that an expression left pending is held here: the block that read the
+        // expression's statement reads the `if` statement next, before its list of statements ends.
+        release(lexical, &mut meter);
+        release(functions, &mut meter);
         // The lists grew by doubling. Giving back their spare room before the events are copied
         // keeps the peak of a parse within ADR-0042's budget.
-        events.shrink_to_fit();
-        nodes.shrink_to_fit();
+        shrink(&mut events, &mut meter);
+        shrink(&mut nodes, &mut meter);
+        // Each node completed has one `Start`, written once, and each other event one event.
+        let count = events
+            .iter()
+            .filter(|event| match event.kind() {
+                RawKind::Start(node) => nodes.get(node).is_some_and(|node| node.kind.is_some()),
+                RawKind::Token(_) | RawKind::Finish | RawKind::Error(_) => true,
+            })
+            .count();
+        let mut out = Vec::new();
+        make_room(&mut out, count, Growth::Exact, &mut meter);
         let tokens = lexed.tokens();
-        let mut out = Vec::with_capacity(events.len());
         let mut kinds = Vec::new();
-        for event in events {
+        for &event in &events {
             match event.kind() {
                 RawKind::Start(first) => {
                     // The node, then each node started around it, innermost first.
@@ -851,23 +974,34 @@ impl<'s> Parser<'s> {
                             break;
                         }
                         node.written = true;
-                        kinds.extend(node.kind);
+                        if let Some(kind) = node.kind {
+                            push(&mut kinds, kind, Growth::Double, &mut meter);
+                        }
                         next = node.parent.map(NonZeroUsize::get);
                     }
-                    out.extend(kinds.drain(..).rev().map(Event::Start));
+                    let starts = kinds.drain(..).rev().map(Event::Start);
+                    extend(&mut out, starts, Growth::Double, &mut meter);
                 }
                 RawKind::Token(at) => {
                     let token = tokens[at];
-                    out.push(Event::Token(token.kind, token.span));
+                    let event = Event::Token(token.kind, token.span);
+                    push(&mut out, event, Growth::Double, &mut meter);
                 }
-                RawKind::Finish => out.push(Event::Finish),
+                RawKind::Finish => {
+                    push(&mut out, Event::Finish, Growth::Double, &mut meter);
+                }
                 // Each error has one event, so its entry still holds it.
                 RawKind::Error(at) => {
-                    out.extend(errors.get_mut(at).and_then(Option::take).map(Event::Error));
+                    let error = errors.get_mut(at).and_then(Option::take).map(Event::Error);
+                    extend(&mut out, error, Growth::Double, &mut meter);
                 }
             }
         }
-        out
+        meter.check()?;
+        // The count above is exact, so this gives back nothing; it keeps the events that
+        // `CompactTree::build` charges by their length exactly that long.
+        shrink(&mut out, &mut meter);
+        Ok(out)
     }
 }
 
@@ -899,5 +1033,15 @@ mod tests {
         assert_eq!(size_of::<Node>(), 16);
         assert_eq!(size_of::<Event>(), 16);
         assert_eq!(size_of::<Token>(), 28);
+    }
+
+    // The syntax spec's table of charges gives each as its type's size on a 64-bit target.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn charges_each_element_of_its_own_lists_its_size_on_a_64_bit_target() {
+        use crate::budget::Charged;
+        assert_eq!(size_of::<Raw>() as u64, Raw::CHARGE);
+        assert_eq!(size_of::<Node>() as u64, Node::CHARGE);
+        assert_eq!(size_of::<Function>() as u64, Function::CHARGE);
     }
 }

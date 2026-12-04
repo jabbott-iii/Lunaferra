@@ -16,7 +16,10 @@ fn lexed(source: &[u8]) -> Lexed {
 /// Returns the diagnostics of `source`.
 fn diagnosed(source: &[u8]) -> Vec<Diagnostic> {
     let lexed = lexed(source);
-    diagnostics(&lexed, &parse(source, &lexed))
+    diagnostics(
+        &lexed,
+        &parse(source, &lexed).expect("the source reads within the budget"),
+    )
 }
 
 /// Returns the span of `start..end` in the tests' source.
@@ -211,7 +214,7 @@ fn puts_a_lexical_error_before_a_syntax_error_at_the_same_token() {
     // checks the attribute.
     let source = b"local x <foo> 0x";
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let errors = source_errors(&lexed, &events);
     assert!(matches!(
         errors.as_slice(),
@@ -226,7 +229,7 @@ fn puts_a_lexical_error_before_a_syntax_error_at_the_same_token() {
     // A syntax error at an earlier token comes first.
     let earlier = b"x = = 0x";
     let earlier_lexed = crate::lexed(earlier);
-    let events = parse(earlier, &earlier_lexed);
+    let events = parse(earlier, &earlier_lexed).expect("the source reads within the budget");
     let messages: Vec<String> = source_errors(&earlier_lexed, &events)
         .iter()
         .map(ToString::to_string)
@@ -241,7 +244,7 @@ fn puts_a_lexical_error_before_a_syntax_error_at_the_same_token() {
 fn gives_each_source_errors_message_line_span_and_diagnostic() {
     let source = b"x = 1\n'\xFF' --[[";
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let errors = source_errors(&lexed, &events);
     let [syntax, lexical] = errors.as_slice() else {
         panic!("two errors: {errors:?}");

@@ -21,10 +21,10 @@
 
 use lunaferra_bytecode::{Constant, Instruction, Prototype, UpvalueDesc};
 use lunaferra_compiler::compile;
-use lunaferra_syntax::{CompactTree, Origin, parse};
+use lunaferra_syntax::{CompactTree, Origin};
 use lunaferra_vm::{Error, Value, Vm};
 
-use crate::syntax::{check, length, lexed};
+use crate::syntax::{check, length, lexed, parsed};
 
 /// The name of the chunk that the target loads each input as.
 const CHUNK: &[u8] = b"=fuzz";
@@ -39,7 +39,7 @@ pub(crate) fn compiler(input: &[u8]) {
         return;
     };
     let len = length(input);
-    let events = parse(input, &lexed);
+    let events = parsed(input, &lexed);
     let compiled = CompactTree::build(input, &lexed, &events)
         .ok()
         .map(|tree| compile(input, &lexed, &tree));
@@ -572,7 +572,7 @@ mod tests {
     fn compiled(source: &str) -> Prototype {
         let bytes = source.as_bytes();
         let lexed = lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).unwrap();
-        let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).unwrap();
+        let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed).unwrap()).unwrap();
         compile(bytes, &lexed, &tree).unwrap()
     }
 

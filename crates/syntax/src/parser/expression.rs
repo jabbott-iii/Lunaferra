@@ -8,7 +8,8 @@
 //! After an operand, Lua's `..`, `~=`, and binary `~` get a message that names the operator to
 //! write instead.
 
-use super::{Done, Marker, ParseErrorKind, Parser, PendingIf, Skip};
+use super::{Done, Marker, ParseErrorKind, Parser, PendingIf, Raw, Skip};
+use crate::budget::charge_of;
 use crate::{NodeKind, TokenKind};
 
 use NodeKind as N;
@@ -116,6 +117,15 @@ impl Parser<'_> {
     /// Moves the events from `mark` on, an `if` that ends on `line` and its condition, whose node
     /// is `condition`, to [`Parser::pending_if`], for the `if` statement they start.
     fn defer_if(&mut self, mark: usize, line: u32, condition: Option<Done>) {
+        // The events from `mark` on move to a list of their own, exactly as long.
+        let mark = mark.min(self.events.len());
+        if !self
+            .meter
+            .charge(charge_of::<Raw>(self.events.len() - mark))
+        {
+            self.stop();
+            return;
+        }
         let events = self.events.split_off(mark);
         self.pending_if = Some(PendingIf {
             events,

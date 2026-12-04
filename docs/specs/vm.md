@@ -336,7 +336,10 @@ settled what the design left open:
   message for its first error: `input:1: unexpected symbol near '='`, the chunk named as
   `luaO_chunkid` writes it, or `C stack overflow` alone for nesting too deep. The VM depends on the
   two crates for this; base `load` and the embedding API's `Lua::load` use it (ADR-0054). It reads a
-  source with the default limits until M3.2 gives the state its own.
+  source with the default limits until M3.2 gives the state its own: 16 MB of source, and a budget
+  of 2,952,790,016 bytes for the memory of reading it, whose refusal is `Error::Syntax` with the
+  syntax crate's message
+  ([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)).
 - **The registry and the sinks.** `Vm::registry` makes a table the first time it is asked for and
   holds it until the state is dropped, as PUC-Rio's registry holds the standard library's own
   values. `Vm::set_output_sink` sets where `print` writes, in the pieces it writes, and a state

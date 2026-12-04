@@ -35,7 +35,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let source = b"if c then x = 1 else x = 2 end\nprint(x)\n";
 //! let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-//! let tree = CompactTree::build(source, &lexed, &parse(source, &lexed))?;
+//! let tree = CompactTree::build(source, &lexed, &parse(source, &lexed)?)?;
 //! let resolution = resolve(source, &lexed, &tree)?;
 //!
 //! // `x` is a local of the whole chunk, which both branches assign.
@@ -136,7 +136,7 @@ pub fn resolve(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Resol
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let source = b"return 2 ** 10, f(x)";
 /// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-/// let tree = CompactTree::build(source, &lexed, &parse(source, &lexed))?;
+/// let tree = CompactTree::build(source, &lexed, &parse(source, &lexed)?)?;
 /// let chunk = compile(source, &lexed, &tree)?;
 ///
 /// // `2 ** 10` folds to the integer 1024, and the call keeps every result it gives.

@@ -15,7 +15,8 @@ mod numeral;
 pub use error::{LexError, LexErrorKind, Near};
 pub use numeral::{Number, numeral_value};
 
-use crate::source::checked_len;
+use crate::budget::{Charged, Growth, Meter, charge_of, make_room, push, release, shrink};
+use crate::source::{checked_len, count_lines};
 use crate::{
     Error, Limits, LineMap, MAX_SOURCE_LEN, SourceId, Span, Token, TokenKind, Trivia, TriviaKind,
 };
@@ -23,6 +24,9 @@ use escape::{
     Bracket, closes, find_close, line_break_end, long_body_start, open_bracket, read_escape,
 };
 use numeral::numeral_end;
+
+/// The most bytes that one escape sequence stands for: six, for `\u{7FFFFFFF}`.
+const MAX_ESCAPE_LEN: usize = 6;
 
 /// Where a source comes from, which decides whether the lexer skips its first bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,6 +52,11 @@ pub struct Lexed {
     trivia: Vec<Trivia>,
     errors: Vec<LexError>,
     lines: LineMap,
+    /// The bytes that the lists above count, by the budget's charges.
+    charge: u64,
+    /// The budget the source was read under, which the parser and the compact tree's builder
+    /// read it on under too.
+    budget: u64,
 }
 
 impl Lexed {
@@ -93,6 +102,18 @@ impl Lexed {
         &self.lines
     }
 
+    /// Returns the bytes that the tokens, trivia, errors, and line map count, by the budget's
+    /// charges, which the later steps of reading the source start from.
+    pub(crate) const fn charge(&self) -> u64 {
+        self.charge
+    }
+
+    /// Returns the budget for the memory of reading the source, from the [`Limits`] it was
+    /// lexed under.
+    pub(crate) const fn budget(&self) -> u64 {
+        self.budget
+    }
+
     fn trivia_in(&self, (start, end): (u32, u32)) -> &[Trivia] {
         self.trivia.get(index(start)..index(end)).unwrap_or(&[])
     }
@@ -109,6 +130,10 @@ impl Lexed {
 /// Returns [`Error::SourceTooLong`] if `source` is longer than `limits.source_len` bytes, or
 /// than [`MAX_SOURCE_LEN`] when the limit is higher. The lexer checks the length before it reads
 /// a byte.
+///
+/// Returns [`Error::OverBudget`] if the lists of tokens, trivia, errors, and line starts would
+/// hold more than `limits.memory` bytes at once, by the budget's charges. The lexer stops as soon
+/// as a charge would pass the budget, before it allocates.
 ///
 /// # Examples
 ///
@@ -133,7 +158,11 @@ pub fn lex(source: &[u8], id: SourceId, origin: Origin, limits: &Limits) -> Resu
         Origin::File => file_prefix(source),
         Origin::String => (0, 0),
     };
-    let lines = LineMap::counting_from(source, first_line, len);
+    let mut meter = Meter::new(0, limits.memory);
+    let line_count = count_lines(source, first_line);
+    meter.charge(charge_of::<u32>(line_count));
+    meter.check()?;
+    let lines = LineMap::counting_from(source, first_line, len, line_count);
     let mut lexer = Lexer {
         source,
         id,
@@ -146,19 +175,35 @@ pub fn lex(source: &[u8], id: SourceId, origin: Origin, limits: &Limits) -> Resu
         leading_start: 0,
         stretch_start: 0,
         buffer: Vec::new(),
+        meter,
     };
     lexer.skip_prefix(mark, first_line);
     lexer.run();
+    let Lexer {
+        mut tokens,
+        mut trivia,
+        errors,
+        lines,
+        nest,
+        buffer,
+        mut meter,
+        ..
+    } = lexer;
+    meter.check()?;
+    release(nest, &mut meter);
+    release(buffer, &mut meter);
     // The lists grew by doubling, so they may hold almost twice the room they need. Giving it back
     // keeps the peak of reading a source within its budget (ADR-0042: reading a source takes at
     // most 176 bytes per byte).
-    lexer.tokens.shrink_to_fit();
-    lexer.trivia.shrink_to_fit();
+    shrink(&mut tokens, &mut meter);
+    shrink(&mut trivia, &mut meter);
     Ok(Lexed {
-        tokens: lexer.tokens,
-        trivia: lexer.trivia,
-        errors: lexer.errors,
-        lines: lexer.lines,
+        tokens,
+        trivia,
+        errors,
+        lines,
+        charge: meter.bytes(),
+        budget: meter.budget(),
     })
 }
 
@@ -304,6 +349,20 @@ pub(crate) fn index(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// Returns the text of an error's `near`: `head`, then `tail`, in a list of exactly their length,
+/// charged to `meter` before it is made. When the meter refuses, the error goes unread with the
+/// rest of the source, so its text is left empty.
+fn text_near(meter: &mut Meter, head: &[u8], tail: &[u8]) -> Near {
+    let len = head.len().saturating_add(tail.len());
+    if !meter.charge(charge_of::<u8>(len)) {
+        return Near::Text(Vec::new());
+    }
+    let mut text = Vec::with_capacity(len);
+    text.extend_from_slice(head);
+    text.extend_from_slice(tail);
+    Near::Text(text)
+}
+
 /// The f-string that a stretch of text, a field, or a spec belongs to.
 #[derive(Clone, Copy, Debug)]
 struct FString {
@@ -373,6 +432,12 @@ struct Lexer<'s> {
     /// The bytes of the short string being read, as PUC-Rio's lexer keeps them for its
     /// messages: the opening quote, then what each byte and escape so far stands for.
     buffer: Vec<u8>,
+    /// The charges of the lists above, against the budget.
+    meter: Meter,
+}
+
+impl Charged for Frame {
+    const CHARGE: u64 = 40;
 }
 
 impl Lexer<'_> {
@@ -388,9 +453,10 @@ impl Lexer<'_> {
         self.pos = first_line;
     }
 
-    /// Reads the whole source.
+    /// Reads the whole source, or as much as the budget allows: once the meter refuses a charge,
+    /// the lexer reads no further token.
     fn run(&mut self) {
-        loop {
+        while !self.meter.is_over() {
             match self.nest.last().copied() {
                 Some(Frame::Text(fstring)) => self.stretch(Part::Text, fstring),
                 Some(Frame::Spec(fstring)) => self.stretch(Part::Spec, fstring),
@@ -442,7 +508,12 @@ impl Lexer<'_> {
             // spec `:>8`, as in Python.
             b':' if !self.method_call_follows() => {
                 self.pos = start.saturating_add(1);
-                self.nest.push(Frame::Spec(fstring));
+                push(
+                    &mut self.nest,
+                    Frame::Spec(fstring),
+                    Growth::Double,
+                    &mut self.meter,
+                );
                 self.stretch_start = start;
                 Some(TokenKind::FStringSpec)
             }
@@ -569,13 +640,14 @@ impl Lexer<'_> {
             Bracket::Single => self.bracket(1, TokenKind::LeftBracket),
             Bracket::Unfinished(end) => {
                 self.pos = end;
-                let near = self.source.get(start..end).unwrap_or(&[]).to_vec();
+                let text = self.source.get(start..end).unwrap_or(&[]);
+                let near = text_near(&mut self.meter, text, &[]);
                 self.report(
                     LexErrorKind::InvalidLongStringDelimiter,
                     start,
                     end,
                     end,
-                    Near::Text(near),
+                    near,
                 );
                 TokenKind::Error
             }
@@ -624,7 +696,7 @@ impl Lexer<'_> {
             Some(Number::Integer(_)) => TokenKind::Integer,
             Some(Number::Float(_)) => TokenKind::Float,
             None => {
-                let near = Near::Text(text.to_vec());
+                let near = text_near(&mut self.meter, text, &[]);
                 self.report(LexErrorKind::MalformedNumber, start, end, end, near);
                 TokenKind::Error
             }
@@ -637,16 +709,18 @@ impl Lexer<'_> {
     fn short_string(&mut self, quote: u8) -> TokenKind {
         let start = self.pos;
         self.buffer.clear();
-        self.buffer.push(quote);
         self.pos = start.saturating_add(1);
         let mut failed = false;
+        if !push(&mut self.buffer, quote, Growth::Double, &mut self.meter) {
+            return self.stop();
+        }
         loop {
             let at = self.pos;
             match self.source.get(at) {
                 None | Some(b'\n' | b'\r') => {
                     if !failed {
                         let near = if at < self.source.len() {
-                            Near::Text(self.buffer.clone())
+                            text_near(&mut self.meter, &self.buffer, &[])
                         } else {
                             Near::Eof
                         };
@@ -662,13 +736,13 @@ impl Lexer<'_> {
                         TokenKind::String
                     };
                 }
+                Some(b'\\') if !self.room_for_escape() => return self.stop(),
                 Some(b'\\') => match read_escape(self.source, at, &mut self.buffer) {
                     Ok(end) => self.pos = end,
                     Err(escape) => {
                         if !failed {
-                            let mut near = self.buffer.clone();
-                            near.extend_from_slice(self.source.get(at..escape.end).unwrap_or(&[]));
-                            let near = Near::Text(near);
+                            let tail = self.source.get(at..escape.end).unwrap_or(&[]);
+                            let near = text_near(&mut self.meter, &self.buffer, tail);
                             self.report(escape.kind, start, escape.end, escape.at, near);
                         }
                         failed = true;
@@ -678,11 +752,31 @@ impl Lexer<'_> {
                     }
                 },
                 Some(&byte) => {
-                    self.buffer.push(byte);
+                    if !push(&mut self.buffer, byte, Growth::Double, &mut self.meter) {
+                        return self.stop();
+                    }
                     self.pos = at.saturating_add(1);
                 }
             }
         }
+    }
+
+    /// Makes room in the buffer for the bytes of one escape sequence, and returns whether the
+    /// budget allowed it.
+    fn room_for_escape(&mut self) -> bool {
+        make_room(
+            &mut self.buffer,
+            MAX_ESCAPE_LEN,
+            Growth::Double,
+            &mut self.meter,
+        )
+    }
+
+    /// Stops reading once the meter has refused a charge: moves to the end of the source and
+    /// returns the kind of token that the bytes read so far make, an error.
+    fn stop(&mut self) -> TokenKind {
+        self.pos = self.source.len();
+        TokenKind::Error
     }
 
     /// Reads the name or reserved word that starts at `start`, or the start of an f-string when
@@ -718,11 +812,17 @@ impl Lexer<'_> {
             _ => return None,
         };
         let start_line = self.line(start);
-        self.nest.push(Frame::Text(FString {
+        let fstring = FString {
             start,
             close,
             start_line,
-        }));
+        };
+        push(
+            &mut self.nest,
+            Frame::Text(fstring),
+            Growth::Double,
+            &mut self.meter,
+        );
         self.stretch_start = start;
         Some(TokenKind::FStringStart)
     }
@@ -757,7 +857,8 @@ impl Lexer<'_> {
                 }
                 [b'{', ..] => {
                     self.end_stretch(start, at, failed);
-                    self.nest.push(Frame::Field { depth: 0, fstring });
+                    let field = Frame::Field { depth: 0, fstring };
+                    push(&mut self.nest, field, Growth::Double, &mut self.meter);
                     self.pos = at.saturating_add(1);
                     self.push_token(TokenKind::FStringFieldStart, at);
                     return;
@@ -778,6 +879,9 @@ impl Lexer<'_> {
                         self.stretch_error(LexErrorKind::SingleClosingBrace, self.pos, at);
                     }
                     failed = true;
+                }
+                [b'\\', ..] if short && !self.room_for_escape() => {
+                    self.stop();
                 }
                 [b'\\', ..] if short => {
                     self.buffer.clear();
@@ -831,8 +935,9 @@ impl Lexer<'_> {
     /// up to `end`. The message is near the source from the stretch's start up to `end`.
     fn stretch_error(&mut self, kind: LexErrorKind, end: usize, at: usize) {
         let start = self.stretch_start;
-        let near = self.source.get(start..end).unwrap_or(&[]).to_vec();
-        self.report(kind, start, end, at, Near::Text(near));
+        let text = self.source.get(start..end).unwrap_or(&[]);
+        let near = text_near(&mut self.meter, text, &[]);
+        self.report(kind, start, end, at, near);
     }
 
     /// Records the error for an f-string that the source ends inside.
@@ -903,7 +1008,12 @@ impl Lexer<'_> {
     /// Records a piece of trivia from `start` to `end`.
     fn push_trivia(&mut self, kind: TriviaKind, start: usize, end: usize) {
         let span = self.span(start, end);
-        self.trivia.push(Trivia { kind, span });
+        push(
+            &mut self.trivia,
+            Trivia { kind, span },
+            Growth::Double,
+            &mut self.meter,
+        );
     }
 
     /// Records the token from `start` to `pos`, with the trivia read since the last token as
@@ -915,13 +1025,14 @@ impl Lexer<'_> {
         if matches!(self.nest.last(), None | Some(Frame::Field { .. })) {
             self.scan_trivia(Reach::SameLine);
         }
-        self.tokens.push(Token {
+        let token = Token {
             kind,
             span,
             leading_start,
             trivia_split,
             trailing_end: offset(self.trivia.len()),
-        });
+        };
+        push(&mut self.tokens, token, Growth::Double, &mut self.meter);
         self.leading_start = self.trivia.len();
     }
 
@@ -929,12 +1040,13 @@ impl Lexer<'_> {
     fn report(&mut self, kind: LexErrorKind, start: usize, end: usize, at: usize, near: Near) {
         let span = self.span(start, end);
         let line = self.line(at);
-        self.errors.push(LexError {
+        let error = LexError {
             kind,
             span,
             line,
             near,
-        });
+        };
+        push(&mut self.errors, error, Growth::Double, &mut self.meter);
     }
 
     fn span(&self, start: usize, end: usize) -> Span {
@@ -1002,4 +1114,17 @@ fn keyword(word: &[u8]) -> Option<TokenKind> {
         _ => return None,
     };
     Some(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Frame;
+    use crate::budget::Charged;
+
+    // The syntax spec's table of charges gives each as its type's size on a 64-bit target.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn charges_each_place_in_the_f_string_stack_its_size_on_a_64_bit_target() {
+        assert_eq!(size_of::<Frame>() as u64, Frame::CHARGE);
+    }
 }

@@ -29,7 +29,7 @@ fn lexed(source: &[u8]) -> Lexed {
 /// Parses `source` and builds its tree, which the parser's events must always make.
 fn parsed(source: &[u8]) -> (SyntaxTree, Lexed, Vec<ParseError>) {
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let tree = SyntaxTree::build(source, &lexed, &events).expect("the events make a tree");
     let errors = events
         .into_iter()
@@ -46,7 +46,7 @@ fn parsed(source: &[u8]) -> (SyntaxTree, Lexed, Vec<ParseError>) {
 /// no error.
 fn first_error(source: &[u8]) -> String {
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     source_errors(&lexed, &events)
         .first()
         .map(|error| format!("input:{}: {error}", error.line()))
@@ -389,7 +389,7 @@ fn accepts_what_puc_rio_accepts() {
         let source = if source.starts_with(b"\xEF") {
             let lexed =
                 lex(source, SourceId::new(0), Origin::File, &Limits::default()).expect("short");
-            let events = parse(source, &lexed);
+            let events = parse(source, &lexed).expect("the source reads within the budget");
             assert!(!events.iter().any(|event| matches!(event, Event::Error(_))));
             continue;
         } else {
@@ -956,6 +956,7 @@ fn counts_lines_after_a_files_skipped_first_line() {
     let source = b"#!/usr/bin/env lunaferra\nif x";
     let lexed = lex(source, SourceId::new(0), Origin::File, &Limits::default()).expect("short");
     let errors: Vec<String> = parse(source, &lexed)
+        .expect("the source reads within the budget")
         .iter()
         .filter_map(|event| match event {
             Event::Error(error) => Some(format!("{}: {error}", error.line)),
@@ -1425,7 +1426,7 @@ fn gives_back_every_conformance_script_and_its_twin_from_its_parsed_tree() {
             let source = std::fs::read(&path).expect("readable");
             let lexed =
                 lex(&source, SourceId::new(0), Origin::File, &Limits::default()).expect("short");
-            let events = parse(&source, &lexed);
+            let events = parse(&source, &lexed).expect("the source reads within the budget");
             let tree = SyntaxTree::build(&source, &lexed, &events).expect("a tree");
             assert_eq!(tree.root().text(), source, "{}", path.display());
             scripts += 1;
@@ -1526,7 +1527,7 @@ fn makes_a_tree_of_every_generated_source_that_gives_it_back() {
         .with_cases(5_000)
         .assert(generate_pieces, |source| {
             let lexed = lexed(source);
-            let events = parse(source, &lexed);
+            let events = parse(source, &lexed).expect("the source reads within the budget");
             let Ok(tree) = SyntaxTree::build(source, &lexed, &events) else {
                 return false;
             };

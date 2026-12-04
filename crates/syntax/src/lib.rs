@@ -39,7 +39,8 @@
 //! - [`Error`] is the error the crate's functions return, and [`MAX_SOURCE_LEN`] is the length of
 //!   the longest source they accept.
 //! - The limits on reading a source: [`Limits`], which [`lex`] takes, sets the longest source a
-//!   host reads, and [`MAX_DEPTH`] is the deepest nesting the parser reads.
+//!   host reads and the budget for the memory of reading it, and [`MAX_DEPTH`] is the deepest
+//!   nesting the parser reads.
 //!
 //! # Example
 //!
@@ -72,6 +73,14 @@
 //! byte. The parser reads at most [`MAX_DEPTH`] levels of nesting, PUC-Rio Lua 5.5.1's limit for
 //! `load`, and one level more is the error `C stack overflow`, after which it goes on, so no
 //! source can make it overflow the call stack. No setting raises that limit.
+//!
+//! Reading a source takes memory in proportion to its length: the tokens, the events, and the
+//! compact tree's lists. [`lex`], [`parse`], and [`CompactTree::build`] count it against the
+//! budget that [`Limits::memory`] sets, by a fixed charge for each element of each list, the same
+//! on every target, and each returns [`Error::OverBudget`] as soon as a charge would pass the
+//! budget, before it allocates. The parser and the builder read under the budget that the source
+//! was lexed under, on top of what the steps before them hold. The default budget, 176 bytes for
+//! each byte of the longest source, reads 16 MB of every kind of input measured.
 //!
 //! # Errors in the source
 //!
@@ -109,6 +118,7 @@
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
 pub mod ast;
+mod budget;
 pub mod compact;
 mod diagnostic;
 mod error;

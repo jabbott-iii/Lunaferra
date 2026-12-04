@@ -18,8 +18,8 @@ use std::fmt;
 
 use lunaferra_compiler::{compile, resolve};
 use lunaferra_syntax::{
-    CompactTree, Error, Lexed, Limits, Origin, SourceId, SyntaxTree, TokenKind, diagnostics, lex,
-    parse,
+    CompactTree, Error, Event, Lexed, Limits, Origin, SourceId, SyntaxTree, TokenKind, diagnostics,
+    lex, parse,
 };
 
 /// Lexes `input` both as a string and as a file, and checks that the spans of its tokens and their
@@ -72,7 +72,7 @@ pub(crate) fn parser(input: &[u8]) {
         return;
     };
     let len = length(input);
-    let events = parse(input, &lexed);
+    let events = parsed(input, &lexed);
     let tree = SyntaxTree::build(input, &lexed, &events);
     check(
         tree.as_ref().is_ok_and(|tree| tree.root().text() == input),
@@ -141,6 +141,22 @@ pub(crate) fn lexed(input: &[u8], origin: Origin) -> Option<Lexed> {
 /// The length of `input`, which `lex` has read, so it fits in a `u32`.
 pub(crate) fn length(input: &[u8]) -> u32 {
     u32::try_from(input.len()).unwrap_or(u32::MAX)
+}
+
+/// Parses `input`, whose tokens are `lexed`, and checks that it reads within the budget of the
+/// default limits that `lexed` was lexed under: 176 bytes for each byte of a 16 MB source, which
+/// an input far shorter than that should never pass (ADR-0042).
+pub(crate) fn parsed(input: &[u8], lexed: &Lexed) -> Vec<Event> {
+    let events = parse(input, lexed);
+    check(
+        events.is_ok(),
+        format_args!(
+            "parse gives {:?} for an input of {} bytes",
+            events.as_ref().err(),
+            input.len()
+        ),
+    );
+    events.unwrap_or_default()
 }
 
 /// Panics with `failure` unless `holds`, which fails the input.

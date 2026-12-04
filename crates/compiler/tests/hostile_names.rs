@@ -15,8 +15,12 @@ fn resolved(source: &str) -> Result<Resolution, Error> {
     let bytes = source.as_bytes();
     let lexed =
         lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
-    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed))
-        .expect("the source has no syntax error");
+    let tree = CompactTree::build(
+        bytes,
+        &lexed,
+        &parse(bytes, &lexed).expect("the source reads within the budget"),
+    )
+    .expect("the source has no syntax error");
     resolve(bytes, &lexed, &tree)
 }
 
@@ -139,6 +143,7 @@ fn a_break_outside_a_loop_in_a_tree_built_without_its_error_resolves() {
     let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())
         .expect("the source lexes");
     let events: Vec<Event> = parse(source, &lexed)
+        .expect("the source reads within the budget")
         .into_iter()
         .filter(|event| !matches!(event, Event::Error(_)))
         .collect();
@@ -160,8 +165,14 @@ fn deepest(open: &str, middle: &str, close: &str, deepest: usize) -> (String, us
         })
         .find(|(source, _)| {
             let bytes = source.as_bytes();
-            lex(bytes, SourceId::new(0), Origin::String, &Limits::default())
-                .is_ok_and(|lexed| CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).is_ok())
+            lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).is_ok_and(|lexed| {
+                CompactTree::build(
+                    bytes,
+                    &lexed,
+                    &parse(bytes, &lexed).expect("the source reads within the budget"),
+                )
+                .is_ok()
+            })
         })
         .expect("a source with no nesting parses")
 }

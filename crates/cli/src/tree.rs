@@ -153,7 +153,7 @@ mod tests {
     /// The text of the lossless tree of `source`, read as a file.
     fn printed(source: &[u8]) -> String {
         let lexed = lex(source, SourceId::new(0), Origin::File, &Limits::default()).unwrap();
-        let events = parse(source, &lexed);
+        let events = parse(source, &lexed).expect("the source reads within the budget");
         let tree = SyntaxTree::build(source, &lexed, &events).unwrap();
         let mut out = Vec::new();
         write(&tree, &mut out).unwrap();
@@ -272,7 +272,12 @@ Chunk
     fn stops_at_the_first_write_that_fails() {
         let source = b"x = 1";
         let lexed = lex(source, SourceId::new(0), Origin::File, &Limits::default()).unwrap();
-        let tree = SyntaxTree::build(source, &lexed, &parse(source, &lexed)).unwrap();
+        let tree = SyntaxTree::build(
+            source,
+            &lexed,
+            &parse(source, &lexed).expect("the source reads within the budget"),
+        )
+        .unwrap();
         // A full buffer takes no byte, so the first write fails.
         let mut full: &mut [u8] = &mut [];
         let error = write(&tree, &mut full).unwrap_err();

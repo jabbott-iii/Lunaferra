@@ -333,8 +333,12 @@ fn compiled(source: &str) -> Prototype {
     let bytes = source.as_bytes();
     let lexed =
         lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
-    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed))
-        .expect("the source has no syntax error");
+    let tree = CompactTree::build(
+        bytes,
+        &lexed,
+        &parse(bytes, &lexed).expect("the source reads within the budget"),
+    )
+    .expect("the source has no syntax error");
     compile(bytes, &lexed, &tree).expect("the source compiles")
 }
 

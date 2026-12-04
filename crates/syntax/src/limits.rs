@@ -19,10 +19,19 @@ use crate::MAX_SOURCE_LEN;
 /// parser calls itself for each level, and too deep a call stack would end the process.
 pub const MAX_DEPTH: u32 = 197;
 
-/// The limits a host sets on the sources it reads, which [`lex`](crate::lex) checks.
+/// The limits a host sets on the sources it reads: the length that [`lex`](crate::lex) checks,
+/// and the memory that reading a source may take, which [`lex`](crate::lex),
+/// [`parse`](crate::parse), and [`CompactTree::build`](crate::CompactTree::build) count.
 ///
 /// [`Limits::default`] gives the limits of a sandbox, and [`Limits::trusted`] the limits for
 /// sources a host trusts. The nesting depth has no setting: it is always [`MAX_DEPTH`].
+///
+/// The memory is counted by a fixed charge for each element of each list that reading a source
+/// fills, such as 28 bytes for each token, the same on every target, and its peak must stay within
+/// [`memory`](Limits::memory) bytes. The
+/// [syntax spec](https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/syntax.md#the-memory-of-reading-a-source)
+/// lists the charges. The source's own bytes, and the lossless tree that
+/// [`SyntaxTree::build`](crate::SyntaxTree::build) builds, aren't counted.
 ///
 /// # Examples
 ///
@@ -36,6 +45,12 @@ pub const MAX_DEPTH: u32 = 197;
 ///     lex(b"x = 12345", SourceId::new(0), Origin::String, &limits).err(),
 ///     Some(Error::SourceTooLong { len: 9, limit: 8 })
 /// );
+///
+/// limits.memory = 100;
+/// assert_eq!(
+///     lex(b"x = 1", SourceId::new(0), Origin::String, &limits).err(),
+///     Some(Error::OverBudget { budget: 100 })
+/// );
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -43,24 +58,33 @@ pub struct Limits {
     /// The length of the longest source, in bytes. A longer one is refused before it is read.
     /// Above [`MAX_SOURCE_LEN`], it is [`MAX_SOURCE_LEN`].
     pub source_len: u32,
+    /// The most bytes that reading a source may hold at once, counted by fixed charges. A
+    /// source whose reading would hold more is refused with
+    /// [`Error::OverBudget`](crate::Error::OverBudget) as soon as a charge would pass it.
+    pub memory: u64,
 }
 
 impl Limits {
     /// Returns the limits for sources a host trusts: a source of up to [`MAX_SOURCE_LEN`]
-    /// bytes, the longest this crate can read.
+    /// bytes, the longest this crate can read, and no budget for the memory of reading it.
     #[must_use]
     pub const fn trusted() -> Self {
         Self {
             source_len: MAX_SOURCE_LEN,
+            memory: u64::MAX,
         }
     }
 }
 
 impl Default for Limits {
-    /// Returns the limits of a sandbox: a source of up to 16 MB, 16,777,216 bytes.
+    /// Returns the limits of a sandbox: a source of up to 16 MB, 16,777,216 bytes, and a budget
+    /// of 176 bytes for each of those bytes, 2,952,790,016 bytes (2.75 GiB), for the memory of
+    /// reading it (ADR-0042: reading a source takes at most 176 bytes per byte).
     fn default() -> Self {
+        const SOURCE_LEN: u32 = 16 * 1024 * 1024;
         Self {
-            source_len: 16 * 1024 * 1024,
+            source_len: SOURCE_LEN,
+            memory: 176 * u64::from(SOURCE_LEN),
         }
     }
 }

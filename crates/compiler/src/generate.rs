@@ -2878,7 +2878,12 @@ mod tests {
     fn message(source: &str, caps: Caps) -> (ErrorKind, String) {
         let bytes = source.as_bytes();
         let lexed = lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).unwrap();
-        let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).unwrap();
+        let tree = CompactTree::build(
+            bytes,
+            &lexed,
+            &parse(bytes, &lexed).expect("the source reads within the budget"),
+        )
+        .unwrap();
         let resolution = resolve(bytes, &lexed, &tree).unwrap();
         let error = generate_with(bytes, &lexed, &tree, &resolution, caps).unwrap_err();
         let message = format!("input:{}: {error}", error.line);

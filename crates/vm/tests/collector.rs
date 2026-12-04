@@ -142,7 +142,12 @@ fn run(vm: &mut Vm, source: &str) -> Vec<Value> {
     let bytes = source.as_bytes();
     let lexed =
         lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
-    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).expect("the source parses");
+    let tree = CompactTree::build(
+        bytes,
+        &lexed,
+        &parse(bytes, &lexed).expect("the source reads within the budget"),
+    )
+    .expect("the source parses");
     let chunk = vm
         .load(compile(bytes, &lexed, &tree).expect("the source compiles"))
         .expect("the chunk loads");

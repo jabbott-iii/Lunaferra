@@ -3,7 +3,8 @@
 //! function bodies.
 
 use super::expression::IfAfter;
-use super::{Done, Function, Lacking, Marker, ParseErrorKind, Parser, PendingIf, Skip};
+use super::{Done, Lacking, Marker, ParseErrorKind, Parser, PendingIf, Skip};
+use crate::budget::release;
 use crate::{MAX_DEPTH, NodeKind, Span, TokenKind};
 
 use NodeKind as N;
@@ -147,9 +148,9 @@ impl Parser<'_> {
 
     /// Reads the body of a loop: a block in which `break` may appear.
     fn loop_block(&mut self) {
-        self.function_mut().loops = self.function().loops.saturating_add(1);
+        self.count_loops(|loops| loops.saturating_add(1));
         self.block();
-        self.function_mut().loops = self.function().loops.saturating_sub(1);
+        self.count_loops(|loops| loops.saturating_sub(1));
     }
 
     /// Reads `if`, its condition, `then`, and a block, each `elseif` part, the `else` part, and
@@ -166,7 +167,10 @@ impl Parser<'_> {
     /// part of a conditional expression, as in `if a if b else c then`.
     fn pending_if_stat(&mut self, pending: PendingIf) {
         let stat = self.start();
-        self.events.extend(pending.events);
+        for &raw in &pending.events {
+            self.push_event(raw);
+        }
+        release(pending.events, &mut self.meter);
         if let Some(condition) = pending.condition {
             self.conditional(condition, IfAfter::Conditional);
         }
@@ -309,9 +313,9 @@ impl Parser<'_> {
         }
         self.expect(T::RightParen);
         self.complete(params, N::ParamList);
-        self.functions.push(Function { vararg, loops: 0 });
+        let entered = self.enter_function(vararg);
         self.block();
-        self.functions.pop();
+        self.leave_function(entered);
         self.expect_closing(T::End, T::Function, line);
         self.complete(body, N::FuncBody);
     }

@@ -22,7 +22,12 @@ fn run_in(vm: &mut Vm, source: &str) -> Result<Vec<String>, Error> {
     let bytes = source.as_bytes();
     let lexed =
         lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
-    let tree = CompactTree::build(bytes, &lexed, &parse(bytes, &lexed)).expect("the source parses");
+    let tree = CompactTree::build(
+        bytes,
+        &lexed,
+        &parse(bytes, &lexed).expect("the source reads within the budget"),
+    )
+    .expect("the source parses");
     let prototype = compile(bytes, &lexed, &tree).expect("the source compiles");
     let chunk = vm.load(prototype).expect("the chunk loads");
     let results = vm.call(chunk, &[]).map_err(|error| error.kind().clone());

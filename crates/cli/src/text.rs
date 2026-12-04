@@ -213,7 +213,7 @@ mod tests {
     /// The text of each diagnostic of `source`, read as the file `test.lua`.
     fn rendered(source: &[u8]) -> String {
         let lexed = lex(source, SourceId::new(0), Origin::File, &Limits::default()).unwrap();
-        let events = parse(source, &lexed);
+        let events = parse(source, &lexed).expect("the source reads within the budget");
         diagnostics(&lexed, &events)
             .iter()
             .map(|diagnostic| render(Path::new("test.lua"), source, lexed.lines(), diagnostic))

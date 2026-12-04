@@ -7,12 +7,20 @@
 //! node becomes one item when it finishes, made from the items of its children. A node whose
 //! items don't make one of its kind's forms fails the build. A module of its own because it holds
 //! a rule for every kind of node, apart from the tree's types.
+//!
+//! Every list the builder fills, its own and the tree's, grows through the budget's functions,
+//! which charge each element against the budget the source was lexed under, on top of what the
+//! tokens and the events hold (ADR-0042). The builder checks the meter after each event, so it
+//! stops at the first event that a charge refused.
+
+use std::ops::{Deref, DerefMut};
 
 use super::{
     Args, AttName, Attrib, BinaryOp, Branch, Bytes, Call, CompactTree, CompareOp, Comparison,
     Conversion, Expr, ExprId, ExprKind, FStringField, FStringPart, Function, FunctionId, List,
     Name, Stat, StatId, StatKind, TableField, Target, TargetKind, UnaryOp, Vararg,
 };
+use crate::budget::{Charged, Growth, Meter, charge_of, events_charge, make_room, push, release};
 use crate::lexer::{Quoting, fstring_text_value, index, string_value};
 use crate::{
     Error, Event, Lexed, NodeKind, Number, SourceId, Span, Token, TokenKind, numeral_value,
@@ -36,10 +44,23 @@ pub(super) fn build(source: &[u8], lexed: &Lexed, events: &[Event]) -> Result<Co
     if !lexed.errors().is_empty() {
         return Err(Error::SourceHasErrors);
     }
-    let mut builder = Builder::new(source, lexed);
+    // The tokens and the events are held while the tree is built, and the tree keeps a copy of
+    // the line map.
+    let held = lexed.charge().saturating_add(events_charge(events));
+    let mut meter = Meter::new(held, lexed.budget());
+    meter.charge(charge_of::<u32>(lexed.lines().line_count()));
+    meter.check()?;
+    let mut builder = Builder::new(source, lexed, meter);
     builder.reserve(events);
+    builder.meter.check()?;
     for (at, event) in events.iter().enumerate() {
-        builder.step(at, event)?;
+        let stepped = builder.step(at, event);
+        // A charge refused in a step can leave the node it makes without a part, such as the one
+        // expression of a list, which the step then finds malformed, so the budget's error comes
+        // first. A step reads back only parts that earlier steps added, so it never indexes a
+        // part that a refusal left out.
+        builder.meter.check()?;
+        stepped?;
     }
     builder.into_tree()
 }
@@ -65,6 +86,35 @@ struct Builder<'s> {
     statements: Vec<StatId>,
     /// How many tokens the events have named.
     named: usize,
+    /// The charges of what the reading holds, the tree's lists and the builder's among them,
+    /// against the budget.
+    meter: Meter,
+}
+
+/// The tree being built, with the meter that its lists' growth is charged to.
+///
+/// The rules that make a node, which [`Growing::node`] holds, read the tree as a
+/// [`CompactTree`], through `Deref`, and add to its lists through the budget's functions, which
+/// take the tree's list and the meter apart.
+struct Growing<'b> {
+    /// The tree.
+    tree: &'b mut CompactTree,
+    /// The meter.
+    meter: &'b mut Meter,
+}
+
+impl Deref for Growing<'_> {
+    type Target = CompactTree;
+
+    fn deref(&self) -> &CompactTree {
+        self.tree
+    }
+}
+
+impl DerefMut for Growing<'_> {
+    fn deref_mut(&mut self) -> &mut CompactTree {
+        self.tree
+    }
 }
 
 /// A node that is open.
@@ -95,6 +145,18 @@ struct Counted {
     string: bool,
     /// How many targets every open list of targets held when this one started.
     target_exprs: usize,
+}
+
+impl Charged for Open {
+    const CHARGE: u64 = 40;
+}
+
+impl Charged for Counted {
+    const CHARGE: u64 = 24;
+}
+
+impl Charged for Item {
+    const CHARGE: u64 = 24;
 }
 
 /// A child of a node that is open: a token, with its value if it has one, or a finished node, as
@@ -285,8 +347,10 @@ enum Trailing {
 }
 
 impl<'s> Builder<'s> {
-    /// Returns a builder for `source`, whose tokens are `lexed`, with nothing read.
-    fn new(source: &'s [u8], lexed: &'s Lexed) -> Self {
+    /// Returns a builder for `source`, whose tokens are `lexed`, with nothing read, which charges
+    /// its lists to `meter`. The meter must hold the charge of the copy of the line map the tree
+    /// keeps.
+    fn new(source: &'s [u8], lexed: &'s Lexed, meter: Meter) -> Self {
         let tokens = lexed.tokens();
         // The last token is always `Eof`, and every token names the same source.
         let id = tokens
@@ -323,6 +387,15 @@ impl<'s> Builder<'s> {
             items: Vec::new(),
             statements: Vec::new(),
             named: 0,
+            meter,
+        }
+    }
+
+    /// Returns the tree being built, with the meter its lists are charged to.
+    const fn growing(&mut self) -> Growing<'_> {
+        Growing {
+            tree: &mut self.tree,
+            meter: &mut self.meter,
         }
     }
 
@@ -334,7 +407,8 @@ impl<'s> Builder<'s> {
     /// A list that grows by doubling can end with almost twice the room it needs. Reserving
     /// these once, and growing the rest by a quarter at a time, keeps the peak of reading a
     /// source within 176 bytes for each byte of source (ADR-0042). A source with a syntax error
-    /// builds no tree, so its events reserve nothing.
+    /// builds no tree, so its events reserve nothing. The lists this follows the open nodes with
+    /// are charged too, and given back before the reservations.
     fn reserve(&mut self, events: &[Event]) {
         let (mut stats, mut fields, mut targets) = (0_usize, 0_usize, 0_usize);
         let (mut items, mut most_items) = (0_usize, 0_usize);
@@ -354,13 +428,14 @@ impl<'s> Builder<'s> {
                     // Arguments written as a string, as in `f "x"`, make an expression of it.
                     let string = kind == K::Args
                         && matches!(events.get(at + 1), Some(Event::Token(T::String, _)));
-                    open.push(Counted {
+                    let counted = Counted {
                         kind,
                         items,
                         targets,
                         string,
                         target_exprs: target_exprs.len(),
-                    });
+                    };
+                    push(&mut open, counted, Growth::Double, &mut self.meter);
                 }
                 Event::Token(..) => {
                     items += 1;
@@ -384,7 +459,7 @@ impl<'s> Builder<'s> {
                         Makes::Expr => {
                             if parent.is_some_and(|parent| parent.targets) {
                                 targets += 1;
-                                target_exprs.push(exprs);
+                                push(&mut target_exprs, exprs, Growth::Double, &mut self.meter);
                             }
                             true
                         }
@@ -420,16 +495,22 @@ impl<'s> Builder<'s> {
                         most_items = most_items.max(items);
                     }
                 }
-                Event::Error(_) => return,
+                Event::Error(_) => {
+                    stats = 0;
+                    (fields, targets, most_items, most_exprs) = (0, 0, 0, 0);
+                    break;
+                }
             }
         }
-        let tree = &mut self.tree;
-        tree.stats.reserve_exact(stats);
-        tree.stat_lists.reserve_exact(stats);
-        tree.exprs.reserve_exact(most_exprs);
-        tree.fields.reserve_exact(fields);
-        tree.targets.reserve_exact(targets);
-        self.items.reserve_exact(most_items);
+        release(open, &mut self.meter);
+        release(target_exprs, &mut self.meter);
+        let (tree, meter) = (&mut self.tree, &mut self.meter);
+        make_room(&mut tree.stats, stats, Growth::Exact, meter);
+        make_room(&mut tree.stat_lists, stats, Growth::Exact, meter);
+        make_room(&mut tree.exprs, most_exprs, Growth::Exact, meter);
+        make_room(&mut tree.fields, fields, Growth::Exact, meter);
+        make_room(&mut tree.targets, targets, Growth::Exact, meter);
+        make_room(&mut self.items, most_items, Growth::Exact, meter);
     }
 
     /// Reads `event`, the event at position `at`.
@@ -453,13 +534,14 @@ impl<'s> Builder<'s> {
                 return Err(Error::MalformedNode { event });
             }
         }
-        self.open.push(Open {
+        let open = Open {
             kind,
             event,
             items: self.items.len(),
             statements: self.statements.len(),
             first: self.named,
-        });
+        };
+        push(&mut self.open, open, Growth::Double, &mut self.meter);
         Ok(())
     }
 
@@ -478,26 +560,20 @@ impl<'s> Builder<'s> {
         let text = bytes_at(self.source, token.span);
         let item = match token.kind {
             T::Name => I::Name(Name {
-                text: self.tree.push_bytes(text),
+                text: self.growing().push_bytes(text),
                 span: token.span,
             }),
             // The lexer gives a numeral one of these kinds only when it has a value.
             T::Integer | T::Float => numeral_value(text).map_or(I::Token(kind, span), I::Number),
-            T::String => {
-                let start = self.tree.bytes.len();
-                string_value(text, &mut self.tree.bytes);
-                I::String(self.tree.bytes_from(start), span)
-            }
+            T::String => I::String(self.growing().push_value(text, None), span),
             T::FStringText => {
                 let quoting = self.quoting();
-                let start = self.tree.bytes.len();
-                fstring_text_value(text, quoting, &mut self.tree.bytes);
-                I::Text(self.tree.bytes_from(start))
+                I::Text(self.growing().push_value(text, Some(quoting)))
             }
             // Every other kind of token is a keyword or a symbol, whose kind is all it says.
             _ => I::Token(kind, span),
         };
-        push(&mut self.items, item);
+        push(&mut self.items, item, Growth::Quarter, &mut self.meter);
         Ok(())
     }
 
@@ -543,12 +619,19 @@ impl<'s> Builder<'s> {
                 return Err(malformed);
             }
             let statements = self.statements.get(open.statements..).unwrap_or(&[]);
-            let block = self.tree.statements(statements);
+            let mut tree = Growing {
+                tree: &mut self.tree,
+                meter: &mut self.meter,
+            };
+            let block = tree.statements(statements);
             self.statements.truncate(open.statements);
             I::Block(block)
         } else {
-            let item = self
-                .tree
+            let mut tree = Growing {
+                tree: &mut self.tree,
+                meter: &mut self.meter,
+            };
+            let item = tree
                 .node(self.source, open.kind, items, span)
                 .ok_or(malformed)?;
             // An assignment's first item is its targets. If a target is no name, field, or
@@ -556,17 +639,20 @@ impl<'s> Builder<'s> {
             let targets = parent
                 .is_some_and(|parent| parent.kind == K::AssignStat && parent.items == open.items);
             match item {
-                I::Exprs(list) if targets => self.tree.targets(list).map_or(item, I::Targets),
+                I::Exprs(list) if targets => tree.targets(list).map_or(item, I::Targets),
                 _ => item,
             }
         };
         self.items.truncate(open.items);
+        let meter = &mut self.meter;
         match (item, parent) {
             (I::Stat(id), Some(parent)) if parent.kind == K::Block => {
-                push(&mut self.statements, id);
+                push(&mut self.statements, id, Growth::Quarter, meter);
             }
             (I::Empty, Some(parent)) if parent.kind == K::Block => {}
-            _ => push(&mut self.items, item),
+            _ => {
+                push(&mut self.items, item, Growth::Quarter, meter);
+            }
         }
         Ok(())
     }
@@ -587,7 +673,7 @@ impl<'s> Builder<'s> {
     }
 }
 
-impl CompactTree {
+impl Growing<'_> {
     /// Makes the node of `kind`, whose span is `span`, from `items`, the items of its children,
     /// and returns it as an item, or `None` if the items don't make one of its kind's forms.
     fn node(&mut self, source: &[u8], kind: NodeKind, items: &[Item], span: Span) -> Option<Item> {
@@ -785,7 +871,12 @@ impl CompactTree {
                     span,
                 };
                 let id = FunctionId(count(self.functions.len()));
-                push(&mut self.functions, function);
+                push(
+                    &mut self.tree.functions,
+                    function,
+                    Growth::Quarter,
+                    self.meter,
+                );
                 I::Body(id)
             }
             (K::ParamList, &[t!(LeftParen), ref inside @ .., t!(RightParen)]) => {
@@ -966,7 +1057,12 @@ impl CompactTree {
     /// Adds the statement of `kind` and `span`, and returns it as an item.
     fn stat(&mut self, kind: StatKind, span: Span) -> Item {
         let id = StatId(count(self.stats.len()));
-        push(&mut self.stats, Stat { kind, span });
+        push(
+            &mut self.tree.stats,
+            Stat { kind, span },
+            Growth::Quarter,
+            self.meter,
+        );
         I::Stat(id)
     }
 
@@ -978,14 +1074,45 @@ impl CompactTree {
     /// Adds the expression of `kind` and `span`, and returns its id.
     fn add_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
         let id = ExprId(count(self.exprs.len()));
-        push(&mut self.exprs, Expr { kind, span });
+        push(
+            &mut self.tree.exprs,
+            Expr { kind, span },
+            Growth::Quarter,
+            self.meter,
+        );
         id
     }
 
     /// Adds `bytes` to the tree's bytes, and returns where they are.
     fn push_bytes(&mut self, bytes: &[u8]) -> Bytes {
         let start = self.bytes.len();
-        self.bytes.extend_from_slice(bytes);
+        if make_room(
+            &mut self.tree.bytes,
+            bytes.len(),
+            Growth::Quarter,
+            self.meter,
+        ) {
+            self.tree.bytes.extend_from_slice(bytes);
+        }
+        self.bytes_from(start)
+    }
+
+    /// Adds the value of `text`, a [`TokenKind::String`] token's bytes for `None`, or else a
+    /// [`TokenKind::FStringText`] token's in an f-string written with the quoting given, to the
+    /// tree's bytes, and returns where it is. A value is never longer than its token.
+    fn push_value(&mut self, text: &[u8], fstring: Option<Quoting>) -> Bytes {
+        let start = self.bytes.len();
+        if make_room(
+            &mut self.tree.bytes,
+            text.len(),
+            Growth::Quarter,
+            self.meter,
+        ) {
+            match fstring {
+                None => string_value(text, &mut self.tree.bytes),
+                Some(quoting) => fstring_text_value(text, quoting, &mut self.tree.bytes),
+            }
+        }
         self.bytes_from(start)
     }
 
@@ -1001,7 +1128,7 @@ impl CompactTree {
     fn statements(&mut self, statements: &[StatId]) -> List<StatId> {
         let start = self.stat_lists.len();
         for &id in statements {
-            push(&mut self.stat_lists, id);
+            push(&mut self.tree.stat_lists, id, Growth::Quarter, self.meter);
         }
         list_from(start, self.stat_lists.len())
     }
@@ -1023,13 +1150,11 @@ impl CompactTree {
                 ExprKind::Index { object, index } => TargetKind::Index { object, index },
                 _ => return None,
             };
-            push(
-                &mut self.targets,
-                Target {
-                    kind,
-                    span: target.span,
-                },
-            );
+            let target = Target {
+                kind,
+                span: target.span,
+            };
+            push(&mut self.tree.targets, target, Growth::Quarter, self.meter);
         }
         let mut targets = list.range().rev();
         while targets
@@ -1046,7 +1171,7 @@ impl CompactTree {
     fn append_name(&mut self, names: List<Name>, name: Option<Name>) -> List<Name> {
         match name {
             Some(name) => {
-                push(&mut self.names, name);
+                push(&mut self.tree.names, name, Growth::Quarter, self.meter);
                 list_from(index(names.start), self.names.len())
             }
             None => names,
@@ -1075,12 +1200,12 @@ impl CompactTree {
             _ => (clauses, None),
         };
         let start = self.branches.len();
-        push(&mut self.branches, first);
+        push(&mut self.tree.branches, first, Growth::Quarter, self.meter);
         for item in elseifs {
             let &I::Elseif(branch) = item else {
                 return None;
             };
-            push(&mut self.branches, branch);
+            push(&mut self.tree.branches, branch, Growth::Quarter, self.meter);
         }
         let branches = list_from(start, self.branches.len());
         Some(StatKind::If {
@@ -1103,7 +1228,12 @@ impl CompactTree {
                 return None;
             };
             let attrib = attrib.or(default);
-            push(&mut self.att_names, AttName { name, attrib });
+            push(
+                &mut self.tree.att_names,
+                AttName { name, attrib },
+                Growth::Quarter,
+                self.meter,
+            );
         }
         Some(list_from(start, self.att_names.len())).filter(non_empty)
     }
@@ -1129,7 +1259,12 @@ impl CompactTree {
     ) -> Option<List<Name>> {
         let start = self.names.len();
         for item in elements(items, &[separator], Trailing::Refused)? {
-            push(&mut self.names, name(item)?);
+            push(
+                &mut self.tree.names,
+                name(item)?,
+                Growth::Quarter,
+                self.meter,
+            );
         }
         Some(list_from(start, self.names.len()))
     }
@@ -1142,7 +1277,7 @@ impl CompactTree {
             let &I::Expr(id) = item else {
                 return None;
             };
-            push(&mut self.expr_lists, id);
+            push(&mut self.tree.expr_lists, id, Growth::Quarter, self.meter);
         }
         Some(list_from(start, self.expr_lists.len()))
     }
@@ -1158,7 +1293,7 @@ impl CompactTree {
             _ => return None,
         };
         let start = self.expr_lists.len();
-        push(&mut self.expr_lists, one);
+        push(&mut self.tree.expr_lists, one, Growth::Quarter, self.meter);
         Some(list_from(start, self.expr_lists.len()))
     }
 
@@ -1190,13 +1325,16 @@ impl CompactTree {
                 start: first.start,
                 end: last.end,
             };
+            let comparison = Comparison {
+                operator,
+                operator_span,
+                operand,
+            };
             push(
-                &mut self.comparisons,
-                Comparison {
-                    operator,
-                    operator_span,
-                    operand,
-                },
+                &mut self.tree.comparisons,
+                comparison,
+                Growth::Quarter,
+                self.meter,
             );
             items = rest;
         }
@@ -1226,7 +1364,7 @@ impl CompactTree {
                 I::PositionalField(value) => TableField::Positional(value),
                 _ => return None,
             };
-            push(&mut self.fields, field);
+            push(&mut self.tree.fields, field, Growth::Quarter, self.meter);
         }
         Some(list_from(start, self.fields.len()))
     }
@@ -1253,7 +1391,7 @@ impl CompactTree {
                 }),
                 _ => return None,
             };
-            push(&mut self.parts, part);
+            push(&mut self.tree.parts, part, Growth::Quarter, self.meter);
         }
         Some(list_from(start, self.parts.len()))
     }
@@ -1344,16 +1482,6 @@ fn elements<'i>(
         .then(|| items.iter().step_by(2))
 }
 
-/// Appends `item` to `list`. A full list grows by a quarter of its length, where `Vec::push`
-/// would double it, so that it holds at most about a quarter more room than it needs, which
-/// keeps the peak of reading a source within 176 bytes for each byte of source (ADR-0042).
-fn push<T>(list: &mut Vec<T>, item: T) {
-    if list.len() == list.capacity() {
-        list.reserve_exact(list.len() / 4 + 8);
-    }
-    list.push(item);
-}
-
 /// Returns whether `list` has an element.
 fn non_empty<T>(list: &List<T>) -> bool {
     list.len > 0
@@ -1434,7 +1562,7 @@ mod tests {
     /// Builds the compact tree of `source`, which has no error.
     fn tree(source: &[u8]) -> CompactTree {
         let lexed = lexed(source);
-        let events = parse(source, &lexed);
+        let events = parse(source, &lexed).expect("the source reads within the budget");
         build(source, &lexed, &events).expect("a valid source")
     }
 
@@ -1536,8 +1664,8 @@ mod tests {
     /// items and expressions held at once.
     fn built(source: &[u8]) -> Built {
         let lexed = lexed(source);
-        let events = parse(source, &lexed);
-        let mut builder = Builder::new(source, &lexed);
+        let events = parse(source, &lexed).expect("the source reads within the budget");
+        let mut builder = Builder::new(source, &lexed, Meter::new(0, u64::MAX));
         builder.reserve(&events);
         let reserved_items = builder.items.capacity();
         let reserved_exprs = builder.tree.exprs.capacity();
@@ -1590,8 +1718,8 @@ mod tests {
     fn reserves_nothing_for_events_with_an_error() {
         let source = b"x = = 1";
         let lexed = lexed(source);
-        let events = parse(source, &lexed);
-        let mut builder = Builder::new(source, &lexed);
+        let events = parse(source, &lexed).expect("the source reads within the budget");
+        let mut builder = Builder::new(source, &lexed, Meter::new(0, u64::MAX));
         builder.reserve(&events);
         assert_eq!(builder.items.capacity(), 0);
         assert_eq!(builder.tree.stats.capacity(), 0);
@@ -1600,12 +1728,13 @@ mod tests {
 
     #[test]
     fn grows_a_full_list_by_a_quarter_of_its_length() {
+        let mut meter = Meter::new(0, u64::MAX);
         let mut list: Vec<u32> = vec![0; 100];
         assert_eq!(list.capacity(), 100);
-        push(&mut list, 1);
+        push(&mut list, 1, Growth::Quarter, &mut meter);
         assert_eq!(list.capacity(), 133);
         let mut empty: Vec<u32> = Vec::new();
-        push(&mut empty, 1);
+        push(&mut empty, 1, Growth::Quarter, &mut meter);
         assert_eq!(empty.capacity(), 8);
     }
 
@@ -1614,5 +1743,14 @@ mod tests {
     #[test]
     fn keeps_each_item_within_24_bytes() {
         assert_eq!(size_of::<Item>(), 24);
+    }
+
+    // The syntax spec's table of charges gives each as its type's size on a 64-bit target.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn charges_each_element_of_its_own_lists_its_size_on_a_64_bit_target() {
+        assert_eq!(size_of::<Open>() as u64, Open::CHARGE);
+        assert_eq!(size_of::<Counted>() as u64, Counted::CHARGE);
+        assert_eq!(size_of::<Item>() as u64, Item::CHARGE);
     }
 }

@@ -31,7 +31,7 @@ fn lexed(source: &[u8]) -> Lexed {
 fn trees(source: &[u8], origin: Origin) -> (SyntaxTree, Result<CompactTree, Error>) {
     let lexed = lex(source, SourceId::new(0), origin, &Limits::default())
         .expect("each test's source is short");
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let lossless =
         SyntaxTree::build(source, &lexed, &events).expect("the parser's events make a tree");
     (lossless, CompactTree::build(source, &lexed, &events))
@@ -1185,7 +1185,7 @@ fn refuses_a_source_with_a_lexical_error() {
     // The unfinished comment is in no token, and the malformed numeral is an error token.
     for source in [&b"x = 1 --[[ never closed"[..], b"x = 0x", b"x = \"\\q\""] {
         let lexed = lexed(source);
-        let events = parse(source, &lexed);
+        let events = parse(source, &lexed).expect("the source reads within the budget");
         assert_eq!(
             CompactTree::build(source, &lexed, &events),
             Err(Error::SourceHasErrors),
@@ -1199,7 +1199,7 @@ fn refuses_a_source_with_a_lexical_error() {
 fn refuses_events_that_report_a_syntax_error() {
     let source = b"x = = 1";
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     assert!(events.iter().any(|event| matches!(event, Event::Error(_))));
     assert_eq!(
         CompactTree::build(source, &lexed, &events),
@@ -1312,7 +1312,7 @@ fn builds_the_tree_of_the_notations_events_as_of_the_parsers() {
     let lexed = lexed(source.as_bytes());
     assert_eq!(
         events(source.as_bytes(), notation).1,
-        parse(source.as_bytes(), &lexed)
+        parse(source.as_bytes(), &lexed).expect("the source reads within the budget")
     );
     assert!(build(source, notation).is_ok());
 }

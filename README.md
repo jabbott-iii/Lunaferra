@@ -20,8 +20,10 @@ goes on after each syntax error, and gives the first error with the message and 
 Lua 5.5.1 gives where the syntax is Lua's; the compact tree that the compiler reads, built
 from the same events for a source with no error, which holds each name and literal as its value
 and the span of each part; the limits on reading a source, 16 MB by default and 197 levels of
-nesting, PUC-Rio Lua 5.5.1's limit for `load`, and a budget for the memory that reading takes, at
-most 176 bytes for each byte of source; and the diagnostic type that every tool reports,
+nesting, PUC-Rio Lua 5.5.1's limit for `load`, and a budget for the memory that reading takes, 176
+bytes for each byte of source by default, which the lexer, the parser, and the compact tree count
+by a fixed charge for each element of each list they fill, refusing a source that would pass it;
+and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
 binary. Its `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set the
 same way and warnings on with `-W`, and shows a runtime error that stops the script with its source
@@ -127,8 +129,9 @@ the embedding API, twice, compares what each prints with its twin's recorded out
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.24 in the [roadmap](docs/roadmap.md): a budget of bytes for the memory that
-reading a source takes, charged as the lexer, the parser, and the compact tree fill their lists.
+The next task is M3.2 in the [roadmap](docs/roadmap.md): a state's limits on memory, instructions,
+call depth, string size, and source size, set in `Options` and enforced, with the memory of reading
+a source counted against the memory limit.
 
 ## What is planned
 

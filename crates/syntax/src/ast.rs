@@ -18,7 +18,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let source = b"if ready then start(1) end";
 //! let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
-//! let tree = SyntaxTree::build(source, &lexed, &parse(source, &lexed))?;
+//! let tree = SyntaxTree::build(source, &lexed, &parse(source, &lexed)?)?;
 //!
 //! let chunk = Chunk::cast(tree.root()).ok_or("the root is a chunk")?;
 //! assert_eq!(chunk.eof().map(|token| token.kind()), Some(TokenKind::Eof));

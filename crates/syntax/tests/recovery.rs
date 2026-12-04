@@ -21,7 +21,7 @@ fn lexed(source: &[u8]) -> Lexed {
 /// `source_errors`.
 fn parsed(source: &[u8]) -> (SyntaxTree, Vec<String>) {
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let tree = SyntaxTree::build(source, &lexed, &events).expect("the events make a tree");
     let errors = source_errors(&lexed, &events)
         .iter()
@@ -83,7 +83,7 @@ fn reports_three_separate_errors_and_keeps_the_statements_between_them() {
         if b then print(b) end\n\
         return a +\n";
     let lexed = lexed(source);
-    let events = parse(source, &lexed);
+    let events = parse(source, &lexed).expect("the source reads within the budget");
     let found = diagnostics(&lexed, &events);
     let codes: Vec<Code> = found.iter().map(|found| found.code).collect();
     let p = |number| Code::new(Tool::Parser, number);
@@ -469,7 +469,7 @@ fn recovers_from_100_000_errors_one_by_one() {
     let super_lexed = lexed;
     let source = "x = = 1\n".repeat(LINES);
     let lexed = super_lexed(source.as_bytes());
-    let events = parse(source.as_bytes(), &lexed);
+    let events = parse(source.as_bytes(), &lexed).expect("the source reads within the budget");
     let tree = SyntaxTree::build(source.as_bytes(), &lexed, &events).expect("a tree");
     assert_eq!(tree.root().text(), source.as_bytes());
     let found = diagnostics(&lexed, &events);
@@ -483,7 +483,8 @@ fn recovers_from_100_000_errors_one_by_one() {
     // A run of tokens that start no statement is one error.
     let closing = ")".repeat(LINES);
     let closing_lexed = super_lexed(closing.as_bytes());
-    let events = parse(closing.as_bytes(), &closing_lexed);
+    let events =
+        parse(closing.as_bytes(), &closing_lexed).expect("the source reads within the budget");
     let tree = SyntaxTree::build(closing.as_bytes(), &closing_lexed, &events).expect("a tree");
     assert_eq!(tree.root().text(), closing.as_bytes());
     assert_eq!(diagnostics(&closing_lexed, &events).len(), 1);

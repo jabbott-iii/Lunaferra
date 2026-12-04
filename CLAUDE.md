@@ -22,8 +22,11 @@ the parser, which reads every statement (M1.4) and every expression, with Python
 their precedence (M1.5), the parser's recovery after each syntax error, with the diagnostic
 type that every tool reports and a `P` code for each kind of syntax error (M1.6), the compact
 tree for the compiler, built from the same events as the lossless tree (M1.7), the limits on a
-source's size and nesting depth (M1.8), and a budget of 176 bytes of memory for each byte that
-reading a source takes (M1.11);
+source's size and nesting depth (M1.8), a budget of 176 bytes of memory for each byte that
+reading a source takes (M1.11), and the count of that memory against a budget of bytes in
+`Limits`, by a fixed charge for each element of each list that the lexer, the parser, and the
+compact tree's builder fill, which refuses a source with `Error::OverBudget` before a charge would
+pass it (M3.24);
 `lunaferra-bytecode`, which holds the instruction set, each instruction packed in a 32-bit word,
 and the function prototypes that hold the code (M2.1);
 `lunaferra-math`, which holds sine, cosine, tangent, their inverses, the exponential, the
@@ -119,8 +122,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.24,
-the syntax crate's budget for the memory of reading a source.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.2,
+the VM's limits.
 
 ## Read before working
 

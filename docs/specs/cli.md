@@ -79,7 +79,12 @@ broken.lua:2:1: error[P0013]: 'then' expected near 'print'
   error, and prints nothing and exits with 0 when it has none.
 - It reads under the default limits of `lunaferra-syntax`, the sandbox's, so a file over 16 MB,
   16,777,216 bytes, is one it can't read, with status 2. It stops reading one byte past the limit,
-  so a file that never ends, such as `/dev/zero`, takes no more memory than that.
+  so a file that never ends, such as `/dev/zero`, takes no more memory than that. A file whose
+  lexing and parsing would take more memory than the default budget, 2,952,790,016 bytes, is
+  refused the same way, with the syntax crate's message, such as
+  `lunaferra: cannot read 'f.lua': reading the source takes more memory than the budget of
+  2952790016 bytes`, though every kind of 16 MB input measured reads within it
+  ([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)).
 - `--tree` prints the lossless tree on standard output, before the errors, for a file with errors
   too. That is the syntax tree that keeps every byte of the file, which the formatter and the
   language server will read ([`syntax.md`](syntax.md#lossless-tree)). Each node, token, and piece
