@@ -14,7 +14,8 @@
 //!   wrong with it, and holds the help text.
 //! - [`run`] runs `lunaferra run`.
 //! - [`parse`] runs `lunaferra parse`.
-//! - [`text`] writes a diagnostic in the text format, for people.
+//! - [`text`] writes a diagnostic, and what follows a runtime error's message, in the text format,
+//!   for people.
 //! - [`tree`] writes the lossless tree, one line for each node, token, and piece of trivia.
 //!
 //! # Output and exit status

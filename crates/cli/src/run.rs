@@ -2,7 +2,8 @@
 //! [command-line spec] describes. It reads the file as `lua` reads a script, sets the global `arg`
 //! to the command line, and runs the script with the arguments after it as `...`. What the script
 //! prints goes to standard output as it prints it, and its warnings, which `-W` turns on, to
-//! standard error.
+//! standard error. A runtime error that stops it shows its source line, with carets under the
+//! expression at fault, and its hint, in the text format of [`text`].
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md#lunaferra-run
 
@@ -16,7 +17,7 @@ use lunaferra::{Error, Lua, Options, Value};
 use lunaferra_syntax::Limits;
 
 use crate::args::Script;
-use crate::{Report, Status, parse};
+use crate::{Report, Status, parse, text};
 
 /// The chunk that sets the global `arg` as PUC-Rio's `lua` sets it. It gets the script's position
 /// among the command-line arguments, then each argument, the program's name first, and puts each
@@ -31,8 +32,8 @@ global arg = t
 /// Runs `script`, which the binary, named `program` on the command line, was asked to run.
 ///
 /// The report's status is [`Status::Success`] when the script ran to its end,
-/// [`Status::Failure`] when it didn't compile or raised an error, with `lunaferra:` and the
-/// message, and [`Status::Trouble`] when the file couldn't be read, with the reason. A file over
+/// [`Status::Failure`] when it didn't compile or raised an error, with the text that [`failure`]
+/// writes, and [`Status::Trouble`] when the file couldn't be read, with the reason. A file over
 /// the default [`Limits`], 16 MB, is one that couldn't be read, as `parse` reads it.
 ///
 /// What the script prints goes to standard output as each `print` ends. A write there that fails,
@@ -51,16 +52,49 @@ pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
             "lunaferra: cannot read '{path}': the file is longer than the limit of {limit} bytes\n"
         ));
     }
-    match execute(program, script, code(&source)) {
+    let code = code(&source);
+    match execute(program, script, code) {
         Ok(()) => Report {
             status: Status::Success,
             errors: String::new(),
         },
         Err(error) => Report {
             status: Status::Failure,
-            errors: format!("lunaferra: {error}\n"),
+            errors: failure(&script.path, code, &error),
         },
     }
+}
+
+/// Returns the text that reports `error`, which stopped the script at `path`, whose code is
+/// `code`: `lunaferra:` and the message, as `lua` writes it, and for a runtime error, where it
+/// points in the script and its hint, as [`text::render_runtime`] writes them.
+///
+/// A location points into `code` only when its chunk is the script's own, so an error in a chunk
+/// that the script loaded with `load` shows its hint without a source line. A chunk loaded under
+/// the script's own name can't be told apart, so its error shows the script's line at its offsets.
+fn failure(path: &Path, code: &[u8], error: &Error) -> String {
+    let mut report = format!("lunaferra: {error}\n");
+    if let Error::Runtime(error) = error {
+        let chunk = chunk_name(path);
+        let span = error
+            .location
+            .as_ref()
+            .filter(|location| location.chunk == chunk)
+            .map(|location| offset(location.start)..offset(location.end));
+        report.push_str(&text::render_runtime(
+            path,
+            code,
+            span,
+            error.hint.as_deref(),
+        ));
+    }
+    report
+}
+
+/// Converts an offset in a script's code to a `u32`, which holds every offset of a script that
+/// `run` reads, as those are at most 16 MB long.
+fn offset(offset: usize) -> u32 {
+    u32::try_from(offset).unwrap_or(u32::MAX)
 }
 
 /// Makes a state, sets `arg` in it, and runs `code`, the script's code, with the arguments after

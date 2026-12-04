@@ -88,7 +88,8 @@ instruction (M2.20);
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10),
 and its `run` command, which runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
 the same way and warnings on with `-W`, with the conformance runner's binary pass in its tests
-(M2.15);
+(M2.15), and prints a runtime error with its source line, carets under the expression at fault,
+and its hint (M2.21);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4) and the `lexer` and `parser` targets, which also run generated programs (M1.9), of
@@ -106,8 +107,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.21, which
-prints runtime errors from `lunaferra run` with their source line, a caret, and a hint.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M2.16, which
+adds the fuzzer's compiler and interpreter targets.
 
 ## Read before working
 

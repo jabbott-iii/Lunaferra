@@ -168,11 +168,25 @@ embedding API's `Options::default()`, which sets no limits until M3.2; M3.20 giv
   as `Lua warning: ` and the warning, and `warn("@off")` turns them off again.
 - A script that doesn't compile, or raises an error that nothing catches, writes `lunaferra:` and
   the message to standard error, after its output, and exits with 1. `lua` adds a stack traceback,
-  which `run` doesn't print, and M2.21 adds the source line, the carets, and the hint:
+  which `run` doesn't print.
+- Built in M2.21, in `failure` in `crates/cli/src/run.rs`: after a runtime error's message come
+  where it points in the script and its hint, in the text format of
+  [`diagnostics.md`](diagnostics.md#the-text-format) (ADR-0029: runtime errors with their source
+  line, a caret, and a hint):
 
   ```text
   lunaferra: main.lua:3: attempt to index a nil value (local 't')
+   --> main.lua:3:7
+  3 | print(t.x)
+    |       ^^^
   ```
+
+  The location's offsets count from where the code starts, after a byte order mark and a `#` line,
+  so the lines are the file's, but a byte order mark takes no column, where `parse` counts its
+  three bytes. Only an error in the script's own chunk shows a source line, since `run` holds no
+  other chunk's source: an error in a chunk the script loaded with `load` shows its message and its
+  hint alone. A chunk that the script loads under the script's own chunk name, `@` and its path,
+  can't be told apart from the script, so an error in it shows the script's line at its offsets.
 
 ## The interactive prompt (ADR-0033)
 
@@ -230,13 +244,15 @@ They start `git` from the `PATH`. `lunaferra` reads no other environment variabl
   line of 20,000 errors, whose text stays within a few hundred bytes for each. `tests/run.rs` runs
   `run` on scripts that read `arg` and `...`, with an argument that isn't valid UTF-8, that warn
   with and without `-W`, that raise an error or don't compile, that start with a `#` line or a byte
-  order mark, and that leave finalizers for the end; on a missing file, a folder, and a file of
-  exactly 16 MB and one a byte longer; and with a standard output that is a closed pipe. It also
-  checks that a line shows as soon as the script prints it. `tests/cli.rs` checks the help, each
-  usage error, and a standard output that is a closed pipe, both when the buffer is flushed and
-  while the tree is written. Unit tests beside the code check the argument parser, the text
-  format, the tree printer, the bounded read, and the parts of `run`: where a script's code starts,
-  what `arg` gets, the chunk's name, and the warnings.
+  order mark, and that leave finalizers for the end; on runtime errors with and without a hint, on
+  an operand's line after the message's, in a chunk the script loaded, under a path the message
+  cuts, and on a line that is 20,000 bytes long and holds an escape sequence; on a missing file, a
+  folder, and a file of exactly 16 MB and one a byte longer; and with a standard output that is a
+  closed pipe. It also checks that a line shows as soon as the script prints it. `tests/cli.rs`
+  checks the help, each usage error, and a standard output that is a closed pipe, both when the
+  buffer is flushed and while the tree is written. Unit tests beside the code check the argument
+  parser, the text format, the tree printer, the bounded read, and the parts of `run`: where a
+  script's code starts, what `arg` gets, the chunk's name, and the warnings.
 - Invariants 1 and 2: the property test `exits_with_a_status_from_the_table_for_every_argument_list`
   in `crates/cli/tests/cli.rs` runs the binary on 256 generated lists of up to five arguments, built
   from every command and option and from files of each kind `parse` and `run` meet, and checks that

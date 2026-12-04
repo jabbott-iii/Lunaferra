@@ -1,6 +1,6 @@
-//! The text format of diagnostics, for people, as the [diagnostics spec] describes: [`render`]
-//! writes a diagnostic's place, severity, code, and message on one line, then the source line it
-//! is on with the span underlined.
+//! The text format of diagnostics and runtime errors, for people, as the [diagnostics spec]
+//! describes: [`render`] writes a diagnostic's place, severity, code, and message on one line,
+//! then the source line it is on with the span underlined.
 //!
 //! ```text
 //! broken.lua:2:1: error[P0013]: 'then' expected near 'print'
@@ -12,8 +12,21 @@
 //! to the place. The source is untrusted, so the text keeps a source line short and shows each
 //! control character and invisible character as an escape, as [`render`] says.
 //!
+//! A runtime error isn't a diagnostic: its message comes first, as PUC-Rio's `lua` writes it, and
+//! [`render_runtime`] writes what follows it, the place, the source line with the span underlined,
+//! and the hint.
+//!
+//! ```text
+//! lunaferra: game.lua:1: attempt to call a nil value (global 'pirnt')
+//!  --> game.lua:1:1
+//! 1 | pirnt("hi")
+//!   | ^^^^^
+//!   = hint: did you mean `print`?
+//! ```
+//!
 //! [diagnostics spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/diagnostics.md#output-formats
 
+use std::ops::Range;
 use std::path::Path;
 
 use lunaferra_syntax::{Diagnostic, LineMap};
@@ -54,8 +67,65 @@ pub(crate) fn render(
         push_shown(c, &mut text);
     }
     text.push('\n');
+    text.push_str(&excerpt(
+        source,
+        (line, column),
+        &(diagnostic.span.start..diagnostic.span.end),
+    ));
+    text
+}
 
-    let start = index(diagnostic.span.start).min(source.len());
+/// Returns what follows a runtime error's message in the text format, each line ending with a line
+/// break, as the [`render`] of a diagnostic writes its own lines after the first.
+///
+/// When `span` is given, a range of offsets in `source`, the file at `path`, the text starts with
+/// ` --> `, the path, and the line and column of the span's start, then shows the line it starts
+/// on with the span underlined, as [`render`] shows it. When `hint` is given, `= hint:` and the
+/// hint follow, with the `=` under the bars before the source line, or after two spaces when
+/// there is none. With neither, the text is empty.
+///
+/// The line and column are the span's, counted as [`render`] counts them, which can differ from
+/// the line in the message: that is the line of the instruction that raised the error, and the
+/// span can be an operand on a line of its own.
+pub(crate) fn render_runtime(
+    path: &Path,
+    source: &[u8],
+    span: Option<Range<u32>>,
+    hint: Option<&str>,
+) -> String {
+    // A source too long for a line map is one `run` never loads, as the lexer refuses it.
+    let place = span.and_then(|span| {
+        LineMap::new(source)
+            .ok()
+            .map(|lines| (lines.line_col(span.start), span))
+    });
+    let (mut text, blank) = match place {
+        Some(((line, column), span)) => {
+            let blank = blank_gutter(line);
+            let place = format!("{blank}--> {}:{line}:{column}\n", path.display());
+            (place + &excerpt(source, (line, column), &span), blank)
+        }
+        None => (String::new(), blank_gutter(1)),
+    };
+    if let Some(hint) = hint {
+        text.push_str(&blank);
+        text.push_str(" = hint: ");
+        for c in hint.chars() {
+            push_shown(c, &mut text);
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Returns the line of `source` that `span` starts on, at `line` and `column`, after the line's
+/// number and a bar, and below it a bar and a caret under each character of the span on that
+/// line, or one caret where an empty span is, each line ending with a line break.
+///
+/// The text shows at most 100 bytes of the line, of which at most 40 come before the span, and
+/// marks each end it cuts with `...`, and it shows each character as [`render`] says.
+fn excerpt(source: &[u8], (line, column): (u32, u32), span: &Range<u32>) -> String {
+    let start = index(span.start).min(source.len());
     let line_start = start.saturating_sub(index(column).saturating_sub(1));
     let line_end = source
         .get(start..)
@@ -65,7 +135,7 @@ pub(crate) fn render(
         .map_or(source.len(), |length| start + length);
     let from = line_start.max(start.saturating_sub(BEFORE));
     let to = line_end.min(from.saturating_add(SHOWN)).max(start);
-    let end = index(diagnostic.span.end).min(to).max(start);
+    let end = index(span.end).min(to).max(start);
     let bytes =
         |from: usize, to: usize| String::from_utf8_lossy(source.get(from..to).unwrap_or(&[]));
 
@@ -86,10 +156,12 @@ pub(crate) fn render(
         shown.push_str("...");
     }
 
-    let gutter = line.to_string();
-    let blank = " ".repeat(gutter.len());
-    text.push_str(&format!("{gutter} | {shown}\n{blank} | {under}\n"));
-    text
+    format!("{line} | {shown}\n{} | {under}\n", blank_gutter(line))
+}
+
+/// Returns as many spaces as `line`'s number has digits: the gutter that holds it, left blank.
+fn blank_gutter(line: u32) -> String {
+    " ".repeat(line.to_string().len())
 }
 
 /// Appends each character of `text` to `shown`, as [`push_shown`] writes it, and appends to
@@ -136,7 +208,7 @@ mod tests {
         lex, parse,
     };
 
-    use super::render;
+    use super::{render, render_runtime};
 
     /// The text of each diagnostic of `source`, read as the file `test.lua`.
     fn rendered(source: &[u8]) -> String {
@@ -353,6 +425,103 @@ mod tests {
                 "a".repeat(94),
                 "^".repeat(96)
             )
+        );
+    }
+
+    #[test]
+    fn writes_the_place_the_line_and_the_hint_after_a_runtime_error_s_message() {
+        assert_eq!(
+            render_runtime(
+                Path::new("game.lua"),
+                b"print('before')\npirnt('hi')\n",
+                Some(16..21),
+                Some("did you mean `print`?")
+            ),
+            " --> game.lua:2:1\n\
+             2 | pirnt('hi')\n  \
+               | ^^^^^\n  \
+               = hint: did you mean `print`?\n"
+        );
+    }
+
+    #[test]
+    fn writes_the_place_and_the_line_alone_without_a_hint() {
+        assert_eq!(
+            render_runtime(
+                Path::new("game.lua"),
+                b"local t\nprint(t.x)\n",
+                Some(14..17),
+                None
+            ),
+            " --> game.lua:2:7\n\
+             2 | print(t.x)\n  \
+               |       ^^^\n"
+        );
+    }
+
+    #[test]
+    fn writes_the_hint_alone_without_a_span() {
+        assert_eq!(
+            render_runtime(
+                Path::new("game.lua"),
+                b"load('pirnt()')()\n",
+                None,
+                Some("did you mean `print`?")
+            ),
+            "  = hint: did you mean `print`?\n"
+        );
+    }
+
+    #[test]
+    fn writes_nothing_without_a_span_or_a_hint() {
+        assert_eq!(
+            render_runtime(Path::new("game.lua"), b"error('x')\n", None, None),
+            ""
+        );
+    }
+
+    #[test]
+    fn lines_the_place_and_the_hint_up_with_a_wide_gutter() {
+        let mut source = b"\n".repeat(99);
+        source.extend_from_slice(b"x = nil + 1\n");
+        assert_eq!(
+            render_runtime(
+                Path::new("game.lua"),
+                &source,
+                Some(103..110),
+                Some("a hint")
+            ),
+            "   --> game.lua:100:5\n\
+             100 | x = nil + 1\n    \
+                 |     ^^^^^^^\n    \
+                 = hint: a hint\n"
+        );
+    }
+
+    #[test]
+    fn shows_a_runtime_error_s_line_as_a_diagnostic_s_is_shown() {
+        // The source line is cut and escaped as `render` cuts and escapes a diagnostic's: the
+        // string at 4..10 holds an escape sequence that would clear a terminal, and the line is
+        // cut after 100 bytes.
+        let mut source = b"x = \"\x1b[2J\" + ".to_vec();
+        source.extend_from_slice(&b"1 + ".repeat(40));
+        source.push(b'1');
+        assert_eq!(
+            render_runtime(Path::new("game.lua"), &source, Some(4..10), None),
+            format!(
+                " --> game.lua:1:5\n\
+                 1 | x = \"\\u{{1b}}[2J\" + {}...\n  \
+                   |     ^^^^^^^^^^^\n",
+                &"1 + ".repeat(22)[..87]
+            )
+        );
+    }
+
+    #[test]
+    fn escapes_control_characters_in_a_hint() {
+        assert_eq!(
+            render_runtime(Path::new("game.lua"), b"", None, Some("a\x1b[31m\nb")),
+            "  = hint: a\\u{1b}[31m\\nb\n"
         );
     }
 

@@ -23,10 +23,11 @@ and the span of each part; the limits on reading a source, 16 MB by default and 
 nesting, PUC-Rio Lua 5.5.1's limit for `load`, and a budget for the memory that reading takes, at
 most 176 bytes for each byte of source; and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
-binary, whose `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
-the same way and warnings on with `-W`, and whose `lunaferra parse` reports each syntax error of a
-file with its source line and a caret under the mistake, and prints the file's lossless syntax tree
-with `--tree`. The bytecode crate
+binary. Its `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set the
+same way and warnings on with `-W`, and shows a runtime error that stops the script with its source
+line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each syntax
+error of a file with its source line and a caret under the mistake, and prints the file's lossless
+syntax tree with `--tree`. The bytecode crate
 defines the instructions that the compiler will emit and the VM will run, each packed in a 32-bit
 word, and the prototypes that hold a compiled function's code. The math crate computes sine,
 cosine, tangent, their inverses, the exponential, the logarithms in every base, and float powers
@@ -108,8 +109,8 @@ the embedding API, twice, compares what each prints with its twin's recorded out
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M2.21 in the [roadmap](docs/roadmap.md), which prints a runtime error from
-`lunaferra run` with its source line, carets under the expression at fault, and its hint.
+The next task is M2.16 in the [roadmap](docs/roadmap.md): the fuzzer's compiler and interpreter
+targets, which compile and run generated programs.
 
 ## What is planned
 

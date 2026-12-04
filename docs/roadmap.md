@@ -2016,8 +2016,28 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     - The conformance runner's binary pass prints every script's recorded output.
   - Verify: `cargo test -p lunaferra-cli --locked`
 
-- [ ] **M2.21 — cli: runtime errors with their source line, a caret, and a hint**
+- [x] **M2.21 — cli: runtime errors with their source line, a caret, and a hint**
   - Note: added on 2026-11-24 with M2.20 (ADR-0029).
+  - Note: Built on 2026-12-03 in `failure` in `crates/cli/src/run.rs` and `render_runtime` in
+    `crates/cli/src/text.rs`, as [`specs/diagnostics.md`](specs/diagnostics.md#the-text-format)
+    describes. After the message come ` --> ` with the file, line, and column of the span's start,
+    the source line with carets, and `= hint:` with the hint, laid out as `rustc` lays out its
+    notes. `render` and `render_runtime` share `excerpt`, which writes the source line and its
+    carets, so both cut and escape a hostile line alike.
+  - Note: The line and column come from a line map of the code that `run` loads, after a byte order
+    mark and a `#` line, so a byte order mark takes no column, where `parse`, which maps the whole
+    file, counts its three bytes. Only an error whose `Location::chunk` is the script's chunk name
+    shows a source line; one in a chunk the script loaded with `load` shows its message and its hint
+    alone, and one in a chunk loaded under the script's own name can't be told apart
+    ([`specs/cli.md`](specs/cli.md#lunaferra-run)).
+  - Note: `prints_a_runtime_error_after_the_output_and_exits_with_status_1` in
+    `crates/cli/tests/run.rs` now expects the place and the source line after the same message, as
+    this task asks. Six end-to-end tests there and seven unit tests in `crates/cli/src/text.rs` are
+    new, among them `points_at_a_misspelled_name_with_carets_and_a_hint`, this task's `Accept`
+    check.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions: 1,078 lines and 1,302 regions of
+    `lunaferra-cli`, whose binary the end-to-end tests run, and 25,321 lines and 31,790 regions in
+    all.
   - Note (from M2.20): `lunaferra::Error::Runtime` holds a `RuntimeError`, whose `location` gives
     the chunk's name as `Chunk::name` took it, such as `@main.lua`, the line, and the byte offsets
     `start` and `end` of the span in that chunk's source, and whose `hint` is the hint's text, such
@@ -2524,6 +2544,12 @@ scripts within limits, and gets every standard library it grants.
     `no command given`, with status 2. `rejects_no_arguments` in `crates/cli/src/args.rs` and
     `prints_a_usage_error_and_the_help_without_a_command` in `crates/cli/tests/cli.rs` expect it, so
     this task changes both.
+  - Note (from M2.21): `text::render_runtime(path, source, span, hint)` in `crates/cli/src/text.rs`
+    writes what follows a runtime error's message: the place, the source line with carets, and the
+    hint. `failure` in `crates/cli/src/run.rs` gives it a span only when the error's
+    `Location::chunk` is the script's chunk name, because `run` holds no other chunk's source. The
+    prompt needs the source of the chunk an error points into, such as the line just typed, to show
+    its line.
   - Depends: M3.14, M2.21
   - Do:
     - Build the prompt of

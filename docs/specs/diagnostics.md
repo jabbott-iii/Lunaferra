@@ -149,11 +149,35 @@ broken.lua:2:1: error[P0013]: 'then' expected near 'print'
   for `~=` or a binary `~` says what the message already says.
 
 Runtime errors from a running script aren't diagnostics. They keep PUC-Rio Lua 5.5.1's wording,
-because scripts match on them. The `lunaferra` command, from M2.21, and the debugger, from M10.3,
-print them in the text format all the same: the message, the file, line, and column, the source
-line with carets under the failing expression, and a hint (ADR-0029: runtime errors with their
-source line, a caret, and a hint). Since M2.20, `lunaferra::RuntimeError` gives them the location and
+because scripts match on them, and they have no code or severity. The `lunaferra` command prints
+them in the text format all the same, and the debugger will from M10.3 (ADR-0029: runtime errors
+with their source line, a caret, and a hint). `lunaferra::RuntimeError` gives them the location and
 the hint ([`lunaferra.md`](lunaferra.md#the-minimal-api)).
+
+Built in M2.21 as described here, in `render_runtime` in `crates/cli/src/text.rs`, for
+`lunaferra run`. A runtime error takes up to five lines:
+
+```text
+lunaferra: game.lua:1: attempt to call a nil value (global 'pirnt')
+ --> game.lua:1:1
+1 | pirnt("hi")
+  | ^^^^^
+  = hint: did you mean `print`?
+```
+
+- The message comes first, after `lunaferra:`, as PUC-Rio's `lua` writes it after `lua:`: the chunk
+  and the line of the instruction that raised the error, then what went wrong.
+- ` --> ` follows, with the file and the line and column where the error's span starts, in the
+  `file:line:column` shape that terminals turn into a link. That line can differ from the
+  message's, which is the line of the instruction that raised the error: for `a +` at the end of
+  one line and `bb` on the next, the span is `bb`, on the second line, and the message names the
+  first, where the `+` is.
+- The source line and its carets follow, cut and escaped as a diagnostic's are.
+- `= hint:` and the hint come last, when the error has one, with the `=` under the bars, and with
+  its characters escaped as a message's are.
+
+An error that points at no place in the file, such as one that `error` raised, shows only the lines
+it has: its message alone, or its message and then its hint, after two spaces.
 
 ## Suppression comments
 

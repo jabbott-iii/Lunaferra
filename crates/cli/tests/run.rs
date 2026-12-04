@@ -261,9 +261,129 @@ fn prints_a_runtime_error_after_the_output_and_exits_with_status_1() {
     assert_eq!(stdout(&output), "before\n");
     assert_eq!(
         stderr(&output),
-        "lunaferra: script.lua:3: attempt to index a nil value (local 't')\n"
+        "lunaferra: script.lua:3: attempt to index a nil value (local 't')\n \
+         --> script.lua:3:7\n\
+         3 | print(t.x)\n  \
+           |       ^^^\n"
     );
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn points_at_a_misspelled_name_with_carets_and_a_hint() {
+    let folder = script("misspelled", "print('before')\npirnt(\"hi\")\n");
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(stdout(&output), "before\n");
+    assert_eq!(
+        stderr(&output),
+        "lunaferra: script.lua:2: attempt to call a nil value (global 'pirnt')\n \
+         --> script.lua:2:1\n\
+         2 | pirnt(\"hi\")\n  \
+           | ^^^^^\n  \
+           = hint: did you mean `print`?\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn points_at_an_operand_on_a_line_after_the_message_s() {
+    // The message names the line of the instruction that raised the error, and the place names
+    // the line of the operand the error is about.
+    let folder = script("operand-line", "local a = 1\nlocal x = a +\n    bb\n");
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        stderr(&output),
+        "lunaferra: script.lua:2: attempt to perform arithmetic on a nil value (global 'bb')\n \
+         --> script.lua:3:5\n\
+         3 |     bb\n  \
+           |     ^^\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn shows_the_hint_of_an_error_in_a_loaded_chunk_without_a_source_line() {
+    // The loaded chunk's source isn't the script's, so the script's line would be the wrong one.
+    let folder = script("loaded-chunk", "print('before')\nload('pirnt(1)')()\n");
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        stderr(&output),
+        "lunaferra: [string \"pirnt(1)\"]:1: attempt to call a nil value (global 'pirnt')\n  \
+         = hint: did you mean `print`?\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn counts_lines_and_columns_of_the_code_after_a_mark_and_a_first_line() {
+    // The `\r` in the first line ends no line, as in `lua`, and a byte order mark takes no column.
+    let folder = script(
+        "mark-hash-line-place",
+        b"\xEF\xBB\xBF#!/usr/bin/env lunaferra\r\n\tlocal l = [1, 2]\n\treturn l[5]\n",
+    );
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        stderr(&output),
+        "lunaferra: script.lua:3: list index out of range\n \
+         --> script.lua:3:9\n\
+         3 | \treturn l[5]\n  \
+           | \t       ^^^^\n  \
+           = hint: the list has 2 elements, at indexes -2 to 1\n"
+    );
+    let folder = script("mark-place", b"\xEF\xBB\xBFpirnt(1)\n");
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        stderr(&output),
+        "lunaferra: script.lua:1: attempt to call a nil value (global 'pirnt')\n \
+         --> script.lua:1:1\n\
+         1 | pirnt(1)\n  \
+           | ^^^^^\n  \
+           = hint: did you mean `print`?\n"
+    );
+}
+
+#[test]
+fn names_a_long_path_whole_in_the_place_where_the_message_cuts_it() {
+    // A message keeps the last 56 bytes of a long name after `...`, as `lua` does, but the place
+    // names the script as the command line does.
+    let inner = "a-folder-whose-name-is-long-enough-to-be-cut-from-the-message";
+    let folder = script("long-path", "pirnt(1)\n");
+    fs::create_dir(folder.join(inner)).expect("the folder can be made");
+    let path = format!("{inner}/script.lua");
+    fs::rename(folder.join("script.lua"), folder.join(&path)).expect("the script can be moved");
+    let output = run_in(&folder, &[&path]);
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "lunaferra: ...{}:1: attempt to call a nil value (global 'pirnt')\n \
+             --> {path}:1:1\n\
+             1 | pirnt(1)\n  \
+               | ^^^^^\n  \
+               = hint: did you mean `print`?\n",
+            &path[path.len() - 56..]
+        )
+    );
+}
+
+#[test]
+fn escapes_and_cuts_a_hostile_source_line_in_a_runtime_error() {
+    // The script's line holds an escape sequence that would clear a terminal, and is 20,000 bytes
+    // long, so its error's text stays short and shows the sequence as an escape.
+    let mut source = b"x = nil + \"\x1b[2J\" + ".to_vec();
+    source.extend_from_slice(&b"1 + ".repeat(5_000));
+    source.extend_from_slice(b"1\n");
+    let folder = script("hostile-line", &source);
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "lunaferra: script.lua:1: attempt to add a 'nil' with a 'string'\n \
+             --> script.lua:1:5\n\
+             1 | x = nil + \"\\u{{1b}}[2J\" + {}...\n  \
+               |     ^^^^^^^^^^^^^^^^^\n",
+            &"1 + ".repeat(21)[..81]
+        )
+    );
 }
 
 #[test]
