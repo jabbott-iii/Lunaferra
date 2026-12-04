@@ -2131,7 +2131,34 @@ originals.
 **Goal:** A Rust program embeds Lunaferra, registers its own functions and types, runs untrusted
 scripts within limits, and gets every standard library it grants.
 
-- [ ] **M3.1 — lunaferra: the full embedding API**
+- [x] **M3.1 — lunaferra: the full embedding API**
+  - Note: 2026-12-04, the owner's choices (ADR-0058: a state stays on one thread, limits move to
+    M3.2, and userdata gets a task of its own): `Lua` and its handles aren't `Send`; `Limits`,
+    `Options`' limits, and `Lua::set_limits` moved to M3.2, and `UserData` to M3.26.
+  - Note: Built on 2026-12-04. `crates/lunaferra/src/` holds `state.rs` (`State`, `Context`, and
+    the queue of dropped handles), `handle.rs` (the handles, `Table::raw_get`, `Table::raw_set`,
+    and `Function::call`), `value.rs`, `collections.rs`, `multi.rs`, `function.rs` (Rust
+    functions), `error.rs`, and `lua.rs`. Every operation of a handle takes the state it runs in,
+    `&mut Lua` or a Rust function's `&mut Context`, because a running script has the VM borrowed;
+    a dropped handle's object is released at the state's next operation, or as a Rust function
+    returns. [`specs/lunaferra.md`](specs/lunaferra.md#the-api-as-m31-built-it) lists the names
+    the code settled.
+  - Note: `Heap::create_native_closure` in `crates/vm/src/function.rs` keeps a Rust closure in a
+    native function's slot through an `Rc`, so the slot's 24-byte charge and the stored collection
+    logs don't change. `lunaferra_stdlib::argument_error` is public, for Rust functions' argument
+    errors. Strings still cross as copies of their bytes, so no `LuaString` handle exists, which
+    the spec's open questions ask about. `Error::Runtime` boxes its `RuntimeError`, whose variant
+    takes at least 176 bytes, past the 128 that Clippy's `result_large_err` allows.
+  - Note: `crates/lunaferra/tests/api.rs`'s `a_result_the_minimal_value_can_t_hold_fails_to_convert`,
+    which expected a table result to fail with `to: "Value"`, became
+    `a_result_of_each_object_type_gives_its_handle_and_no_number`, as this task's change in
+    behavior asks. `tests/handles.rs` (17 tests), `tests/conversions.rs` (15), and
+    `tests/functions.rs` (12) are new, and `crates/vm/tests/interpreter.rs` checks native closures.
+    Coverage stays at 100% of lines and regions; `lunaferra` counts 958 lines and 1,092 regions.
+  - Note: The loop collector's schedule still starts before the base library opens, so every
+    state's first chunk runs a collection that frees nothing at its first instruction, as M2.20's
+    note says. Restarting the schedule after the libraries open would change every stored
+    collection log, so `Options::gc` sets only the pause and `automatic`.
   - Note (from M2.14): The minimal API owns its `Vm` in `Lua` and takes `&mut self`, and its
     `Value` holds a copy of a string's bytes, so it has no handles: ADR-0034's handles start here.
     `FromLua::from_lua` takes a `Value` alone; `Chunk::eval` fails with `to: "Value"` for a table, a
@@ -2161,20 +2188,54 @@ scripts within limits, and gets every standard library it grants.
     describes.
   - Do:
     - Build values tied to their state, `IntoLua` and `FromLua`, with `Vec` and `HashSet`
-      converting to lists and sets (ADR-0026), Rust functions, `UserData`, the
-      registry, `Lua::collect`, the collector's options and `hash_seed`, a way to change the limits
-      between calls (ADR-0021), and `Error`, then update the spec with the names the code settled.
+      converting to lists and sets (ADR-0026), Rust functions, the registry, `Lua::collect`, the
+      collector's options and `hash_seed`, and `Error`, then update the spec with the names the
+      code settled.
   - Accept:
     - `Lua::collect` frees a loop the host dropped, and never a value the host still holds.
     - Using a value after its state is dropped returns `Error::StateDropped` (ADR-0034).
     - Using a value with another state returns an error.
   - Verify: `cargo test -p lunaferra --locked`
 
+- [ ] **M3.26 — lunaferra: userdata**
+  - Note: added on 2026-12-04, the owner's choice, when M3.1 was split (ADR-0058: a state stays on
+    one thread, limits move to M3.2, and userdata gets a task of its own). It is listed where it is
+    to be done, after M3.1 and before M3.21, whose `Api` registers userdata types.
+  - Note (from M3.1): A handle type is one line of the `handle!` macro in
+    `crates/lunaferra/src/handle.rs`, with a variant of `lunaferra::Value` and arms in
+    `Value::from_owned` and `Value::to_counted` in `crates/lunaferra/src/value.rs`. A userdata's
+    methods can be native closures, as Rust functions are: `Heap::create_native_closure` in
+    `crates/vm/src/function.rs` keeps a closure in a native function's 24-byte slot through an `Rc`,
+    and `run` in `crates/lunaferra/src/function.rs` converts a call's arguments and results.
+  - Note (from M2.17): A userdata joins the loop collector as a variant of `Collectable`, and
+    `lunaferra_vm::Value` stays `#[non_exhaustive]` until its variant joins.
+  - Note (from M2.10): A userdata takes `__gc` and `__bool` as a table does, so
+    `Heap::set_metatable` marks one and `Heap::decide` tests one.
+  - Depends: M3.1
+  - Do:
+    - Add userdata to the VM, as [`specs/memory.md`](specs/memory.md#objects-and-arenas) lists it:
+      its value, arena, and charge, its user values and metatable, its place in the loop collector,
+      weak tables, and finalizers, and `type` and `tostring` as for a table (ADR-0019).
+    - Build `UserData`, which makes a Rust type a userdata with methods, fields, and metamethods,
+      and `UserDataRef`, as [`specs/lunaferra.md`](specs/lunaferra.md#the-api) describes.
+  - Accept:
+    - A script calls a userdata's methods, reads and writes its fields, and uses its metamethods,
+      and `type` gives `userdata`.
+    - `Lua::collect` frees a loop through a userdata's user values that the host dropped, and runs
+      its `__gc` once.
+  - Verify: `cargo test -p lunaferra-vm --locked`; `cargo test -p lunaferra --locked`
+
 - [ ] **M3.21 — lunaferra: the host's API described once**
   - Note: added on 2026-11-24, when the owner asked for four embedding improvements to draft
     (ADR-0035). It is listed where it is to be done, after M3.1.
   - Note: 2026-11-24, the owner accepted ADR-0035 (the host's API described once).
-  - Depends: M3.1
+  - Note: 2026-12-04, the owner's choice (ADR-0058): userdata moved from M3.1 to M3.26, so this
+    task depends on M3.26 too.
+  - Note (from M3.1): A Rust function's argument error names the Rust type, as
+    `Error::FromLua`'s `to` does, such as `bad argument #1 to 'greet' (String expected, got
+    number)`; `TypeInfo` could name the Lunaferra type instead. `FromLua` and `IntoLua` are
+    implemented in `crates/lunaferra/src/value.rs`, `collections.rs`, and `handle.rs`.
+  - Depends: M3.1, M3.26
   - Do:
     - Build `Api`, the `TypeInfo` trait for every `FromLua` and `IntoLua` type, and
       `lua.install(&api)`, as [`specs/lunaferra.md`](specs/lunaferra.md#the-api) describes.
@@ -2220,6 +2281,15 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra-syntax --locked`
 
 - [ ] **M3.2 — vm: limits**
+  - Note: 2026-12-04, the owner's choice (ADR-0058): `Limits`, the limits in `Options`, and
+    `Lua::set_limits`, which changes a state's limits between calls (ADR-0021), moved here from
+    M3.1, so that they land with the checks that enforce them.
+  - Note (from M3.1): Every operation of the embedding API starts in `enter` in
+    `crates/lunaferra/src/state.rs`, which releases the dropped handles' queue first, so a call's
+    instruction budget can start there; `Lua::collect` goes through it too. `Options` is
+    `#[non_exhaustive]` with builder methods, `Options::hash_seed` and `Options::gc`, so its limits
+    can join the same way. A limit error needs a variant of `lunaferra::Error`, which `bare` in
+    `crates/lunaferra/src/error.rs` makes from the VM's error.
   - Note (from M2.14): `Lua::load` compiles through `Vm::load_text`, which reads every source with
     `Limits::default()`, so the state's own source limit goes there, and `Options` gains its limits
     (ADR-0055).
@@ -2249,6 +2319,8 @@ scripts within limits, and gets every standard library it grants.
     finalizers and `<close>` variables run with a reserve after a limit stops a script, and under
     what limit the finalizers that run when a state is dropped run.
   - Do:
+    - Build `Limits`, the limits in `Options`, and `Lua::set_limits`, which changes them between
+      calls (ADR-0021), as [`specs/lunaferra.md`](specs/lunaferra.md#the-api) sketches.
     - Enforce every limit of [`specs/sandbox.md`](specs/sandbox.md#limits), including work units
       inside library calls, with hostile-input tests in `crates/lunaferra/tests/hostile_sandbox.rs`.
     - Count the instruction limit for each call from the host, finalizers included, and keep the
@@ -2410,6 +2482,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.8 — stdlib: the `coroutine` library**
+  - Note (from M3.1): `Lua::create_thread` gives hosts a coroutine of a function, which
+    `crates/lunaferra/tests/handles.rs` checks only by its `type`, since no script can resume one
+    yet.
   - Note (from M2.13): `tostring` already names a thread `thread: #1`. `pairs` calls `__pairs` by a
     plain call, so a yield inside it raises `attempt to yield across a C-call boundary`, an
     intended difference from PUC-Rio (ADR-0054), which `crates/stdlib/tests/base.rs` checks.
@@ -2435,6 +2510,12 @@ scripts within limits, and gets every standard library it grants.
   - Note: added on 2026-11-24, when the owner asked for four embedding improvements to draft
     (ADR-0037). It is listed where it is to be done, after M3.8.
   - Note: 2026-11-24, the owner accepted ADR-0037 (scripts that wait on the host).
+  - Note (from M3.1): A Rust function runs inside `run` in `crates/lunaferra/src/function.rs`,
+    which holds the native function's `NativeCall`, so a `Yield` result can end the call with
+    `NativeCall::yield_values`. `Lua::create_thread` makes a coroutine, and
+    `using_a_handle_after_its_state_is_dropped_returns_state_dropped` in
+    `crates/lunaferra/tests/handles.rs` is where a task joins invariant 1 of
+    [`specs/lunaferra.md`](specs/lunaferra.md#invariants).
   - Depends: M3.1, M3.2, M3.8
   - Do:
     - Build `Yield` for Rust functions, `Lua::spawn`, `Task::resume`, and `pause_on_limit`, as
@@ -2465,7 +2546,9 @@ scripts within limits, and gets every standard library it grants.
   - Note: 2026-12-03, the owner's choice (ADR-0054): `dofile` and `loadfile` moved here from M2.13,
     to be built under the file access policy, as the sandbox spec gives them only to a state
     granted file access.
-  - Depends: M3.2, M3.16
+  - Note: 2026-12-04, the owner's choice (ADR-0058): userdata moved from M3.1 to M3.26, and file
+    handles are userdata, so this task depends on M3.26.
+  - Depends: M3.2, M3.16, M3.26
   - Do:
     - Build §6.8 and §6.9, the file access policies of [`specs/sandbox.md`](specs/sandbox.md#file-access),
       and `os.exit` returning an exit error.

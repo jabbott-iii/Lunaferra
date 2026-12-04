@@ -11,6 +11,9 @@
 //! one call share the local and keep it after the call returns. An open cell names the thread
 //! whose stack holds the local, so a closure reads a suspended coroutine's locals too.
 
+use std::fmt;
+use std::rc::Rc;
+
 use lunaferra_bytecode::{Constant, DebugInfo, Prototype, UpvalueDesc};
 
 use crate::meter::charge;
@@ -142,16 +145,52 @@ impl Closure {
 /// [`NativeCall::close_thread`].
 pub type NativeFunction = fn(&mut NativeCall<'_>) -> Result<(), Error>;
 
+/// A Rust closure that scripts call as they call a Lua function: a [`NativeFunction`] with values
+/// of its own, such as the host's Rust function that the embedding API wraps in one.
+///
+/// The VM can't see what a closure holds, so a Lua value it keeps a counted reference to lives
+/// until the closure is dropped, even in a loop that no script can reach.
+pub type NativeClosure = dyn Fn(&mut NativeCall<'_>) -> Result<(), Error>;
+
 /// A native function in the heap.
 #[derive(Debug)]
 pub(crate) struct Native {
-    /// The Rust function.
-    pub(crate) function: NativeFunction,
+    /// What the call runs, shared so that a call can hold it while the function runs, even if its
+    /// object is freed meanwhile. One thin pointer keeps the slot at 24 bytes, so a native function
+    /// counts what it counted before closures joined.
+    pub(crate) function: Rc<Callable>,
+}
+
+/// What a native function runs: a Rust function, or a Rust closure.
+pub(crate) enum Callable {
+    /// A Rust function.
+    Function(NativeFunction),
+    /// A Rust closure.
+    Closure(Box<NativeClosure>),
+}
+
+impl Callable {
+    /// Runs the function or the closure for `call`.
+    pub(crate) fn run(&self, call: &mut NativeCall<'_>) -> Result<(), Error> {
+        match self {
+            Self::Function(function) => function(call),
+            Self::Closure(closure) => closure(call),
+        }
+    }
+}
+
+impl fmt::Debug for Callable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Function(_) => "Function",
+            Self::Closure(_) => "Closure",
+        })
+    }
 }
 
 impl Object for Native {
     /// The slot that holds a native function takes 24 bytes on a 64-bit target, and fewer on a
-    /// 32-bit one.
+    /// 32-bit one. What a closure holds isn't counted, as the host owns it.
     const CHARGE: u64 = 24;
 }
 
@@ -327,8 +366,57 @@ impl Heap {
     /// Returns [`Error::OutOfMemory`] when the system refuses an allocation, or the arena of native
     /// functions already holds `u32::MAX` of them.
     pub fn create_native(&mut self, function: NativeFunction) -> Result<Value, Error> {
+        self.new_native(Callable::Function(function))
+    }
+
+    /// Returns a new native function that calls `closure`, as a counted reference that the caller
+    /// owns. It counts 24 bytes, as any native function does; what the closure holds isn't
+    /// counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OutOfMemory`] when the system refuses an allocation, or the arena of native
+    /// functions already holds `u32::MAX` of them.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::cell::Cell;
+    /// use std::rc::Rc;
+    ///
+    /// use lunaferra_vm::{Error, NativeCall, Value, Vm};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut vm = Vm::with_seed(1)?;
+    /// let calls = Rc::new(Cell::new(0));
+    /// let counted = Rc::clone(&calls);
+    /// let count = vm.heap_mut().create_native_closure(move |call: &mut NativeCall<'_>| {
+    ///     counted.set(counted.get() + 1);
+    ///     call.push(Value::Integer(counted.get()))
+    /// })?;
+    /// assert_eq!(vm.call(count, &[])?, [Value::Integer(1)]);
+    /// assert_eq!(vm.call(count, &[])?, [Value::Integer(2)]);
+    /// assert_eq!(calls.get(), 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn create_native_closure(
+        &mut self,
+        closure: impl Fn(&mut NativeCall<'_>) -> Result<(), Error> + 'static,
+    ) -> Result<Value, Error> {
+        self.new_native(Callable::Closure(Box::new(closure)))
+    }
+
+    /// Returns a new native function that runs `callable`, as a counted reference that the caller
+    /// owns.
+    fn new_native(&mut self, callable: Callable) -> Result<Value, Error> {
         self.natives
-            .insert(Native { function }, &mut self.meter)
+            .insert(
+                Native {
+                    function: Rc::new(callable),
+                },
+                &mut self.meter,
+            )
             .map(Value::Native)
     }
 }

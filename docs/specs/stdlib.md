@@ -36,7 +36,9 @@ nothing:
 
 Argument numbers in messages still count from 1, so `#1` is the first argument. A helper module,
 `crates/stdlib/src/arguments.rs` since M2.13, gives every library the same checks, so the wording
-can't drift between them. An argument error is an error value: the string of its message, with the
+can't drift between them. Its `argument_error`, public since M3.1, makes the error for one argument
+of a native function's call, so the embedding API's Rust functions word their argument errors the
+same way. An argument error is an error value: the string of its message, with the
 chunk and line of the Lua function that called the library function before it, as PUC-Rio's
 `luaL_error` writes them, such as `main.lua:3: bad argument #1 to 'select' (number expected, got
 string)`, and with none when a native function or the host called it, as `pcall(select, "x")` does

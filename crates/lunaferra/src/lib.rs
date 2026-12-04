@@ -1,25 +1,32 @@
 //! `lunaferra` is the embedding API: the crate a Rust program adds to load and run Lunaferra
-//! scripts, as the [embedding spec] describes.
+//! scripts, give them Rust functions, and hold their values, as the [embedding spec] describes.
 //!
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base
-//! library each state gets, and hosts reach the rest of Lunaferra only through it. This is the
-//! minimal API of M2.14 in the [roadmap]: a state, its output, chunks of source text, their
-//! arguments, which M2.15 added for `lunaferra run`, and their results, each `nil`, a boolean, a
-//! number, or a string. M3.1 builds the full API: handles to tables,
-//! functions, and the other values, Rust functions that scripts call, userdata, the libraries and
-//! limits a host grants, and errors with their kinds.
+//! library each state gets, and hosts reach the rest of Lunaferra only through it. M2.14 in the
+//! [roadmap] built a minimal API, and M3.1 the handles, the conversions, Rust functions, and the
+//! errors with their kinds. Later tasks add the limits and libraries a host grants (M3.2, M3.13),
+//! userdata (M3.26), and host functions that yield (M3.22).
 //!
 //! # The parts
 //!
-//! - [`Lua`] is a state, made with [`Options`]. Its output sink takes what `print` writes, and its
-//!   warning sink each warning.
+//! - [`Lua`] is a state, made with [`Options`], which fix its hash seed and its loop collector's
+//!   [`Gc`] schedule. Its output sink takes what `print` writes, and its warning sink each
+//!   warning. [`Lua::collect`] runs the loop collector at a point the host chooses.
 //! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names,
-//!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`] or [`Chunk::eval`]
-//!   runs.
-//! - [`Value`] is a result the host gets, and [`FromLua`] converts one into a Rust type.
-//! - [`Error`] is a syntax error, a runtime error, or a result the Rust type can't hold. A
-//!   [`RuntimeError`] has its message, the [`Location`] in the source it points at, and a hint,
-//!   such as ``did you mean `print`?``, when Lunaferra can work one out.
+//!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or
+//!   [`Chunk::into_function`] runs or compiles.
+//! - [`Value`] is a value the host gets or gives: `nil`, a boolean, a number, a copy of a string's
+//!   bytes, or a handle: a [`Table`], a [`Function`], a [`List`], a [`Tuple`], a [`Set`], or a
+//!   [`Thread`]. A handle keeps its object alive until dropped. [`Lua::globals`] and
+//!   [`Lua::registry`] give the state's two tables.
+//! - [`FromLua`] and [`IntoLua`] convert one value from and into a Rust type, and
+//!   [`FromLuaMulti`] and [`IntoLuaMulti`] the values of a call, with tuples and [`Variadic`].
+//! - [`Lua::create_function`] makes a function of a Rust closure, which gets its call's
+//!   [`Context`] to use handles with and make values in. Every operation of a handle takes the
+//!   [`State`] it runs in: the `Lua`, or the `Context`.
+//! - [`Error`] is a syntax error, a [`RuntimeError`] with its message, [`Location`], hint, Lua
+//!   value, and [`ErrorKind`], a refused allocation, an internal error, a value a Rust type can't
+//!   hold, or a handle used with a state other than its own.
 //! - [`Lua::record_collections`] and [`Lua::collections`] give the state's log of [`Collection`]s,
 //!   each loop collection and the [`Collectable`] objects it freed.
 //!
@@ -29,7 +36,7 @@
 //! use std::cell::RefCell;
 //! use std::rc::Rc;
 //!
-//! use lunaferra::{Error, Lua, Options};
+//! use lunaferra::{Error, Lua, Options, Table};
 //!
 //! # fn main() -> Result<(), Error> {
 //! let mut lua = Lua::new(Options::default())?;
@@ -37,13 +44,22 @@
 //! let sink = Rc::clone(&printed);
 //! lua.set_output_sink(move |text| sink.borrow_mut().extend_from_slice(text));
 //!
-//! lua.load("print(f'{6 * 7} is the answer')").exec()?;
-//! assert_eq!(*printed.borrow(), b"42 is the answer\n");
+//! // A Rust function that scripts call, with its arguments and results converted.
+//! let area = lua.create_function(|_, (width, height): (i64, i64)| Ok(width * height))?;
+//! lua.globals()?.raw_set(&mut lua, "area", area)?;
+//! lua.load("print(f'{area(6, 7)} square units')").exec()?;
+//! assert_eq!(*printed.borrow(), b"42 square units\n");
 //!
 //! let total: i64 = lua
 //!     .load("local total = 0 for i = 0, 5 do total = total + i end return total")
 //!     .eval()?;
 //! assert_eq!(total, 10);
+//!
+//! // A table the host keeps, with no lifetime, and reads field by field.
+//! let config: Table = lua.load("return {width = 640, sizes = [1, 2, 3]}").eval()?;
+//! let width: i64 = config.raw_get(&mut lua, "width")?;
+//! let sizes: Vec<i64> = config.raw_get(&mut lua, "sizes")?;
+//! assert_eq!((width, sizes), (640, vec![1, 2, 3]));
 //!
 //! // A runtime error keeps PUC-Rio's message, and points at the expression at fault with a hint.
 //! if let Err(Error::Runtime(error)) = lua.load("pirnt('hi')").name("=example").exec() {
@@ -61,8 +77,13 @@
 //!
 //! # What a host must know
 //!
-//! - A state runs on the thread that made it; [`Lua`] isn't `Send`, until M3.1 decides whether it
-//!   can be.
+//! - A state runs on the thread that made it: neither [`Lua`] nor any handle is `Send`
+//!   (ADR-0058), so Rust functions and sinks need not be `Send` either.
+//! - A handle names its object in one state. Using it after the state is dropped returns
+//!   [`Error::StateDropped`], and with another state [`Error::WrongState`] (ADR-0034). Dropping
+//!   the last clone of a handle lets the state release the object at its next operation.
+//! - A handle that a Rust function's closure captures is a reference that the loop collector
+//!   can't see, so a loop through it lives until the state is dropped.
 //! - No limit on memory or instructions exists yet (M3.2), so a script that loops forever or
 //!   allocates without end isn't stopped: run only trusted scripts until then. A source is read
 //!   with the parser's default limits: 16 MB of text and 197 levels of nesting.
@@ -72,11 +93,20 @@
 //! [embedding spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/lunaferra.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
+mod collections;
 mod error;
+mod function;
+mod handle;
 mod lua;
+mod multi;
+mod state;
 mod value;
 
 pub use error::{Error, Location, RuntimeError};
-pub use lua::{Chunk, Lua, Options};
+pub use handle::{Function, List, Set, Table, Thread, Tuple};
+pub use lua::{Chunk, Gc, Lua, Options};
+pub use lunaferra_vm::Error as ErrorKind;
 pub use lunaferra_vm::{Collectable, Collection};
-pub use value::{FromLua, Value};
+pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
+pub use state::{Context, State};
+pub use value::{FromLua, IntoLua, Value};

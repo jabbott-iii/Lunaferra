@@ -326,7 +326,10 @@ settled what the design left open:
   `NativeCall::callee` gives the native function itself; `NativeCall::error_value` gives an error's
   Lua value, as a protected call catches it, and returns an internal error instead;
   `NativeCall::load_text` loads source text; `NativeCall::registry` gives the state's registry; and
-  `NativeCall::write_output` and `NativeCall::warn` write to the host's sinks.
+  `NativeCall::write_output` and `NativeCall::warn` write to the host's sinks. Since M3.1,
+  `Heap::create_native_closure` makes a native function of a Rust closure, which the native
+  function holds through an `Rc` and drops when it is freed, so the embedding API's Rust functions
+  are native functions too ([`lunaferra.md`](lunaferra.md#rust-functions)).
 - **Loading text.** `Vm::load_text` reads a chunk of source text with `lunaferra-syntax`, compiles
   it with `lunaferra-compiler`, names its chunk in each prototype's debug information, and loads it
   as `Vm::load` does, with a chosen `_ENV`, or returns `Error::Syntax` with PUC-Rio Lua 5.5.1's

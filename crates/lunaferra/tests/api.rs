@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lunaferra::{Error, FromLua, Lua, Options, Value};
+use lunaferra::{Error, ErrorKind, FromLua, Lua, Options, Value};
 
 /// What a test compares of an error: a runtime error's message, its location as the chunk's name,
 /// the line, and the text of the source its span covers, and its hint, or any other error's text.
@@ -320,22 +320,27 @@ fn eval_converts_nothing_between_types() {
 }
 
 #[test]
-fn a_result_the_minimal_value_can_t_hold_fails_to_convert() {
+fn a_result_of_each_object_type_gives_its_handle_and_no_number() {
     for (source, from) in [
         ("return {}", "table"),
         ("return print", "function"),
+        ("return function() end", "function"),
         ("return [1]", "list"),
         ("return (1,)", "tuple"),
         ("return set()", "set"),
     ] {
-        assert_eq!(
-            eval::<Value>(source),
-            Err(Error::FromLua { from, to: "Value" }),
-            "{source}"
-        );
+        let variant = match eval::<Value>(source) {
+            Ok(Value::Table(_)) => "table",
+            Ok(Value::Function(_)) => "function",
+            Ok(Value::List(_)) => "list",
+            Ok(Value::Tuple(_)) => "tuple",
+            Ok(Value::Set(_)) => "set",
+            other => panic!("{source} gives {other:?}"),
+        };
+        assert_eq!(variant, from, "{source}");
         assert_eq!(
             eval::<i64>(source),
-            Err(Error::FromLua { from, to: "Value" }),
+            Err(Error::FromLua { from, to: "i64" }),
             "{source}"
         );
     }
@@ -369,6 +374,10 @@ fn each_error_writes_its_message() {
             from: "table",
             to: "Value",
         },
+        Error::Memory,
+        Error::Internal(ErrorKind::InvalidCode),
+        Error::StateDropped,
+        Error::WrongState,
     ]
     .map(|error| error.to_string());
     // A runtime error writes its message alone, without its location or its hint.
@@ -378,12 +387,24 @@ fn each_error_writes_its_message() {
             "input:1: unexpected symbol near '\u{fffd}'",
             "main.lua:1: attempt to call a nil value (global 'pirnt')",
             "can't convert a table value to Value",
+            "not enough memory",
+            "internal error: the code breaks a rule of the bytecode verifier",
+            "the value's state was dropped",
+            "the value belongs to another state",
         ]
     );
     let error: Box<dyn std::error::Error> = Box::new(runtime);
     assert_eq!(
         error.to_string(),
         "main.lua:1: attempt to call a nil value (global 'pirnt')"
+    );
+    // Only an internal error has a source: the VM's error.
+    assert!(error.source().is_none());
+    let internal: Box<dyn std::error::Error> = Box::new(Error::Internal(ErrorKind::InvalidCode));
+    let source = internal.source().expect("the VM's error");
+    assert_eq!(
+        source.downcast_ref::<ErrorKind>(),
+        Some(&ErrorKind::InvalidCode)
     );
 }
 

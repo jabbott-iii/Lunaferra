@@ -83,8 +83,14 @@ word for word, apart from `select` and `ipairs`, which count positions from 0, a
 convert between strings and numbers, and object IDs in place of addresses, and `set`, which builds
 a set from a list, a tuple, a set, or a table's sequence. The embedding crate, `lunaferra`, makes a
 state with the base library, runs chunks of source text with the arguments the host gives them,
-sends what `print` writes and each warning to closures the host sets, returns a chunk's result as
-`nil`, a boolean, a number, or a string, and gives the state's log of loop collections. The compiler's crate
+sends what `print` writes and each warning to closures the host sets, and gives the state's log of
+loop collections. A host holds a script's tables, functions, lists, tuples, sets, and threads
+through handles that keep them alive, with no lifetime, and that return an error when used after
+their state is gone or with another state. Values convert between Rust and Lua types, a `Vec` to
+and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a table among them.
+Scripts call the host's Rust functions, which get their arguments converted, raise PUC-Rio's
+argument errors, and can call back into the script. The host reads and writes the globals and the
+registry, sets the loop collector's schedule, and runs a collection when it chooses. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -113,9 +119,8 @@ the embedding API, twice, compares what each prints with its twin's recorded out
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.1 in the [roadmap](docs/roadmap.md): the full embedding API, through which a
-host will hold a script's values, register its own Rust functions and types, and tune the loop
-collector.
+The next task is M3.26 in the [roadmap](docs/roadmap.md): userdata, through which a host will give
+scripts values of its own Rust types, with methods, fields, and metamethods.
 
 ## What is planned
 

@@ -22,6 +22,7 @@ mod thread;
 
 use std::fmt;
 use std::iter;
+use std::rc::Rc;
 
 use lunaferra_bytecode::Prototype;
 
@@ -744,10 +745,15 @@ impl Vm {
         let called = self
             .stack
             .truncate(end, &mut self.heap)
-            .and_then(|()| self.heap.natives.get(native).map(|native| native.function))
+            .and_then(|()| {
+                self.heap
+                    .natives
+                    .get(native)
+                    .map(|native| Rc::clone(&native.function))
+            })
             .and_then(|function| {
                 let mut call = NativeCall::new(self, first, count, *caller);
-                let called = function(&mut call);
+                let called = function.run(&mut call);
                 request = call.request.take();
                 failed = call.failed.take();
                 called

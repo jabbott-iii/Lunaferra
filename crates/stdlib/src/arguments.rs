@@ -156,11 +156,50 @@ fn type_name(heap: &mut Heap, value: Value) -> Vec<u8> {
     }
 }
 
-/// Returns the error for argument `n`, whose problem `extra` says, as `luaL_argerror` writes it:
-/// `bad argument #1 to 'select' (number expected, got string)`, with the function's name, and
-/// with `calling 'name' on bad self` for the object of a method call, whose arguments count from
-/// the one after it.
-pub(crate) fn argument_error(call: &mut NativeCall<'_>, n: usize, extra: &[u8]) -> Error {
+/// Returns the error for argument `n`, counted from 1, whose problem `extra` says, as
+/// `luaL_argerror` writes it: `bad argument #1 to 'select' (number expected, got string)`, with the
+/// function's name, and with `calling 'name' on bad self` for the object of a method call, whose
+/// arguments count from the one after it.
+///
+/// The error is an error value: the string of the message, after the chunk and line of the Lua
+/// function that called the native function, as `luaL_error` writes them. A native function
+/// returns it, as the base library's functions do. The name is the one the call gave the function,
+/// such as `greet` for `greet(1)`, or its key in a table of the registry's `_LOADED`, or `?`.
+///
+/// # Example
+///
+/// ```
+/// use lunaferra_stdlib::{argument_error, open_base};
+/// use lunaferra_vm::{Error, NativeCall, Value, Vm};
+///
+/// /// Returns its argument, which must be an integer.
+/// fn whole(call: &mut NativeCall<'_>) -> Result<(), Error> {
+///     match call.arguments().first() {
+///         Some(&Value::Integer(n)) => call.push(Value::Integer(n)),
+///         _ => Err(argument_error(call, 1, b"integer expected")),
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Error> {
+/// let mut vm = Vm::with_seed(1)?;
+/// open_base(&mut vm)?;
+/// let whole = vm.heap_mut().create_native(whole)?;
+/// if let Value::Table(globals) = vm.globals() {
+///     let name = vm.heap_mut().create_string(b"whole")?;
+///     vm.heap_mut().table_set(globals, name, whole)?;
+/// }
+/// let chunk = vm.load_text(b"local ok, e = pcall(whole, 'x') return e", b"=demo", None)?;
+/// let message = vm.call(chunk, &[])?[0];
+/// if let Value::String(message) = message {
+///     assert_eq!(
+///         vm.heap().string_bytes(message)?,
+///         b"bad argument #1 to 'whole' (integer expected)"
+///     );
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn argument_error(call: &mut NativeCall<'_>, n: usize, extra: &[u8]) -> Error {
     let called = call.called_as();
     let named = match called {
         Some(variable) => Ok((variable.name.as_bytes().to_vec(), variable.kind)),

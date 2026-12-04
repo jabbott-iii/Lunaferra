@@ -1,12 +1,17 @@
-//! A state and the chunks it runs: [`Lua`], the [`Options`] it is made with, and [`Chunk`], which
-//! [`Lua::load`] gives. They are a module of their own because they are the API's one way into the
-//! VM: each call goes through them to `lunaferra-vm` and `lunaferra-stdlib`.
+//! A state and the chunks it runs: [`Lua`], the [`Options`] and [`Gc`] schedule it is made with,
+//! and [`Chunk`], which [`Lua::load`] gives. They are a module of their own because they are the
+//! host's way into the VM: every operation outside a Rust function starts from a [`Lua`].
+
+use std::rc::Rc;
 
 use lunaferra_stdlib::open_base;
-use lunaferra_vm::{Arenas, Collection, Heap, Vm};
+use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Vm};
 
-use crate::error::{convert, runtime};
-use crate::{Error, FromLua, Value};
+use crate::error::{Fault, bare};
+use crate::function::create;
+use crate::multi::{counted_all, owned_all, release_all};
+use crate::state::{Access, Shared, create_table, enter, sealed};
+use crate::{Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Thread, Value, Values};
 
 /// The most bytes of a chunk's name that a message shows: PUC-Rio Lua 5.5.1's `LUA_IDSIZE`, which
 /// counts the C string's terminating zero.
@@ -14,26 +19,27 @@ const ID_SIZE: usize = 60;
 
 /// The options a state is made with.
 ///
-/// The minimal API has one; M3.1 adds the libraries, the limits, the loop collector's schedule,
-/// and the clock that [`specs/lunaferra.md`] sketches. More will come, so a host starts from
+/// More will come, such as the libraries and the limits (M3.2), so a host starts from
 /// [`Options::default`] and changes what it needs:
 ///
 /// ```
-/// use lunaferra::Options;
+/// use lunaferra::{Gc, Options};
 ///
-/// let options = Options::default().hash_seed(7);
+/// let options = Options::default().hash_seed(7).gc(Gc { pause: 200, automatic: true });
 /// assert_eq!(options.hash_seed, Some(7));
+/// assert_eq!(options.gc.pause, 200);
 /// ```
-///
-/// [`specs/lunaferra.md`]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/lunaferra.md
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
     /// The seed of the state's string hashes, or `None` for a random one, as PUC-Rio Lua 5.5
     /// takes. Two states with the same seed that run the same script visit each table's keys in
     /// the same order and collect at the same points, so a host that needs runs to repeat exactly
-    /// fixes it (ADR-0020).
+    /// fixes it, giving up the defense a random seed gives against keys chosen to collide
+    /// (ADR-0020: the probe steps of table operations are bounded and counted).
     pub hash_seed: Option<u64>,
+    /// The loop collector's schedule.
+    pub gc: Gc,
 }
 
 impl Options {
@@ -42,32 +48,85 @@ impl Options {
     pub const fn hash_seed(self, seed: u64) -> Self {
         Self {
             hash_seed: Some(seed),
+            ..self
+        }
+    }
+
+    /// Returns these options with `gc` as the loop collector's schedule.
+    #[must_use]
+    pub const fn gc(self, gc: Gc) -> Self {
+        Self { gc, ..self }
+    }
+}
+
+/// The schedule of a state's loop collector, which the memory spec's "Schedule" section
+/// describes: when it runs on its own, between the collections the host asks for with
+/// [`Lua::collect`] and scripts with `collectgarbage`.
+///
+/// A script changes both values with `collectgarbage`, as it can in PUC-Rio Lua 5.5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gc {
+    /// A collection runs once the bytes allocated since the last one pass this percent of the
+    /// bytes in use after it, as `collectgarbage("param", "pause")` sets it. The default is 100:
+    /// a collection runs each time the heap's allocations since the last one match what it kept.
+    pub pause: u32,
+    /// Whether the schedule runs collections at all, as `collectgarbage("stop")` and
+    /// `collectgarbage("restart")` turn it off and on. The default is `true`. Without it, only
+    /// [`Lua::collect`] and `collectgarbage("collect")` run one.
+    pub automatic: bool,
+}
+
+impl Default for Gc {
+    /// Returns the schedule PUC-Rio Lua 5.5.1 starts with: a pause of 100, running on its own.
+    fn default() -> Self {
+        Self {
+            pause: 100,
+            automatic: true,
         }
     }
 }
 
-/// A Lunaferra state: a heap, its globals, and the base library, which runs the chunks the host
-/// loads.
+/// A Lunaferra state: a heap, its globals, its registry, and the base library, which runs the
+/// chunks the host loads.
+///
+/// A state isn't `Send`, nor is any handle to its values, so it stays on the thread that made it
+/// (ADR-0058: a state stays on one thread). Every handle keeps a weak link to it: using one after
+/// the state is dropped returns [`Error::StateDropped`], and using one with another state returns
+/// [`Error::WrongState`].
 ///
 /// Dropping the state runs the finalizers of the objects still marked for one, which may print
 /// through the output sink, and frees every object.
 #[derive(Debug)]
 pub struct Lua {
+    /// The VM, which is dropped first, so the Rust functions in it drop their links to `shared`
+    /// before it goes.
     vm: Vm,
+    /// The link that handles keep to the state.
+    shared: Rc<Shared>,
 }
 
 impl Lua {
-    /// Returns a new state with the base library, whose hash seed `options` fixes.
+    /// Returns a new state with the base library, whose hash seed and loop collector's schedule
+    /// `options` fix.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Runtime`] with `not enough memory` when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
     pub fn new(options: Options) -> Result<Self, Error> {
         options
             .hash_seed
             .map_or_else(Vm::new, Vm::with_seed)
-            .and_then(|mut vm| open_base(&mut vm).map(|()| Self { vm }))
-            .map_err(runtime)
+            .and_then(|mut vm| open_base(&mut vm).map(|()| vm))
+            .map(|mut vm| {
+                let heap = vm.heap_mut();
+                heap.set_collector_param(CollectorParam::Pause, options.gc.pause);
+                heap.set_automatic(options.gc.automatic);
+                Self {
+                    vm,
+                    shared: Shared::new(),
+                }
+            })
+            .map_err(bare)
     }
 
     /// Sends what `print` writes to `sink`, in place of the sink set before, in the pieces `print`
@@ -101,7 +160,8 @@ impl Lua {
     }
 
     /// Returns a chunk of `source`, Lunaferra source text, ready to run in this state with
-    /// [`Chunk::exec`] or [`Chunk::eval`]. Nothing is compiled until then.
+    /// [`Chunk::exec`] or [`Chunk::eval`], or to make a function of with [`Chunk::into_function`].
+    /// Nothing is compiled until then.
     pub fn load<'lua, S: AsRef<[u8]> + ?Sized>(&'lua mut self, source: &'lua S) -> Chunk<'lua> {
         Chunk {
             lua: self,
@@ -110,11 +170,170 @@ impl Lua {
             args: Vec::new(),
         }
     }
+
+    /// Returns the table of globals, which a chunk the host loads has as its `_ENV`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let globals = lua.globals()?;
+    /// globals.raw_set(&mut lua, "width", 640)?;
+    /// assert_eq!(lua.load("return width * 2").eval::<i64>()?, 1280);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn globals(&mut self) -> Result<Table, Error> {
+        enter(&self.shared, &mut self.vm, |shared, vm| {
+            let globals = vm.globals();
+            held(shared, vm.heap_mut(), globals)
+        })
+    }
+
+    /// Returns the registry: a table that scripts can't reach, where a host keeps values of its
+    /// own under keys it chooses, as PUC-Rio Lua 5.5's registry holds them. A handle keeps its
+    /// value alive too; the registry is for values that the state, not the host, should own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    pub fn registry(&mut self) -> Result<Table, Error> {
+        enter(&self.shared, &mut self.vm, |shared, vm| {
+            vm.registry()
+                .map_err(Fault::Vm)
+                .and_then(|registry| held(shared, vm.heap_mut(), registry))
+        })
+    }
+
+    /// Returns a new, empty table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    pub fn create_table(&mut self) -> Result<Table, Error> {
+        create_table(self)
+    }
+
+    /// Returns a new function that runs `function`, a Rust function, when a script or the host
+    /// calls it.
+    ///
+    /// The function gets the call's [`Context`], to use handles with and make values in, and its
+    /// arguments converted into `A`: one [`FromLua`](crate::FromLua) type, a tuple of them, or
+    /// [`Variadic`](crate::Variadic), as [`FromLuaMulti`] describes. An argument that its type
+    /// can't hold raises the error that PUC-Rio's `luaL_argerror` writes, such as
+    /// `bad argument #1 to 'greet' (String expected, got number)`. The results it returns are
+    /// converted from `R` as [`IntoLuaMulti`] describes. An error it returns is raised where it
+    /// was called: a [`RuntimeError`](crate::RuntimeError) with its value, as `error` raises one,
+    /// so a script's `pcall` catches it, and [`Error::runtime`] makes one from a message.
+    ///
+    /// The function lives in the state as long as a script, a value, or a handle refers to it;
+    /// what its closure captures is freed with it. Handles it captures keep their objects alive
+    /// meanwhile, and the loop collector can't see through them: a function that captures a
+    /// handle to a table that refers back to the function keeps both alive until the state is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let greet = lua.create_function(|_, name: String| Ok(format!("hello, {name}")))?;
+    /// lua.globals()?.raw_set(&mut lua, "greet", greet)?;
+    /// let greeting: String = lua.load("return greet('world')").eval()?;
+    /// assert_eq!(greeting, "hello, world");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn create_function<A, R, F>(&mut self, function: F) -> Result<Function, Error>
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: Fn(&mut Context<'_>, A) -> Result<R, Error> + 'static,
+    {
+        create(self, function)
+    }
+
+    /// Returns a new thread, a coroutine whose body is `function`, which a script resumes with
+    /// `coroutine.resume` once the coroutine library is built (M3.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StateDropped`] or [`Error::WrongState`] when `function` isn't of this
+    /// state, and [`Error::Memory`] when the system refuses an allocation.
+    pub fn create_thread(&mut self, function: &Function) -> Result<Thread, Error> {
+        enter(&self.shared, &mut self.vm, |shared, vm| {
+            let heap = vm.heap_mut();
+            function.0.value_in(shared).and_then(|function| {
+                heap.create_thread(function)
+                    .and_then(|thread| Value::from_owned(shared, heap, thread))
+                    .map_err(Fault::Vm)
+                    .and_then(|thread| Thread::of(thread).map_err(Fault::Api))
+            })
+        })
+    }
+
+    /// Releases the values of the handles dropped since the state's last operation, then runs the
+    /// finalizers that wait, one loop collection, and the finalizers it queued, as
+    /// `collectgarbage()` does (ADR-0021: a collection's finalizers run in the call that ran it).
+    ///
+    /// A collection frees each group of objects that refer only to one another, such as a table
+    /// that holds itself once the host drops its handle, and never an object that a handle, a
+    /// global, or the registry still reaches. An error in a finalizer becomes a warning, as it
+    /// does in PUC-Rio Lua 5.5.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options, Table};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let table: Table = lua.load("local t = {} t.self = t return t").eval()?;
+    /// lua.record_collections();
+    /// drop(table);
+    /// lua.collect()?;
+    /// // The table that held itself was freed.
+    /// assert_eq!(lua.collections().len(), 1);
+    /// assert_eq!(lua.collections()[0].freed.len(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn collect(&mut self) -> Result<(), Error> {
+        enter(&self.shared, &mut self.vm, |_, vm| {
+            vm.collect().map_err(Fault::Vm)
+        })
+    }
 }
 
-/// A chunk of source text that [`Lua::load`] gives, to name, give arguments, and then run.
+impl sealed::Sealed for Lua {
+    fn parts(&mut self) -> (&Rc<Shared>, &mut dyn Access) {
+        (&self.shared, &mut self.vm)
+    }
+}
+
+/// Returns a handle to the table `table`, a value that the state holds a counted reference to.
+fn held(shared: &Rc<Shared>, heap: &mut Heap, table: lunaferra_vm::Value) -> Result<Table, Fault> {
+    heap.increment(table)
+        .and_then(|()| Value::from_owned(shared, heap, table))
+        .map_err(Fault::Vm)
+        .and_then(|table| Table::of(table).map_err(Fault::Api))
+}
+
+/// A chunk of source text that [`Lua::load`] gives, to name, give arguments, and then run or make
+/// a function of.
 #[derive(Debug)]
-#[must_use = "a chunk does nothing until `exec` or `eval` runs it"]
+#[must_use = "a chunk does nothing until `exec`, `eval`, or `into_function` runs it"]
 pub struct Chunk<'lua> {
     lua: &'lua mut Lua,
     source: &'lua [u8],
@@ -158,84 +377,104 @@ impl<'lua> Chunk<'lua> {
         }
     }
 
-    /// Compiles the chunk and runs it, dropping its results.
+    /// Compiles the chunk and runs it, dropping its results at once.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Syntax`] when the chunk doesn't compile, and [`Error::Runtime`] for an
-    /// error it raised that nothing caught, or when the system refuses an allocation.
+    /// Returns [`Error::Syntax`] when the chunk doesn't compile, [`Error::Runtime`] for an error
+    /// it raised that nothing caught, [`Error::StateDropped`] or [`Error::WrongState`] when an
+    /// argument isn't of the chunk's state, and [`Error::Memory`] when the system refuses an
+    /// allocation.
     pub fn exec(self) -> Result<(), Error> {
-        let (vm, results) = self.run();
-        results
-            .and_then(|results| release_all(vm.heap_mut(), results))
-            .map_err(|error| convert(vm, error))
+        self.run(|_, heap, results| release_all(heap, results).map_err(Fault::Vm))
+            .1
     }
 
-    /// Compiles the chunk, runs it, and returns its first result, or `nil` when it returns none,
-    /// converted into `T`.
+    /// Compiles the chunk, runs it, and returns its results converted into `R`: one Rust type for
+    /// the first result, or `nil` when there is none, or a tuple of them for several, as
+    /// [`FromLuaMulti`] describes.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Chunk::exec`], and [`Error::FromLua`] when `T` can't hold the
-    /// result. A result that isn't `nil`, a boolean, a number, or a string gives
-    /// [`Error::FromLua`] with `to` set to `Value`, whatever `T` is, because the minimal API's
-    /// [`Value`] can't hold it yet.
-    pub fn eval<T: FromLua>(self) -> Result<T, Error> {
-        let (vm, results) = self.run();
-        results
-            .and_then(|results| {
-                let first = results.first().copied().unwrap_or(lunaferra_vm::Value::Nil);
-                let value = Value::from_vm(vm.heap(), first);
-                release_all(vm.heap_mut(), results).map(|()| value)
-            })
-            .map_err(|error| convert(vm, error))
-            .and_then(|value| value.and_then(T::from_lua))
+    /// Returns the errors of [`Chunk::exec`], and [`Error::FromLua`] when `R` can't hold the
+    /// results.
+    pub fn eval<R: FromLuaMulti>(self) -> Result<R, Error> {
+        let (lua, results) = self.run(owned_all);
+        results.and_then(|results| R::from_lua_multi(&mut Values::new(results), lua))
     }
 
-    /// Compiles the chunk and calls it with its arguments, and returns the state's VM with the
-    /// chunk's results, as counted references that the caller releases, or the error that stopped
-    /// it.
-    fn run(
+    /// Compiles the chunk and returns it as a function, which runs it each time it is called,
+    /// without running it. The chunk's arguments are left out: each call gives its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Syntax`] when the chunk doesn't compile, and [`Error::Memory`] when the
+    /// system refuses an allocation.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Function, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let double: Function = lua.load("local n = ... return n * 2").into_function()?;
+    /// assert_eq!(double.call::<_, _, i64>(&mut lua, 21)?, 42);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn into_function(self) -> Result<Function, Error> {
+        let name = self.chunk_name();
+        let Lua { vm, shared } = self.lua;
+        enter(shared, vm, |shared, vm| {
+            vm.load_text(self.source, &name, None)
+                .and_then(|function| Value::from_owned(shared, vm.heap_mut(), function))
+                .map_err(Fault::Vm)
+                .and_then(|function| Function::of(function).map_err(Fault::Api))
+        })
+    }
+
+    /// Returns the chunk's name: the one [`Chunk::name`] gave, or else its source, as
+    /// `luaL_loadstring` names one, cut to its first [`ID_SIZE`] bytes, which messages show alike,
+    /// so that each prototype's copy of the name stays short. A source that starts with `@` keeps
+    /// every byte, because a message shows the end of such a name; it doesn't compile, so no
+    /// prototype copies it.
+    fn chunk_name(&self) -> Vec<u8> {
+        self.name.clone().unwrap_or_else(|| {
+            let kept = if self.source.first() == Some(&b'@') {
+                self.source.len()
+            } else {
+                self.source.len().min(ID_SIZE)
+            };
+            self.source[..kept].to_vec()
+        })
+    }
+
+    /// Compiles the chunk and calls it with its arguments, and returns the state with what `keep`
+    /// makes of the chunk's results, which are counted references that `keep` owns, or the error
+    /// that stopped it.
+    fn run<T>(
         self,
-    ) -> (
-        &'lua mut Vm,
-        Result<Vec<lunaferra_vm::Value>, lunaferra_vm::Error>,
-    ) {
-        let name = self.name.unwrap_or_else(|| default_name(self.source));
-        let args = self.args;
-        let vm = &mut self.lua.vm;
-        let results = vm.load_text(self.source, &name, None).and_then(|function| {
-            let results = args
-                .iter()
-                .map(|arg| arg.to_vm(vm.heap_mut()))
-                .collect::<Result<Vec<_>, _>>()
-                .and_then(|args| {
-                    let results = vm.call(function, &args);
-                    release_all(vm.heap_mut(), args).and(results)
-                });
-            vm.heap_mut().release(function).and(results)
+        keep: impl FnOnce(&Rc<Shared>, &mut Heap, Vec<lunaferra_vm::Value>) -> Result<T, Fault>,
+    ) -> (&'lua mut Lua, Result<T, Error>) {
+        let name = self.chunk_name();
+        let (source, args) = (self.source, self.args);
+        let Lua { vm, shared } = &mut *self.lua;
+        let kept = enter(shared, vm, |shared, vm| {
+            vm.load_text(source, &name, None)
+                .map_err(Fault::Vm)
+                .and_then(|function| {
+                    let results = counted_all(shared, vm.heap_mut(), &args).and_then(|args| {
+                        let results = Access::call(vm, function, &args);
+                        release_all(vm.heap_mut(), args)
+                            .and(results)
+                            .map_err(Fault::Vm)
+                    });
+                    vm.heap_mut()
+                        .release(function)
+                        .map_err(Fault::Vm)
+                        .and(results)
+                })
+                .and_then(|results| keep(shared, vm.heap_mut(), results))
         });
-        (vm, results)
+        (self.lua, kept)
     }
-}
-
-/// Returns the name a chunk gets without [`Chunk::name`]: its source, as `luaL_loadstring` names
-/// one, cut to its first [`ID_SIZE`] bytes, which messages show alike, so that each prototype's copy
-/// of the name stays short. A source that starts with `@` keeps every byte, because a message shows
-/// the end of such a name; it doesn't compile, so no prototype copies it.
-fn default_name(source: &[u8]) -> Vec<u8> {
-    let kept = if source.first() == Some(&b'@') {
-        source.len()
-    } else {
-        source.len().min(ID_SIZE)
-    };
-    source[..kept].to_vec()
-}
-
-/// Releases each of `values`, counted references that the caller owned.
-fn release_all(
-    heap: &mut Heap,
-    values: Vec<lunaferra_vm::Value>,
-) -> Result<(), lunaferra_vm::Error> {
-    values.into_iter().try_for_each(|value| heap.release(value))
 }

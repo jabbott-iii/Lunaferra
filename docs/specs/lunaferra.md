@@ -7,7 +7,9 @@ compiler, the VM, and the standard library together, and the JIT too when its `j
 which it is not by default (ADR-0022: the JIT is an optional feature of `lunaferra`, off by
 default). It adds no third-party crate to the host's build. Its API holds Rust's guarantees: a
 value can't outlive its state or be used with another state. M2.14 built a minimal API, which
-[The minimal API](#the-minimal-api) describes, and M3.1 builds the full one.
+[The minimal API](#the-minimal-api) describes, and M3.1 built the core of the full one, which
+[The API as M3.1 built it](#the-api-as-m31-built-it) describes; later tasks build the rest of what
+[The API](#the-api) sketches.
 
 ## Why handles with no lifetime, checked against their state
 
@@ -16,8 +18,9 @@ Every Lua value a host holds is a reference into one state's heap, counted like 
 lifetime, checked against their state), so a host stores values and callbacks in its own types,
 such as an entity's `on_hit` handler, as it would any other field. Each handle keeps a weak link to
 its state, built on the standard library's `Rc` and `Weak`. Using a handle after its state is
-dropped returns `Error::StateDropped`, and using it with another state returns an error, so a
-mistake is caught when the handle is used instead of when the host compiles. The registry stays,
+dropped returns `Error::StateDropped`, and using it with another state returns
+`Error::WrongState`, so a mistake is caught when the handle is used instead of when the host
+compiles. The registry stays,
 for hosts that want keys.
 
 A handle kept inside a userdata's Rust data is a reference the loop collector can't see, so a loop
@@ -30,8 +33,8 @@ Built in M2.14, with the base library in every state, as the crate's documentati
 (ADR-0055: every script runs through the embedding API):
 
 - `Lua::new(Options)` makes a state and opens the base library. `Options` is `#[non_exhaustive]`,
-  so a host starts from `Options::default()`; its one field, `hash_seed`, is `None` for a random
-  seed, and `Options::hash_seed(seed)` fixes it.
+  so a host starts from `Options::default()`; its first field, `hash_seed`, is `None` for a random
+  seed, and `Options::hash_seed(seed)` fixes it. M3.1 added `gc`.
 - `Lua::set_output_sink` and `Lua::set_warning_sink` take closures that get what `print` writes,
   in the pieces it writes, and each whole warning, control messages such as `@on` included, which
   the host decides on. A state without a sink drops what would go to it.
@@ -40,17 +43,21 @@ Built in M2.14, with the base library in every state, as the crate's documentati
   named by its source, as `luaL_loadstring` names one, cut to the 60 bytes a message can show,
   except a source that starts with `@`, whose message shows the end of its name.
   `Chunk::exec` compiles and runs the chunk, and `Chunk::eval` returns its first result, or `nil`
-  for none, converted through `FromLua`.
+  for none, converted through `FromLua`. M3.1 made `Chunk::eval` convert every result through
+  `FromLuaMulti`, so one `FromLua` type still takes the first.
 - `Chunk::args(values)`, which M2.15 added for `lunaferra run` (ADR-0057: a chunk's arguments),
   gives the chunk the `Value`s it gets as `...`, in place of any given before; without it, a chunk
   gets none. The API releases each string it made for them once the call ends.
 - `Value` holds `nil`, a boolean, an integer, a float, or a copy of a string's bytes, so the
   minimal API has no handles; a result of any other type fails to convert. `FromLua` converts to
   `Value`, `bool`, `i64`, `f64`, `String`, `Vec<u8>`, and `Option<T>`, and converts nothing between
-  strings and numbers, never a float to an integer, and an integer to the nearest float.
+  strings and numbers, never a float to an integer, and an integer to the nearest float. M3.1 gave
+  `Value` a handle for each other type, and `FromLua` the state it converts in.
 - `Error` is `Syntax`, with PUC-Rio's message for a chunk's first error; `Runtime`, with a
   `RuntimeError` for an error that nothing caught, which releases the value of an error value; or
-  `FromLua`, which names the Lua type and the Rust type. M3.1 gives errors the VM's kinds.
+  `FromLua`, which names the Lua type and the Rust type. M3.1 added `Memory`, `Internal`,
+  `StateDropped`, and `WrongState`, gave a `RuntimeError` its kind and its Lua value, and boxed
+  it.
 - `RuntimeError`, built in M2.20 as ADR-0056 decided (a struct with the message, its location, and
   a hint), holds the `message`, the text `lua` writes; its `location`, if an instruction raised the
   error: a `Location` with the chunk's name as the host gave it, the line, and the byte offsets
@@ -62,43 +69,154 @@ Built in M2.14, with the base library in every state, as the crate's documentati
   as `lunaferra::Collection`s, each naming the `Collectable` objects it freed
   ([`memory.md`](memory.md#determinism)).
 
+## The API as M3.1 built it
+
+Built in M3.1, on top of the minimal API, as the crate's documentation on docs.rs describes item by
+item. ADR-0058 (a state stays on one thread) decided that neither `Lua` nor any handle is `Send`,
+so a state and the values taken from it stay on the thread that made it, and moved the limits to
+M3.2 and userdata to M3.26.
+
+### Every operation takes its state
+
+A state that runs a script has its whole VM borrowed, so a Rust function that the script calls
+can't reach the `Lua` the host holds. Every operation of a handle therefore takes, as its first
+argument, the state it runs in: `table.raw_get(&mut lua, key)` from the host, or
+`table.raw_get(cx, key)` inside a Rust function, where `cx` is the call's `Context`. Both implement
+`State`, a trait sealed so that only the crate implements it. The operation checks the handle's
+link against that state, and returns `Error::StateDropped` once its own state is gone or
+`Error::WrongState` for another state, as ADR-0034 (handles with no lifetime, checked against their
+state) asks. The other design, a handle that reaches its state through its link alone, needs the
+VM behind a `RefCell`, which a Rust function would find already borrowed by the script that called
+it.
+
+### Values and handles
+
+- `Value` is `Nil`, `Boolean`, `Integer`, `Float`, `String`, or a handle: `Table`, `Function`,
+  `List`, `Tuple`, `Set`, or `Thread`. A string crosses as a copy of its bytes, as in the minimal
+  API, because a string never changes and a copy can be read without its state.
+- A handle holds a counted reference to its object, which keeps it alive, and a weak link to its
+  state. Clones share the one reference, and `==` is true for handles to the same object of the
+  same state.
+- Dropping the last clone can't release the object at once, because a running script may have the
+  heap borrowed. The handle queues the object in its state instead, and the state releases the
+  queue at the start of its next operation, and as each Rust function returns. A host that drops
+  the same handles before the same calls frees the same objects at the same points, so the
+  collection log stays the same from run to run. Dropping a handle after its state is gone does
+  nothing, and dropping a state frees every object in it, even one that a handle still names.
+- `Table::raw_get` and `Table::raw_set` read and write without metamethods, as `rawget` and
+  `rawset` do; no task builds the forms with metamethods yet. `Function::call` calls a function
+  with arguments and converts its results. `Chunk::into_function` compiles a chunk without running
+  it.
+- `Lua::create_table`, `Lua::create_function`, and `Lua::create_thread` make values; `Context` has
+  the first two. A thread is a coroutine for a script to resume once M3.8 builds the `coroutine`
+  library.
+- `Lua::globals` returns the table of globals. `Lua::registry` returns the registry, a table that
+  scripts can't reach, where a host keeps values the state should own, as PUC-Rio's registry holds
+  them.
+- `Lua::collect` releases the queue of dropped handles, then runs the finalizers that wait, one
+  loop collection, and the finalizers it queued (ADR-0021: a collection's finalizers run in the
+  call that ran it).
+
+### Conversions
+
+`FromLua::from_lua(value, lua)` and `IntoLua::into_lua(self, lua)` take the state, because
+converting a collection makes or walks an object in its heap. No conversion turns a string into a
+number or a number into a string (ADR-0023), or a float into an integer (ADR-0024):
+
+| Rust type | From a Lua value | Into a Lua value |
+| :- | :- | :- |
+| `Value` | any value | itself |
+| `bool` | a boolean, never another value's truth | a boolean |
+| `i64` | an integer, never a float | an integer |
+| `f64` | a float, or an integer as the nearest float | a float |
+| `String` | a string whose bytes are valid UTF-8 | a string |
+| `&str` | none | a string |
+| `Vec<u8>` and `&[u8]` | a string's bytes, for `Vec<u8>` | a string |
+| `Option<T>` | `nil` as `None`, else what `T` converts | `None` as `nil` |
+| `Vec<T>` | a list, or a table's values at the keys 0 to `#t - 1` | a new list |
+| `HashSet<T>` | a set | a new set |
+| `HashMap<K, V>` | a table | a new table |
+| `Table`, `Function`, `List`, `Tuple`, `Set`, `Thread` | a value of its type | itself |
+
+- `Vec<u8>` is a string's bytes, as in Rust's own byte strings, so a host that wants a list of
+  small integers converts a `Vec<i64>`.
+- `Error::FromLua { from, to }` names the Lua type, as `type` gives it, and the Rust type: `to` is
+  `Vec` for any `Vec<T>` but `Vec<u8>`, and `HashSet` or `HashMap` for those.
+- A `HashSet` or a `HashMap` visits its items in an order that changes from one run to the next,
+  so the set or table made from it can differ in order between runs.
+- `FromLuaMulti` and `IntoLuaMulti` convert the values of calls: one `FromLua` type takes the first
+  value, `nil` when there is none; a tuple of up to 8 takes one value for each; `()` takes none; and
+  `Variadic<T>` takes all that are left. `Values` holds the values a `FromLuaMulti` type takes.
+
+### Rust functions
+
+- `Lua::create_function(f)` takes `f: Fn(&mut Context<'_>, A) -> Result<R, Error> + 'static`, with
+  `A: FromLuaMulti` and `R: IntoLuaMulti`. `f` need not be `Send` (ADR-0058).
+- In the VM, the function is a native function whose closure the native function's arena slot
+  holds through an `Rc`, which `Heap::create_native_closure` makes. The slot stays 24 bytes, so the
+  memory spec's charges and the stored collection logs don't change; what the closure captures
+  isn't counted. Freeing the native function drops the closure.
+- An argument that its type can't hold raises PUC-Rio's `luaL_argerror` message, built by
+  `lunaferra_stdlib::argument_error`, with the Rust type's name:
+  `bad argument #1 to 'greet' (String expected, got number)`, or `got no value` for a missing
+  argument. A method call counts the arguments after `self`.
+- An error the function returns is raised where it was called. A `RuntimeError` is raised as it
+  was: one that an instruction raised keeps its kind, and an error value its value.
+  `Error::runtime(message)` raises the message's string, as `error(message, 0)` does.
+  `Error::Memory` raises `not enough memory`, `Error::Internal` passes every `pcall`, and any other
+  error raises the string of its message.
+- A handle that the closure captures is a reference the loop collector can't see, as ADR-0034 says
+  of one inside a userdata, so a loop through it lives until the state is dropped.
+
+### Options and errors
+
+- `Options::gc(Gc { pause, automatic })` sets the loop collector's schedule, as
+  `collectgarbage("param", "pause")` and `collectgarbage("stop")` do; the default is a pause of 100,
+  running on its own ([`memory.md`](memory.md#schedule)). `Options::hash_seed` stays.
+- `Error` is `Syntax`, `Runtime(Box<RuntimeError>)`, `Memory`, `Internal(ErrorKind)`,
+  `FromLua { from, to }`, `StateDropped`, or `WrongState`, and `#[non_exhaustive]`. `ErrorKind` is
+  `lunaferra_vm::Error`. The runtime error is boxed so that a `Result` with an `Error` stays small:
+  unboxed, its variant takes at least 176 bytes, past the 128 that Clippy's `result_large_err` lint
+  allows.
+- `RuntimeError` adds `value`, the error's Lua value as a `pcall` in the script would get it, and
+  `kind()`, the VM's error for one that an instruction or the VM raised, and `None` for an error
+  value.
+
 ## The API
 
-The sketch below shows the shape of the full API; M3.1 settles the names, and the crate's
-documentation on docs.rs becomes the reference.
+The sketch below shows the shape of the full API, with the names M3.1 settled; the crate's
+documentation on docs.rs is the reference. The parts built so far run as written:
 
 ```rust
-use lunaferra::{Gc, JitMode, Libraries, Limits, Lua, Options, Value};
+use lunaferra::{Gc, Lua, Options};
 
-let lua = Lua::new(Options {
-    libraries: Libraries::SAFE,
-    limits: Limits { memory: Some(64 << 20), instructions: Some(10_000_000), ..Limits::default() },
-    jit: JitMode::On,                         // needs the `jit` feature
-    gc: Gc { pause: 100, automatic: true },   // the loop collector's schedule
-    hash_seed: None,                          // Some(seed) makes runs repeat exactly
-    clock: None,                              // the host's clock, needed on the web
-    ..Options::default()
-})?;
+let options = Options::default()
+    .gc(Gc { pause: 100, automatic: true })   // the loop collector's schedule
+    .hash_seed(7);                            // a fixed seed makes runs repeat exactly
+// Planned, each a field of `Options`: the libraries (M3.13), the limits (M3.2), the JIT mode
+// (M5.4), and the host's clock (M3.16).
+let mut lua = Lua::new(options)?;
 
-lua.globals().set("greet", lua.create_function(|_lua, name: String| {
-    Ok(format!("hello, {name}"))
-})?)?;
+let greet = lua.create_function(|_cx, name: String| Ok(format!("hello, {name}")))?;
+lua.globals()?.raw_set(&mut lua, "greet", greet)?;
 
 let result: String = lua.load("return greet('world')").name("example").eval()?;
 assert_eq!(result, "hello, world");
 ```
 
-- `Lua::load` returns a chunk builder with `name`, `mode` (text or binary), `strict`, and `env`,
-  then `exec`, `eval`, or `into_function`.
+- `Lua::load` returns a chunk builder with `name` and `args`, then `exec`, `eval`, or
+  `into_function`, as built. `mode` (text or binary) comes with M3.12's precompiled chunks, and
+  `strict` with M4.6's strict mode; no task builds `env` yet.
 - `Value` and typed handles such as `Table`, `Function`, `List`, and `Thread` count their
-  references, and release them when dropped; dropping one after its state is gone does nothing.
-- Conversions between Rust and Lua values go through `IntoLua` and `FromLua` traits, implemented
+  references, and release them at the state's next operation once dropped; dropping one after its
+  state is gone does nothing. Built in M3.1.
+- Built in M3.1: conversions between Rust and Lua values go through `IntoLua` and `FromLua` traits, implemented
   for numbers, strings, booleans, `Option`, `Vec`, `HashSet`, `HashMap`, and tuples for multiple
   values. A `Vec` converts to and from a list and a `HashSet` to and from a set, with `v[i]` as the
   list's `xs[i]`, since both count from 0, and a `HashMap` to and from a table (ADR-0025: lists,
   tuples, and sets beside tables; ADR-0026). `FromLua` also reads a `Vec` from a table's
   keys 0 to `#t - 1`. None converts between strings and numbers.
-- `UserData` lets a Rust type become userdata with methods, fields, and metamethods.
+- `UserData` lets a Rust type become userdata with methods, fields, and metamethods (M3.26).
 - An `Api` builder describes the functions, modules, and userdata types a host gives scripts, each
   once, with its doc comment and parameter names (ADR-0035: the host's API described once). The
   types come from the Rust signatures through a `TypeInfo` trait, which every `FromLua` and
@@ -121,13 +239,14 @@ assert_eq!(result, "hello, world");
   `Poll::Yielded`, `Poll::Done`, `Poll::Failed`, or, for a task spawned with `pause_on_limit`,
   `Poll::OutOfBudget` when a call's instruction budget runs out (ADR-0037: scripts that wait on the
   host; M3.22). Dropping a task closes its coroutine.
-- `Lua::collect` runs the loop collector and the finalizers it queues, at a point the host
-  chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: its finalizers count
+- `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
+  the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: from M3.2 on,
+  its finalizers count
   against the instruction limit, and if the limit stops them, it returns the limit error and the
   rest run first in the next collection (ADR-0021: instructions are limited per call, a
   collection's finalizers included, and bytes are counted alike on every target).
-- `Lua::set_limits` changes a state's limits between calls. The instruction limit applies to each
-  call from the host on its own ([`sandbox.md`](sandbox.md#limits)).
+- `Lua::set_limits` changes a state's limits between calls (M3.2). The instruction limit applies
+  to each call from the host on its own ([`sandbox.md`](sandbox.md#limits)).
 - `JitMode` and `Options::jit` exist in both builds, so turning the `jit` feature on changes no
   host's code. Without the feature, the default is `JitMode::Off`, and `Lua::new` refuses
   `JitMode::On` and `JitMode::Forced` with an error that names the feature
@@ -149,9 +268,10 @@ assert_eq!(result, "hello, world");
 - A runtime error carries the failing expression's span and, where Lunaferra can work one out, a
   hint, beside its unchanged message (ADR-0029: runtime errors with their source line, a caret, and
   a hint), as [The minimal API](#the-minimal-api) describes.
-- `Error` covers syntax errors, runtime errors with their Lua value, limit errors, exit requests
-  from `os.exit`, a JIT mode asked for without the `jit` feature or on a target without a JIT, and
-  internal errors.
+- `Error` covers syntax errors, runtime errors with their Lua value, a refused allocation,
+  internal errors, conversions, and handles of another state, as built in M3.1; then limit errors
+  (M3.2), exit requests from `os.exit` (M3.9), and a JIT mode asked for without the `jit` feature
+  or on a target without a JIT (M5.4).
 
 A host function that makes a script wait, and the task that runs it, look like this:
 
@@ -162,23 +282,26 @@ let api = Api::new()
     .function("wait", |seconds: f64| Yield((seconds,)))
     .doc("Pauses the script until the host resumes it.")
     .params(["seconds"]);
-let lua = Lua::new(Options::default())?;
+let mut lua = Lua::new(Options::default())?;
 lua.install(&api)?;
-let task = lua.spawn(lua.load("wait(1.0) print('later')").into_function()?, ())?;
+let script = lua.load("wait(1.0) print('later')").into_function()?;
+let task = lua.spawn(script, ())?;
 assert!(matches!(task.resume(())?, Poll::Yielded(_)));   // the script waits
 assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
 ```
 
 ## Open questions
 
-- Whether `Lua` implements `Send`, so a host can move a state to another thread between calls;
-  it requires every registered function to be `Send` too. M3.1 decides.
+- Whether the API needs a `LuaString` handle, which ADR-0034 lists among the handles with no
+  lifetime. M3.1 builds none: a string crosses as a copy of its bytes, as in the minimal API, and
+  a host that keeps a string keeps the copy. A handle would let a host pass a long string back to
+  a script without copying it. Whether `Lua` implements `Send` is settled: it doesn't (ADR-0058).
 
 ## Invariants
 
 1. Using a value after its state is dropped returns `Error::StateDropped`, and never reads freed
    memory.
-2. Using a value with a state other than its own returns an error.
+2. Using a value with a state other than its own returns `Error::WrongState`.
 3. No API call panics on any input.
 4. A host that adds only `lunaferra` builds no third-party crate.
 5. Without the `jit` feature, a build of `lunaferra` contains no `lunaferra-jit`, and so no
@@ -196,9 +319,23 @@ assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
   [`language.md`](language.md#invariants) for the numeric `for`. `crates/lunaferra/tests/hints.rs`
   checks the location and the hint of runtime errors, each hint with scripts that get it and near
   misses that get none.
-- Invariant 1: an integration test keeps a value, a table, a function, and a task, drops their
-  state, and checks that each use returns `Error::StateDropped` and each drop does nothing.
-- Invariant 2: an integration test with two states.
+- The API of M3.1: `crates/lunaferra/tests/handles.rs` checks that `Lua::collect` frees a loop the
+  host dropped and never a value the host holds, that a dropped handle's object is released at the
+  state's next operation, each handle type's conversions and equality, the globals, the registry,
+  `Function::call`, `Chunk::into_function`, threads, and the loop collector's options.
+  `crates/lunaferra/tests/conversions.rs` checks each conversion in
+  [the table of conversions](#conversions) and each it refuses, and the values of calls.
+  `crates/lunaferra/tests/functions.rs` checks Rust functions: their arguments and results, the
+  argument errors, each kind of error they return, their calls back into the state, and what their
+  closures capture. `crates/vm/tests/interpreter.rs` checks that a native closure keeps what it
+  captures until the VM frees it.
+- Invariant 1: `using_a_handle_after_its_state_is_dropped_returns_state_dropped` in
+  `crates/lunaferra/tests/handles.rs` keeps a value, a table, a function, a list, and a set, drops
+  their state, and checks that each use returns `Error::StateDropped` and each drop does nothing.
+  M3.22 adds a task.
+- Invariant 2: `using_a_handle_with_another_state_returns_wrong_state` in
+  `crates/lunaferra/tests/handles.rs` uses handles, keys, values, and arguments with a second
+  state, and `crates/lunaferra/tests/conversions.rs` and `functions.rs` convert and return them.
 - Invariant 3: the `api` fuzz target calls API functions with generated values and scripts.
 - Invariant 4: the `cargo tree` check in [`../04-quality.md`](../04-quality.md#automated-checks).
 - Invariant 5: `cargo tree -p lunaferra --edges normal --prefix none` lists no `lunaferra-jit`, a

@@ -14,6 +14,9 @@
 //!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`, and `set`, which Lunaferra adds
 //!   (ADR-0055). `dofile` and `loadfile` come in M3.9, with the file access policy, and `list`,
 //!   `tuple`, and `format` in M3.15 and M3.4 (ADR-0054).
+//! - [`argument_error`] gives the error of a native function's bad argument, worded as the
+//!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
+//!   crate's Rust functions run in.
 //!
 //! # Example
 //!
@@ -52,4 +55,5 @@
 mod arguments;
 mod base;
 
+pub use arguments::argument_error;
 pub use base::open_base;

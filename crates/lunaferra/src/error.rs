@@ -1,44 +1,97 @@
-//! The error type of the embedding API, and its conversion from the VM's errors. It is a module of
-//! its own so that every part of the API that fails can name it.
+//! The error type of the embedding API, and its conversions from the VM's errors and back: an
+//! error that reaches the host becomes an [`Error`], and an `Error` that a Rust function returns
+//! becomes the error the script that called it gets. It is a module of its own so that every part
+//! of the API that fails can name it.
 
+use std::convert::identity;
 use std::fmt;
+use std::rc::Rc;
 
-use lunaferra_vm::{Arenas, Vm};
+use lunaferra_vm::Heap;
+
+use crate::state::Shared;
+use crate::{ErrorKind, Value};
 
 /// An error from the embedding API.
 ///
 /// A message is bytes, as Lua's strings are, since a syntax error's message quotes the source,
-/// which need not be valid UTF-8; `Display` writes any byte that isn't as U+FFFD. M3.1 gives errors
-/// the kinds of the VM's errors, so a host can match on what went wrong without reading a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// which need not be valid UTF-8; `Display` writes any byte that isn't as U+FFFD.
+///
+/// A Rust function returns one to raise an error in the script that called it: a
+/// [`RuntimeError`] as the script would have raised it, or any other error as the string of its
+/// message. [`Error::runtime`] makes one with a message of the function's own.
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
     /// A chunk that didn't compile, with PUC-Rio Lua 5.5.1's message for its first error, as `load`
     /// returns it: the chunk's name and line before the message, such as
     /// `input:1: unexpected symbol near '='`, or `C stack overflow` alone for nesting too deep.
     Syntax(Vec<u8>),
-    /// An error that a chunk raised and no protected call in it caught, or that stopped the state
-    /// from being made, with its message, where it points in the source, and a hint, as
-    /// [`RuntimeError`] describes. `Display` writes the message alone.
-    Runtime(RuntimeError),
+    /// An error that a script raised and nothing in it caught: its message, where it points in the
+    /// source, its hint, and its Lua value, as [`RuntimeError`] describes. `Display` writes the
+    /// message alone. The error is boxed, so a `Result` with an `Error` stays small.
+    Runtime(Box<RuntimeError>),
+    /// The system refused an allocation: PUC-Rio Lua 5.5.1's `not enough memory`, which a script's
+    /// `pcall` catches, but which reaches the host as this error, not as a runtime error.
+    Memory,
+    /// An error that only a bug in Lunaferra, or code that breaks the bytecode's rules, raises,
+    /// such as a handle to an object that was freed. No protected call catches it. `Display`
+    /// writes the VM's message, such as
+    /// `internal error: the code breaks a rule of the bytecode verifier`.
+    Internal(ErrorKind),
     /// A Lua value of a type that the Rust type asked for can't hold, such as a string where a
     /// `bool` was asked for.
     FromLua {
         /// The Lua type of the value, as `type` names it, such as `string`.
         from: &'static str,
-        /// The Rust type asked for, such as `bool`, or `Value` for a Lua type that
-        /// [`Value`](crate::Value) can't hold yet.
+        /// The Rust type asked for, such as `bool`, or `Vec` for any `Vec` but `Vec<u8>`.
         to: &'static str,
     },
+    /// A handle used after its state was dropped (ADR-0034).
+    StateDropped,
+    /// A handle used with a state other than its own.
+    WrongState,
+}
+
+impl Error {
+    /// Returns a runtime error with `message`, for a Rust function to return: the script that
+    /// called it gets the message's string as the error's value, as `error(message, 0)` raises
+    /// one, with no chunk or line before it.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let check = lua.create_function(|_, id: i64| {
+    ///     if id < 0 { Err(Error::runtime("negative id")) } else { Ok(id) }
+    /// })?;
+    /// lua.globals()?.raw_set(&mut lua, "check", check)?;
+    /// let caught: String = lua.load("local ok, e = pcall(check, -1) return e").eval()?;
+    /// assert_eq!(caught, "negative id");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn runtime(message: impl Into<Vec<u8>>) -> Self {
+        let message = message.into();
+        Self::Runtime(Box::new(RuntimeError {
+            value: Value::String(message.clone()),
+            message,
+            location: None,
+            hint: None,
+            raised: None,
+        }))
+    }
 }
 
 /// A runtime error that reached the host: its message, unchanged from what a script that caught
 /// it would see, and beside it, where the error points in the source and a hint, a likely fix
-/// (ADR-0029: runtime errors with their source line, a caret, and a hint; ADR-0056).
+/// (ADR-0029: runtime errors with their source line, a caret, and a hint; ADR-0056), and its Lua
+/// value.
 ///
-/// The struct may gain fields, such as the error's kind and its Lua value in M3.1, so a host reads
-/// its fields and never builds one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The struct may gain fields, so a host reads its fields and never builds one; a Rust function
+/// that raises an error of its own returns [`Error::runtime`].
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct RuntimeError {
     /// The message as PUC-Rio's `lua` writes it: the message of an error that an instruction
@@ -54,6 +107,37 @@ pub struct RuntimeError {
     /// works it out only for an error that no protected call, coroutine, or finalizer in the
     /// script can catch, so a script that catches its errors never pays for one (ADR-0056).
     pub hint: Option<String>,
+    /// The error's Lua value, as a protected call in the script would get it: the value that
+    /// `error` raised, such as a table, or the message's string for any other error.
+    pub value: Value,
+    /// The VM's error, for one that an instruction or the VM raised, which keeps its kind; `None`
+    /// for an error value.
+    raised: Option<ErrorKind>,
+}
+
+impl RuntimeError {
+    /// Returns the error's kind, such as [`ErrorKind::NotCallable`] for a call of `nil`, for an
+    /// error that an instruction or the VM raised; `None` for an error value that `error`, a
+    /// library function, or a Rust function raised.
+    ///
+    /// ```
+    /// use lunaferra::{Error, ErrorKind, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// if let Err(Error::Runtime(error)) = lua.load("local f f()").exec() {
+    ///     assert_eq!(error.kind(), Some(&ErrorKind::NotCallable("nil")));
+    /// }
+    /// if let Err(Error::Runtime(error)) = lua.load("error('boom')").exec() {
+    ///     assert_eq!(error.kind(), None);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn kind(&self) -> Option<&ErrorKind> {
+        self.raised.as_ref().map(ErrorKind::kind)
+    }
 }
 
 /// Where a runtime error points: a span of a chunk's source, and the line it is on.
@@ -76,34 +160,82 @@ pub struct Location {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(message) | Self::Runtime(RuntimeError { message, .. }) => {
-                f.write_str(&String::from_utf8_lossy(message))
-            }
+            Self::Syntax(message) => f.write_str(&String::from_utf8_lossy(message)),
+            Self::Runtime(error) => f.write_str(&String::from_utf8_lossy(&error.message)),
+            Self::Memory => f.write_str("not enough memory"),
+            // The VM's message for an internal error starts with `internal error:` already.
+            Self::Internal(kind) => write!(f, "{kind}"),
             Self::FromLua { from, to } => write!(f, "can't convert a {from} value to {to}"),
+            Self::StateDropped => f.write_str("the value's state was dropped"),
+            Self::WrongState => f.write_str("the value belongs to another state"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Internal(kind) => Some(kind),
+            _ => None,
+        }
+    }
+}
 
-/// Returns the VM's `error`, which reached the host, as the API's error, releasing the value of an
-/// error value, whose counted reference the error holds.
-pub(crate) fn convert(vm: &mut Vm, error: lunaferra_vm::Error) -> Error {
+/// A failure inside an operation: the VM's error, which becomes the API's once the operation is
+/// done and the heap is free to convert it, or the API's own.
+#[derive(Debug)]
+pub(crate) enum Fault {
+    /// An error of the VM.
+    Vm(ErrorKind),
+    /// An error of the API, such as a handle used with another state.
+    Api(Error),
+}
+
+impl Fault {
+    /// Returns the failure as the API's error, converting the VM's error with the state's heap.
+    pub(crate) fn into_error(self, shared: &Rc<Shared>, heap: &mut Heap) -> Error {
+        match self {
+            Self::Vm(error) => convert(shared, heap, error),
+            Self::Api(error) => error,
+        }
+    }
+}
+
+/// Returns the VM's `error`, which reached the host, as the API's error. The counted reference of
+/// an error value becomes the handle in [`RuntimeError::value`].
+pub(crate) fn convert(shared: &Rc<Shared>, heap: &mut Heap, error: ErrorKind) -> Error {
     match error {
-        lunaferra_vm::Error::Syntax(message) => Error::Syntax(message.into_vec()),
-        lunaferra_vm::Error::Value(value) => {
-            let text = vm.heap().error_text(&lunaferra_vm::Error::Value(value));
-            vm.heap_mut()
-                .release(value)
-                .map_or_else(runtime, |()| message(text))
+        ErrorKind::Value(value) => {
+            let message = heap.error_text(&ErrorKind::Value(value));
+            Value::from_owned(shared, heap, value).map_or_else(Error::Internal, |value| {
+                Error::Runtime(Box::new(RuntimeError {
+                    message,
+                    location: None,
+                    hint: None,
+                    value,
+                    raised: None,
+                }))
+            })
         }
-        other => runtime(other),
+        other => bare(other),
     }
 }
 
-/// Returns the VM's `error`, which holds no value, as a runtime error with its text, and with the
-/// location and the hint of an error that an instruction raised.
-pub(crate) fn runtime(error: lunaferra_vm::Error) -> Error {
+/// Returns the VM's `error`, which holds no Lua value, as the API's error: a syntax error, not
+/// enough memory, an internal error, or else a runtime error with its message as its value, its
+/// location, and its hint.
+pub(crate) fn bare(error: ErrorKind) -> Error {
+    match error.kind() {
+        ErrorKind::Syntax(message) => Error::Syntax(message.to_vec()),
+        ErrorKind::OutOfMemory => Error::Memory,
+        kind if kind.is_internal() => Error::Internal(error),
+        _ => runtime(error),
+    }
+}
+
+/// Returns the VM's `error` as a runtime error, with the location and the hint of an error that an
+/// instruction raised.
+fn runtime(error: ErrorKind) -> Error {
     let context = error.as_runtime();
     let location = context
         .and_then(|context| context.position.as_ref())
@@ -121,20 +253,40 @@ pub(crate) fn runtime(error: lunaferra_vm::Error) -> Error {
     let hint = context
         .and_then(|context| context.hint.as_ref())
         .map(ToString::to_string);
-    Error::Runtime(RuntimeError {
-        message: error.to_string().into_bytes(),
+    let message = error.to_string().into_bytes();
+    Error::Runtime(Box::new(RuntimeError {
+        value: Value::String(message.clone()),
+        message,
         location,
         hint,
-    })
+        raised: Some(error),
+    }))
 }
 
-/// Returns a runtime error with `text` as its message, and no location or hint.
-const fn message(text: Vec<u8>) -> Error {
-    Error::Runtime(RuntimeError {
-        message: text,
-        location: None,
-        hint: None,
-    })
+/// Returns `error`, which a Rust function returned, as the error its caller gets: a runtime error
+/// as it was raised, with its kind, or its value again; not enough memory and an internal error as
+/// the VM's own; and any other error as the string of its message.
+pub(crate) fn raise(shared: &Rc<Shared>, heap: &mut Heap, error: Error) -> ErrorKind {
+    match error {
+        Error::Runtime(error) => match *error {
+            RuntimeError {
+                raised: Some(raised),
+                ..
+            } => raised,
+            RuntimeError { value, .. } => value.to_counted(shared, heap).map_or_else(
+                |fault| {
+                    let error = fault.into_error(shared, heap);
+                    raise(shared, heap, error)
+                },
+                ErrorKind::Value,
+            ),
+        },
+        Error::Memory => ErrorKind::OutOfMemory,
+        Error::Internal(kind) => kind,
+        other => heap
+            .create_string(other.to_string().as_bytes())
+            .map_or_else(identity, ErrorKind::Value),
+    }
 }
 
 /// Returns a span's offset as a `usize`, which holds every offset of a source on the targets

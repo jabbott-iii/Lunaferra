@@ -1,18 +1,24 @@
-//! The values a chunk gives the host or gets from it, and their conversion into Rust types:
-//! [`Value`] and [`FromLua`]. They are a module of their own because every part of the API that
-//! hands a Lua value across goes through them.
+//! The values that pass between the host and a state, and their conversion from and into Rust
+//! types: [`Value`], [`FromLua`], and [`IntoLua`], with the conversions of the types that hold one
+//! value. They are a module of their own because every part of the API that hands a Lua value
+//! across goes through them.
 
-use lunaferra_vm::Heap;
+use std::rc::Rc;
 
-use crate::Error;
-use crate::error::runtime;
+use lunaferra_vm::{Arenas, Heap};
 
-/// A Lua value that the minimal API gives the host, or that the host gives a chunk with
-/// [`Chunk::args`](crate::Chunk::args): `nil`, a boolean, a number, or a string.
+use crate::error::Fault;
+use crate::handle::Ref;
+use crate::state::{Shared, State};
+use crate::{Error, ErrorKind, Function, List, Set, Table, Thread, Tuple};
+
+/// A Lua value that the host gets from a state or gives one: `nil`, a boolean, a number, a
+/// string, or a handle to a table, a function, a list, a tuple, a set, or a thread.
 ///
-/// A string's bytes are a copy, which the host owns. The minimal API holds no handles, so a table,
-/// a function, a collection, or a thread can't reach the host yet; M3.1 adds them, each a handle
-/// with no lifetime that is checked against its state when used (ADR-0034).
+/// A string's bytes are a copy, which the host owns, as a string never changes. Any other object
+/// is a handle with no lifetime, which keeps the object alive and is checked against its state when
+/// used (ADR-0034). `==` compares numbers and strings by value and handles by the object they
+/// refer to, so `Integer(1)` and `Float(1.0)` differ, as the variants do.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
@@ -26,11 +32,23 @@ pub enum Value {
     Float(f64),
     /// A string's bytes, which need not be valid UTF-8.
     String(Vec<u8>),
+    /// A table.
+    Table(Table),
+    /// A function: a Lua function, a native function, or a Rust function.
+    Function(Function),
+    /// A list.
+    List(List),
+    /// A tuple.
+    Tuple(Tuple),
+    /// A set.
+    Set(Set),
+    /// A thread.
+    Thread(Thread),
 }
 
 impl Value {
-    /// Returns the name of the value's type, as `type` gives it: `nil`, `boolean`, `number`, or
-    /// `string`.
+    /// Returns the name of the value's type, as `type` gives it: `nil`, `boolean`, `number`,
+    /// `string`, `table`, `function`, `list`, `tuple`, `set`, or `thread`.
     ///
     /// ```
     /// use lunaferra::Value;
@@ -45,74 +63,127 @@ impl Value {
             Self::Boolean(_) => "boolean",
             Self::Integer(_) | Self::Float(_) => "number",
             Self::String(_) => "string",
+            Self::Table(_) => "table",
+            Self::Function(_) => "function",
+            Self::List(_) => "list",
+            Self::Tuple(_) => "tuple",
+            Self::Set(_) => "set",
+            Self::Thread(_) => "thread",
         }
     }
 
-    /// Returns the VM's `value` as a [`Value`], with a copy of a string's bytes, or
-    /// [`Error::FromLua`] for a type that a [`Value`] can't hold.
-    pub(crate) fn from_vm(heap: &Heap, value: lunaferra_vm::Value) -> Result<Self, Error> {
-        match value {
-            lunaferra_vm::Value::Nil => Ok(Self::Nil),
-            lunaferra_vm::Value::Boolean(boolean) => Ok(Self::Boolean(boolean)),
-            lunaferra_vm::Value::Integer(integer) => Ok(Self::Integer(integer)),
-            lunaferra_vm::Value::Float(float) => Ok(Self::Float(float)),
-            lunaferra_vm::Value::String(handle) => heap
-                .string_bytes(handle)
-                .map(|bytes| Self::String(bytes.to_vec()))
-                .map_err(runtime),
-            other => Err(Error::FromLua {
-                from: other.type_name(),
-                to: "Value",
-            }),
-        }
-    }
-
-    /// Returns the value as the VM's value, in `heap`: a string as a new counted reference that
-    /// the caller owns and releases.
-    pub(crate) fn to_vm(
-        &self,
+    /// Returns the VM's `value`, a counted reference that the caller owned, as a [`Value`]: a
+    /// string's bytes copied, and the string released; any other object as a handle that takes the
+    /// reference over.
+    pub(crate) fn from_owned(
+        shared: &Rc<Shared>,
         heap: &mut Heap,
-    ) -> Result<lunaferra_vm::Value, lunaferra_vm::Error> {
+        value: lunaferra_vm::Value,
+    ) -> Result<Self, ErrorKind> {
+        use lunaferra_vm::Value as Vm;
+        let handle = |handle, variant| Ref::new(shared, handle, variant);
+        match value {
+            Vm::Boolean(boolean) => Ok(Self::Boolean(boolean)),
+            Vm::Integer(integer) => Ok(Self::Integer(integer)),
+            Vm::Float(float) => Ok(Self::Float(float)),
+            Vm::String(string) => heap
+                .string_bytes(string)
+                .map(<[u8]>::to_vec)
+                .and_then(|bytes| heap.release(value).map(|()| Self::String(bytes))),
+            Vm::Table(table) => Ok(Self::Table(Table(handle(table, Vm::Table)))),
+            Vm::Function(function) => Ok(Self::Function(Function(handle(function, Vm::Function)))),
+            Vm::Native(native) => Ok(Self::Function(Function(handle(native, Vm::Native)))),
+            Vm::List(list) => Ok(Self::List(List(handle(list, Vm::List)))),
+            Vm::Tuple(tuple) => Ok(Self::Tuple(Tuple(handle(tuple, Vm::Tuple)))),
+            Vm::Set(set) => Ok(Self::Set(Set(handle(set, Vm::Set)))),
+            Vm::Thread(thread) => Ok(Self::Thread(Thread(handle(thread, Vm::Thread)))),
+            // `nil`, and the mark of an unassigned local, which no script or host sees.
+            _ => Ok(Self::Nil),
+        }
+    }
+
+    /// Returns the value as the VM's value in the state `shared` links to, as a new counted
+    /// reference that the caller owns: a string made in `heap`, and a handle's object counted
+    /// again once its state is checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StateDropped`] or [`Error::WrongState`] for a handle of another state, and
+    /// the VM's error when a string can't be made.
+    pub(crate) fn to_counted(
+        &self,
+        shared: &Rc<Shared>,
+        heap: &mut Heap,
+    ) -> Result<lunaferra_vm::Value, Fault> {
+        use lunaferra_vm::Value as Vm;
         match self {
-            Self::Nil => Ok(lunaferra_vm::Value::Nil),
-            Self::Boolean(boolean) => Ok(lunaferra_vm::Value::Boolean(*boolean)),
-            Self::Integer(integer) => Ok(lunaferra_vm::Value::Integer(*integer)),
-            Self::Float(float) => Ok(lunaferra_vm::Value::Float(*float)),
-            Self::String(bytes) => heap.create_string(bytes),
+            Self::Nil => Ok(Vm::Nil),
+            Self::Boolean(boolean) => Ok(Vm::Boolean(*boolean)),
+            Self::Integer(integer) => Ok(Vm::Integer(*integer)),
+            Self::Float(float) => Ok(Vm::Float(*float)),
+            Self::String(bytes) => heap.create_string(bytes).map_err(Fault::Vm),
+            Self::Table(Table(handle))
+            | Self::Function(Function(handle))
+            | Self::List(List(handle))
+            | Self::Tuple(Tuple(handle))
+            | Self::Set(Set(handle))
+            | Self::Thread(Thread(handle)) => handle.counted(shared, heap),
         }
     }
 }
 
 /// A Rust type that a Lua value converts into, as [`Chunk::eval`](crate::Chunk::eval) converts a
-/// chunk's result.
+/// chunk's result and a Rust function converts its arguments.
 ///
-/// No conversion turns a string into a number or a number into a string (ADR-0023), or a float
-/// into an integer, even `3.0` (ADR-0024). An integer converts into an `f64` as Lua makes a float
-/// of it: the nearest float.
+/// It is implemented for [`Value`], `bool`, `i64`, `f64`, `String`, `Vec<u8>` for a string's
+/// bytes, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, and the handles. No conversion
+/// turns a string into a number or a number into a string (ADR-0023), or a float into an integer,
+/// even `3.0` (ADR-0024). An integer converts into an `f64` as Lua makes a float of it: the
+/// nearest float.
 ///
 /// ```
-/// use lunaferra::{Error, FromLua, Value};
+/// use lunaferra::{Error, Lua, Options};
 ///
-/// assert_eq!(i64::from_lua(Value::Integer(7)), Ok(7));
-/// assert_eq!(f64::from_lua(Value::Integer(7)), Ok(7.0));
+/// # fn main() -> Result<(), Error> {
+/// let mut lua = Lua::new(Options::default())?;
+/// assert_eq!(lua.load("return 7").eval::<i64>()?, 7);
+/// assert_eq!(lua.load("return 7").eval::<f64>()?, 7.0);
 /// assert_eq!(
-///     i64::from_lua(Value::Float(7.0)),
+///     lua.load("return 7.0").eval::<i64>(),
 ///     Err(Error::FromLua { from: "number", to: "i64" })
 /// );
-/// assert_eq!(Option::<bool>::from_lua(Value::Nil), Ok(None));
+/// assert_eq!(lua.load("return nil").eval::<Option<bool>>()?, None);
+/// # Ok(())
+/// # }
 /// ```
 pub trait FromLua: Sized {
-    /// Converts `value` into the Rust type.
+    /// Converts `value`, a value of `lua`'s state, into the Rust type.
     ///
     /// # Errors
     ///
     /// Returns [`Error::FromLua`] when the Rust type can't hold a value of `value`'s type, or, for
     /// a `String`, when the string's bytes aren't valid UTF-8.
-    fn from_lua(value: Value) -> Result<Self, Error>;
+    fn from_lua<S: State>(value: Value, lua: &mut S) -> Result<Self, Error>;
+}
+
+/// A Rust type that converts into a Lua value, as a Rust function's results and the arguments of
+/// [`Function::call`](crate::Function::call) do.
+///
+/// It is implemented for [`Value`], `bool`, `i64`, `f64`, `String`, `&str`, `Vec<u8>` and `&[u8]`
+/// for a string, `Option<T>`, `Vec<T>`, `HashSet<T>`, `HashMap<K, V>`, and the handles.
+pub trait IntoLua {
+    /// Converts the Rust value into a value of `lua`'s state, making a list, a set, or a table
+    /// there for a collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StateDropped`] or [`Error::WrongState`] for a handle of another state, and
+    /// [`Error::Memory`] when the system refuses an allocation.
+    fn into_lua<S: State>(self, lua: &mut S) -> Result<Value, Error>;
 }
 
 /// Returns the error for `value`, which the Rust type `to` can't hold.
-const fn mismatch<T>(value: &Value, to: &'static str) -> Result<T, Error> {
+pub(crate) const fn mismatch<T>(value: &Value, to: &'static str) -> Result<T, Error> {
     Err(Error::FromLua {
         from: value.type_name(),
         to,
@@ -121,14 +192,21 @@ const fn mismatch<T>(value: &Value, to: &'static str) -> Result<T, Error> {
 
 impl FromLua for Value {
     /// Returns `value` itself.
-    fn from_lua(value: Value) -> Result<Self, Error> {
+    fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
         Ok(value)
+    }
+}
+
+impl IntoLua for Value {
+    /// Returns the value itself.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(self)
     }
 }
 
 impl FromLua for bool {
     /// Converts a boolean; any other value fails, `nil` included, so truth isn't tested.
-    fn from_lua(value: Value) -> Result<Self, Error> {
+    fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
         match value {
             Value::Boolean(boolean) => Ok(boolean),
             other => mismatch(&other, "bool"),
@@ -136,13 +214,27 @@ impl FromLua for bool {
     }
 }
 
+impl IntoLua for bool {
+    /// Returns the boolean.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(Value::Boolean(self))
+    }
+}
+
 impl FromLua for i64 {
     /// Converts an integer; a float fails, even one with an integer value (ADR-0024).
-    fn from_lua(value: Value) -> Result<Self, Error> {
+    fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
         match value {
             Value::Integer(integer) => Ok(integer),
             other => mismatch(&other, "i64"),
         }
+    }
+}
+
+impl IntoLua for i64 {
+    /// Returns the integer.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(Value::Integer(self))
     }
 }
 
@@ -152,7 +244,7 @@ impl FromLua for f64 {
         clippy::cast_precision_loss,
         reason = "an integer becomes the nearest float, as PUC-Rio's `cast_num` makes it"
     )]
-    fn from_lua(value: Value) -> Result<Self, Error> {
+    fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
         match value {
             Value::Float(float) => Ok(float),
             Value::Integer(integer) => Ok(integer as Self),
@@ -161,9 +253,16 @@ impl FromLua for f64 {
     }
 }
 
+impl IntoLua for f64 {
+    /// Returns the float.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(Value::Float(self))
+    }
+}
+
 impl FromLua for String {
     /// Converts a string whose bytes are valid UTF-8; a number fails (ADR-0023).
-    fn from_lua(value: Value) -> Result<Self, Error> {
+    fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
         match value {
             Value::String(bytes) => Self::from_utf8(bytes).or(Err(Error::FromLua {
                 from: "string",
@@ -174,9 +273,24 @@ impl FromLua for String {
     }
 }
 
+impl IntoLua for String {
+    /// Returns a string of the text's bytes.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(Value::String(self.into_bytes()))
+    }
+}
+
+impl IntoLua for &str {
+    /// Returns a string of the text's bytes.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(Value::String(self.as_bytes().to_vec()))
+    }
+}
+
 impl FromLua for Vec<u8> {
-    /// Converts a string into its bytes; a number fails (ADR-0023).
-    fn from_lua(value: Value) -> Result<Self, Error> {
+    /// Converts a string into its bytes; a number fails (ADR-0023), and so does a list, which
+    /// `Vec<T>` converts for any other `T`.
+    fn from_lua<S: State>(value: Value, _lua: &mut S) -> Result<Self, Error> {
         match value {
             Value::String(bytes) => Ok(bytes),
             other => mismatch(&other, "Vec<u8>"),
@@ -184,12 +298,33 @@ impl FromLua for Vec<u8> {
     }
 }
 
+impl IntoLua for Vec<u8> {
+    /// Returns a string of the bytes.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(Value::String(self))
+    }
+}
+
+impl IntoLua for &[u8] {
+    /// Returns a string of the bytes.
+    fn into_lua<S: State>(self, _lua: &mut S) -> Result<Value, Error> {
+        Ok(Value::String(self.to_vec()))
+    }
+}
+
 impl<T: FromLua> FromLua for Option<T> {
     /// Converts `nil` into `None`, and any other value into `Some` of what `T` converts it into.
-    fn from_lua(value: Value) -> Result<Self, Error> {
+    fn from_lua<S: State>(value: Value, lua: &mut S) -> Result<Self, Error> {
         match value {
             Value::Nil => Ok(None),
-            other => T::from_lua(other).map(Some),
+            other => T::from_lua(other, lua).map(Some),
         }
+    }
+}
+
+impl<T: IntoLua> IntoLua for Option<T> {
+    /// Converts `None` into `nil`, and `Some` into what its value converts into.
+    fn into_lua<S: State>(self, lua: &mut S) -> Result<Value, Error> {
+        self.map_or(Ok(Value::Nil), |value| value.into_lua(lua))
     }
 }

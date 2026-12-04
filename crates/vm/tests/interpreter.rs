@@ -3,6 +3,9 @@
 //! or the bytes the state counts. Calls, returns, multiple results, varargs, named vararg tables,
 //! tail calls, closures, globals, tables, loops, `<close>` variables, and the errors of each.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use lunaferra_bytecode::{Instruction, Prototype};
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
@@ -472,6 +475,30 @@ fn a_native_function_s_error_stops_the_script() {
     );
     // The state runs the next call as if the failed one never happened.
     assert_eq!(run_in(&mut vm, "return 5"), Ok(vec![Value::Integer(5)]));
+}
+
+#[test]
+fn a_native_closure_keeps_what_it_captures_until_it_is_freed() {
+    let mut vm = state();
+    let calls = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&calls);
+    let native = vm
+        .heap_mut()
+        .create_native_closure(move |call| {
+            counted.set(counted.get() + 1);
+            call.push(Value::Integer(counted.get()))
+        })
+        .expect("a native");
+    set_global(&mut vm, "count", native);
+    vm.heap_mut().release(native).expect("a release");
+    assert_eq!(
+        run_in(&mut vm, "count() return count(), count()"),
+        Ok(vec![Value::Integer(2), Value::Integer(3)])
+    );
+    assert_eq!((calls.get(), Rc::strong_count(&calls)), (3, 2));
+    // Freeing the native function drops its closure, and with it what the closure captured.
+    assert_eq!(run_in(&mut vm, "global count count = nil"), Ok(Vec::new()));
+    assert_eq!(Rc::strong_count(&calls), 1);
 }
 
 #[test]

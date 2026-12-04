@@ -336,7 +336,7 @@ settled what the design left open:
   a coroutine's local refers to the coroutine, so a coroutine whose function refers to the
   coroutine is freed by a collection (ADR-0053). The running thread's parts are the state's own,
   so its object refers to nothing, and its values live on through their counts. Userdata joins when
-  M3.1 builds it.
+  M3.26 builds it.
 - **The list of candidates.** A decrement that leaves an object's count above 0 records it, unless
   its `collector` field says it is already in the list, or its count stays at `u32::MAX`. A full
   list first drops the entries whose objects were freed, and grows by the memory spec's rule only
@@ -525,7 +525,7 @@ Each task that builds a kind of object or a buffer records its charges here:
 | The list of comparisons that wait for a metamethod | 32 bytes for each entry of its capacity: the frame, the instruction, the first level, and the result | M2.18 |
 | A prototype | 232 bytes for its object; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, and 16 and its bytes for each upvalue's name | M2.8 |
 | A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
-| A native function | 24 bytes for its object | M2.8 |
+| A native function | 24 bytes for its object; a Rust function's closure, which the object holds through an `Rc`, and what the closure captures aren't counted | M2.8, M3.1 |
 | An upvalue cell | 40 bytes for its object; an open cell names its thread and a slot of 32 bits since M2.12, in the same slot | M2.8, M2.12 |
 | The register stack | 16 bytes for each slot of its capacity, which grows by the rule above, or to the slots a call needs when that is more, up to 1,000,000 slots, and 200 more while the error of an overflow is handled | M2.8, M2.11 |
 | The list of frames that wait for a call to return | 64 bytes for each frame of its capacity | M2.8 |
@@ -647,7 +647,7 @@ under what limit these finalizers run.
   frees every table the roots never reached, and once more collections change nothing, the live
   tables are exactly those that the roots reach in the heap as it is then, which a walk with `next`
   finds without a reference to a freed table. A host-held table stands in for the registry, which
-  M3.1 builds.
+  hosts reach through `Lua::registry` since M3.1.
 - Invariant 5: `crates/vm/tests/heap.rs` frees an object, reuses its slot, and reads, changes,
   counts, and releases through the old handle, expecting the internal error each time. A unit test
   in `crates/vm/src/arena.rs` retires a slot at the last generation.

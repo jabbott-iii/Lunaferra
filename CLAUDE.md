@@ -63,17 +63,20 @@ its results (M2.12), and object IDs, which the text of a table, a function, or a
 the load of source text through the parser and the compiler, the registry, the output sink, and
 the operations of a native function's call that the base library needs (M2.13), and each runtime
 error's span, the value at fault's or else the failing expression's, and the hints it works out
-when an error leaves the script (M2.20);
+when an error leaves the script (M2.20), and native functions that run a Rust closure (M3.1);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
-ahead of M3.15 (M2.14);
-`lunaferra`, which holds the minimal embedding API: `Lua`, its options, output and warning sinks,
+ahead of M3.15 (M2.14), and `argument_error`, public for any native function (M3.1);
+`lunaferra`, which holds the embedding API: the minimal API, `Lua`, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
 through `FromLua`, and its errors, and the conformance runner in its tests, which runs every
 conformance and extension script through it, and the numeric `for` property test (M2.14), a
-runtime error's location and hint in `RuntimeError` (M2.20), and `Chunk::args`, the values a chunk
-gets as `...` (M2.15);
+runtime error's location and hint in `RuntimeError` (M2.20), `Chunk::args`, the values a chunk
+gets as `...` (M2.15), and handles to tables, functions, lists, tuples, sets, and threads, checked
+against their state, `IntoLua` and `FromLua`, with `Vec`, `HashSet`, and `HashMap`, Rust functions
+and their `Context`, the globals and the registry, `Lua::collect` and the loop collector's options,
+and errors with their kinds (M3.1);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -109,8 +112,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.1, the full
-embedding API.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.26,
+userdata.
 
 ## Read before working
 

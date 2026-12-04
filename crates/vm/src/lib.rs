@@ -172,7 +172,7 @@ pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
 pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::{Error, Hint, Position, RuntimeError, Variable, VariableKind};
-pub use function::NativeFunction;
+pub use function::{NativeClosure, NativeFunction};
 pub use heap::Heap;
 pub use lunaferra_bytecode::ByteRange;
 pub use meta::Event;

@@ -3442,3 +3442,62 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** M3.1 builds handles and function calls, a host needs a chunk's arguments in
   another form, or a user reports that `run` stopped a script whose output closed before it was
   done.
+
+## ADR-0058 — Keep a state on one thread, move limits to M3.2, and build userdata in a task of its own
+
+- **Status:** Accepted
+- **Date:** 2026-12-04
+- **Context:**
+  - M3.1 builds the full embedding API, and its `Decide first` line asks whether `Lua` implements
+    `Send`, so a host can move a state to another thread between calls
+    ([`specs/lunaferra.md`](specs/lunaferra.md)). A type is `Send` only when every field is, so a
+    `Send` state needs every Rust function, userdata, and sink it holds to be `Send` too.
+  - ADR-0034 (handles with no lifetime, checked against their state) builds every handle on the
+    standard library's `Rc` and `Weak`, which aren't `Send`. `unsafe` is forbidden outside the JIT
+    (ADR-0013), so the API can't declare `Send` by hand; a `Send` state would need `Arc`, `Weak`, and
+    a `Mutex` around the VM, which costs a lock on each call into the state and an atomic count on
+    each handle's clone and drop. The VM's native functions are plain `fn` pointers, and its output
+    and warning sinks are `FnMut` closures that needn't be `Send`.
+  - M3.1's `Do` line also asks for "a way to change the limits between calls (ADR-0021)", but no
+    limit exists until M3.2 (vm: limits) adds and enforces them, so in M3.1 such a method could only
+    store numbers that nothing checks.
+  - M3.1's `Do` line also asks for `UserData`, which needs a new kind of value in the VM, with its
+    arena and charge, its place in the loop collector and in weak tables, its metatable and `__gc`,
+    and its `type` and `tostring`, besides the host's trait.
+  - On 2026-12-04 the agent asked the owner three questions: whether `Lua` implements `Send`, with
+    the options of not `Send`, `Send` through `Arc` and a `Mutex`, or a `send` feature as mlua has;
+    whether `Limits` and `Lua::set_limits` land in M3.1 or with their enforcement in M3.2; and
+    whether userdata stays in M3.1 or becomes a task of its own.
+- **Decision** (the owner chose the agent's recommendation for each on 2026-12-04):
+  - **`Lua` isn't `Send`,** and neither is any handle. A state and every value taken from it stay
+    on the thread that made the state. Rust functions, sinks, and userdata need not be `Send`. A host
+    that runs scripts on several threads makes one state per thread, as
+    [`01-architecture.md`](01-architecture.md#threads) says.
+  - **`Limits`, the limits in `Options`, and `Lua::set_limits` move to M3.2,** which builds them
+    with the checks that enforce them.
+  - **Userdata becomes M3.26 (lunaferra: userdata),** listed after M3.1 and before M3.21,
+    whose `Api` registers userdata types. M3.1 builds the rest of its `Do` line: handles, `IntoLua`
+    and `FromLua`, Rust functions, the registry, `Lua::collect`, the loop collector's options and
+    the hash seed, and errors with their kinds.
+- **Consequences:**
+  - Good: a handle's clone and drop cost one `Rc` count, and a call into a state takes no lock.
+  - Good: a host's closures may hold `Rc` and `RefCell`, as the crate's examples do for output.
+  - Good: each of M3.1 and M3.26 is a change a reviewer can read in one sitting.
+  - Bad: a host can't build a state on one thread and hand it to another, such as a worker pool
+    that runs each script where it is free. It keeps each state on its own thread instead.
+  - Bad: adding `Send` later changes the handles' representation and adds bounds to
+    `Lua::create_function`, a break in the public API.
+  - Follow-up: M3.2 builds `Limits`, `Options`' limits, and `Lua::set_limits`; M3.26 builds
+    userdata; M3.9 and M3.21 depend on M3.26.
+- **Alternatives considered:**
+  - `Send` through `Arc`, `Weak`, and a `Mutex` around the VM: a state could move between threads,
+    at the cost of a lock per call and atomic counts per handle, with `Send` bounds on everything a
+    host gives a state, and ADR-0034's `Rc` superseded.
+  - A `send` feature, as mlua has: both at once, but every build twice to test and cover, and a
+    feature that adds trait bounds, which breaks a crate in the same build that passes a closure
+    that isn't `Send`.
+  - `Lua::set_limits` in M3.1, storing limits that M3.2 enforces: the API takes its final shape
+    sooner, but for one task it accepts limits that it doesn't check.
+  - Userdata in M3.1: one task as the roadmap first wrote it, and one very large change.
+- **Revisit when:** a host asks to move a state between threads, or M5.1's benchmarks show that
+  keeping a state per thread costs a host more than a lock per call would.
