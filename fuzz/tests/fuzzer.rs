@@ -222,9 +222,9 @@ fn stops_after_its_runs_when_they_end_before_its_seconds() {
 }
 
 #[test]
-fn lists_the_lexer_parser_and_compiler_targets_and_leaves_out_the_fixtures() {
+fn lists_the_lexer_parser_compiler_and_interpreter_targets_and_leaves_out_the_fixtures() {
     let output = run(&mut fuzzer(&["--list"]));
-    assert_eq!(stdout(&output), "lexer\nparser\ncompiler\n");
+    assert_eq!(stdout(&output), "lexer\nparser\ncompiler\ninterpreter\n");
     assert_eq!(stderr(&output), "");
     assert_eq!(output.status.code(), Some(0));
 }
@@ -462,6 +462,7 @@ targets:
   lexer          lexes the input both ways and checks that its tokens and trivia give it back
   parser         parses the input and checks its tree's round trip and its compact tree
   compiler       compiles the input, checks its code by the verifier's rules, and loads it
+  interpreter    runs the input with the base library under memory and instruction limits
   fixture-panic  panics on an input that starts with FUZZ, to test the fuzzer
   fixture-hang   loops forever when its input's bytes link back, to test the fuzzer
 "

@@ -2457,7 +2457,50 @@ scripts within limits, and gets every standard library it grants.
       runs none of the rest, and the next `Lua::collect` runs them first, in order.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
 
-- [ ] **M3.25 — fuzz: the interpreter target**
+- [x] **M3.25 — fuzz: the interpreter target**
+  - Note: built on 2026-12-05 in `fuzz/src/interpreter.rs`, as the `interpreter` entry of
+    `TARGETS`, after `compiler`. For each input it makes a state with `Vm::with_seed(0)`, opens the
+    base library with `open_base`, so `lunaferra-fuzz` now depends on `lunaferra-stdlib` too, and
+    sets a memory limit of 1 MiB and an instruction limit of 10,000. It loads the input as the
+    chunk `=fuzz`, calls it twice, releases what each call returns, releases the function, and
+    runs `Vm::collect`. It fails an input when loading gives anything but a function, a syntax
+    error, or `Error::MemoryLimit`, when any step gives an internal error, and when the heap counts
+    more bytes than the limit after a call or the collection. Its rules are listed in
+    [`04-quality.md`](04-quality.md#lunaferra-fuzz).
+  - Note: joining strings with `+`, in `join_strings` in `crates/vm/src/vm/operators.rs`, and an
+    f-string's `JOIN`, in `join` in `crates/vm/src/vm/text.rs`, copy every byte without counting a
+    work unit. Both build the result in a buffer that the memory limit doesn't count, before
+    `Heap::create_string` counts and copies it. So one instruction can copy up to the memory
+    limit's bytes, and a `JOIN` can hold several times the limit until the string is refused: an
+    f-string of 200 fields of a string of 512 KiB took the fuzzer's process to a peak of
+    19,032 KiB, against 5,532 KiB without it, under a limit of 1 MiB. In a debug build on an Intel
+    Core i7-11800H, a loop of joins of strings of 256 KiB took 1.47 s under 100,000 instructions,
+    past the fuzzer's time limit of 1,000 ms, and 0.14 s under 10,000, which is why the target's
+    limit is 10,000. No task counts this work yet.
+  - Note: a function can count more work units in a later call than in its first, because the
+    probe steps of the intern table depend on the strings made and freed before:
+    `fuzz/corpus/interpreter/errors.lua` needs 3,692 instructions and work units in its first call
+    and 4,794 in each later one.
+  - Note: `fuzz/corpus/interpreter/` holds five programs that call the base library, which
+    generated programs never do. Four run to their end under the target's limits, `errors.lua`,
+    `metamethods.lua`, `collector.lua`, and `values.lua`, and `limits.lua` runs to the memory
+    limit. The 12 unit tests in `fuzz/src/interpreter.rs` run programs that return values, raise
+    an error value, call `nil`, loop forever, keep what they make, fill the memory limit while
+    reading, loop forever in a finalizer during the collection, catch errors, and collect loops of
+    garbage, and 200 generated programs, and check that the target's helpers tell each outcome
+    apart. Three tests changed because a target was added:
+    `lists_the_lexer_the_parser_the_compiler_and_the_interpreter` in `fuzz/src/target.rs`, which
+    was `lists_the_lexer_the_parser_and_the_compiler`, and
+    `lists_the_lexer_parser_compiler_and_interpreter_targets_and_leaves_out_the_fixtures` in
+    `fuzz/tests/fuzzer.rs`, which was
+    `lists_the_lexer_parser_and_compiler_targets_and_leaves_out_the_fixtures`, now expect
+    `interpreter` after `compiler`, and `prints_usage_and_exits_with_status_2_without_a_command`
+    expects its line of the usage.
+  - Note: the `Verify` command ran one million runs from seed 0 in 18 min 52 s in a debug build on
+    an Intel Core i7-11800H, with other projects' builds and tests loading the machine, and no run
+    failed or saved an input.
+  - Note: `cargo xtask coverage` reports 100% of lines and regions: 2,662 lines and 3,278 regions
+    of `lunaferra-fuzz`, and 28,622 lines and 35,964 regions in all.
   - Note (from M3.2): `Heap::set_limits` with `Limits::default().memory(..).instructions(..)` sets
     both limits on a `Vm`, and each call from the host, `Vm::call`, starts its instruction count at
     0. A limit's error is `Error::MemoryLimit` or `Error::InstructionLimit`, which no protected call
@@ -2479,6 +2522,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo xtask fuzz interpreter --seed 0 --runs 1000000` (expect no new saved input)
 
 - [ ] **M3.3 — stdlib: strings and patterns**
+  - Note (from M3.25): The `interpreter` fuzz target opens only the base library, with `open_base`
+    in `fuzz/src/interpreter.rs`, under an instruction limit of 10,000, so the fuzzer reaches this
+    task's functions, and a pattern that backtracks past the limit, only once that target opens
+    the `string` library too.
   - Note (from M3.2): `Heap::spend`, which counts work units for work about to be done and refuses
     them when they would pass the instruction limit, is `pub(crate)` in `crates/vm/src/heap.rs`, so
     a native function can't call it yet: `string.rep` and the pattern matcher need a public way to

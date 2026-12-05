@@ -46,6 +46,7 @@ mod compiler;
 mod error;
 mod folder;
 mod generate;
+mod interpreter;
 mod mutate;
 mod replay;
 mod runner;

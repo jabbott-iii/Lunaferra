@@ -19,7 +19,7 @@ forbids weakening a test to make it pass and sets coverage at 100% of lines and 
 | Determinism tests | `crates/lunaferra/tests/` | Two runs with a fixed hash seed give the same collection log, which matches the log stored for the script, on every target ([`specs/memory.md`](specs/memory.md#determinism)) |
 | Property tests | Beside the code, using `lunaferra-testkit` | Laws that hold for every input, such as "formatting doesn't change the bytecode" |
 | Hostile-input tests | `tests/hostile_*.rs` in each crate that reads outside data | Empty, oversized, malformed, truncated, and deeply nested input, and each limit one past its value |
-| Fuzzing | `fuzz/`, with crashes saved in `fuzz/regressions/` | Every parser and loader of outside data, for crashes and hangs |
+| Fuzzing | `fuzz/`, with crashes saved in `fuzz/regressions/` | Every parser and loader of outside data, and the interpreter, for crashes and hangs |
 | Benchmarks | `benches/` in each crate, and `benches/lua/` | Run time and memory against the budgets in [`00-overview.md`](00-overview.md) |
 | Doc tests | The examples in doc comments | Every example in the API reference compiles and runs |
 
@@ -167,12 +167,18 @@ counters while a program runs. It makes up for that in three ways:
   compiler's limits: 200 locals in a function, 255 upvalues, 255 registers, and a return of 254
   values. A run's edits can pass each limit and reach its error. The corpus also holds
   constructors and an f-string long enough that `SETLIST`, `APPEND`, and `JOIN` take their parts
-  in more than one batch, and a source of the statements that control flow.
-- **Generation:** a target with a generator, which the `lexer`, `parser`, and `compiler` targets
-  have, makes each run's input in one of three ways, each about as likely: a valid program that
-  `generate_program` writes, such a program changed by one to eight edits, or a mutated corpus
-  input, as above. A valid program reaches what only valid input reaches, such as the compact
-  tree that the compiler reads, and an edited one reaches the parser's recovery from each error.
+  in more than one batch, and a source of the statements that control flow. The `interpreter`
+  target's corpus holds programs that call the base library, which generated programs never do.
+  Four run to their end under the target's limits: errors and protected calls, the metamethods of
+  the operators, of indexing, and of calls, finalizers and weak tables with the loop collector, and
+  lists, tuples, sets, f-strings, and `load`. The fifth runs to the memory limit, with loops of
+  garbage for the collector on the way.
+- **Generation:** a target with a generator, which the `lexer`, `parser`, `compiler`, and
+  `interpreter` targets have, makes each run's input in one of three ways, each about as likely: a
+  valid program that `generate_program` writes, such a program changed by one to eight edits, or a
+  mutated corpus input, as above. A valid program reaches what only valid input reaches, such as
+  the compact tree that the compiler reads, and an edited one reaches the parser's recovery from
+  each error.
 - **Differential checks:** from M5.8, it will run each program interpreted and with the JIT forced
   on, and report any difference.
 
@@ -194,8 +200,10 @@ time limit by the wall clock, 30 s by default, is stopped too, and its input is 
 `stalled`, so a child that waits forever can't stop the fuzzer. On other systems the time limit
 counts wall-clock time, because `std` can't read another process's CPU time there.
 
-The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9) and
-`fuzz/src/compiler.rs` (M2.16), and each reads each input under the default limits of a sandbox:
+The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9),
+`fuzz/src/compiler.rs` (M2.16), and `fuzz/src/interpreter.rs` (M3.25), and each reads each input
+under the default limits of a sandbox, except that `interpreter` counts the memory of reading it
+against its own memory limit:
 
 - `lexer` lexes the input both as a string and as a file, and checks that the spans of its tokens
   and trivia cover it in order, with no gap and no overlap, so that writing them out gives back
@@ -217,8 +225,20 @@ The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9)
   that each upvalue has a name and each child's upvalues come from its parent, that each word has
   a line and a span inside the input, and that each compile error's span lies inside it. Last, it
   checks that `Vm::load_text` gives a function for each input that compiles and a syntax error for
-  any other. M3.25 will add the `interpreter` target, which runs the code under the memory and
-  instruction limits that M3.2 built.
+  any other.
+- `interpreter` runs the input in a new state with the base library, under a memory limit of
+  1 MiB and an instruction limit of 10,000 instructions and work units for each call (M3.2), so
+  that a program that loops forever, as many generated programs do, stops at a limit. It loads
+  the input as `load` reads a string, and checks that this gives a function, a syntax error, or
+  the memory limit's error. It calls the function twice, since the state must be ready for
+  another call however a call ends, releases each call's results or error value, releases the
+  function, and runs a collection. It checks that no step gives an internal error, which only a
+  bug in Lunaferra raises, and that the heap counts no more bytes than the memory limit after each
+  call and after the collection. A hang shows work that the instruction limit doesn't count.
+  Joining strings with `+` is such work: it copies the strings' bytes and counts no work units, so
+  one instruction can copy up to the memory limit's bytes. Under the target's limits, 10,000
+  instructions of it take 0.14 s in a debug build on an Intel Core i7-11800H, a seventh of the
+  time limit, which is why the instruction limit is that low.
 
 At the first input that fails, the fuzzer stops and shrinks the input. It runs each smaller
 candidate in a child process of its own: it deletes runs of bytes and lowers each byte toward 0,
@@ -354,8 +374,8 @@ failed:
 Each job installs the Rust version that `rust-toolchain.toml` pins, with its components, may only
 read the repository's contents, and fails if it runs longer than 30 minutes. Every action is pinned
 to a full commit hash. A target that checks Lunaferra's code joins the Fuzz job once it is in
-`TARGETS` in `fuzz/src/target.rs`; today those are the `lexer`, `parser`, and `compiler`
-targets.
+`TARGETS` in `fuzz/src/target.rs`; today those are the `lexer`, `parser`, `compiler`, and
+`interpreter` targets.
 
 From M3.18 on, a job for each target in [`03-platforms.md`](03-platforms.md#targets) runs
 `cargo xtask test` there, and coverage runs on Linux, Windows, and macOS (ADR-0027: six platforms);
