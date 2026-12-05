@@ -321,27 +321,30 @@ impl Vm {
             return Err(Error::CStackOverflow);
         }
         let len = self.levels.len() + 1;
-        meter::reserve(
-            &mut self.levels,
-            len,
-            MAX_SLOTS,
-            LEVEL_CHARGE,
-            &mut self.heap.meter,
-        )
-        // Both values are elements of live collections or values in registers, so both are live.
-        .and_then(|()| self.heap.increment(a))
-        .and_then(|()| self.heap.increment(b))
-        .map(|()| {
-            self.levels.push(Level {
-                goal,
-                a,
-                b,
-                index: 0,
-                ordering: false,
-                base: frame.base,
-            });
-            Settled::Pushed
-        })
+        self.heap
+            .with_room(|heap| {
+                meter::reserve(
+                    &mut self.levels,
+                    len,
+                    MAX_SLOTS,
+                    LEVEL_CHARGE,
+                    &mut heap.meter,
+                )
+            })
+            // Both values are elements of live collections or values in registers, so both are live.
+            .and_then(|()| self.heap.increment(a))
+            .and_then(|()| self.heap.increment(b))
+            .map(|()| {
+                self.levels.push(Level {
+                    goal,
+                    a,
+                    b,
+                    index: 0,
+                    ordering: false,
+                    base: frame.base,
+                });
+                Settled::Pushed
+            })
     }
 
     /// Calls the metamethod `handler` with `x` and `y` for the comparison that starts at `start`,
@@ -355,24 +358,27 @@ impl Vm {
         y: Value,
     ) -> Result<Settled, Error> {
         let len = self.waiting.len() + 1;
-        meter::reserve(
-            &mut self.waiting,
-            len,
-            MAX_SLOTS,
-            WAITING_CHARGE,
-            &mut self.heap.meter,
-        )
-        .and_then(|()| {
-            self.waiting.push(Waiting {
-                base: frame.base,
-                pc: frame.pc.wrapping_sub(1),
-                start,
-                decided: None,
-            });
-            let at = self.stack.len();
-            self.call_meta(frame, handler, &[x, y], at, Finish::Truth(Then::Element))
-        })
-        .map(|()| Settled::Waiting)
+        self.heap
+            .with_room(|heap| {
+                meter::reserve(
+                    &mut self.waiting,
+                    len,
+                    MAX_SLOTS,
+                    WAITING_CHARGE,
+                    &mut heap.meter,
+                )
+            })
+            .and_then(|()| {
+                self.waiting.push(Waiting {
+                    base: frame.base,
+                    pc: frame.pc.wrapping_sub(1),
+                    start,
+                    decided: None,
+                });
+                let at = self.stack.len();
+                self.call_meta(frame, handler, &[x, y], at, Finish::Truth(Then::Element))
+            })
+            .map(|()| Settled::Waiting)
     }
 
     /// Gives `answer` to the question the top level asked. Returns the level's own answer when that

@@ -948,3 +948,52 @@ fn the_collector_stores_its_mode_and_parameters() {
     heap.set_automatic(false);
     assert!(!heap.is_automatic());
 }
+
+#[test]
+fn a_candidate_that_the_list_had_no_room_for_is_found_by_looking_at_every_object() {
+    let mut heap = Heap::with_seed(9);
+    // A table and a userdata that each hold themselves, and one of each that the host holds.
+    let looped = table(&mut heap);
+    set_field(&mut heap, looped, b"self", Value::Table(looped));
+    let Value::Userdata(looped_userdata) = heap
+        .create_userdata(std::rc::Rc::new(1_u8), 1)
+        .expect("a userdata")
+    else {
+        unreachable!("a userdata is a userdata");
+    };
+    heap.set_user_value(looped_userdata, 0, Value::Userdata(looped_userdata))
+        .expect("a user value");
+    let held = table(&mut heap);
+    let held_userdata = heap
+        .create_userdata(std::rc::Rc::new(2_u8), 0)
+        .expect("a userdata");
+    let bytes = heap.bytes();
+    // The list of candidates is empty, and the memory limit leaves no room for its first entries,
+    // so the releases record no candidate, and still go through.
+    heap.set_limits(lunaferra_vm::Limits::default().memory(bytes));
+    heap.release(Value::Table(looped)).expect("a release");
+    heap.release(Value::Userdata(looped_userdata))
+        .expect("a release");
+    assert_eq!(heap.bytes(), bytes);
+    heap.set_limits(lunaferra_vm::Limits::default());
+    heap.record_collections();
+    assert_eq!(heap.collect(), Ok(true));
+    assert_eq!(
+        heap.collections()[0].freed,
+        [
+            Collectable::Table(looped),
+            Collectable::Userdata(looped_userdata)
+        ]
+    );
+    assert!(alive(&heap, held));
+    assert_eq!(
+        heap.user_value(looped_userdata, 0),
+        Err(Error::StaleHandle(looped_userdata))
+    );
+    // The next collection goes back to the candidates the releases record.
+    heap.release(Value::Table(held)).expect("a release");
+    heap.release(held_userdata).expect("a release");
+    assert_eq!(heap.collect(), Ok(true));
+    assert_eq!(heap.collections()[1].freed, []);
+    assert_eq!(heap.bytes(), 0);
+}

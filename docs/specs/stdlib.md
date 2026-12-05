@@ -122,6 +122,11 @@ settled what the design left open:
   gives `attempt to load a binary chunk (mode is 't')`, naming the mode it was given, `bt` by
   default, without its `b`. A reader's error, and `reader function must return a string` for a
   piece that isn't a string, a number included, become `load`'s `nil` and message, as in PUC-Rio.
+  Since M3.2, `load` stops calling a reader once its pieces pass the state's source length, so a
+  reader that never ends gives `nil` and `source of 18 bytes is longer than the limit of 16 bytes`
+  under a limit of 16 bytes with pieces of 2, as a string too long does. A limit's error inside
+  `load`, such as the memory limit's when reading the source would pass it, passes `load` to the
+  host ([`sandbox.md`](sandbox.md#limits)).
 - `pairs` calls `__pairs` by a plain call and keeps its first four results, so a coroutine can't
   yield inside `__pairs`, which PUC-Rio Lua 5.5.1 allows: an intended difference. `tostring`,
   `print`, and `ipairs` call `__tostring` and `__index` by plain calls, as PUC-Rio does.

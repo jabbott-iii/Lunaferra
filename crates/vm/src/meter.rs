@@ -15,21 +15,68 @@ use crate::Error;
 /// It also keeps the total of every charge since it was made, refunds left out, which the loop
 /// collector's schedule reads to tell how much a state has allocated since its last collection.
 ///
+/// A meter may have a limit, the host's memory limit: [`Meter::admit`] refuses a charge that would
+/// pass it, and each allocation asks before it allocates, so the count never passes the limit
+/// (ADR-0014: the VM is the sandbox). A new meter has none.
+///
 /// [`Arena`]: crate::Arena
 /// [`Object::CHARGE`]: crate::Object::CHARGE
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meter {
     bytes: u64,
     allocated: u64,
+    limit: u64,
+}
+
+impl Default for Meter {
+    /// Returns a meter that counts no bytes and has no limit, as [`Meter::new`] does.
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Meter {
-    /// Returns a meter that counts no bytes.
+    /// Returns a meter that counts no bytes and has no limit.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             bytes: 0,
             allocated: 0,
+            limit: u64::MAX,
+        }
+    }
+
+    /// Returns the most bytes the meter lets its count reach: the host's memory limit, or
+    /// `u64::MAX` for none.
+    #[must_use]
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Sets the most bytes the meter lets its count reach, `u64::MAX` for no limit. A limit below
+    /// the bytes counted already refuses every charge until enough are refunded.
+    pub const fn set_limit(&mut self, limit: u64) {
+        self.limit = limit;
+    }
+
+    /// Returns the bytes the meter can still charge before its count passes its limit, or `u64::MAX`
+    /// less the count when it has none.
+    #[must_use]
+    pub const fn left(&self) -> u64 {
+        self.limit.saturating_sub(self.bytes)
+    }
+
+    /// Checks that `bytes` more can be charged without the count passing the limit, which an
+    /// allocation asks before it allocates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MemoryLimit`] when the charge would pass the limit.
+    pub const fn admit(&self, bytes: u64) -> Result<(), Error> {
+        if bytes > self.left() {
+            Err(Error::MemoryLimit { limit: self.limit })
+        } else {
+            Ok(())
         }
     }
 
@@ -109,7 +156,8 @@ impl<T> Buffer for VecDeque<T> {
 /// Makes room in `buffer` for `len` elements, which is at most `max`, and charges `meter` `each`
 /// bytes for each element of capacity it adds. A buffer with room already is left as it is; any
 /// other grows by [`grown`]'s rule, or to `len` when that is more, and reserves exactly that
-/// capacity, so a refused allocation is an error instead of an abort.
+/// capacity, so a refused allocation is an error instead of an abort. The meter admits the charge
+/// before the buffer grows, so a buffer that would pass the memory limit stays as it was.
 pub(crate) fn reserve(
     buffer: &mut impl Buffer,
     len: usize,
@@ -122,10 +170,15 @@ pub(crate) fn reserve(
         return Ok(());
     }
     let target = grown(capacity, max).map_or(len, |grown| grown.max(len));
-    buffer
-        .try_reserve_exact(target - buffer.len())
-        .map_err(Error::from)
-        .map(|()| meter.charge(charge(target - capacity, each)))
+    let added = charge(target - capacity, each);
+    meter
+        .admit(added)
+        .and_then(|()| {
+            buffer
+                .try_reserve_exact(target - buffer.len())
+                .map_err(Error::from)
+        })
+        .map(|()| meter.charge(added))
 }
 
 /// Returns the capacity that a full buffer of `capacity` elements grows to: twice its capacity, at
@@ -146,6 +199,39 @@ mod tests {
     fn a_new_meter_counts_no_bytes() {
         assert_eq!(Meter::new().bytes(), 0);
         assert_eq!(Meter::default(), Meter::new());
+        assert_eq!(Meter::new().limit(), u64::MAX);
+    }
+
+    #[test]
+    fn a_limit_admits_charges_up_to_it_and_no_further() {
+        let mut meter = Meter::new();
+        meter.set_limit(100);
+        meter.charge(60);
+        assert_eq!(meter.left(), 40);
+        assert_eq!(meter.admit(40), Ok(()));
+        assert_eq!(meter.admit(41), Err(Error::MemoryLimit { limit: 100 }));
+        // A limit below the count refuses every charge but nothing.
+        meter.set_limit(50);
+        assert_eq!(meter.left(), 0);
+        assert_eq!(meter.admit(0), Ok(()));
+        assert_eq!(meter.admit(1), Err(Error::MemoryLimit { limit: 50 }));
+    }
+
+    #[test]
+    fn a_reservation_past_the_limit_leaves_the_buffer_as_it_was() {
+        let (mut buffer, mut meter) = (Vec::<u64>::new(), Meter::new());
+        meter.set_limit(32);
+        reserve(&mut buffer, 1, 100, 8, &mut meter).unwrap();
+        assert_eq!((buffer.capacity(), meter.bytes()), (4, 32));
+        // Doubling to 8 would charge 32 more.
+        assert_eq!(
+            reserve(&mut buffer, 5, 100, 8, &mut meter),
+            Err(Error::MemoryLimit { limit: 32 })
+        );
+        assert_eq!((buffer.capacity(), meter.bytes()), (4, 32));
+        meter.set_limit(64);
+        reserve(&mut buffer, 5, 100, 8, &mut meter).unwrap();
+        assert_eq!((buffer.capacity(), meter.bytes()), (8, 64));
     }
 
     #[test]

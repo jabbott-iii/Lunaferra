@@ -170,7 +170,8 @@ Each probe step past the first counts one work unit, which `Heap::work_units` re
 - `#` counts the probe steps of its lookups in the hash part.
 
 Keys crafted to share a main position build a long chain, so a lookup counts one unit for each
-key ahead of its own in the chain. M3.2 enforces the instruction limit on these units.
+key ahead of its own in the chain. Since M3.2 these units count against the instruction limit
+([Limits](#limits)), so such keys are stopped like a loop.
 
 ## Lists, tuples, and sets
 
@@ -335,11 +336,14 @@ settled what the design left open:
   as `Vm::load` does, with a chosen `_ENV`, or returns `Error::Syntax` with PUC-Rio Lua 5.5.1's
   message for its first error: `input:1: unexpected symbol near '='`, the chunk named as
   `luaO_chunkid` writes it, or `C stack overflow` alone for nesting too deep. The VM depends on the
-  two crates for this; base `load` and the embedding API's `Lua::load` use it (ADR-0054). It reads a
-  source with the default limits until M3.2 gives the state its own: 16 MB of source, and a budget
-  of 2,952,790,016 bytes for the memory of reading it, whose refusal is `Error::Syntax` with the
-  syntax crate's message
-  ([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)).
+  two crates for this; base `load` and the embedding API's `Lua::load` use it (ADR-0054). Since
+  M3.2 it reads a source under the state's limits: no longer than the source length, whose refusal
+  is `Error::Syntax` with the syntax crate's message, such as
+  `source of 17 bytes is longer than the limit of 16 bytes`, and with the bytes the memory limit
+  leaves as the budget for the memory of reading it
+  ([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)). A refusal of that
+  budget runs a loop collection, and reads the source once more under the bytes then left; a
+  second refusal is `Error::MemoryLimit`.
 - **The registry and the sinks.** `Vm::registry` makes a table the first time it is asked for and
   holds it until the state is dropped, as PUC-Rio's registry holds the standard library's own
   values. `Vm::set_output_sink` sets where `print` writes, in the pieces it writes, and a state
@@ -497,6 +501,39 @@ asking its metatable, since the text between an f-string's fields is a string to
 `!r` field when the field is evaluated, and `JOIN` writes the other fields when it joins them, so
 in `f"{t} {g!r}"` the function `g` gets its ID before the table `t`, and its `__tostring` runs
 first.
+
+### Limits
+
+The interpreter enforces the memory and instruction limits of
+[`sandbox.md`](sandbox.md#limits), which `lunaferra_vm::Limits` holds with the source length, and
+`Heap::set_limits` sets. Built in M3.2 (ADR-0014: the VM is the sandbox; ADR-0021: instructions
+are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
+
+- **The instruction budget.** The heap counts every instruction the interpreter runs and every
+  work unit. `Vm::call`, `Vm::collect`, and dropping the state each start a budget at what the
+  heap has counted, and the interpreter refuses an instruction with `Error::InstructionLimit` once
+  the instructions and units since the start reach the limit, so a script that needs `n` runs
+  under a limit of `n` and stops under `n - 1`. A table operation counts its probe steps as it
+  goes, so the instruction after it stops the script. An operator that knows its work before it
+  starts, such as joining or repeating a list, takes all its units at once, and stops before it
+  allocates when they would pass the limit. A native function calls Lua through `NativeCall::call`
+  or a protected call, never through `Vm::call`, so the budget restarts only when the host calls.
+- **The memory limit.** Every allocation admits its charge before it allocates
+  ([`memory.md`](memory.md#charges-and-growth)). One that can be tried again whole runs inside
+  `Heap::with_room`, which runs one loop collection when the allocation fails for want of memory,
+  and tries it once more. One that hands over counted references, such as a closure taking its
+  cells, makes room for its bytes first, with `Heap::make_room`, so that it can't fail after it
+  takes them. A second refusal is `Error::MemoryLimit`.
+- **A limit's error.** `Error::MemoryLimit` and `Error::InstructionLimit` pass every protected call,
+  `resume`, and finalizer to the host, as `StaleHandle` does; `Error::is_limit` names them, and
+  `NativeCall::error_value` returns them as errors instead of values. They get no position and no
+  hint. On their way out, no message handler and no `__close` runs. The frames they leave are
+  unwound and release what they held, and a coroutine they leave is dead.
+- **Finalizers after a limit.** `Vm::call` holds every finalizer still waiting for the next
+  collection ([`memory.md`](memory.md#finalizers)). A finalizer that a limit stops after the
+  call's work ended stops the call too: its results, or its error's value, are released, and the
+  limit's error is returned. Dropping the state runs the finalizers that remain under its limits,
+  and writes a limit's error as the warning `error in __gc (` and its message and `)`.
 
 ## Metamethods
 
@@ -674,9 +711,9 @@ left open:
   whose `RETURN` after the `TAILCALL` returns its outcome.
 - **What a protected call catches.** Every runtime error, every error value, and `OutOfMemory`,
   whose value is `not enough memory`. `StaleHandle` and `InvalidCode` pass through every protected
-  call to the host, and so will M3.2's limit errors. An error whose message string the system
-  refuses to allocate has the value `nil`, where PUC-Rio keeps a `not enough memory` string made in
-  advance, which would add its bytes to every state.
+  call to the host, and so do the limit errors ([Limits](#limits)). An error whose message string
+  the system refuses to allocate has the value `nil`, where PUC-Rio keeps a `not enough memory`
+  string made in advance, which would add its bytes to every state.
 - **Message handlers.** `xpcall`'s handler runs as a frame above the frames the error stopped,
   before any of them is left, as PUC-Rio's `luaG_errormsg` calls it, and its first result is the
   error's new value. An error in the handler calls it again with that error's value, and once 220
@@ -830,6 +867,11 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
     Lua 5.5.1's error and suspends no Rust frame.
 19. Coroutines that yield, return, fail, and close, and plain calls that fail, leave no counted
     reference behind: the same script run twice ends with the same bytes after a collection.
+20. A script that needs `n` instructions and work units runs under an instruction limit of `n` in
+    each call from the host, and stops under `n - 1`; a script whose peak is `m` counted bytes runs
+    under a memory limit of `m` and stops under `m - 1`.
+21. A limit's error passes every protected call, `resume`, and finalizer to the host, and no Lua
+    code runs on its way.
 
 ## Tests
 
@@ -844,7 +886,7 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `crates/vm/src/table.rs` check node layouts, sizes after a rehash, each path of `#`, and the
   float hash against the values PUC-Rio Lua 5.5.1's code gives.
 - Invariant 2: the `interpreter` fuzz target will run generated programs under instruction and
-  memory limits (M3.25, once M3.2 builds the limits). `crates/vm/tests/hostile_code.rs` runs
+  memory limits (M3.25). `crates/vm/tests/hostile_code.rs` runs
   prototypes built by hand that break each rule of the verifier that the interpreter meets, and
   checks that each raises `Error::InvalidCode` or reads `nil`.
 - Invariant 3: `tests/conformance/tail_calls.lua`, once a task writes it for the conformance
@@ -940,3 +982,11 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and
   `crates/vm/src/string.rs` check the units of each kind of probe.
+- Invariants 20 and 21: `crates/lunaferra/tests/hostile_sandbox.rs` finds the least limit of each
+  kind that a script runs within, by bisection, in a plain call and inside `pcall`, `xpcall`, and a
+  metamethod that the host calls, so the only Lua code is the script's, and checks the error one
+  unit below it. It also stops endless loops, recursion, and growth in each of them, with `print`
+  as a message handler and a `__close` that would show they ran, and keys crafted to collide.
+  `crates/vm/tests/coroutines.rs` does the same inside a coroutine that the host resumes, and
+  checks that a coroutine a limit stops is dead. Unit tests in `crates/vm/src/table.rs` check that
+  a resize past the memory limit leaves the table as it was.

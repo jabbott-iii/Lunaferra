@@ -14,8 +14,9 @@ use lunaferra_syntax::{
 
 use super::Vm;
 use crate::error::chunk_id;
-use crate::function::Cell;
-use crate::{Error, Value};
+use crate::function::{Cell, closure_charge};
+use crate::meter::charge;
+use crate::{Error, Object, Value};
 
 impl Vm {
     /// Compiles `source`, a chunk of source text named `chunk`, and returns a Lua function of it,
@@ -25,8 +26,11 @@ impl Vm {
     /// errors name it as PUC-Rio's `luaO_chunkid` writes it: `=input` as `input`, `@main.lua` as
     /// `main.lua`, and any other name as `[string "..."]`. The function's first upvalue, its
     /// `_ENV`, is `env`, or the table of globals for `None`, and any other upvalue is `nil`, as
-    /// [`Vm::load`] sets them. The source is read with the default limits of
-    /// [`Limits`](lunaferra_syntax::Limits), until M3.2 gives the state its own.
+    /// [`Vm::load`] sets them. The source is read under the state's
+    /// [`Limits`](crate::Limits): its length under the source length, and the memory reading it
+    /// takes under the bytes the memory limit leaves (ADR-0042: reading a source takes at most 176
+    /// bytes per byte). When that memory is more than the bytes left, a loop collection runs, and
+    /// the source is read once more.
     ///
     /// # Examples
     ///
@@ -52,10 +56,11 @@ impl Vm {
     /// Returns [`Error::Syntax`] with PUC-Rio's message for the source's first lexical, syntax, or
     /// compile error, such as `input:1: unexpected symbol near '='`, or `C stack overflow` for
     /// nesting too deep, which PUC-Rio writes with no chunk name or line, and with the lexer's
-    /// message for a source longer than the limit or one whose reading would take more memory than
-    /// the budget of the default [`Limits`](lunaferra_syntax::Limits), until M3.2 reports that as
-    /// the memory limit's error; [`Error::StaleHandle`] when `env` refers to no live object; and
-    /// [`Error::OutOfMemory`] when the system refuses an allocation.
+    /// message for a source longer than the state's source length, such as `source of 20 bytes is
+    /// longer than the limit of 16 bytes`; [`Error::MemoryLimit`] when reading the source, or the
+    /// function made of it, would pass the memory limit after a loop collection;
+    /// [`Error::StaleHandle`] when `env` refers to no live object; and [`Error::OutOfMemory`] when
+    /// the system refuses an allocation.
     pub fn load_text(
         &mut self,
         source: &[u8],
@@ -63,7 +68,14 @@ impl Vm {
         env: Option<Value>,
     ) -> Result<Value, Error> {
         let env = env.unwrap_or_else(|| self.globals());
-        compile_text(source, chunk).and_then(|prototype| self.load_with(prototype, env))
+        self.heap
+            .with_room(|heap| {
+                let mut limits = Limits::default();
+                limits.source_len = heap.limits().source_len;
+                limits.memory = heap.meter.left();
+                compile_text(source, chunk, &limits, heap.meter.limit())
+            })
+            .and_then(|prototype| self.load_with(prototype, env))
     }
 
     /// Puts `prototype`, a chunk's main prototype, and every prototype nested in it in the heap,
@@ -71,8 +83,12 @@ impl Vm {
     /// upvalue is `env` and whose other upvalues are `nil`, as [`Vm::load`] describes.
     pub(super) fn load_with(&mut self, prototype: Prototype, env: Value) -> Result<Value, Error> {
         let upvalues = prototype.upvalues.len();
+        // The cells and the closure are counted on top of the prototypes, so their room comes
+        // first, and then neither can be refused for want of memory.
+        let room = charge(upvalues, Cell::CHARGE).saturating_add(closure_charge(upvalues));
         self.heap
             .load(prototype)
+            .and_then(|proto| self.heap.make_room(room).map(|()| proto))
             .and_then(|proto| {
                 iter::once(env)
                     .chain(iter::repeat(Value::Nil))
@@ -89,12 +105,20 @@ impl Vm {
     }
 }
 
-/// Returns the main prototype of `source`, a chunk named `chunk`, with the name in the debug
-/// information of each of its prototypes, or [`Error::Syntax`] with the message of its first error.
-fn compile_text(source: &[u8], chunk: &[u8]) -> Result<Prototype, Error> {
+/// Returns the main prototype of `source`, a chunk named `chunk`, read under `limits`, with the name
+/// in the debug information of each of its prototypes, or [`Error::Syntax`] with the message of its
+/// first error, or [`Error::MemoryLimit`] naming `memory_limit` when reading it would take more
+/// memory than the budget of `limits`.
+fn compile_text(
+    source: &[u8],
+    chunk: &[u8],
+    limits: &Limits,
+    memory_limit: u64,
+) -> Result<Prototype, Error> {
+    let syntax = |error| syntax(error, memory_limit);
     // `lex` refuses a source longer than the limit, and `lex` and `parse` one whose reading would
     // take more memory than the budget.
-    let (lexed, events) = lex(source, SourceId::new(0), Origin::String, &Limits::default())
+    let (lexed, events) = lex(source, SourceId::new(0), Origin::String, limits)
         .and_then(|lexed| parse(source, &lexed).map(|events| (lexed, events)))
         .map_err(syntax)?;
     if let Some(first) = source_errors(&lexed, &events).first() {
@@ -114,9 +138,16 @@ fn compile_text(source: &[u8], chunk: &[u8]) -> Result<Prototype, Error> {
         })
 }
 
-/// Returns an error of the syntax crate as [`Error::Syntax`], with its message.
-fn syntax(error: lunaferra_syntax::Error) -> Error {
-    Error::Syntax(error.to_string().into_bytes().into_boxed_slice())
+/// Returns an error of the syntax crate as the VM's: a refusal of the budget for the memory of
+/// reading a source as the memory limit's error, naming `memory_limit`, and any other as
+/// [`Error::Syntax`], with its message.
+fn syntax(error: lunaferra_syntax::Error, memory_limit: u64) -> Error {
+    match error {
+        lunaferra_syntax::Error::OverBudget { .. } => Error::MemoryLimit {
+            limit: memory_limit,
+        },
+        other => Error::Syntax(other.to_string().into_bytes().into_boxed_slice()),
+    }
 }
 
 /// Returns `error`, the first of a source named `chunk`, as [`Error::Syntax`] with PUC-Rio's

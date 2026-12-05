@@ -203,7 +203,10 @@ impl Heap {
     /// holds `u32::MAX` threads.
     pub fn create_thread(&mut self, function: Value) -> Result<Value, Error> {
         let mut stack = Stack::new();
-        self.increment(function)
+        // The room for the thread and its stack comes first, so that neither can be refused once
+        // the stack holds the function.
+        self.make_room(Thread::CHARGE.saturating_add(Stack::first_charge()))
+            .and_then(|()| self.increment(function))
             .and_then(|()| stack.push(function, self))
             .and_then(|()| {
                 let thread = Thread {
@@ -302,12 +305,14 @@ impl Vm {
     /// long, before any part moves, so that a refused allocation changes nothing else.
     fn grow_waiting(&mut self, thread: Option<Handle>, len: usize) -> Result<(), Error> {
         match thread {
-            None => self.main.stack.ensure(len, &mut self.heap.meter),
-            Some(thread) => self
+            None => self
                 .heap
-                .threads
-                .get_mut(thread)
-                .and_then(|object| object.state.stack.ensure(len, &mut self.heap.meter)),
+                .with_room(|heap| self.main.stack.ensure(len, &mut heap.meter)),
+            Some(thread) => self.heap.with_room(|heap| {
+                heap.threads
+                    .get_mut(thread)
+                    .and_then(|object| object.state.stack.ensure(len, &mut heap.meter))
+            }),
         }
     }
 
@@ -316,8 +321,8 @@ impl Vm {
     /// PUC-Rio's `resume_error` gives them.
     fn refuse(&mut self, call: Call, error: Error) -> Result<Flow, Error> {
         let message = self.error_value(error);
-        self.stack
-            .ensure(call.func + 2, &mut self.heap.meter)
+        self.heap
+            .with_room(|heap| self.stack.ensure(call.func + 2, &mut heap.meter))
             .and_then(|()| self.put(call.func, Value::Boolean(false)))
             .and_then(|()| self.put(call.func + 1, message))
             .and_then(|()| self.stack.truncate(call.func + 2, &mut self.heap))
@@ -721,17 +726,19 @@ impl Vm {
         self.protections.clear();
         *frame = Frame::base();
         let protection = Protection::closing(error.is_some());
-        self.stack
-            .ensure(1, &mut self.heap.meter)
+        self.heap
+            .with_room(|heap| self.stack.ensure(1, &mut heap.meter))
             .and_then(|()| self.put(0, error.unwrap_or(Value::Nil)))
             .and_then(|()| {
-                meter::reserve(
-                    &mut self.protections,
-                    1,
-                    MAX_SLOTS,
-                    PROTECTION_CHARGE,
-                    &mut self.heap.meter,
-                )
+                self.heap.with_room(|heap| {
+                    meter::reserve(
+                        &mut self.protections,
+                        1,
+                        MAX_SLOTS,
+                        PROTECTION_CHARGE,
+                        &mut heap.meter,
+                    )
+                })
             })
             .and_then(|()| {
                 self.protections.push(protection);

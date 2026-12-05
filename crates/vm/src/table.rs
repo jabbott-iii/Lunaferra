@@ -279,18 +279,56 @@ struct Part {
     last_free: usize,
 }
 
-impl Part {
-    /// Returns a part with room for `keys` keys: the next power of two of free nodes, or none for
-    /// 0, as PUC-Rio's `setnodevector` makes it.
-    fn new(keys: usize) -> Result<Self, Error> {
-        if keys == 0 {
-            return Ok(Self::default());
-        }
-        let bits = ceil_log2(keys);
-        if bits > MAX_NODE_BITS {
+/// The sizes of a table's two parts, worked out and checked against their limits before either is
+/// allocated, so that the meter can admit their charge first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sizes {
+    array: usize,
+    nodes: usize,
+}
+
+impl Sizes {
+    /// Returns the sizes of an array part of `array` slots and a hash part with room for `keys`
+    /// keys: the next power of two of nodes, or none for 0, as PUC-Rio's `setnodevector` makes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TableOverflow`] for more than 2^31 slots or 2^30 nodes, as PUC-Rio's
+    /// `luaH_resize` does.
+    pub(crate) fn new(array: usize, keys: usize) -> Result<Self, Error> {
+        let nodes = if keys == 0 {
+            0
+        } else {
+            let bits = ceil_log2(keys);
+            if bits > MAX_NODE_BITS {
+                return Err(Error::TableOverflow);
+            }
+            1 << bits
+        };
+        if array > MAX_ARRAY {
             return Err(Error::TableOverflow);
         }
-        let size = 1 << bits;
+        Ok(Self { array, nodes })
+    }
+
+    /// Returns the bytes the parts count: 16 for each slot of the array part, and 40 for each
+    /// node of the hash part.
+    pub(crate) fn charge(self) -> u64 {
+        charge(self.array, SLOT_CHARGE).saturating_add(charge(self.nodes, NODE_CHARGE))
+    }
+
+    /// Allocates the parts, the array part's slots and the hash part's nodes all free.
+    fn parts(self) -> Result<(Part, Vec<Value>), Error> {
+        Part::with_nodes(self.nodes).and_then(|part| slots(self.array).map(|slots| (part, slots)))
+    }
+}
+
+impl Part {
+    /// Returns a part of `size` free nodes, a power of two or 0.
+    fn with_nodes(size: usize) -> Result<Self, Error> {
+        if size == 0 {
+            return Ok(Self::default());
+        }
         let mut nodes = Vec::new();
         nodes
             .try_reserve_exact(size)
@@ -444,17 +482,15 @@ impl Counts {
 }
 
 impl Table {
-    /// Returns a table with an array part of `array` slots and a hash part with room for `hash`
-    /// keys, as PUC-Rio's `luaH_new` and `luaH_resize` make it for a constructor.
-    pub(crate) fn new(array: usize, hash: usize) -> Result<Self, Error> {
-        Part::new(hash).and_then(|part| {
-            slots(array).map(|slots| Self {
-                hint: slots.len() / 2,
-                array: slots,
-                hash: part,
-                entries: 0,
-                meta: None,
-            })
+    /// Returns a table with parts of `sizes`, as PUC-Rio's `luaH_new` and `luaH_resize` make it
+    /// for a constructor.
+    pub(crate) fn new(sizes: Sizes) -> Result<Self, Error> {
+        sizes.parts().map(|(part, slots)| Self {
+            hint: slots.len() / 2,
+            array: slots,
+            hash: part,
+            entries: 0,
+            meta: None,
         })
     }
 
@@ -769,8 +805,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TableOverflow`] for more than 2^31 slots and [`Error::OutOfMemory`] when
-    /// the system refuses the allocation, and the table is unchanged.
+    /// Returns [`Error::TableOverflow`] for more than 2^31 slots, [`Error::MemoryLimit`] when the
+    /// new parts would pass the memory limit, and [`Error::OutOfMemory`] when the system refuses
+    /// the allocation, and the table is unchanged.
     pub(crate) fn grow_array(
         &mut self,
         len: usize,
@@ -780,8 +817,7 @@ impl Table {
         if len <= self.array.len() {
             return Ok(());
         }
-        Part::new(self.hash.nodes.len())
-            .and_then(|part| slots(len).map(|slots| self.rebuild(part, slots, cx, meter)))
+        Sizes::new(len, self.hash.nodes.len()).and_then(|sizes| self.resize(sizes, cx, meter))
     }
 
     /// Returns a border of the table, the one PUC-Rio's `luaH_getn` finds in the twin's table. It
@@ -910,8 +946,21 @@ impl Table {
         if counts.deleted {
             hash += hash >> 2;
         }
-        Part::new(hash)
-            .and_then(|part| slots(array).map(|slots| self.rebuild(part, slots, cx, meter)))
+        Sizes::new(array, hash).and_then(|sizes| self.resize(sizes, cx, meter))
+    }
+
+    /// Gives the table parts of `sizes`, once `meter` admits the bytes they add to the parts' charge
+    /// now, so that a table that would pass the memory limit stays as it was.
+    fn resize(
+        &mut self,
+        sizes: Sizes,
+        cx: &mut Context<'_>,
+        meter: &mut Meter,
+    ) -> Result<(), Error> {
+        meter
+            .admit(sizes.charge().saturating_sub(self.parts_charge()))
+            .and_then(|()| sizes.parts())
+            .map(|(part, slots)| self.rebuild(part, slots, cx, meter))
     }
 
     /// Counts the entries of the array part in `counts`, by slice, as PUC-Rio's `numusearray` does.
@@ -1168,12 +1217,8 @@ const fn worth(size: usize, used: usize) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`Error::TableOverflow`] for more than 2^31 slots, as PUC-Rio's `luaH_resize` does, and
-/// [`Error::OutOfMemory`] when the system refuses the allocation.
+/// Returns [`Error::OutOfMemory`] when the system refuses the allocation.
 fn slots(len: usize) -> Result<Vec<Value>, Error> {
-    if len > MAX_ARRAY {
-        return Err(Error::TableOverflow);
-    }
     let mut slots = Vec::new();
     slots.try_reserve_exact(len).map_err(Error::from).map(|()| {
         slots.resize(len, Value::Nil);
@@ -1261,6 +1306,12 @@ mod tests {
     use std::mem::size_of;
 
     use super::*;
+
+    /// Returns a table with an array part of `array` slots and a hash part with room for `hash`
+    /// keys.
+    fn sized(array: usize, hash: usize) -> Result<Table, Error> {
+        Sizes::new(array, hash).and_then(Table::new)
+    }
 
     /// What a test's tables need from a heap: its strings, its meter, its count of work units, and
     /// the bits `#` searches a hash part with.
@@ -1410,7 +1461,7 @@ mod tests {
     #[test]
     fn a_key_takes_over_its_main_position_from_another_chains_key() {
         let mut parts = Parts::new(0);
-        let mut part = Part::new(8).unwrap();
+        let mut part = Part::with_nodes(8).unwrap();
         let mut cx = parts.cx();
         // The Lua indices 1, 8, and 15 share the main position 1 among 8 nodes. 8 and 15 go to
         // the free nodes 7 and 6, each second in the chain.
@@ -1443,7 +1494,7 @@ mod tests {
     #[test]
     fn moving_a_key_follows_its_chain_to_the_node_before_it() {
         let mut parts = Parts::new(0);
-        let mut part = Part::new(8).unwrap();
+        let mut part = Part::with_nodes(8).unwrap();
         let mut cx = parts.cx();
         // 1, 8, 15, and 22 share node 1: 22 goes to node 5, so the chain runs 1, 5, 6, 7.
         for index in [1, 8, 15, 22] {
@@ -1472,7 +1523,7 @@ mod tests {
     fn a_full_part_refuses_a_key_whose_main_position_is_taken() {
         let mut parts = Parts::new(0);
         let mut cx = parts.cx();
-        let mut part = Part::new(1).unwrap();
+        let mut part = Part::with_nodes(1).unwrap();
         assert!(part.insert(lua(1), Value::Boolean(true), &mut cx));
         assert!(!part.insert(lua(2), Value::Boolean(true), &mut cx));
         assert_eq!(layout(&part), [1]);
@@ -1482,7 +1533,7 @@ mod tests {
     #[test]
     fn a_deleted_entrys_node_goes_to_a_key_whose_main_position_it_is() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(0, 4).unwrap();
+        let mut table = sized(0, 4).unwrap();
         for index in [10, 20, 30, 40] {
             parts.set(&mut table, lua(index), Value::Boolean(true));
         }
@@ -1500,7 +1551,7 @@ mod tests {
     #[test]
     fn a_rehash_gives_a_part_with_a_deleted_entry_a_quarter_more_room() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(0, 4).unwrap();
+        let mut table = sized(0, 4).unwrap();
         for index in [10, 20, 30, 40] {
             parts.set(&mut table, lua(index), Value::Boolean(true));
         }
@@ -1515,7 +1566,7 @@ mod tests {
     #[test]
     fn a_rehash_from_no_hash_part_counts_a_deleted_entry_as_puc_rio_does() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(64, 0).unwrap();
+        let mut table = sized(64, 0).unwrap();
         for index in [1, 33, 34, 35] {
             parts.set(&mut table, lua(index), Value::Boolean(true));
         }
@@ -1530,7 +1581,7 @@ mod tests {
     #[test]
     fn length_searches_below_the_hint_after_four_empty_slots() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(16, 0).unwrap();
+        let mut table = sized(16, 0).unwrap();
         assert_eq!(table.hint, 8);
         parts.set(&mut table, lua(1), Value::Boolean(true));
         parts.set(&mut table, lua(2), Value::Boolean(true));
@@ -1542,7 +1593,7 @@ mod tests {
     #[test]
     fn length_searches_to_the_start_when_the_slots_below_the_hint_are_empty() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(4, 0).unwrap();
+        let mut table = sized(4, 0).unwrap();
         assert_eq!(parts.length(&mut table), 0);
         assert_eq!(table.hint, 0);
         // A hint of 0 starts at 1.
@@ -1552,7 +1603,7 @@ mod tests {
     #[test]
     fn length_searches_above_the_hint_after_four_full_slots() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(16, 0).unwrap();
+        let mut table = sized(16, 0).unwrap();
         for index in 1..=12 {
             parts.set(&mut table, lua(index), Value::Boolean(true));
         }
@@ -1564,7 +1615,7 @@ mod tests {
     #[test]
     fn length_of_a_full_array_part_looks_in_the_hash_part() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(4, 1).unwrap();
+        let mut table = sized(4, 1).unwrap();
         for index in 1..=4 {
             parts.set(&mut table, lua(index), Value::Boolean(true));
         }
@@ -1580,7 +1631,7 @@ mod tests {
     fn the_border_search_in_the_hash_part_halves_the_gap_it_jumped() {
         let mut parts = Parts::new(0);
         // Room for every key, so that no rehash gives the table an array part.
-        let mut table = Table::new(0, 4).unwrap();
+        let mut table = sized(0, 4).unwrap();
         for index in 1..=3 {
             parts.set(&mut table, lua(index), Value::Boolean(true));
         }
@@ -1594,7 +1645,7 @@ mod tests {
     fn the_border_search_in_the_hash_part_stops_at_the_largest_integer() {
         let mut parts = Parts::new(0);
         // Room for every key, so that no rehash gives the table an array part.
-        let mut table = Table::new(0, 64).unwrap();
+        let mut table = sized(0, 64).unwrap();
         // With no random bits, the search doubles from 2: it probes 2, 4, 8, and so on to 2^62.
         for power in 0..=62 {
             parts.set(&mut table, lua(1 << power), Value::Boolean(true));
@@ -1613,7 +1664,7 @@ mod tests {
     #[test]
     fn next_counts_each_slot_it_examines_past_the_first() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(4, 0).unwrap();
+        let mut table = sized(4, 0).unwrap();
         parts.set(&mut table, lua(4), Value::Boolean(true));
         let first = table.next(Value::Nil, &mut parts.cx()).unwrap();
         assert_eq!(first, Some((lua(4), Value::Boolean(true))));
@@ -1625,7 +1676,7 @@ mod tests {
     #[test]
     fn a_table_lets_go_of_every_value_and_the_key_of_every_live_entry() {
         let mut parts = Parts::new(0);
-        let mut table = Table::new(2, 2).unwrap();
+        let mut table = sized(2, 2).unwrap();
         parts.set(&mut table, lua(1), Value::Integer(10));
         parts.set(&mut table, Value::Boolean(true), Value::Integer(20));
         parts.set(&mut table, Value::Float(1.5), Value::Integer(30));
@@ -1654,13 +1705,29 @@ mod tests {
 
     #[test]
     fn a_table_too_large_overflows() {
+        assert_eq!(sized(MAX_ARRAY + 1, 0).err(), Some(Error::TableOverflow));
+        assert_eq!(sized(0, (1 << 30) + 1).err(), Some(Error::TableOverflow));
+        // The largest sizes pass, and count their bytes before anything is allocated.
+        let largest = Sizes::new(MAX_ARRAY, 1 << 30).unwrap();
+        assert_eq!(largest.charge(), (1 << 31) * 16 + (1 << 30) * 40);
+    }
+
+    #[test]
+    fn a_resize_past_the_memory_limit_leaves_the_table_as_it_was() {
+        let mut parts = Parts::new(0);
+        let mut table = sized(4, 0).unwrap();
+        parts.set(&mut table, Value::Integer(0), Value::Integer(1));
+        // Four slots count 64 bytes; eight would count 64 more.
+        let mut meter = mem::take(&mut parts.meter);
+        meter.charge(64);
+        meter.set_limit(127);
         assert_eq!(
-            Table::new(MAX_ARRAY + 1, 0).err(),
-            Some(Error::TableOverflow)
+            table.grow_array(8, &mut parts.cx(), &mut meter),
+            Err(Error::MemoryLimit { limit: 127 })
         );
-        assert_eq!(
-            Table::new(0, (1 << 30) + 1).err(),
-            Some(Error::TableOverflow)
-        );
+        assert_eq!(table.array.len(), 4);
+        meter.set_limit(128);
+        table.grow_array(8, &mut parts.cx(), &mut meter).unwrap();
+        assert_eq!((table.array.len(), meter.bytes()), (8, 128));
     }
 }

@@ -224,9 +224,12 @@ pub(crate) struct Collector {
     pub(crate) instructions: u64,
     /// The collection log, when the host asked for one.
     log: Option<Vec<Collection>>,
-    /// How many objects at the front of the queue of pending finalizers have left the tables of
-    /// weak values already.
-    cleared: usize,
+    /// How many objects at the front of the part of the queue of pending finalizers that isn't held
+    /// have left the tables of weak values already.
+    pub(crate) cleared: usize,
+    /// Whether the list of candidates couldn't grow for a decrement that left a count above 0, so
+    /// that it lacks a candidate, and the next collection looks at every object instead.
+    overflowed: bool,
 }
 
 impl Collector {
@@ -243,6 +246,7 @@ impl Collector {
             instructions: 0,
             log: None,
             cleared: 0,
+            overflowed: false,
         }
     }
 }
@@ -365,7 +369,8 @@ impl Heap {
     /// they held.
     ///
     /// The list of candidates is freed, and the schedule by allocation count starts again from
-    /// the bytes in use after the collection.
+    /// the bytes in use after the collection. The finalizers that a limit held for the next
+    /// collection may run again, first, at the next safe point (ADR-0059).
     ///
     /// # Errors
     ///
@@ -400,10 +405,12 @@ impl Heap {
         if self.finalizing {
             return Ok(false);
         }
+        self.release_finalizers();
         let before = self.bytes();
         let swept = self.sweep_weak();
         let roots = self.take_candidates();
-        let (mut analysis, traced) = self.analyze(&roots, 0);
+        let (mut analysis, traced) = self.analyze(roots.as_deref().unwrap_or_default(), 0);
+        let traced = roots.and(traced);
         let found = traced.and_then(|()| self.find_garbage(&mut analysis));
         let unvisited = self.unvisit(&analysis, true);
         swept
@@ -507,7 +514,10 @@ impl Heap {
     }
 
     /// Records `object`, whose count a decrement left above 0, as a candidate, unless it is one
-    /// already, as [`Left::Candidate`] says it isn't.
+    /// already, as [`Left::Candidate`] says it isn't. When the list can't grow, at the memory limit
+    /// or when the system refuses the allocation, the decrement still goes through: a decrement
+    /// runs while counts and references are apart, so it can't fail or run a collection, and the
+    /// next collection looks at every object instead of the candidates.
     fn record(&mut self, object: Collectable) -> Result<(), Error> {
         let mut list = mem::take(&mut self.collector.candidates);
         let len = room_for_one(&mut list, |&candidate| {
@@ -520,9 +530,15 @@ impl Heap {
             CANDIDATE_CHARGE,
             &mut self.meter,
         );
-        let recorded = room
-            .and_then(|()| self.set_field(object, CANDIDATE))
-            .map(|()| list.push(object));
+        let recorded = match room {
+            Ok(()) => self
+                .set_field(object, CANDIDATE)
+                .map(|()| list.push(object)),
+            Err(_) => {
+                self.collector.overflowed = true;
+                Ok(())
+            }
+        };
         self.collector.candidates = list;
         recorded
     }
@@ -656,12 +672,58 @@ impl Heap {
         Collectable::of(value).is_none_or(|object| self.slot_field(object).is_some())
     }
 
-    /// Takes the list of candidates, and refunds the capacity it counted.
-    fn take_candidates(&mut self) -> Vec<Collectable> {
+    /// Takes the list of candidates, and refunds the capacity it counted. When the list lacks a
+    /// candidate because it couldn't grow, the roots are every live object that can be in a loop
+    /// instead, in the order of the memory spec's table of arenas and then by slot.
+    fn take_candidates(&mut self) -> Result<Vec<Collectable>, Error> {
         let list = mem::take(&mut self.collector.candidates);
         self.meter
             .refund(meter::charge(list.capacity(), CANDIDATE_CHARGE));
-        list
+        if !self.collector.overflowed {
+            return Ok(list);
+        }
+        let objects = self
+            .tables
+            .live_objects()
+            .map(|(handle, _)| Collectable::Table(handle))
+            .chain(self.sequences.live_objects().map(|(handle, sequence)| {
+                if sequence.is_tuple() {
+                    Collectable::Tuple(handle)
+                } else {
+                    Collectable::List(handle)
+                }
+            }))
+            .chain(
+                self.sets
+                    .live_objects()
+                    .map(|(handle, _)| Collectable::Set(handle)),
+            )
+            .chain(
+                self.closures
+                    .live_objects()
+                    .map(|(handle, _)| Collectable::Function(handle)),
+            )
+            .chain(
+                self.natives
+                    .live_objects()
+                    .map(|(handle, _)| Collectable::Native(handle)),
+            )
+            .chain(
+                self.cells
+                    .live_objects()
+                    .map(|(handle, _)| Collectable::Cell(handle)),
+            )
+            .chain(
+                self.userdata
+                    .live_objects()
+                    .map(|(handle, _)| Collectable::Userdata(handle)),
+            )
+            .chain(
+                self.threads
+                    .live_objects()
+                    .map(|(handle, _)| Collectable::Thread(handle)),
+            );
+        gather(objects).inspect(|_| self.collector.overflowed = false)
     }
 
     /// Makes room in the list of weak tables for one more, for a table whose mode is to become
@@ -1238,7 +1300,8 @@ impl Heap {
             self.collector.cleared -= 1;
             return Ok(());
         }
-        self.collector.cleared = self.finalizers.len();
+        // The objects held for the next collection stay in the tables of weak values until then.
+        self.collector.cleared = self.finalizers.len() - self.held;
         let weak_values = self.collector.weak.iter().any(|&table| {
             self.tables
                 .get(table)
@@ -1249,7 +1312,7 @@ impl Heap {
         }
         let batch = gather(
             std::iter::once(object)
-                .chain(self.finalizers.iter().copied())
+                .chain(self.finalizers.iter().skip(self.held).copied())
                 .filter_map(Collectable::of),
         );
         batch

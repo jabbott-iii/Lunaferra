@@ -2362,7 +2362,36 @@ scripts within limits, and gets every standard library it grants.
       budget of 176 bytes for each byte of source.
   - Verify: `cargo test -p lunaferra-syntax --locked`
 
-- [ ] **M3.2 — vm: limits**
+- [x] **M3.2 — vm: limits**
+  - Note: 2026-12-04, the owner accepted ADR-0014 (the VM is the sandbox), and chose the agent's
+    recommendation on each open question (ADR-0059): no Lua code runs in a call after a limit stops
+    it, neither `__close` nor `xpcall`'s message handler; the finalizers waiting then are held for
+    the next collection; a dropped state's finalizers run as one call under its limits, and a
+    limit's error there becomes a warning; and call depth keeps PUC-Rio's fixed limits.
+  - Note: `Limits` lives in `crates/vm/src/limits.rs`, holding the memory limit, the instruction
+    limit, and the source length, and `lunaferra` re-exports it. `Heap::set_limits` sets them, and
+    the VM's errors are `Error::MemoryLimit` and `Error::InstructionLimit`, which
+    `lunaferra::Error::Limit` with a `Limit` gives hosts. `Error::is_limit` names them, and
+    `Error::is_uncatchable` is what `Vm::catch` asks now.
+  - Note: The instruction budget starts at what the heap has counted, instructions plus work units,
+    in `Vm::call`, `Vm::collect`, and `Drop` for `Vm`; `Heap::count_instruction` refuses an
+    instruction once the budget is spent. Work that an operator knows before it starts goes through
+    `Heap::spend`, which refuses all of it at once: the list and set operators use it. A table's
+    probe steps are counted as before, and the next instruction stops the script.
+  - Note: Every allocation admits its charge with `Meter::admit` before it allocates.
+    `Heap::with_room` runs an allocation that leaves the heap as it was when it fails, and runs one
+    collection and tries again when memory refused it; `Heap::make_room` makes room first for an
+    allocation that hands over counted references, such as a closure taking its cells. A release
+    whose candidate the full list has no room for records nothing and sets a flag, and the next
+    collection takes every live object that can be in a loop as a candidate.
+  - Note: Held finalizers are a count of entries at the front of the queue, `Heap::held`;
+    `Heap::collect` and `Vm::collect` release them. `load`'s reader stops once its pieces pass the
+    source length. A failure partway through `Heap::load` still leaves the constants and child
+    prototypes it made until the state is dropped, as before this task.
+  - Note: `crates/lunaferra/tests/hostile_sandbox.rs` holds the tests of invariants 2, 3, and 8 of
+    the sandbox spec, apart from what later tasks build: patterns (M3.3), a coroutine in a script
+    (M3.8; `crates/vm/tests/coroutines.rs` covers coroutines the host resumes until then), and the
+    default limits (M3.20).
   - Note: 2026-12-04, the owner's choice (ADR-0058): `Limits`, the limits in `Options`, and
     `Lua::set_limits`, which changes a state's limits between calls (ADR-0021), moved here from
     M3.1, so that they land with the checks that enforce them.
@@ -2429,6 +2458,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
 
 - [ ] **M3.25 — fuzz: the interpreter target**
+  - Note (from M3.2): `Heap::set_limits` with `Limits::default().memory(..).instructions(..)` sets
+    both limits on a `Vm`, and each call from the host, `Vm::call`, starts its instruction count at
+    0. A limit's error is `Error::MemoryLimit` or `Error::InstructionLimit`, which no protected call
+    in the program catches, so the target can treat both as a normal end of a run.
   - Note: added on 2026-12-03, the user's choice, when M2.16 (fuzz: the compiler target) was split:
     an `interpreter` target needs the memory and instruction limits that M3.2 builds, because
     `generate_program` writes loops that never end. It is listed where it is to be done, after
@@ -2446,6 +2479,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo xtask fuzz interpreter --seed 0 --runs 1000000` (expect no new saved input)
 
 - [ ] **M3.3 — stdlib: strings and patterns**
+  - Note (from M3.2): `Heap::spend`, which counts work units for work about to be done and refuses
+    them when they would pass the instruction limit, is `pub(crate)` in `crates/vm/src/heap.rs`, so
+    a native function can't call it yet: `string.rep` and the pattern matcher need a public way to
+    spend their units, such as a `NativeCall` method.
   - Note (from M2.10): The string metatable is the one `Heap::set_metatable` gives the string type,
     with any string as the value, and the interpreter follows its `__index` for `s:upper()`.
   - Depends: M2.13, M3.2
@@ -2572,6 +2609,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.8 — stdlib: the `coroutine` library**
+  - Note (from M3.2): A limit's error passes `resume` to the host, and the coroutine it stopped is
+    dead, as `crates/vm/tests/coroutines.rs` checks with test-written natives. The sandbox spec's
+    tests want a limit inside a coroutine in `crates/lunaferra/tests/hostile_sandbox.rs` too, which
+    this library makes possible.
   - Note (from M3.1): `Lua::create_thread` gives hosts a coroutine of a function, which
     `crates/lunaferra/tests/handles.rs` checks only by its `type`, since no script can resume one
     yet.
@@ -2597,6 +2638,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.22 — lunaferra: host functions that yield, and tasks**
+  - Note (from M3.2): `Heap::count_instruction` returns `Error::InstructionLimit` when a call's
+    budget runs out, and `Vm::call` then unwinds every frame and holds the finalizers that wait
+    (ADR-0059), so `Poll::OutOfBudget` needs the instruction to stop without unwinding, for a task
+    spawned with `pause_on_limit`.
   - Note: added on 2026-11-24, when the owner asked for four embedding improvements to draft
     (ADR-0037). It is listed where it is to be done, after M3.8.
   - Note: 2026-11-24, the owner accepted ADR-0037 (scripts that wait on the host).
@@ -2748,6 +2793,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
 
 - [ ] **M3.20 — lunaferra: finite limits by default**
+  - Note (from M3.2): `Limits::DEFAULT` in `crates/vm/src/limits.rs` is what a new heap and
+    `Limits::default()` start from: no memory or instruction limit, and sources of 16 MB.
+    `lunaferra::Limit`'s text, from the VM's `Error::MemoryLimit` and `Error::InstructionLimit`,
+    names no setting yet.
   - Note: added on 2026-11-24, when the owner asked for five improvements to draft (ADR-0030). It
     is listed where it is to be done, after M3.13.
   - Note (from M1.8): `lunaferra_syntax::Limits` holds only `source_len`: its default is 16 MB, and

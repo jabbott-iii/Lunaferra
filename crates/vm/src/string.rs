@@ -70,8 +70,8 @@ impl Strings {
     /// has gets that one, with one more reference; any other gets a new string.
     ///
     /// A new string charges its object's charge and 1 for each byte, and a new short string 32
-    /// more for its entry in the intern table. Each probe step past the first in the intern table
-    /// counts one unit of `work`.
+    /// more for its entry in the intern table, each admitted by `meter` before anything is
+    /// allocated. Each probe step past the first in the intern table counts one unit of `work`.
     pub(crate) fn create(
         &mut self,
         bytes: &[u8],
@@ -87,9 +87,9 @@ impl Strings {
             Some(handle) => self.arena.increment(handle).map(|()| handle),
             // The table makes room before the string exists, so that a refused allocation leaves
             // no string without its entry.
-            None => self
-                .interned
-                .reserve(work)
+            None => meter
+                .admit(string_charge(bytes.len()).saturating_add(ENTRY_CHARGE))
+                .and_then(|()| self.interned.reserve(work))
                 .and_then(|()| insert(&mut self.arena, bytes, Some(hash), meter))
                 .inspect(|&handle| {
                     self.interned.insert(Entry { hash, handle }, work);
@@ -154,7 +154,7 @@ impl Strings {
 }
 
 /// Copies `bytes` into a new string in `arena`, with `hash` if it is known, and charges the
-/// string's bytes to `meter`; the arena charges its object.
+/// string's bytes to `meter`; the arena charges its object. `meter` admits both before the copy.
 fn insert(
     arena: &mut Arena<Str>,
     bytes: &[u8],
@@ -162,9 +162,17 @@ fn insert(
     meter: &mut Meter,
 ) -> Result<Handle, Error> {
     let charge = byte_charge(bytes.len());
-    copy(bytes)
+    meter
+        .admit(string_charge(bytes.len()))
+        .and_then(|()| copy(bytes))
         .and_then(|bytes| arena.insert(Str { bytes, hash }, meter))
         .inspect(|_| meter.charge(charge))
+}
+
+/// Returns the bytes a string of `length` bytes counts, apart from an entry in the intern table:
+/// its object's and 1 for each byte.
+fn string_charge(length: usize) -> u64 {
+    Str::CHARGE.saturating_add(byte_charge(length))
 }
 
 /// Copies `bytes` into a buffer of exactly their length, returning the refused allocation's error

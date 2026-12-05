@@ -237,6 +237,11 @@ impl Pending {
     }
 }
 
+/// Returns the bytes a closure with `cells` cells counts.
+pub(crate) fn closure_charge(cells: usize) -> u64 {
+    Closure::CHARGE.saturating_add(charge(cells, CELL_CHARGE))
+}
+
 impl Heap {
     /// Puts `root` and every prototype nested in it in the heap, children first, and returns the
     /// root's handle, a counted reference that the caller owns. Each string constant becomes a
@@ -304,8 +309,8 @@ impl Heap {
             })
             .and_then(|proto| {
                 let charge = proto.parts_charge();
-                self.prototypes
-                    .insert(proto, &mut self.meter)
+                self.make_room(Proto::CHARGE.saturating_add(charge))
+                    .and_then(|()| self.prototypes.insert(proto, &mut self.meter))
                     .inspect(|_| self.meter.charge(charge))
             })
     }
@@ -323,7 +328,8 @@ impl Heap {
 
     /// Returns a new closure of the prototype `proto` with `cells`, taking over the counted
     /// references to both, as a counted reference that the caller owns. A closure counts 48 bytes
-    /// and 8 for each cell.
+    /// and 8 for each cell, which [`closure_charge`] gives, and which the caller makes room for
+    /// first, since the references would stay counted if the closure were refused.
     pub(crate) fn create_closure(
         &mut self,
         proto: Handle,
@@ -410,13 +416,15 @@ impl Heap {
     /// Returns a new native function that runs `callable`, as a counted reference that the caller
     /// owns.
     fn new_native(&mut self, callable: Callable) -> Result<Value, Error> {
-        self.natives
-            .insert(
-                Native {
-                    function: Rc::new(callable),
-                },
-                &mut self.meter,
-            )
+        self.make_room(Native::CHARGE)
+            .and_then(|()| {
+                self.natives.insert(
+                    Native {
+                        function: Rc::new(callable),
+                    },
+                    &mut self.meter,
+                )
+            })
             .map(Value::Native)
     }
 }

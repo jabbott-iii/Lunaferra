@@ -352,13 +352,14 @@ The sketch below shows the shape of the full API, with the names M3.1 settled; t
 documentation on docs.rs is the reference. The parts built so far run as written:
 
 ```rust
-use lunaferra::{Gc, Lua, Options};
+use lunaferra::{Gc, Limits, Lua, Options};
 
 let options = Options::default()
     .gc(Gc { pause: 100, automatic: true })   // the loop collector's schedule
-    .hash_seed(7);                            // a fixed seed makes runs repeat exactly
-// Planned, each a field of `Options`: the libraries (M3.13), the limits (M3.2), the JIT mode
-// (M5.4), and the host's clock (M3.16).
+    .hash_seed(7)                             // a fixed seed makes runs repeat exactly
+    .limits(Limits::default().memory(64 << 20).instructions(10_000_000));
+// Planned, each a field of `Options`: the libraries (M3.13), the JIT mode (M5.4), and the host's
+// clock (M3.16).
 let mut lua = Lua::new(options)?;
 
 let greet = lua.create_function(|_cx, name: String| Ok(format!("hello, {name}")))?;
@@ -406,13 +407,25 @@ assert_eq!(result, "hello, world");
   `Poll::OutOfBudget` when a call's instruction budget runs out (ADR-0037: scripts that wait on the
   host; M3.22). Dropping a task closes its coroutine.
 - `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
-  the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: from M3.2 on,
-  its finalizers count
-  against the instruction limit, and if the limit stops them, it returns the limit error and the
-  rest run first in the next collection (ADR-0021: instructions are limited per call, a
-  collection's finalizers included, and bytes are counted alike on every target).
-- `Lua::set_limits` changes a state's limits between calls (M3.2). The instruction limit applies
-  to each call from the host on its own ([`sandbox.md`](sandbox.md#limits)).
+  the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: since M3.2,
+  its finalizers count against the instruction limit, and if the limit stops them, it returns the
+  limit error and the rest run first in the next collection (ADR-0021: instructions are limited
+  per call, a collection's finalizers included, and bytes are counted alike on every target).
+- Built in M3.2: `Limits` holds a state's memory limit in bytes, its instruction limit for each
+  call from the host, and the longest source it reads, each set with a builder method, as in
+  `Limits::default().memory(1 << 20)`; it is `lunaferra_vm::Limits`, re-exported.
+  `Options::limits` sets them when the state is made, after the base library, whose bytes count
+  toward the memory limit. `Lua::set_limits` changes them between calls, and `Lua::limits`
+  returns them. The instruction limit applies to each call from the host on its own: `exec`,
+  `eval`, a call of a `Function`, and `Lua::collect` ([`sandbox.md`](sandbox.md#limits)).
+- Built in M3.2: a limit that stops a script gives `Error::Limit`, with a `Limit` that names it:
+  `Limit::Memory(bytes)` or `Limit::Instructions(count)`, the limit that was set. Its text is the
+  VM's, `memory limit of 1048576 bytes reached` or
+  `instruction limit of 1000 reached in one call`. Every operation that allocates can return it,
+  the host's own, such as `Lua::create_table`, included. A Rust function that returns
+  `Error::Limit` raises the limit's error, which no protected call catches. A source longer than
+  the source length gives `Error::Syntax` with the syntax crate's message, and one whose reading
+  would pass the memory limit gives `Error::Limit`.
 - `JitMode` and `Options::jit` exist in both builds, so turning the `jit` feature on changes no
   host's code. Without the feature, the default is `JitMode::Off`, and `Lua::new` refuses
   `JitMode::On` and `JitMode::Forced` with an error that names the feature
@@ -435,9 +448,9 @@ assert_eq!(result, "hello, world");
   hint, beside its unchanged message (ADR-0029: runtime errors with their source line, a caret, and
   a hint), as [The minimal API](#the-minimal-api) describes.
 - `Error` covers syntax errors, runtime errors with their Lua value, a refused allocation,
-  internal errors, conversions, and handles of another state, as built in M3.1; then limit errors
-  (M3.2), exit requests from `os.exit` (M3.9), and a JIT mode asked for without the `jit` feature
-  or on a target without a JIT (M5.4).
+  internal errors, conversions, and handles of another state, as built in M3.1, and limit errors,
+  as built in M3.2; then exit requests from `os.exit` (M3.9), and a JIT mode asked for without the
+  `jit` feature or on a target without a JIT (M5.4).
 
 A host function that makes a script wait, and the task that runs it, look like this:
 

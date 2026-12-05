@@ -10,14 +10,15 @@ use crate::collection::Sequence;
 use crate::collector::{Collectable, Collector};
 use crate::function::{Cell, Closure, Native, Proto};
 use crate::hash::{self, Key};
+use crate::limits::Limits;
 use crate::meta::{EVENTS, Event, Marked, SHARED_METATABLES};
 use crate::number;
 use crate::string::Strings;
-use crate::table::{self, Context, KeyChange, Mode, Table};
+use crate::table::{self, Context, KeyChange, Mode, Sizes, Table};
 use crate::userdata::Userdata;
 use crate::vm::Thread;
 use crate::work::Work;
-use crate::{Arena, Arenas, Error, Handle, Meter, Value};
+use crate::{Arena, Arenas, Error, Handle, Meter, Object, Value};
 
 /// The bytes each entry of the table of object IDs counts: the object, its ID, and the hash table's
 /// room around them.
@@ -179,6 +180,15 @@ pub struct Heap {
     pub(crate) finalizing: bool,
     /// The loop collector's candidates, weak tables, schedule, and log.
     pub(crate) collector: Collector,
+    /// The limits the state runs under, which [`Heap::set_limits`] sets.
+    limits: Limits,
+    /// The instructions and work units counted when the running call from the host started, from
+    /// which its instruction limit counts.
+    budget_start: u64,
+    /// How many of the objects at the front of the queue of pending finalizers wait for the next
+    /// collection, because a limit stopped the call that was to run them (ADR-0059). No safe point
+    /// runs them, and the next collection runs them first.
+    pub(crate) held: usize,
     /// The ID of each live object that has been given one (ADR-0019: objects print as IDs). Each
     /// object with an entry has the flag of [`IDENTIFIED`](crate::arena::IDENTIFIED) in its slot,
     /// so freeing it removes its entry. Its keys are handles the heap gives out, so a fixed hash
@@ -262,6 +272,9 @@ impl Heap {
             closing: false,
             finalizing: false,
             collector: Collector::new(),
+            limits: Limits::DEFAULT,
+            budget_start: 0,
+            held: 0,
             ids: HashMap::with_hasher(BuildHasherDefault::new()),
             last_id: 0,
         }
@@ -288,6 +301,138 @@ impl Heap {
         self.work.units()
     }
 
+    /// Returns the limits the heap's state runs under, which [`Heap::set_limits`] set: none on
+    /// memory and instructions, and sources of up to 16 MB, for a new heap.
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Sets the limits the heap's state runs under (ADR-0014: the VM is the sandbox). The memory
+    /// limit holds from the next allocation on: one that would take the bytes the heap counts past
+    /// it runs one loop collection, and fails with [`Error::MemoryLimit`] when it still would. A
+    /// limit below the bytes counted already refuses every allocation until enough are freed. The
+    /// instruction limit holds from the next instruction, counted from the start of the running
+    /// call from the host, and the source length from the next [`Vm::load_text`](crate::Vm::load_text).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Heap, Limits};
+    ///
+    /// let mut heap = Heap::with_seed(5);
+    /// heap.set_limits(Limits::default().memory(100));
+    /// // A string of 10 bytes counts 48 bytes, 10 for its bytes, and 32 for its entry in the
+    /// // intern table: 90 in all.
+    /// let ten = heap.create_string(b"0123456789")?;
+    /// assert_eq!(heap.bytes(), 90);
+    /// assert_eq!(heap.create_string(b"another"), Err(Error::MemoryLimit { limit: 100 }));
+    /// assert_eq!(heap.bytes(), 90);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+        self.meter.set_limit(limits.memory.unwrap_or(u64::MAX));
+    }
+
+    /// Starts the count of the instruction limit at zero, for a call from the host into a state
+    /// that runs nothing (ADR-0021: instructions are limited per call).
+    pub(crate) const fn start_budget(&mut self) {
+        self.budget_start = self.counted();
+    }
+
+    /// Returns the instructions and work units counted since the heap was made.
+    const fn counted(&self) -> u64 {
+        self.collector
+            .instructions
+            .saturating_add(self.work.units())
+    }
+
+    /// Returns the instructions and work units the running call from the host has taken.
+    pub(crate) const fn spent(&self) -> u64 {
+        self.counted().saturating_sub(self.budget_start)
+    }
+
+    /// Counts one more instruction, or refuses it with [`Error::InstructionLimit`] when the running
+    /// call from the host has taken all its instruction limit allows, so that a call stops one
+    /// unit past its limit.
+    pub(crate) fn count_instruction(&mut self) -> Result<(), Error> {
+        match self
+            .limits
+            .instructions
+            .filter(|&limit| self.spent() >= limit)
+        {
+            Some(limit) => Err(Error::InstructionLimit { limit }),
+            None => {
+                self.collector.instructions = self.collector.instructions.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+
+    /// Counts `units` work units for work about to be done, or refuses them with
+    /// [`Error::InstructionLimit`] when they would take the running call from the host past its
+    /// instruction limit, so that a long operation stops before it starts.
+    pub(crate) fn spend(&mut self, units: usize) -> Result<(), Error> {
+        let wanted = u64::try_from(units).unwrap_or(u64::MAX);
+        let left = |limit: u64| limit.saturating_sub(self.spent());
+        match self
+            .limits
+            .instructions
+            .filter(|&limit| wanted > left(limit))
+        {
+            Some(limit) => Err(Error::InstructionLimit { limit }),
+            None => {
+                self.work.add(units);
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs `operation`, an allocation that leaves the heap as it was when it fails, and when it
+    /// fails for want of memory, runs one loop collection and tries once more, so that garbage
+    /// loops never stop a script at the memory limit (the sandbox spec's "When a limit is
+    /// reached"). No collection runs while a finalizer does, so a finalizer's allocation fails at
+    /// once.
+    ///
+    /// `operation` may run while values sit in registers and in the host's hands, which count
+    /// their references, but never inside a release or a collection, which leave counts and
+    /// references apart for a while.
+    pub(crate) fn with_room<T>(
+        &mut self,
+        mut operation: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        match operation(self) {
+            Err(error) if error.wants_memory() => self.collect().and_then(|_| operation(self)),
+            done => done,
+        }
+    }
+
+    /// Makes sure `bytes` more can be counted without passing the memory limit, running one loop
+    /// collection when they can't yet, for allocations about to be made that can't run one
+    /// themselves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MemoryLimit`] when they still can't after the collection.
+    pub(crate) fn make_room(&mut self, bytes: u64) -> Result<(), Error> {
+        self.with_room(|heap| heap.meter.admit(bytes))
+    }
+
+    /// Holds every pending finalizer for the next collection, after a limit stopped the call that
+    /// was to run them (ADR-0059). Those the objects behind them in the queue took out of the tables
+    /// of weak values take their own look again when they run.
+    pub(crate) fn hold_finalizers(&mut self) {
+        self.held = self.finalizers.len();
+        self.collector.cleared = 0;
+    }
+
+    /// Lets the finalizers held for the next collection run, first, in the order they were queued.
+    pub(crate) const fn release_finalizers(&mut self) {
+        self.held = 0;
+        self.collector.cleared = 0;
+    }
+
     /// Returns a string with `bytes`, as a counted reference that the caller owns.
     ///
     /// For 40 bytes or fewer, it returns the live string with those bytes, if there is one, with
@@ -296,12 +441,15 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] when the system refuses an allocation, or the strings' arena
-    /// already holds `u32::MAX` strings.
+    /// Returns [`Error::MemoryLimit`] when the string would take the bytes the heap counts past its
+    /// memory limit after a loop collection, and [`Error::OutOfMemory`] when the system refuses an
+    /// allocation, or the strings' arena already holds `u32::MAX` strings.
     pub fn create_string(&mut self, bytes: &[u8]) -> Result<Value, Error> {
-        self.strings
-            .create(bytes, self.key, &mut self.meter, &mut self.work)
-            .map(Value::String)
+        self.with_room(|heap| {
+            heap.strings
+                .create(bytes, heap.key, &mut heap.meter, &mut heap.work)
+        })
+        .map(Value::String)
     }
 
     /// Returns the bytes of the string `handle` names.
@@ -406,7 +554,8 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `value` names no live object, and
+    /// Returns [`Error::StaleHandle`] when `value` names no live object, [`Error::MemoryLimit`] when
+    /// a new ID's 32 bytes would pass the memory limit after a loop collection, and
     /// [`Error::OutOfMemory`] when the system refuses an allocation.
     ///
     /// # Example
@@ -428,18 +577,37 @@ impl Heap {
     /// # }
     /// ```
     pub fn object_id(&mut self, value: Value) -> Result<Option<u64>, Error> {
+        self.with_room(|heap| heap.identify(value))
+    }
+
+    /// Returns the ID of the object `value` names, as [`Heap::object_id`] does, without a loop
+    /// collection: the slot of an object without an ID is flagged only once its entry has room.
+    fn identify(&mut self, value: Value) -> Result<Option<u64>, Error> {
+        let room = self
+            .meter
+            .admit(ID_CHARGE)
+            .and_then(|()| self.ids.try_reserve(1).map_err(Error::from));
         let (object, flagged) = match value {
-            Value::Table(handle) => (Collectable::Table(handle), self.tables.identify(handle)),
+            Value::Table(handle) => (
+                Collectable::Table(handle),
+                self.tables.identify(handle, room),
+            ),
             Value::Function(handle) => (
                 Collectable::Function(handle),
-                self.closures.identify(handle),
+                self.closures.identify(handle, room),
             ),
-            Value::Native(handle) => (Collectable::Native(handle), self.natives.identify(handle)),
+            Value::Native(handle) => (
+                Collectable::Native(handle),
+                self.natives.identify(handle, room),
+            ),
             Value::Userdata(handle) => (
                 Collectable::Userdata(handle),
-                self.userdata.identify(handle),
+                self.userdata.identify(handle, room),
             ),
-            Value::Thread(handle) => (Collectable::Thread(handle), self.threads.identify(handle)),
+            Value::Thread(handle) => (
+                Collectable::Thread(handle),
+                self.threads.identify(handle, room),
+            ),
             Value::Nil
             | Value::Boolean(_)
             | Value::Integer(_)
@@ -450,27 +618,24 @@ impl Heap {
             | Value::Set(_)
             | Value::Unassigned => return Ok(None),
         };
-        flagged
-            .and_then(|first| {
-                if first {
-                    self.assign_id(object)
-                } else {
-                    // An object flagged in its slot has an entry.
-                    Ok(self.ids.get(&object).copied().unwrap_or(0))
-                }
-            })
-            .map(Some)
+        flagged.map(|first| {
+            if first {
+                Some(self.assign_id(object))
+            } else {
+                // An object flagged in its slot has an entry.
+                Some(self.ids.get(&object).copied().unwrap_or(0))
+            }
+        })
     }
 
-    /// Gives `object`, whose slot was just flagged, the next ID, and returns it.
-    fn assign_id(&mut self, object: Collectable) -> Result<u64, Error> {
-        self.ids.try_reserve(1).map_err(Error::from).map(|()| {
-            // The count goes up by one for each object, so 64 bits never run out.
-            self.last_id += 1;
-            self.ids.insert(object, self.last_id);
-            self.meter.charge(ID_CHARGE);
-            self.last_id
-        })
+    /// Gives `object`, whose slot was just flagged, and whose entry the table of IDs has room for,
+    /// the next ID, and returns it.
+    fn assign_id(&mut self, object: Collectable) -> u64 {
+        // The count goes up by one for each object, so 64 bits never run out.
+        self.last_id += 1;
+        self.ids.insert(object, self.last_id);
+        self.meter.charge(ID_CHARGE);
+        self.last_id
     }
 
     /// Removes the ID of `object`, an object being freed whose slot said it had one, if any.
@@ -490,6 +655,7 @@ impl Heap {
     /// # Errors
     ///
     /// Returns [`Error::TableOverflow`] when `array` is more than 2^31 or `hash` more than 2^30,
+    /// [`Error::MemoryLimit`] when the table would pass the memory limit after a loop collection,
     /// and [`Error::OutOfMemory`] when the system refuses an allocation, or the tables' arena
     /// already holds `u32::MAX` tables.
     ///
@@ -522,11 +688,14 @@ impl Heap {
     /// Returns the handle of a new, empty table with room for `array` and `hash` entries, as
     /// [`Heap::create_table`] makes it.
     pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<Handle, Error> {
-        Table::new(array, hash).and_then(|table| {
-            let charge = table.parts_charge();
-            self.tables
-                .insert(table, &mut self.meter)
-                .inspect(|_| self.meter.charge(charge))
+        Sizes::new(array, hash).and_then(|sizes| {
+            self.with_room(|heap| {
+                heap.meter
+                    .admit(Table::CHARGE.saturating_add(sizes.charge()))
+                    .and_then(|()| Table::new(sizes))
+                    .and_then(|table| heap.tables.insert(table, &mut heap.meter))
+                    .inspect(|_| heap.meter.charge(sizes.charge()))
+            })
         })
     }
 
@@ -572,9 +741,16 @@ impl Heap {
     /// Returns [`Error::IndexIsNil`] when `key` is `nil`, and [`Error::IndexIsNan`] when it is
     /// NaN, whatever `value` is, and [`Error::Unhashable`] or [`Error::CStackOverflow`] for a key
     /// [`Heap::table_get`] refuses. Returns [`Error::StaleHandle`] when `table` names no live table,
-    /// or `key` or `value` refers to no live object, and [`Error::OutOfMemory`] when a rehash
+    /// or `key` or `value` refers to no live object, [`Error::MemoryLimit`] when a rehash would
+    /// pass the memory limit after a loop collection, and [`Error::OutOfMemory`] when a rehash
     /// can't allocate. The table is unchanged after an error.
     pub fn table_set(&mut self, table: Handle, key: Value, value: Value) -> Result<(), Error> {
+        self.with_room(|heap| heap.store(table, key, value))
+    }
+
+    /// Sets the value of `key` in the table `table` names to `value`, as [`Heap::table_set`] does,
+    /// without a loop collection.
+    fn store(&mut self, table: Handle, key: Value, value: Value) -> Result<(), Error> {
         self.hashable(key)?;
         let key = table::key(key)?;
         // A table that names no live table counts as strong here; the store below then fails, and
@@ -761,7 +937,9 @@ impl Heap {
     /// the system refuses the allocation, and [`Error::StaleHandle`] when `table` names no live
     /// table.
     pub(crate) fn table_grow_array(&mut self, table: Handle, len: usize) -> Result<(), Error> {
-        self.with_table(table, |table, cx, meter| table.grow_array(len, cx, meter))
+        self.with_room(|heap| {
+            heap.with_table(table, |table, cx, meter| table.grow_array(len, cx, meter))
+        })
     }
 
     /// Returns the number of entries in the table `table` names, the keys whose value isn't `nil`.

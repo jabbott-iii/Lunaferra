@@ -427,7 +427,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0014 — Make the VM the sandbox
 
-- **Status:** Proposed
+- **Status:** Accepted; the owner accepted it on 2026-12-04 for M3.2, and ADR-0059 settles what
+  runs after a limit stops a call
 - **Date:** 2026-11-24
 - **Context:** Hosts run scripts they didn't write, such as game mods and user plugins. A script
   must not reach files, processes, or the host's memory unless the host allows it, and must not
@@ -3501,3 +3502,70 @@ it is `Proposed`, and no code may depend on it.
   - Userdata in M3.1: one task as the roadmap first wrote it, and one very large change.
 - **Revisit when:** a host asks to move a state between threads, or M5.1's benchmarks show that
   keeping a state per thread costs a host more than a lock per call would.
+
+## ADR-0059 — Run no Lua code after a limit stops a call, hold its finalizers, bound a dropped state's, and keep PUC-Rio's call depth
+
+- **Status:** Accepted
+- **Date:** 2026-12-04
+- **Context:**
+  - M3.2 (vm: limits) builds the memory and instruction limits of
+    [`specs/sandbox.md`](specs/sandbox.md#limits). ADR-0014 (the VM is the sandbox), which the owner
+    accepted on 2026-12-04, makes a limit error pass every `pcall` and `xpcall` to the host.
+  - When a limit stops a call, the blocks it leaves may hold `<close>` variables, whose `__close` an
+    error calls with the error's value, and finalizers may wait in the queue, which runs at the
+    call's next safe point. Either one is Lua code that would run after the limit, with no budget
+    left to bound it.
+  - ADR-0021 (instructions are limited per call, a collection's finalizers included) already holds
+    a stopped collection's remaining finalizers for the next collection, so they never run in an
+    unrelated call. It leaves open under what limit the finalizers that run when a state is dropped
+    run. `Drop` for `lunaferra_vm::Vm` runs them all to their end, as PUC-Rio's `lua_close` does, so
+    a finalizer that loops forever hangs the host.
+  - The sandbox spec lists call depth as a limit with PUC-Rio Lua 5.5.1's values, 1,000,000 stack
+    slots and 200 nested calls of metamethods, finalizers, and native functions, which the VM
+    already enforces with `stack overflow` and `C stack overflow`, errors that `pcall` catches.
+  - On 2026-12-04 the agent asked the owner four questions: whether to accept ADR-0014; whether the
+    `__close` calls and the pending finalizers run with a reserve of instructions after a limit
+    stops a call, are skipped, or only the `__close` calls run; under what limit a dropped state's
+    finalizers run; and whether a host can set the call depth.
+- **Decision** (the owner chose the agent's recommendation for each on 2026-12-04):
+  - **No Lua code runs in a call after a limit stops it.** The blocks the call leaves don't call
+    their `<close>` variables' `__close`, and no message handler of `xpcall` runs for the limit
+    error. The values the call held are released.
+  - **Its pending finalizers wait for the next collection.** The finalizers waiting when a limit
+    stops a call, and those that releasing its values queues, are held with a stopped collection's,
+    in their order. They run at the start of the next collection, before its own, and never at
+    another call's safe point.
+  - **A dropped state's finalizers run under its limits, as one call.** Dropping a state runs the
+    held finalizers, then the waiting ones, then those of every object still marked, against one
+    instruction budget and the memory limit set last. When a limit stops them, its error goes to
+    the warning sink, as a finalizer's error does, the rest are skipped, and every object is still
+    freed.
+  - **Call depth keeps PUC-Rio's fixed limits.** No setting changes the 1,000,000 stack slots or
+    the 200 nested calls, whose errors scripts can still catch; the memory and instruction limits
+    bound deep recursion for a host.
+- **Consequences:**
+  - Good: a limit is a hard bound. After it, a hostile script runs nothing, not even its cleanup
+    code.
+  - Good: dropping a state can't hang the host, and costs at most one call's budget.
+  - Good: one rule holds every finalizer that a stopped call leaves, the rule ADR-0021 set for a
+    stopped collection's.
+  - Bad: a script that releases a host resource only in `__close` doesn't release it when a limit
+    stops the script; a `__gc` on the same object, or the host, has to.
+  - Bad: when a limit stops a dropped state's finalizers, the rest never run.
+  - Bad: with automatic collections off, held finalizers wait for the host's next `Lua::collect`,
+    and keep their objects' memory until then.
+  - Follow-up: M3.2 builds all four, and the sandbox, memory, and VM specs record them.
+- **Alternatives considered:**
+  - Run the `__close` calls and the pending finalizers with a small reserve of instructions after
+    the stop: friendlier to cleanup code, but a script gets bounded work past its limit, and the
+    reserve needs a reserve of memory too.
+  - A reserve for the `__close` calls only, with finalizers held: the same costs, for `<close>`
+    alone.
+  - Run a dropped state's finalizers with no limit, as `lua_close` does: one that loops forever
+    hangs the host.
+  - Run no finalizer when a state is dropped: it can't hang, but it changes M2.10's behavior and
+    Lua's, whose scripts may count on `__gc` running at the end.
+  - A host setting for the call depth: one more setting, and a second error, which `pcall` couldn't
+    catch, for the same overflow.
+- **Revisit when:** a host reports a resource that a script released only in `__close` and that
+  leaked when a limit stopped the script, or needs a lower call depth than the memory limit gives.

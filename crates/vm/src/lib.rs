@@ -5,8 +5,8 @@
 //! loop collector, which frees the objects only loops of references keep alive. It holds the
 //! interpreter, which runs the prototypes the compiler emits, with the operators on numbers,
 //! strings, and collections, metamethods, finalizers, errors as values, protected calls, and
-//! coroutines. Later tasks of the [roadmap] add limits and debug hooks, as the [VM spec] and the
-//! [memory spec] describe.
+//! coroutines, under the memory and instruction limits a host sets. Later tasks of the [roadmap]
+//! add debug hooks, as the [VM spec] and the [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and on
 //! `lunaferra-syntax` and `lunaferra-compiler`, with which it compiles source text, and contains no
@@ -64,6 +64,9 @@
 //! - [`Arenas`] is the set of a heap's arenas. [`Arenas::release`] drops one reference and frees
 //!   every object left unreferenced, walking the dying lists instead of recursing.
 //! - [`Meter`] counts the heap's bytes by fixed charges, so the count is the same on every target.
+//! - [`Limits`] are the limits a host sets on a state with [`Heap::set_limits`]: the bytes the
+//!   meter may count, the instructions and work units each call from the host may run, and the
+//!   longest source [`Vm::load_text`] reads (ADR-0014: the VM is the sandbox).
 //! - [`Error`] is the error the heap and the interpreter return: a stale handle, a refused
 //!   allocation, a runtime error, with PUC-Rio Lua 5.5.1's message where Lua 5.5 has the same
 //!   error, or a Lua value raised as an error. A runtime error an instruction raises is an
@@ -135,8 +138,8 @@
 //!   and an error in one becomes a warning instead of stopping the script. A loop collection queues
 //!   the finalizers of the marked tables and userdata it finds in the reverse of the order they
 //!   were marked.
-//! - A protected call catches every error raised inside it but [`Error::StaleHandle`] and
-//!   [`Error::InvalidCode`], and its handler, its callee, and the `__close` calls of an error run
+//! - A protected call catches every error raised inside it but [`Error::StaleHandle`],
+//!   [`Error::InvalidCode`], and a limit's error, and its handler, its callee, and the `__close` calls of an error run
 //!   as frames of the one loop, so they nest without using the native stack; more than 200
 //!   protected calls nested at once end with `C stack overflow`.
 //! - A coroutine runs in the same loop, so it needs no native stack of its own, and yields across
@@ -148,7 +151,15 @@
 //!   2.7 KB in a release build and 13.6 KB in a debug build, so a thread that runs a state needs
 //!   room for 200 of them.
 //! - A loop collection runs at a safe point, after the instruction whose allocations pass the
-//!   schedule's pause, or when a script or the host asks for one, never inside a finalizer.
+//!   schedule's pause, when a script or the host asks for one, or inside an allocation that the
+//!   memory limit or the system refuses, which it then tries once more; never inside a finalizer.
+//! - The bytes the heap counts never pass its memory limit: an allocation that would pass it after
+//!   that collection returns [`Error::MemoryLimit`]. A call from the host, [`Vm::call`] or
+//!   [`Vm::collect`], stops at the first instruction past its instruction limit with
+//!   [`Error::InstructionLimit`], counting from 0 at its start, finalizers included (ADR-0021).
+//!   Neither error is caught by a protected call or a `resume`, and no Lua code runs after one
+//!   stops a call: no `__close`, no message handler, and no finalizer, which wait for the next
+//!   collection (ADR-0059).
 //!
 //! [VM spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/vm.md
 //! [memory spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/memory.md
@@ -162,6 +173,7 @@ mod error;
 mod function;
 mod hash;
 mod heap;
+mod limits;
 mod meta;
 mod meter;
 mod number;
@@ -179,6 +191,7 @@ pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::{Error, Hint, Position, RuntimeError, Variable, VariableKind};
 pub use function::{NativeClosure, NativeFunction};
 pub use heap::Heap;
+pub use limits::Limits;
 pub use lunaferra_bytecode::ByteRange;
 pub use meta::Event;
 pub use meter::Meter;

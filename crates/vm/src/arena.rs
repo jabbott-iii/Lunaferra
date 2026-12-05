@@ -184,10 +184,12 @@ impl<T: Object> Arena<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] when the arena can't grow: the system refused the allocation,
-    /// or the arena already holds `u32::MAX` slots. `object` is dropped then, and the references
-    /// it holds aren't released.
+    /// Returns [`Error::MemoryLimit`] when the charge would pass the meter's limit, and
+    /// [`Error::OutOfMemory`] when the arena can't grow: the system refused the allocation, or the
+    /// arena already holds `u32::MAX` slots. `object` is dropped then, and the references it holds
+    /// aren't released.
     pub fn insert(&mut self, object: T, meter: &mut Meter) -> Result<Handle, Error> {
+        meter.admit(T::CHARGE)?;
         let placed = match self.free {
             Some(link) => Ok(self.reuse(link, object)),
             None => self.push(object),
@@ -320,16 +322,27 @@ impl<T: Object> Arena<T> {
     }
 
     /// Marks the live object `handle` names as having an entry in its heap's table of object IDs,
-    /// and returns whether it had none before.
+    /// and returns whether it had none before. `room` says whether the table has room for a new
+    /// entry: an object without one is marked only when it has.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleHandle`] when `handle` names no live object.
-    pub(crate) fn identify(&mut self, handle: Handle) -> Result<bool, Error> {
-        live_mut(&mut self.slots, handle).map(|slot| {
-            let first = slot.collector & IDENTIFIED == 0;
-            slot.collector |= IDENTIFIED;
-            first
+    /// Returns [`Error::StaleHandle`] when `handle` names no live object, and the error of `room`
+    /// when the object has no entry yet.
+    pub(crate) fn identify(
+        &mut self,
+        handle: Handle,
+        room: Result<(), Error>,
+    ) -> Result<bool, Error> {
+        live_mut(&mut self.slots, handle).and_then(|slot| {
+            if slot.collector & IDENTIFIED == 0 {
+                room.map(|()| {
+                    slot.collector |= IDENTIFIED;
+                    true
+                })
+            } else {
+                Ok(false)
+            }
         })
     }
 
@@ -781,8 +794,15 @@ mod tests {
     fn an_object_with_an_id_keeps_its_flag_apart_from_the_collector_s_field() {
         let (mut arena, mut meter) = (Arena::new(), Meter::new());
         let handle = insert(&mut arena, &mut meter, 5);
-        assert_eq!(arena.identify(handle), Ok(true));
-        assert_eq!(arena.identify(handle), Ok(false));
+        // Without room for an entry, the object stays without a flag.
+        assert_eq!(
+            arena.identify(handle, Err(Error::OutOfMemory)),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(arena.slots[0].collector, 0);
+        assert_eq!(arena.identify(handle, Ok(())), Ok(true));
+        // An object with an entry needs no room for one.
+        assert_eq!(arena.identify(handle, Err(Error::OutOfMemory)), Ok(false));
         // The collector reads and writes its own field as if the flag weren't there.
         assert_eq!(arena.collector(handle), Some(0));
         arena.increment(handle).unwrap();
@@ -807,9 +827,9 @@ mod tests {
             Some((Thing(6), None))
         );
         let live = insert(&mut arena, &mut meter, 7);
-        arena.identify(live).unwrap();
+        arena.identify(live, Ok(())).unwrap();
         assert_eq!(arena.take_live(live, &mut meter), Ok((Thing(7), true)));
-        assert_eq!(arena.identify(live), Err(Error::StaleHandle(live)));
+        assert_eq!(arena.identify(live, Ok(())), Err(Error::StaleHandle(live)));
     }
 
     #[test]

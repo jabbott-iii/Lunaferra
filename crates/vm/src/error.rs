@@ -202,6 +202,21 @@ pub enum Error {
     /// `C stack overflow` alone for nesting too deep. The message is bytes, since the text after
     /// `near` is a copy of the source, which need not be valid UTF-8.
     Syntax(Box<[u8]>),
+    /// The state's memory limit stopped the script: an allocation would have made the heap count
+    /// more than `limit` bytes, even after a loop collection, or reading a source would have taken
+    /// more than the bytes left. No protected call catches it, and no Lua code runs after it in
+    /// the call it stopped (ADR-0014: the VM is the sandbox; ADR-0059).
+    MemoryLimit {
+        /// The limit, in bytes.
+        limit: u64,
+    },
+    /// The state's instruction limit stopped the script: one call from the host would have run
+    /// more than `limit` instructions and work units. No protected call catches it, and no Lua
+    /// code runs after it in the call it stopped (ADR-0014, ADR-0021, ADR-0059).
+    InstructionLimit {
+        /// The limit, in instructions and work units.
+        limit: u64,
+    },
 }
 
 impl Error {
@@ -231,6 +246,31 @@ impl Error {
         matches!(self.kind(), Self::StaleHandle(_) | Self::InvalidCode)
     }
 
+    /// Returns whether the error is a limit's: [`Error::MemoryLimit`] or
+    /// [`Error::InstructionLimit`].
+    #[must_use]
+    pub fn is_limit(&self) -> bool {
+        matches!(
+            self.kind(),
+            Self::MemoryLimit { .. } | Self::InstructionLimit { .. }
+        )
+    }
+
+    /// Returns whether no protected call catches the error: an internal error, which only a bug or
+    /// code that breaks the bytecode's rules raises (ADR-0051), or a limit's, which stops the
+    /// script for the host (ADR-0014). `pcall`, `xpcall`, `coroutine.resume`, and a finalizer pass
+    /// it on, and no message handler or `__close` runs for it.
+    #[must_use]
+    pub fn is_uncatchable(&self) -> bool {
+        self.is_internal() || self.is_limit()
+    }
+
+    /// Returns whether the error is a want of memory, which a loop collection may cure:
+    /// [`Error::OutOfMemory`] or [`Error::MemoryLimit`].
+    pub(crate) fn wants_memory(&self) -> bool {
+        matches!(self, Self::OutOfMemory | Self::MemoryLimit { .. })
+    }
+
     /// Returns whether an instruction that raises this error adds its position and variable to
     /// it: every kind but [`Error::OutOfMemory`], whose message PUC-Rio gives without a position,
     /// and the internal errors. An error value, an error that has its context already, and a
@@ -245,6 +285,8 @@ impl Error {
                 | Self::Runtime(_)
                 | Self::ErrorInErrorHandling
                 | Self::Syntax(_)
+                | Self::MemoryLimit { .. }
+                | Self::InstructionLimit { .. }
         )
     }
 
@@ -602,6 +644,10 @@ impl fmt::Display for Error {
             Self::ResumeResults => f.write_str("too many results to resume"),
             Self::CloseNormal => f.write_str("cannot close a normal coroutine"),
             Self::Syntax(message) => f.write_str(&String::from_utf8_lossy(message)),
+            Self::MemoryLimit { limit } => write!(f, "memory limit of {limit} bytes reached"),
+            Self::InstructionLimit { limit } => {
+                write!(f, "instruction limit of {limit} reached in one call")
+            }
         }
     }
 }
@@ -993,6 +1039,26 @@ mod tests {
             Error::ForStepZero.raised_by_native(),
             Error::Runtime(Box::new(RuntimeError::new(Error::ForStepZero, None, None)))
         );
+    }
+
+    #[test]
+    fn a_limit_s_error_names_the_limit_and_passes_every_protected_call() {
+        let memory = Error::MemoryLimit { limit: 4096 };
+        let instructions = Error::InstructionLimit { limit: 1000 };
+        assert_eq!(memory.to_string(), "memory limit of 4096 bytes reached");
+        assert_eq!(
+            instructions.to_string(),
+            "instruction limit of 1000 reached in one call"
+        );
+        for limit in [&memory, &instructions] {
+            assert!(limit.is_limit() && limit.is_uncatchable() && !limit.is_internal());
+            // A limit's error gets no position from the instruction it stopped.
+            assert_eq!(limit.clone().raised_by_native(), *limit);
+        }
+        assert!(Error::InvalidCode.is_uncatchable() && !Error::InvalidCode.is_limit());
+        assert!(!Error::OutOfMemory.is_uncatchable());
+        assert!(memory.wants_memory() && Error::OutOfMemory.wants_memory());
+        assert!(!instructions.wants_memory());
     }
 
     #[test]

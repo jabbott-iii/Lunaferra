@@ -30,7 +30,7 @@ use crate::error::Position;
 use crate::function::Cell;
 use crate::meter;
 use crate::stack::{MAX_SLOTS, Stack};
-use crate::{Arenas, Error, Handle, Heap, Value};
+use crate::{Arenas, Error, Handle, Heap, Object, Value};
 
 use metamethods::Finish;
 use native::Request;
@@ -568,8 +568,15 @@ impl Vm {
     /// function returned. The state is ready for another call afterward.
     ///
     /// The finalizers that wait run before the call returns, whether it returns its results or an
-    /// error.
+    /// error, unless a limit stopped the call: they wait for the next collection then (ADR-0059).
+    ///
+    /// The call runs under the state's [`Limits`](crate::Limits): its instruction limit counts the
+    /// instructions and work units from the start of the call, finalizers included (ADR-0021), and
+    /// a limit's error, [`Error::MemoryLimit`] or [`Error::InstructionLimit`], passes every
+    /// protected call and coroutine on its way out, with no message handler or `__close` run for
+    /// it.
     pub fn call(&mut self, function: Value, arguments: &[Value]) -> Result<Vec<Value>, Error> {
+        self.heap.start_budget();
         let func = self.stack.len();
         // An error leaves the metamethods it stopped uncounted as they return, so the count goes
         // back to what it was when the call ends either way.
@@ -585,8 +592,27 @@ impl Vm {
             .or_else(|error| self.unwind(func, 0).and(Err(error)));
         self.nested = nested;
         self.stack.recover();
-        self.run_finalizers();
-        results
+        match results {
+            Err(error) if error.is_limit() => {
+                self.heap.hold_finalizers();
+                Err(error)
+            }
+            results => match self.run_finalizers() {
+                Ok(()) => results,
+                // A limit stopped a finalizer, so the call's outcome is dropped for its error.
+                Err(limit) => self.drop_outcome(results).and(Err(limit)),
+            },
+        }
+    }
+
+    /// Releases what `outcome`, a call's, holds: its results, or its error's value.
+    fn drop_outcome(&mut self, outcome: Result<Vec<Value>, Error>) -> Result<(), Error> {
+        match outcome {
+            Ok(results) => results
+                .into_iter()
+                .try_for_each(|result| self.heap.release(result)),
+            Err(error) => self.discard(error),
+        }
     }
 
     /// Returns the first of `results`, a counted reference that the caller owns, or `nil` when
@@ -608,18 +634,23 @@ impl Vm {
         }
     }
 
-    /// Runs the finalizers that wait, one loop collection, and the finalizers it queued, as
-    /// `collectgarbage()` and the host's `Lua::collect` do (ADR-0021: a collection's finalizers run
-    /// in the call that ran it). [`Heap::collect`] describes the collection.
+    /// Runs the finalizers that wait, those held for this collection first, one loop collection,
+    /// and the finalizers it queued, as the host's `Lua::collect` does (ADR-0021: a collection's
+    /// finalizers run in the call that ran it). [`Heap::collect`] describes the collection. It is a
+    /// call from the host, whose instruction limit counts from its start.
     ///
     /// # Errors
     ///
-    /// Returns the error of [`Heap::collect`]. A finalizer's error becomes a warning instead.
+    /// Returns the error of [`Heap::collect`], and the error of a limit that stopped a finalizer,
+    /// after holding the finalizers left for the next collection (ADR-0059). Any other error of a
+    /// finalizer becomes a warning instead.
     pub fn collect(&mut self) -> Result<(), Error> {
-        self.run_finalizers();
-        let collected = self.heap.collect();
-        self.run_finalizers();
-        collected.map(drop)
+        self.heap.start_budget();
+        self.heap.release_finalizers();
+        self.run_finalizers().and_then(|()| {
+            let collected = self.heap.collect();
+            self.run_finalizers().and(collected.map(drop))
+        })
     }
 
     /// Calls the function in slot `func` with the `count` arguments after it, in a loop of the
@@ -706,7 +737,10 @@ impl Vm {
                 let extent = base + registers;
                 self.stack
                     .truncate(func + 1 + kept, &mut self.heap)
-                    .and_then(|()| self.stack.ensure(extent, &mut self.heap.meter))
+                    .and_then(|()| {
+                        self.heap
+                            .with_room(|heap| self.stack.ensure(extent, &mut heap.meter))
+                    })
                     .and_then(|()| {
                         (0..moved).try_for_each(|index| {
                             let value = self.stack.take(func + 1 + index);
@@ -824,7 +858,8 @@ impl Vm {
                         .ok_or(Error::InvalidCode)
                         .and_then(|caller| {
                             *frame = caller;
-                            self.stack.ensure(caller.extent, &mut self.heap.meter)
+                            self.heap
+                                .with_room(|heap| self.stack.ensure(caller.extent, &mut heap.meter))
                         })
                         .and_then(|()| match callee.kind {
                             Kind::Meta(finish) => {
@@ -868,14 +903,14 @@ impl Vm {
             }
             Kind::Lua(_) => {
                 self.top = func + kept;
-                self.stack
-                    .ensure(frame.extent, &mut self.heap.meter)
+                self.heap
+                    .with_room(|heap| self.stack.ensure(frame.extent, &mut heap.meter))
                     .map(|()| Flow::Run)
             }
             Kind::Meta(finish) => {
                 self.top = func + kept;
-                self.stack
-                    .ensure(frame.extent, &mut self.heap.meter)
+                self.heap
+                    .with_room(|heap| self.stack.ensure(frame.extent, &mut heap.meter))
                     .and_then(|()| {
                         self.nested -= 1;
                         self.finish(frame, func, finish)
@@ -947,31 +982,30 @@ impl Vm {
             Some(cell) if self.heap.cells.increment(cell).is_ok() => Ok(cell),
             // The list doesn't hold its cells, so one that every closure let go of was freed, and
             // a new cell takes its place.
+            // The list's room and the cell's come first, so that the cell, which holds a reference
+            // to the coroutine, can't be refused for want of memory.
             _ => self
-                .running
-                .map_or(Ok(()), |thread| self.heap.threads.increment(thread))
+                .heap
+                .with_room(|heap| {
+                    meter::reserve(&mut self.open, len, MAX_SLOTS, OPEN_CHARGE, &mut heap.meter)
+                })
+                .and_then(|()| self.heap.make_room(Cell::CHARGE))
+                .and_then(|()| {
+                    self.running
+                        .map_or(Ok(()), |thread| self.heap.threads.increment(thread))
+                })
                 .and_then(|()| {
                     self.heap.create_cell(Cell::Open {
                         thread: self.running,
                         slot: u32::try_from(slot).unwrap_or(u32::MAX),
                     })
                 })
-                .and_then(|cell| {
-                    meter::reserve(
-                        &mut self.open,
-                        len,
-                        MAX_SLOTS,
-                        OPEN_CHARGE,
-                        &mut self.heap.meter,
-                    )
-                    .map(|()| {
-                        let open = Open { slot, cell };
-                        match self.open.get_mut(at).filter(|place| place.slot == slot) {
-                            Some(place) => *place = open,
-                            None => self.open.insert(at, open),
-                        }
-                        cell
-                    })
+                .inspect(|&cell| {
+                    let open = Open { slot, cell };
+                    match self.open.get_mut(at).filter(|place| place.slot == slot) {
+                        Some(place) => *place = open,
+                        None => self.open.insert(at, open),
+                    }
                 }),
         }
     }

@@ -133,8 +133,8 @@ command with `lunaferra: cannot write the output:` and the reason, and status 2.
 Built in M2.15 as described here, in `crates/cli/src/run.rs` (ADR-0057: a chunk's arguments, and a
 script run as `lua` runs one). `lunaferra run [-W] <script> [args...]` runs a script as PUC-Rio's
 `lua` runs one, in a state with the base library, the only library built so far, made with the
-embedding API's `Options::default()`, which sets no limits until M3.2; M3.20 gives `run`
-`Options::trusted()`.
+embedding API's `Options::default()`, which sets no memory or instruction limit until M3.20 gives
+every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
 
 - The options come before the script: `-W` turns warnings on, and `--help` prints the help. The
   script's name ends them, and every argument after it goes to the script, whatever it looks like,

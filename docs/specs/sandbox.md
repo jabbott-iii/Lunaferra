@@ -2,9 +2,9 @@
 
 This spec is the contract between a host and the scripts it runs: which libraries a script can
 reach, which limits stop it, and what a hostile script can and can't do. The VM is the sandbox
-(ADR-0014, proposed: hosts allowlist libraries, and the VM enforces limits that `pcall` can't
-catch). `lunaferra-vm` enforces the limits, `lunaferra-stdlib` honors the library choices, and
-`lunaferra` exposes both to hosts. The limits land in M3.2, and the library allowlist in M3.13.
+(ADR-0014: hosts allowlist libraries, and the VM enforces limits that `pcall` can't catch).
+`lunaferra-vm` enforces the limits, `lunaferra-stdlib` honors the library choices, and `lunaferra`
+exposes both to hosts. M3.2 built the limits, and M3.13 builds the library allowlist.
 
 ## Why the VM is the sandbox
 
@@ -58,7 +58,7 @@ status to the host, which the command-line tool turns into the process's exit st
 | :- | :- | :- |
 | Memory | Bytes the state has allocated ([`memory.md`](memory.md)) | 256 MB. Without a limit, as under `Options::trusted()`, a failed allocation runs the loop collector, then raises a catchable `not enough memory` |
 | Instructions | Bytecode instructions one call from the host runs, plus work units inside library calls and table operations | 1,000,000,000 |
-| Call depth | Nested calls, Lua and native | PUC-Rio Lua 5.5.1's limits on nested native calls and stack slots, which M3.2 records |
+| Call depth | Nested calls, Lua and native | PUC-Rio Lua 5.5.1's fixed limits: 1,000,000 stack slots, and 200 nested calls of native functions, metamethods, and finalizers |
 | String size | Bytes in one string | `2^63 - 1`, limited by memory in practice |
 | Source size | Bytes of one chunk passed to `load` | 16 MB, 16,777,216 bytes |
 | Nesting depth | Nested blocks and expressions in the parser | 197 levels, PUC-Rio Lua 5.5.1's limit for `load` called from a script, which no host can raise |
@@ -77,10 +77,11 @@ Reading a source takes memory of its own, at most 176 bytes for each byte of sou
 counted by a state's memory limit; [`syntax.md`](syntax.md#the-memory-of-reading-a-source)).
 `lunaferra-syntax` counts it by fixed charges, as the heap is counted, against a budget of bytes,
 and refuses a source whose reading would pass it
-([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)). The memory limit
-doesn't use that budget yet: `load` reads a source under the syntax crate's default budget, 176
-bytes for each byte of the longest source, until M3.2 passes the bytes the state has left as the
-budget and reports a refusal as the memory limit's error.
+([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)). `Lua::load` and `load`
+pass the bytes the memory limit leaves as that budget, after a loop collection when the first
+reading is refused, and report a refusal as the memory limit's error. `load` stops calling a
+reader function once its pieces pass the source size, so a reader that never ends is refused
+like a source that is too long.
 
 Library functions that can run long count their work against the instruction limit: one unit per
 byte that `string.rep`, `table.concat`, `string.format`, `string.join`, `format`, and f-string
@@ -100,6 +101,26 @@ host's Rust functions call in turn. The host can change the limits between calls
 can have a budget other than its scripts'. The memory limit counts the bytes the state holds,
 across calls.
 
+The call depth has no setting (ADR-0059: no Lua code runs after a limit stops a call, a stopped
+call's finalizers wait for the next collection, a dropped state's finalizers run under its limits,
+and call depth keeps PUC-Rio's fixed limits). Its errors, `stack overflow` and `C stack overflow`,
+are ordinary errors that `pcall` catches, and the memory and instruction limits bound deep
+recursion for a host. A string is limited by the memory limit alone, and the nesting depth by the
+parser.
+
+Built in M3.2 as described here, apart from the defaults in the table: until M3.20 gives every limit
+a finite default (ADR-0030), `Options::default()` sets no memory or instruction limit, and sources
+of up to 16 MB. `lunaferra::Limits`, which re-exports `lunaferra_vm::Limits`, holds the memory limit
+in bytes, the instruction limit, and the source size; `Options::limits` sets them when a state is
+made, and `Lua::set_limits` between calls ([`lunaferra.md`](lunaferra.md)). The memory limit is
+checked before each allocation, against the charges of [`memory.md`](memory.md#charges-and-growth),
+so the count never passes it. The instruction limit counts each instruction the interpreter runs,
+and each work unit that a table, the intern table, or an operator on lists, tuples, and sets counts.
+An operator that knows its work before it starts, such as `[0] * n`, takes all its units at once, so
+it stops before it allocates. The library functions that count work units land with their libraries:
+`string.rep` and the pattern functions in M3.3, `string.format` and f-string fields with a format
+spec in M3.4, and `table.concat` in M3.6.
+
 ### When a limit is reached
 
 Before the memory limit stops a script, the VM runs the loop collector once, so garbage loops
@@ -107,11 +128,19 @@ never cause a limit error. The VM then stops the script and returns `Error::Limi
 naming the limit. `pcall` and `xpcall` don't catch it, so a script can't catch the error and keep
 going.
 
-- When a limit stops a call while it runs the finalizers that one of its collections queued, the
-  rest wait for the next collection ([`memory.md`](memory.md#finalizers)).
-- Other pending finalizers and `<close>` variables still need to run. M3.2 decides, before work
-  starts, whether they run with a small reserve of instructions or are skipped, and under what
-  limit the finalizers that run when a state is dropped run.
+No Lua code runs in a call after a limit stops it (ADR-0059):
+
+- The blocks the call leaves don't call their `<close>` variables' `__close`, and `xpcall`'s
+  message handler doesn't run for the limit's error. The values the call held are released.
+- The finalizers that wait when a limit stops a call, those that releasing its values queues, and
+  the rest of a stopped collection's are held, in their order, for the next collection: the next
+  `Lua::collect`, `collectgarbage`, or collection the schedule or the memory limit runs. It runs
+  them first, before its own, and no other call's safe point runs them
+  ([`memory.md`](memory.md#finalizers)).
+- Dropping a state runs the held finalizers, the waiting ones, and those of every object still
+  marked as one call under the limits set last. When a limit stops them, its error goes to the
+  warning sink as `error in __gc (` and its message and `)`, as a finalizer's error does, and the
+  rest are skipped. Every object is still freed.
 
 After a limit error, the host may call into the state again, with the same limits or others.
 
@@ -169,3 +198,18 @@ is.
 - Invariant 10: in a `SAFE` state, a module requires a private module of a dependency, a package
   its manifest doesn't list, and a module after changing `package.loaded`, and each fails or
   changes nothing (M14.5).
+
+Built in M3.2 for invariants 2, 3, and 8, apart from the patterns, which M3.3 builds, and a
+coroutine that a script resumes, which waits for M3.8's `coroutine` library. For each of the
+memory and instruction limits, `hostile_sandbox.rs` finds the least limit that a piece of work runs
+within, by bisection, in a plain call, inside `pcall`, inside `xpcall` with `print` as its message
+handler, and inside a `__tostring` metamethod. The host calls `pcall`, `xpcall`, and `tostring`
+itself, so the only Lua code the call runs is the work's, and one unit less stops it inside them.
+It stops endless loops, recursion, a doubling string, and growing tables in each context, keys
+crafted to collide under a known seed, and a list repeated past the limit before it is made. Every
+allocation of scripts that make tables, closures, cells, strings, IDs, lists, tuples, sets, and
+frames stops at the memory limit under 1,024 limits in a row. It also checks the source size
+through `Lua::load` and `load`, a reader that never ends, the memory of reading a source, a
+finalizer that counts against the call it runs in, and the warning of a dropped state whose
+finalizers a limit stops. `crates/vm/tests/coroutines.rs` checks both limits one unit past a
+coroutine that the host resumes, and limits inside a coroutine inside protected calls.

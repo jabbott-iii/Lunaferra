@@ -100,7 +100,11 @@ parameter names, and installs that description in any number of states. Each Rus
 converts to or from a Lua value has a Lunaferra type, such as `list<integer>` for a `Vec<i64>`, so
 the `Api` reads each function's parameter and result types from its Rust signature. The host reads
 and writes the globals and the registry, sets the loop collector's schedule, and runs a collection
-when it chooses. The compiler's crate
+when it chooses. A host also sets a state's limits: the bytes it may hold, the instructions each
+call may run, counting the work inside table and collection operations, and the longest source it
+reads. A script that passes the memory or instruction limit stops with an error that no `pcall`
+catches. The memory limit runs one loop collection first, so garbage in loops alone never stops a
+script. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -129,9 +133,8 @@ the embedding API, twice, compares what each prints with its twin's recorded out
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.2 in the [roadmap](docs/roadmap.md): a state's limits on memory, instructions,
-call depth, string size, and source size, set in `Options` and enforced, with the memory of reading
-a source counted against the memory limit.
+The next task is M3.25 in the [roadmap](docs/roadmap.md): a fuzz target that runs generated
+programs under the memory and instruction limits.
 
 ## What is planned
 

@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use lunaferra_stdlib::open_base;
-use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Vm};
+use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Limits, Vm};
 
 use crate::api;
 use crate::error::{Fault, bare};
@@ -24,15 +24,19 @@ const ID_SIZE: usize = 60;
 
 /// The options a state is made with.
 ///
-/// More will come, such as the libraries and the limits (M3.2), so a host starts from
+/// More will come, such as the libraries a host grants (M3.13), so a host starts from
 /// [`Options::default`] and changes what it needs:
 ///
 /// ```
-/// use lunaferra::{Gc, Options};
+/// use lunaferra::{Gc, Limits, Options};
 ///
-/// let options = Options::default().hash_seed(7).gc(Gc { pause: 200, automatic: true });
+/// let options = Options::default()
+///     .hash_seed(7)
+///     .gc(Gc { pause: 200, automatic: true })
+///     .limits(Limits::default().memory(1 << 20).instructions(1_000_000));
 /// assert_eq!(options.hash_seed, Some(7));
 /// assert_eq!(options.gc.pause, 200);
+/// assert_eq!(options.limits.memory, Some(1 << 20));
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -45,6 +49,9 @@ pub struct Options {
     pub hash_seed: Option<u64>,
     /// The loop collector's schedule.
     pub gc: Gc,
+    /// The limits the state's scripts run under: none on memory and instructions by default, and
+    /// sources of up to 16 MB, until M3.20 gives every limit a finite default (ADR-0030).
+    pub limits: Limits,
 }
 
 impl Options {
@@ -61,6 +68,12 @@ impl Options {
     #[must_use]
     pub const fn gc(self, gc: Gc) -> Self {
         Self { gc, ..self }
+    }
+
+    /// Returns these options with `limits` as the state's limits.
+    #[must_use]
+    pub const fn limits(self, limits: Limits) -> Self {
+        Self { limits, ..self }
     }
 }
 
@@ -111,8 +124,9 @@ pub struct Lua {
 }
 
 impl Lua {
-    /// Returns a new state with the base library, whose hash seed and loop collector's schedule
-    /// `options` fix.
+    /// Returns a new state with the base library, whose hash seed, loop collector's schedule, and
+    /// limits `options` fix. The limits hold from the end of this call on: the base library is made
+    /// first, and counts toward the memory limit.
     ///
     /// # Errors
     ///
@@ -126,12 +140,44 @@ impl Lua {
                 let heap = vm.heap_mut();
                 heap.set_collector_param(CollectorParam::Pause, options.gc.pause);
                 heap.set_automatic(options.gc.automatic);
+                heap.set_limits(options.limits);
                 Self {
                     vm,
                     shared: Shared::new(),
                 }
             })
             .map_err(bare)
+    }
+
+    /// Sets the limits the state's scripts run under, in place of those set before, from the next
+    /// call on (ADR-0021: instructions are limited per call). A memory limit below the bytes the
+    /// state holds refuses every allocation until enough are freed.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Limit, Limits, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// lua.set_limits(Limits::default().instructions(1000));
+    /// // `pcall` can't catch a limit's error.
+    /// let looped = lua.load("pcall(function() while true do end end)").exec();
+    /// assert_eq!(looped, Err(Error::Limit(Limit::Instructions(1000))));
+    /// // The next call counts from 0 again. The loop stops before its end, as Python's `range` does,
+    /// // so it adds 0 to 9.
+    /// let sum: i64 = lua.load("local s = 0 for i = 0, 10 do s = s + i end return s").eval()?;
+    /// assert_eq!(sum, 45);
+    /// assert_eq!(lua.limits().instructions, Some(1000));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.vm.heap_mut().set_limits(limits);
+    }
+
+    /// Returns the limits the state's scripts run under.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.vm.heap().limits()
     }
 
     /// Sends what `print` writes to `sink`, in place of the sink set before, in the pieces `print`
@@ -180,7 +226,8 @@ impl Lua {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     ///
     /// ```
     /// use lunaferra::{Error, Lua, Options};
@@ -206,7 +253,8 @@ impl Lua {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     pub fn registry(&mut self) -> Result<Table, Error> {
         enter(&self.shared, &mut self.vm, |shared, vm| {
             vm.registry()
@@ -219,7 +267,8 @@ impl Lua {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     pub fn create_table(&mut self) -> Result<Table, Error> {
         create_table(self)
     }
@@ -244,7 +293,8 @@ impl Lua {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     ///
     /// ```
     /// use lunaferra::{Error, Lua, Options};
@@ -273,7 +323,8 @@ impl Lua {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     pub fn create_userdata<T: UserData>(&mut self, value: T) -> Result<UserDataRef, Error> {
         userdata::create(self, value)
     }
@@ -287,7 +338,8 @@ impl Lua {
     ///
     /// Returns the first error an item gives, and leaves the items before it installed:
     /// [`Error::StateDropped`] or [`Error::WrongState`] for a constant that is a handle of another
-    /// state, and [`Error::Memory`] when the system refuses an allocation.
+    /// state, [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     ///
     /// ```
     /// use lunaferra::{Api, Error, Lua, Options};
@@ -315,7 +367,8 @@ impl Lua {
     /// # Errors
     ///
     /// Returns [`Error::StateDropped`] or [`Error::WrongState`] when `function` isn't of this
-    /// state, and [`Error::Memory`] when the system refuses an allocation.
+    /// state, [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     pub fn create_thread(&mut self, function: &Function) -> Result<Thread, Error> {
         enter(&self.shared, &mut self.vm, |shared, vm| {
             let heap = vm.heap_mut();
@@ -339,7 +392,8 @@ impl Lua {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when a
+    /// limit stops a finalizer, after which the finalizers left wait for the next collection.
     ///
     /// ```
     /// use lunaferra::{Error, Lua, Options, Table};
@@ -430,8 +484,10 @@ impl<'lua> Chunk<'lua> {
     ///
     /// Returns [`Error::Syntax`] when the chunk doesn't compile, [`Error::Runtime`] for an error
     /// it raised that nothing caught, [`Error::StateDropped`] or [`Error::WrongState`] when an
-    /// argument isn't of the chunk's state, and [`Error::Memory`] when the system refuses an
-    /// allocation.
+    /// argument isn't of the chunk's state, [`Error::Memory`] when the system refuses an
+    /// allocation, and [`Error::Limit`] when a limit of the state's stops the chunk, or reading it
+    /// would pass the memory limit. A source longer than the state's source length is an
+    /// [`Error::Syntax`].
     pub fn exec(self) -> Result<(), Error> {
         self.run(|_, heap, results| release_all(heap, results).map_err(Fault::Vm))
             .1
@@ -455,8 +511,9 @@ impl<'lua> Chunk<'lua> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Syntax`] when the chunk doesn't compile, and [`Error::Memory`] when the
-    /// system refuses an allocation.
+    /// Returns [`Error::Syntax`] when the chunk doesn't compile, [`Error::Memory`] when the system
+    /// refuses an allocation, and [`Error::Limit`] when reading the chunk, or the function made of
+    /// it, would pass the memory limit.
     ///
     /// ```
     /// use lunaferra::{Error, Function, Lua, Options};

@@ -282,8 +282,9 @@ impl Function {
     /// # Errors
     ///
     /// Returns [`Error::StateDropped`] or [`Error::WrongState`] when the function or an argument
-    /// isn't of `lua`'s state, the error that the call raised and nothing in it caught, and
-    /// [`Error::FromLua`] when `R` can't hold the results.
+    /// isn't of `lua`'s state, the error that the call raised and nothing in it caught,
+    /// [`Error::Limit`] when a limit of the state's stops it, and [`Error::FromLua`] when `R` can't
+    /// hold the results.
     ///
     /// ```
     /// use lunaferra::{Error, Function, Lua, Options};

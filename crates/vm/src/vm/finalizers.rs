@@ -1,7 +1,8 @@
 //! Finalizers: running the `__gc` metamethods of the tables and userdata queued for finalization,
 //! at the safe points of the memory spec, and when the state is dropped. It is a module of its own
 //! because a finalizer runs as a call of its own, apart from the instruction it follows, and turns
-//! its error into a warning instead of stopping the script.
+//! its error into a warning instead of stopping the script, unless a limit stopped it, which stops
+//! the call it runs in and holds the finalizers that wait for the next collection (ADR-0059).
 
 use super::metamethods::MAX_NESTED;
 use super::{Kind, Vm};
@@ -13,26 +14,41 @@ impl Vm {
     /// Runs every pending finalizer, in the order its object was queued, including those that the
     /// finalizers themselves queue, unless a finalizer is running already: then they wait for it to
     /// return, as PUC-Rio Lua 5.5.1 runs no finalizer inside another. The registers' top is kept,
-    /// so the instruction that follows sees what it would have seen.
-    pub(super) fn run_finalizers(&mut self) {
+    /// so the instruction that follows sees what it would have seen. Those held for the next
+    /// collection don't run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a limit that stopped a finalizer, [`Error::MemoryLimit`] or
+    /// [`Error::InstructionLimit`], after holding every finalizer that waits for the next
+    /// collection (ADR-0059).
+    pub(super) fn run_finalizers(&mut self) -> Result<(), Error> {
         if self.heap.finalizing {
-            return;
+            return Ok(());
         }
         self.heap.finalizing = true;
         let top = self.top;
-        while let Some(object) = self.heap.next_finalizer() {
-            self.finalize(object);
+        let mut ran = Ok(());
+        while ran.is_ok()
+            && let Some(object) = self.heap.next_finalizer()
+        {
+            ran = self.finalize(object);
+        }
+        if ran.is_err() {
+            self.heap.hold_finalizers();
         }
         self.top = top;
         self.heap.finalizing = false;
+        ran
     }
 
     /// Calls the `__gc` metamethod of `object`, which the queue held a counted reference to, as
     /// PUC-Rio's `GCTM` does: looked up now, and not called when it is `nil`. First the object, and
     /// what only it and the other objects waiting for their finalizers reach, leave every table of
     /// weak values, as §2.5.4 of the Lua 5.5 manual says. An error stops the finalizer and becomes
-    /// the warning `error in __gc (` and its message and `)`.
-    fn finalize(&mut self, object: Value) {
+    /// the warning `error in __gc (` and its message and `)`, apart from a limit's, which is
+    /// returned.
+    fn finalize(&mut self, object: Value) -> Result<(), Error> {
         let (func, frames, nested) = (self.stack.len(), self.frames.len(), self.nested);
         let left = self.heap.leave_weak_values(object);
         let ran = left
@@ -63,10 +79,14 @@ impl Vm {
                             .try_for_each(|result| self.heap.release(result))
                     })
             });
+        self.nested = nested;
         if let Err(error) = ran {
             // The error is the finalizer's to report, as a warning; unwinding its frames releases
             // what they held, and its own errors would come from the same broken state.
             let _ = self.unwind(func, frames);
+            if error.is_limit() {
+                return Err(error);
+            }
             let error = match error {
                 // A `__gc` that can't be called: PUC-Rio's `funcnamefromcall` names it as a
                 // finalizer's metamethod.
@@ -87,17 +107,26 @@ impl Vm {
             let _ = self.discard(error);
             self.warn(&[&b"error in __gc ("[..], &message, b")"].concat());
         }
-        self.nested = nested;
+        Ok(())
     }
 }
 
 impl Drop for Vm {
-    /// Runs the finalizers that wait, then those of every table still marked for finalization, in
-    /// the reverse of the order they were marked, as `lua_close` does, before the heap frees what
-    /// is left. Their errors become warnings, which reach the sink the host set.
+    /// Runs the finalizers that wait, those held for the next collection first, then those of every
+    /// table and userdata still marked for finalization, in the reverse of the order they were
+    /// marked, as `lua_close` does, before the heap frees what is left. They run as one call from
+    /// the host, under the state's limits (ADR-0059). Their errors become warnings, which reach the
+    /// sink the host set; a limit's becomes the warning `error in __gc (` and its message and `)`,
+    /// and the finalizers left don't run.
     fn drop(&mut self) {
-        self.run_finalizers();
-        self.heap.queue_marked();
-        self.run_finalizers();
+        self.heap.start_budget();
+        self.heap.release_finalizers();
+        let ran = self.run_finalizers().and_then(|()| {
+            self.heap.queue_marked();
+            self.run_finalizers()
+        });
+        if let Err(error) = ran {
+            self.warn(&[&b"error in __gc ("[..], error.to_string().as_bytes(), b")"].concat());
+        }
     }
 }

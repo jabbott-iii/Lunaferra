@@ -4,15 +4,17 @@
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base
 //! library each state gets, and hosts reach the rest of Lunaferra only through it. M2.14 in the
 //! [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust functions, and the
-//! errors with their kinds, M3.26 userdata, and M3.21 the host's API described once. Later tasks
-//! add the limits and libraries a host grants (M3.2, M3.13), host functions that yield (M3.22),
-//! and the declaration file an [`Api`] writes (M6.12).
+//! errors with their kinds, M3.26 userdata, M3.21 the host's API described once, and M3.2 the
+//! limits a host sets. Later tasks add the libraries a host grants (M3.13), finite limits by
+//! default (M3.20), host functions that yield (M3.22), and the declaration file an [`Api`] writes
+//! (M6.12).
 //!
 //! # The parts
 //!
-//! - [`Lua`] is a state, made with [`Options`], which fix its hash seed and its loop collector's
-//!   [`Gc`] schedule. Its output sink takes what `print` writes, and its warning sink each
-//!   warning. [`Lua::collect`] runs the loop collector at a point the host chooses.
+//! - [`Lua`] is a state, made with [`Options`], which fix its hash seed, its loop collector's
+//!   [`Gc`] schedule, and its [`Limits`], which [`Lua::set_limits`] changes between calls. Its
+//!   output sink takes what `print` writes, and its warning sink each warning. [`Lua::collect`]
+//!   runs the loop collector at a point the host chooses.
 //! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names,
 //!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or
 //!   [`Chunk::into_function`] runs or compiles.
@@ -98,9 +100,12 @@
 //! - A handle that a Rust function's closure or a userdata's Rust value holds is a reference that
 //!   the loop collector can't see, so a loop through it lives until the state is dropped. A
 //!   userdata keeps the Lua values it needs in its user values instead, which the collector sees.
-//! - No limit on memory or instructions exists yet (M3.2), so a script that loops forever or
-//!   allocates without end isn't stopped: run only trusted scripts until then. A source is read
-//!   with the parser's default limits: 16 MB of text and 197 levels of nesting.
+//! - A state's [`Limits`] bound the memory it holds and the instructions each call from the host
+//!   runs, and stop a script that passes one with [`Error::Limit`], which no `pcall` in the script
+//!   catches (ADR-0014: the VM is the sandbox). [`Options::default`] sets neither limit until
+//!   M3.20 gives them finite defaults (ADR-0030), so a host that runs scripts it didn't write sets
+//!   them. A source is read with at most 16 MB of text, which the limits change, and 197 levels
+//!   of nesting.
 //! - Every message that Lunaferra shares with Lua 5.5 has PUC-Rio Lua 5.5.1's wording, and no
 //!   output holds a memory address: a table prints as `table: #1`, by its object ID (ADR-0019).
 //!
@@ -120,11 +125,11 @@ mod userdata;
 mod value;
 
 pub use api::{Api, Item, ItemKind, Signature};
-pub use error::{Error, Location, RuntimeError};
+pub use error::{Error, Limit, Location, RuntimeError};
 pub use handle::{Function, List, Set, Table, Thread, Tuple};
 pub use lua::{Chunk, Gc, Lua, Options};
 pub use lunaferra_vm::Error as ErrorKind;
-pub use lunaferra_vm::{Collectable, Collection};
+pub use lunaferra_vm::{Collectable, Collection, Limits};
 pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
 pub use state::{Context, State};
 pub use type_info::{Type, TypeInfo, TypeInfoMulti, Types};

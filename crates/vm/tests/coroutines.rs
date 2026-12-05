@@ -1187,3 +1187,134 @@ fn a_native_function_that_drops_a_plain_call_s_error_goes_on() {
     // The error was dropped, so no protected call closed the variables.
     assert_eq!(logged(), Vec::<String>::new());
 }
+
+/// Returns the least limit above `low` and up to `high` at which `passes` holds, by bisection,
+/// after checking that it fails at `low` and holds at `high`.
+fn least(mut low: u64, mut high: u64, passes: impl Fn(u64) -> bool) -> u64 {
+    assert!(!passes(low), "the search starts where the coroutine fails");
+    assert!(passes(high), "the search ends where the coroutine runs");
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if passes(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+/// Makes a coroutine of `body` in a new state, then calls `resume` from the host under `limits`,
+/// so that the only Lua code the call runs is the coroutine's, and returns what `resume` returned,
+/// described, or the error that stopped it.
+fn resumed(body: &str, limits: lunaferra_vm::Limits) -> Result<Vec<String>, Error> {
+    let mut vm = state();
+    let thread =
+        values_in(&mut vm, &format!("return create(function() {body} end)")).expect("a coroutine");
+    let resume = global(&mut vm, "resume");
+    vm.heap_mut().set_limits(limits);
+    let results = vm.call(resume, &thread);
+    vm.heap_mut().set_limits(lunaferra_vm::Limits::default());
+    for value in thread.into_iter().chain([resume]) {
+        vm.heap_mut().release(value).expect("a release");
+    }
+    results.map(|values| described(&mut vm, values))
+}
+
+#[test]
+fn each_limit_stops_a_coroutine_one_unit_past_it_and_passes_its_resume() {
+    let body = "local t = {} for i = 0, 64 do t[i] = {i} end return true";
+    let ran = Ok(vec!["true".to_owned(), "true".to_owned()]);
+    let instructions = |limit| lunaferra_vm::Limits::default().instructions(limit);
+    let limit = least(0, 1 << 20, |limit| {
+        resumed(body, instructions(limit)) == ran
+    });
+    assert_eq!(
+        resumed(body, instructions(limit - 1)),
+        Err(Error::InstructionLimit { limit: limit - 1 })
+    );
+    let memory = |limit| lunaferra_vm::Limits::default().memory(limit);
+    let limit = least(0, 1 << 32, |limit| resumed(body, memory(limit)) == ran);
+    assert_eq!(
+        resumed(body, memory(limit - 1)),
+        Err(Error::MemoryLimit { limit: limit - 1 })
+    );
+}
+
+#[test]
+fn a_limit_reached_inside_a_coroutine_passes_every_resume_and_protected_call_around_it() {
+    for (source, limits, stop) in [
+        (
+            "local co = create(function() while true do end end) log('caught', resume(co))",
+            lunaferra_vm::Limits::default().instructions(10_000),
+            Error::InstructionLimit { limit: 10_000 },
+        ),
+        (
+            "local inner = create(function() pcall(function() while true do end end) end)\n\
+             local outer = create(function() log('caught', pcall(resume, inner)) end)\n\
+             log('caught', resume(outer))",
+            lunaferra_vm::Limits::default().instructions(10_000),
+            Error::InstructionLimit { limit: 10_000 },
+        ),
+        (
+            "local co = create(function() local t, i = {}, 0 while true do t[i] = {} i = i + 1 end end)\n\
+             log('caught', pcall(resume, co))",
+            lunaferra_vm::Limits::default().memory(256 * 1024),
+            Error::MemoryLimit { limit: 256 * 1024 },
+        ),
+    ] {
+        let mut vm = state();
+        let chunk = load(&mut vm, source);
+        vm.heap_mut().set_limits(limits);
+        assert_eq!(vm.call(chunk, &[]), Err(stop), "{source}");
+        vm.heap_mut().release(chunk).expect("a release");
+        assert_eq!(logged(), Vec::<String>::new(), "{source}");
+    }
+}
+
+#[test]
+fn a_coroutine_a_limit_stopped_is_dead() {
+    let mut vm = state();
+    let values = values_in(&mut vm, "return create(function() while true do end end)")
+        .expect("the chunk runs");
+    let [co] = values[..] else {
+        panic!("one result: {values:?}");
+    };
+    let (resume, status) = (global(&mut vm, "resume"), global(&mut vm, "status"));
+    vm.heap_mut()
+        .set_limits(lunaferra_vm::Limits::default().instructions(1000));
+    assert_eq!(
+        vm.call(resume, &[co]),
+        Err(Error::InstructionLimit { limit: 1000 })
+    );
+    vm.heap_mut().set_limits(lunaferra_vm::Limits::default());
+    let dead = vm.call(status, &[co]).expect("a status");
+    assert_eq!(described(&mut vm, dead), ["dead"]);
+    let refused = vm.call(resume, &[co]).expect("a refused resume");
+    assert_eq!(
+        described(&mut vm, refused),
+        ["false", "cannot resume dead coroutine"]
+    );
+    for value in [co, resume, status] {
+        vm.heap_mut().release(value).expect("a release");
+    }
+}
+
+#[test]
+fn every_thread_a_growing_script_makes_stops_at_the_memory_limit() {
+    let source = "local all, i = {}, 0 while true do all[i] = create(function() end) i = i + 1 end";
+    for extra in 0..1024 {
+        let mut vm = state();
+        let chunk = load(&mut vm, source);
+        vm.collect().expect("a collection");
+        let limit = vm.heap().bytes() + extra;
+        vm.heap_mut()
+            .set_limits(lunaferra_vm::Limits::default().memory(limit));
+        assert_eq!(
+            vm.call(chunk, &[]),
+            Err(Error::MemoryLimit { limit }),
+            "{extra} bytes more"
+        );
+        vm.heap_mut().release(chunk).expect("a release");
+    }
+}

@@ -217,8 +217,8 @@ The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9)
   that each upvalue has a name and each child's upvalues come from its parent, that each word has
   a line and a span inside the input, and that each compile error's span lies inside it. Last, it
   checks that `Vm::load_text` gives a function for each input that compiles and a syntax error for
-  any other. M3.25 will add the `interpreter` target, which runs the code under memory and
-  instruction limits, once M3.2 builds the limits.
+  any other. M3.25 will add the `interpreter` target, which runs the code under the memory and
+  instruction limits that M3.2 built.
 
 At the first input that fails, the fuzzer stops and shrinks the input. It runs each smaller
 candidate in a child process of its own: it deletes runs of bytes and lowers each byte toward 0,

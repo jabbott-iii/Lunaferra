@@ -117,6 +117,11 @@ impl Stack {
         }
     }
 
+    /// Returns the bytes an empty stack's capacity counts once it first grows.
+    pub(crate) fn first_charge() -> u64 {
+        meter::charge(meter::grown(0, MAX_SLOTS).unwrap_or(0), SLOT_CHARGE)
+    }
+
     /// Returns the bytes the stack's capacity counts: 16 for each slot.
     pub(crate) fn charge(&self) -> u64 {
         meter::charge(self.slots.capacity(), SLOT_CHARGE)
@@ -144,10 +149,11 @@ impl Stack {
     /// # Errors
     ///
     /// Returns [`Error::StackOverflow`] or [`Error::OutOfMemory`] as [`Stack::ensure`] does, and
+    /// [`Error::MemoryLimit`] when growing would pass the memory limit after a loop collection, and
     /// releases `value` then.
     pub(crate) fn push(&mut self, value: Value, heap: &mut Heap) -> Result<(), Error> {
         let len = self.slots.len();
-        match self.ensure(len + 1, &mut heap.meter) {
+        match heap.with_room(|heap| self.ensure(len + 1, &mut heap.meter)) {
             Ok(()) => self.put(len, value, heap),
             Err(error) => heap.release(value).and(Err(error)),
         }

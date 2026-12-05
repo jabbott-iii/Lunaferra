@@ -113,13 +113,15 @@ impl Vm {
             .map_or(Ok(()), |handler| self.put(func, handler))
             .and_then(|()| self.suspend(frame))
             .and_then(|()| {
-                meter::reserve(
-                    &mut self.protections,
-                    len,
-                    MAX_SLOTS,
-                    PROTECTION_CHARGE,
-                    &mut self.heap.meter,
-                )
+                self.heap.with_room(|heap| {
+                    meter::reserve(
+                        &mut self.protections,
+                        len,
+                        MAX_SLOTS,
+                        PROTECTION_CHARGE,
+                        &mut heap.meter,
+                    )
+                })
             })
             .and_then(|()| {
                 self.protections.push(Protection {
@@ -149,25 +151,28 @@ impl Vm {
             return Ok(());
         }
         let len = self.frames.len() + 1;
-        meter::reserve(
-            &mut self.frames,
-            len,
-            MAX_SLOTS,
-            FRAME_CHARGE,
-            &mut self.heap.meter,
-        )
-        .map(|()| {
-            self.frames.push(*frame);
-            *frame = Frame::base();
-        })
+        self.heap
+            .with_room(|heap| {
+                meter::reserve(
+                    &mut self.frames,
+                    len,
+                    MAX_SLOTS,
+                    FRAME_CHARGE,
+                    &mut heap.meter,
+                )
+            })
+            .map(|()| {
+                self.frames.push(*frame);
+                *frame = Frame::base();
+            })
     }
 
     /// Handles `error`, raised while `frame` ran: the innermost protected call of the running
     /// thread that the innermost loop of the interpreter running in it started catches it, and the
     /// loop goes on as [`Vm::proceed`] says. In a coroutine that no such loop runs in, an error that
     /// no protected call catches ends the coroutine, and its resumer goes on. Returns the error when
-    /// no protected call of the loop catches it, or when it is an internal error, which no protected
-    /// call catches (ADR-0051).
+    /// no protected call of the loop catches it, or when it is an internal error or a limit's, which
+    /// no protected call catches (ADR-0051, ADR-0014).
     pub(super) fn catch(
         &mut self,
         frame: &mut Frame,
@@ -175,7 +180,7 @@ impl Vm {
     ) -> Result<Option<usize>, Error> {
         let mut error = self.describe(frame, error);
         loop {
-            if error.is_internal() {
+            if error.is_uncatchable() {
                 return Err(error);
             }
             let caught = self
@@ -359,13 +364,13 @@ impl Vm {
                 .map(|()| kept + 1),
             // The value is `nil`, which needs no release.
             Err(_) if !protection.erred => self
-                .stack
-                .ensure(func + 1, &mut self.heap.meter)
+                .heap
+                .with_room(|heap| self.stack.ensure(func + 1, &mut heap.meter))
                 .and_then(|()| self.put(func, Value::Boolean(true)))
                 .map(|()| 1),
             Err(value) => self
-                .stack
-                .ensure(func + 2, &mut self.heap.meter)
+                .heap
+                .with_room(|heap| self.stack.ensure(func + 2, &mut heap.meter))
                 .and_then(|()| self.put(func, Value::Boolean(false)))
                 .and_then(|()| self.put(func + 1, value))
                 .map(|()| 2),

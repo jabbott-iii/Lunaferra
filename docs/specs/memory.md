@@ -213,8 +213,11 @@ instruction limit ([`sandbox.md`](sandbox.md#limits); ADR-0021):
 - An object freed by counting is finalized at the next safe point of the call that freed it.
 - The objects one loop collection queues are finalized in the call that ran the collection,
   whether `Lua::collect`, `collectgarbage`, the schedule, or the run before a memory error started
-  it. If a limit stops that call first, the rest stay queued in their order and run at the start of
-  the next collection, before its own, and never at another call's safe point.
+  it.
+- When a limit stops a call, the finalizers still waiting, those that releasing the call's values
+  queues included, are held in their order for the next collection, which runs them first, before
+  its own. No other call's safe point runs them (ADR-0059: no Lua code runs after a limit stops a
+  call).
 
 Two more rules hold for every finalizer:
 
@@ -230,9 +233,8 @@ Two more rules hold for every finalizer:
 Built in M2.10 as described here, for objects freed by counting, and in M2.17 for the objects a
 loop collection queues, which wait for the next safe point of the call that ran the collection: the
 safe point after the instruction that called `collectgarbage`, or after the instruction whose safe
-point ran the schedule, or before `Vm::collect` returns. No instruction limit exists yet, so
-nothing stops a call between a collection and its finalizers; M3.2 keeps those a limit leaves for
-the next collection. The code settled what the design left open:
+point ran the schedule, or before `Vm::collect` returns; and in M3.2 for the finalizers a limit
+leaves. The code settled what the design left open:
 
 - **Marking.** `Heap::set_metatable` marks a table when the metatable's `__gc` isn't `nil` at that
   moment, unless the table is marked already or the state is being dropped, and since M3.26 a
@@ -248,6 +250,12 @@ the next collection. The code settled what the design left open:
   included, and a finalizer runs to its end before the next starts: finalizers never nest, as
   PUC-Rio runs none inside another. The interpreter keeps the top of the registers across them, so
   the instruction that follows sees the values the instruction before left.
+- **Held finalizers.** When a limit stops a call, the heap counts every entry of the queue as held.
+  Held entries stay at the front, and the safe points take only the entries behind them, so the
+  objects a later call queues still run at its safe points. `Heap::collect` and `Vm::collect` let
+  the held entries run again, first, and a limit that stops a finalizer holds the rest once more.
+  `Vm::collect` runs the queue before its collection and again after it, so the held finalizers run
+  before those the collection queues.
 - **A finalizer's call.** The finalizer is the object's `__gc` at that moment, as PUC-Rio's `GCTM`
   reads it: `nil` calls nothing, and any other value is called as `Vm::call` calls a value, through
   `__call` metamethods, with the object as its one argument. Its results are dropped. A finalizer
@@ -260,11 +268,12 @@ the next collection. The code settled what the design left open:
 - **Weak values first.** Before a finalizer runs, its object, the other objects waiting in the queue
   behind it, and every object that only those reach leave every table of weak values, as §2.5.4 of
   the manual says; they leave tables of weak keys only when they are freed (ADR-0049: §2.5.4 for
-  every finalized object). The VM finds what only they reach by the same trial deletion a
-  collection makes, with the queue's reference to each taken away, and the queue remembers which of
-  its objects have left, so a batch of finalizers takes one look. A state with no table of weak
-  values skips the look. The finalizers that run when the state is dropped take nothing out, as
-  `lua_close` takes nothing out.
+  every finalized object). The VM finds what only they reach by the same trial deletion a collection
+  makes, with the queue's reference to each taken away, and the queue remembers which of its objects
+  have left, so a batch of finalizers takes one look. Holding the queue forgets which have left, so
+  the held finalizers take a look of their own when they run. A state with no table of weak values
+  skips the look. The finalizers that run when the state is dropped take nothing out, as `lua_close`
+  takes nothing out.
 
 ### Recursion without a loop
 
@@ -347,7 +356,11 @@ settled what the design left open:
   list first drops the entries whose objects were freed, and grows by the memory spec's rule only
   when more than half of it is left. A collection takes the whole list and frees its memory. A
   weak table's store, which counts a weak part and gives the count back at once to check its handle,
-  records nothing.
+  records nothing. A list that can't grow, at the memory limit or when the system refuses the
+  allocation, records nothing, and the decrement still goes through: a decrement runs while counts
+  and references are apart, so it can't fail or run a collection. The next collection then takes
+  every live object that can be in a loop as a candidate, in the order of the table of arenas and
+  then by slot, so it misses no loop (M3.2).
 - **The table of trial counts.** Each visited object gets an entry: its count, less one for each
   reference from a visited object, and its state. Its `collector` field names the entry while the
   collection runs, so finding an object's entry takes no search, and a collection's working lists
@@ -378,18 +391,23 @@ The collector runs only at safe points, and only in these cases:
 - **On request:** when a script calls `collectgarbage()` or `collectgarbage("step")`, or the host
   calls `Lua::collect`.
 - **Before a memory error:** when an allocation would fail or pass the host's limit, the VM runs
-  one collection first, inside the allocation. Every value the running instruction holds is
-  counted, so none is freed; the finalizers this collection queues wait for the next safe point.
+  one collection first, inside the allocation, and tries the allocation once more. Every value the
+  running instruction holds is counted, so none is freed; the finalizers this collection queues
+  wait for the next safe point. No collection runs while a finalizer does, so an allocation in a
+  finalizer that the limit refuses fails at once.
 
 `collectgarbage("stop")` turns off the runs by allocation count, and `collectgarbage("restart")`
 turns them back on. A collection with no candidates frees nothing.
 
-Built in M2.17 for the first two cases; M3.2 builds the run before a memory error. The meter keeps
-the total of every charge since the heap was made, refunds left out, and the schedule compares it
-with the total and the bytes in use when the last collection ended. A new `Vm` starts the schedule
-from the bytes it counts once it has made its table of globals, and the interpreter checks it after
-each instruction, before it runs the finalizers that wait, so a scheduled collection's finalizers
-run at the same safe point. No scheduled collection runs while a finalizer does.
+Built in M2.17 for the first two cases, and in M3.2 for the run before a memory error: each
+allocation that can be tried again whole, such as a string, a table, or a store in a table, runs
+inside `Heap::with_room`, and an allocation that hands over counted references, such as a closure
+taking its cells, makes room for its bytes with `Heap::make_room` before it takes them. The meter
+keeps the total of every charge since the heap was made, refunds left out, and the schedule compares
+it with the total and the bytes in use when the last collection ended. A new `Vm` starts the
+schedule from the bytes it counts once it has made its table of globals, and the interpreter checks
+it after each instruction, before it runs the finalizers that wait, so a scheduled collection's
+finalizers run at the same safe point. No scheduled collection runs while a finalizer does.
 `Heap::set_automatic`, `Heap::set_collector_param` with `CollectorParam::Pause`, and `Vm::collect`
 are the operations behind the first two cases, which M2.13's `collectgarbage` and M3.1's
 `lunaferra::Options` and `Lua::collect` give scripts and hosts.
@@ -507,6 +525,9 @@ and every buffer.
 - An object's charge is `Object::CHARGE`, a fixed number of bytes for its kind, the same on every
   target. `Arena::insert` charges it, and the freeing loop refunds it when it takes the object from
   its dying list, so a dying object counts until then.
+- Every allocation admits its charge before it allocates, and `Meter::admit` refuses a charge that
+  would pass the host's memory limit, so the count never passes the limit, and a refused
+  allocation leaves the heap as it was (M3.2).
 - `Arena::new` checks at compile time that a kind's charge is no smaller than
   `size_of::<Slot<T>>()`, the slot that holds an object of that kind, on the target being built. A
   kind whose charge is too small doesn't build.
@@ -601,8 +622,11 @@ frees every value left.
 Built in M2.10 as `Drop` for `lunaferra_vm::Vm`: a marked object that something still holds is
 queued with a counted reference of its own, and no `setmetatable` marks an object from then on, as
 PUC-Rio's `GCSTPCLS` stops it. A finalizer's warning still reaches the state's warning sink. A
-`Heap` dropped alone runs no finalizer, because only the interpreter calls Lua code. M3.2 decides
-under what limit these finalizers run.
+`Heap` dropped alone runs no finalizer, because only the interpreter calls Lua code. Since M3.2,
+the finalizers run as one call from the host under the state's limits (ADR-0059): the held ones
+first, then the waiting ones, then those of the marked objects, against one instruction budget.
+When a limit stops them, its error becomes the warning `error in __gc (` and its message and `)`,
+and the rest don't run; the arenas still free every object.
 
 ## Invariants
 
@@ -667,7 +691,13 @@ under what limit these finalizers run.
   10,000,000 tables would take about 3 GB of memory while it is built, where each link of the chain
   above is an object of 32 bytes, a sixth of a table with its array part.
 - Invariant 7: hostile-input tests allocate past limits of 0 bytes, 1 byte, and 1 MB, with and
-  without garbage loops the emergency collection can free.
+  without garbage loops the emergency collection can free. Built in M3.2:
+  `crates/lunaferra/tests/hostile_sandbox.rs` runs scripts that allocate each kind of object
+  without end under every limit from the bytes the state holds to 1,023 bytes more, finds the least
+  limit a script runs within and checks that one byte less stops it, and runs 10,000 garbage loops
+  within a limit of 64 KiB more than the state holds, which keeping them passes.
+  `crates/vm/tests/coroutines.rs` does the same for threads, and `crates/vm/tests/collector.rs`
+  checks that a candidate the full list has no room for is still freed.
 - Invariant 8: the conformance runner records the collection log of each script twice with a fixed
   seed, and once with the JIT forced on, and compares them; the `differential` fuzz target does the
   same on generated programs (M5.8). Built in M2.14 without the JIT's run, which M5 adds:
@@ -699,4 +729,5 @@ under what limit these finalizers run.
   `crates/vm/src/userdata.rs` a user value's.
 - Invariant 15: `crates/lunaferra/tests/hostile_sandbox.rs` stops a collection at its instruction
   limit partway through its finalizers, and checks where the rest run
-  ([`sandbox.md`](sandbox.md#tests)).
+  ([`sandbox.md`](sandbox.md#tests)). Built in M3.2, with a dropped state whose finalizers a limit
+  stops, and finalizers that count against the call they run in.

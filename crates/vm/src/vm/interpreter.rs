@@ -13,7 +13,7 @@ use super::metamethods::{Callee, Then, is_number};
 use super::native::Request;
 use super::{FRAME_CHARGE, Flow, Frame, Kind, Thread, Vm, for_loop, operators};
 use crate::collection;
-use crate::function::Cell;
+use crate::function::{Cell, closure_charge};
 use crate::meta::Event;
 use crate::meter;
 use crate::number::{self, Arithmetic, Bitwise};
@@ -94,7 +94,8 @@ impl Vm {
     /// started the loop returns, and returns the number of results it left at its function's slot.
     /// An error goes to the innermost protected call that [`Vm::catch`] finds, and stops the loop
     /// when none catches it. After each instruction, a safe point, a loop collection runs when the
-    /// schedule by allocation count calls for one, and then the finalizers that wait run.
+    /// schedule by allocation count calls for one, and then the finalizers that wait run; a limit
+    /// that stops one of them stops the loop.
     pub(super) fn execute(&mut self, mut frame: Frame) -> Result<usize, Error> {
         loop {
             let stepped = self
@@ -108,7 +109,7 @@ impl Vm {
                 return Ok(results);
             }
             if self.heap.has_finalizers() {
-                self.run_finalizers();
+                self.run_finalizers()?;
             }
         }
     }
@@ -125,7 +126,7 @@ impl Vm {
     /// Runs the running frame's next instruction. Returns the number of results when it returned
     /// from the frame the host called.
     fn step(&mut self, frame: &mut Frame) -> Result<Option<usize>, Error> {
-        self.heap.collector.instructions = self.heap.collector.instructions.saturating_add(1);
+        self.heap.count_instruction()?;
         let instruction = self.fetch(frame)?;
         match instruction {
             Instruction::Move { dst, src } => self
@@ -811,13 +812,15 @@ impl Vm {
             .and_then(|(callee, count)| match callee {
                 Callee::Lua(closure) => {
                     let reserved = if suspends {
-                        meter::reserve(
-                            &mut self.frames,
-                            frames,
-                            MAX_SLOTS,
-                            FRAME_CHARGE,
-                            &mut self.heap.meter,
-                        )
+                        self.heap.with_room(|heap| {
+                            meter::reserve(
+                                &mut self.frames,
+                                frames,
+                                MAX_SLOTS,
+                                FRAME_CHARGE,
+                                &mut heap.meter,
+                            )
+                        })
                     } else {
                         Ok(())
                     };
@@ -933,8 +936,8 @@ impl Vm {
     fn open_results(&mut self, start: usize, count: usize, results: u8) -> Result<usize, Error> {
         match results {
             0 => self
-                .stack
-                .ensure(start + count, &mut self.heap.meter)
+                .heap
+                .with_room(|heap| self.stack.ensure(start + count, &mut heap.meter))
                 .map(|()| {
                     self.top = start + count;
                     count
@@ -1183,7 +1186,11 @@ impl Vm {
             .prototypes
             .get_mut(child)
             .map(|proto| proto.upvalues = descriptions);
-        match made.and(restored) {
+        // The closure's room comes before it takes the cells over, so that a refusal releases them.
+        let room = made
+            .and(restored)
+            .and_then(|()| self.heap.make_room(closure_charge(cells.len())));
+        match room {
             Ok(()) => self
                 .heap
                 .prototypes

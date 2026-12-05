@@ -34,6 +34,12 @@ pub enum Error {
     /// The system refused an allocation: PUC-Rio Lua 5.5.1's `not enough memory`, which a script's
     /// `pcall` catches, but which reaches the host as this error, not as a runtime error.
     Memory,
+    /// A limit of the state's [`Limits`](crate::Limits) stopped the script, as [`Limit`] names it.
+    /// No protected call, coroutine, or finalizer in the script catches it, and no message handler
+    /// or `__close` runs for it (ADR-0014: the VM is the sandbox; ADR-0059). The state is ready for
+    /// another call afterward. A Rust function that gets one from a call it makes returns it, so
+    /// that it stops the script that called the function too.
+    Limit(Limit),
     /// An error that only a bug in Lunaferra, or code that breaks the bytecode's rules, raises,
     /// such as a handle to an object that was freed. No protected call catches it. `Display`
     /// writes the VM's message, such as
@@ -167,6 +173,7 @@ impl fmt::Display for Error {
             Self::Syntax(message) => f.write_str(&String::from_utf8_lossy(message)),
             Self::Runtime(error) => f.write_str(&String::from_utf8_lossy(&error.message)),
             Self::Memory => f.write_str("not enough memory"),
+            Self::Limit(limit) => write!(f, "{limit}"),
             // The VM's message for an internal error starts with `internal error:` already.
             Self::Internal(kind) => write!(f, "{kind}"),
             Self::FromLua { from, to } => write!(f, "can't convert a {from} value to {to}"),
@@ -183,6 +190,36 @@ impl std::error::Error for Error {
             Self::Internal(kind) => Some(kind),
             _ => None,
         }
+    }
+}
+
+/// A limit that stopped a script, with the value it was set to.
+///
+/// Its text is the VM's message, such as `memory limit of 1048576 bytes reached`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Limit {
+    /// The memory limit, in bytes: an allocation would have taken the bytes the state counts past
+    /// it, even after a loop collection.
+    Memory(u64),
+    /// The instruction limit of one call from the host: the call had run that many instructions
+    /// and work units, and the next would have passed it.
+    Instructions(u64),
+}
+
+impl Limit {
+    /// Returns the VM's error for the limit.
+    const fn kind(self) -> ErrorKind {
+        match self {
+            Self::Memory(limit) => ErrorKind::MemoryLimit { limit },
+            Self::Instructions(limit) => ErrorKind::InstructionLimit { limit },
+        }
+    }
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.kind())
     }
 }
 
@@ -227,12 +264,14 @@ pub(crate) fn convert(shared: &Rc<Shared>, heap: &mut Heap, error: ErrorKind) ->
 }
 
 /// Returns the VM's `error`, which holds no Lua value, as the API's error: a syntax error, not
-/// enough memory, an internal error, or else a runtime error with its message as its value, its
-/// location, and its hint.
+/// enough memory, a limit's error, an internal error, or else a runtime error with its message as
+/// its value, its location, and its hint.
 pub(crate) fn bare(error: ErrorKind) -> Error {
     match error.kind() {
         ErrorKind::Syntax(message) => Error::Syntax(message.to_vec()),
         ErrorKind::OutOfMemory => Error::Memory,
+        &ErrorKind::MemoryLimit { limit } => Error::Limit(Limit::Memory(limit)),
+        &ErrorKind::InstructionLimit { limit } => Error::Limit(Limit::Instructions(limit)),
         kind if kind.is_internal() => Error::Internal(error),
         _ => runtime(error),
     }
@@ -269,8 +308,8 @@ fn runtime(error: ErrorKind) -> Error {
 }
 
 /// Returns `error`, which a Rust function returned, as the error its caller gets: a runtime error
-/// as it was raised, with its kind, or its value again; not enough memory and an internal error as
-/// the VM's own; and any other error as the string of its message.
+/// as it was raised, with its kind, or its value again; not enough memory, a limit's error, and an
+/// internal error as the VM's own; and any other error as the string of its message.
 pub(crate) fn raise(shared: &Rc<Shared>, heap: &mut Heap, error: Error) -> ErrorKind {
     match error {
         Error::Runtime(error) => match *error {
@@ -287,6 +326,7 @@ pub(crate) fn raise(shared: &Rc<Shared>, heap: &mut Heap, error: Error) -> Error
             ),
         },
         Error::Memory => ErrorKind::OutOfMemory,
+        Error::Limit(limit) => limit.kind(),
         Error::Internal(kind) => kind,
         other => heap
             .create_string(other.to_string().as_bytes())

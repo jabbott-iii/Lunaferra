@@ -144,7 +144,10 @@ impl Vm {
         let result = self.stack.take(at);
         self.stack
             .truncate(at, &mut self.heap)
-            .and_then(|()| self.stack.ensure(frame.extent, &mut self.heap.meter))
+            .and_then(|()| {
+                self.heap
+                    .with_room(|heap| self.stack.ensure(frame.extent, &mut heap.meter))
+            })
             .and_then(|()| match finish {
                 Finish::Store(dst) => self.copy_to(slot(frame, dst), result),
                 Finish::Discard => Ok(()),
@@ -485,8 +488,8 @@ impl Vm {
     /// Moves the value in slot `func` and the `count` arguments after it up one slot, and puts
     /// `handler` in slot `func`, with a counted reference of its own.
     fn shift_in(&mut self, func: usize, count: usize, handler: Value) -> Result<(), Error> {
-        self.stack
-            .ensure(func + count + 2, &mut self.heap.meter)
+        self.heap
+            .with_room(|heap| self.stack.ensure(func + count + 2, &mut heap.meter))
             .and_then(|()| {
                 (func..=func + count).rev().try_for_each(|slot| {
                     let value = self.stack.take(slot);
@@ -516,14 +519,17 @@ impl Vm {
                         Err(Error::NonClosable(self.local_name(frame, register)))
                     } else {
                         let len = self.to_close.len() + 1;
-                        meter::reserve(
-                            &mut self.to_close,
-                            len,
-                            MAX_SLOTS,
-                            CLOSE_CHARGE,
-                            &mut self.heap.meter,
-                        )
-                        .map(|()| self.to_close.push(at))
+                        self.heap
+                            .with_room(|heap| {
+                                meter::reserve(
+                                    &mut self.to_close,
+                                    len,
+                                    MAX_SLOTS,
+                                    CLOSE_CHARGE,
+                                    &mut heap.meter,
+                                )
+                            })
+                            .map(|()| self.to_close.push(at))
                     }
                 }),
         }

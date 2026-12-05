@@ -246,6 +246,12 @@ impl Heap {
     /// # }
     /// ```
     pub fn set_metatable(&mut self, value: Value, metatable: Option<Handle>) -> Result<(), Error> {
+        self.with_room(|heap| heap.give_metatable(value, metatable))
+    }
+
+    /// Gives `value` the metatable `metatable`, as [`Heap::set_metatable`] does, without a loop
+    /// collection.
+    fn give_metatable(&mut self, value: Value, metatable: Option<Handle>) -> Result<(), Error> {
         let reference = metatable.map_or(Value::Nil, Value::Table);
         self.increment(reference).and_then(|()| {
             let set = match value {
@@ -281,8 +287,8 @@ impl Heap {
         });
         fields.and_then(|(mode, gc)| {
             // The list of weak tables gains the table when its mode becomes weak, and loses it
-            // when its mode becomes strong. Its room is made first, so that a refused allocation
-            // changes nothing.
+            // when its mode becomes strong. Its room, and the room for a mark, are made first, so
+            // that a refused allocation changes nothing.
             let listed = self
                 .tables
                 .get(table)
@@ -293,38 +299,60 @@ impl Heap {
             } else {
                 Ok(())
             };
-            room.and_then(|()| self.with_table(table, |table, cx, _| table.reweigh(mode, cx)))
-                .and_then(|(counted, uncounted)| {
-                    let mut changed = counted
-                        .into_iter()
-                        .try_for_each(|part| self.increment(part));
-                    let old = self.tables.get_mut(table).map(|table| {
-                        table.set_meta(metatable.map(|metatable| Meta {
-                            table: metatable,
-                            mode,
-                        }))
-                    });
-                    match (listed, weak) {
-                        (false, true) => self.list_weak(table),
-                        (true, false) => self.unlist_weak(table),
-                        (false, false) | (true, true) => {}
-                    }
-                    for part in uncounted {
-                        changed = changed.and(self.decrement(part));
-                    }
-                    let old = old.map(|old| old.map_or(Value::Nil, |old| Value::Table(old.table)));
-                    changed
-                        .and(old.and_then(|old| self.release(old)))
-                        .and(self.free_pending())
-                })
-                .and_then(|()| {
-                    if gc {
+            let marking = room.and_then(|()| {
+                if gc {
+                    self.mark_room(Marked::Table(table))
+                } else {
+                    Ok(false)
+                }
+            });
+            marking.and_then(|marking| {
+                self.reweigh(table, metatable, mode, listed).and_then(|()| {
+                    if marking {
                         self.mark(Marked::Table(table))
                     } else {
                         Ok(())
                     }
                 })
+            })
         })
+    }
+
+    /// Gives the table `table` the metatable `metatable` with the weak mode `mode`, counting and
+    /// uncounting the parts of its entries the change makes strong or weak, and putting it in the
+    /// list of weak tables or taking it out, as `listed` says it was.
+    fn reweigh(
+        &mut self,
+        table: Handle,
+        metatable: Option<Handle>,
+        mode: Mode,
+        listed: bool,
+    ) -> Result<(), Error> {
+        let weak = mode != Mode::Strong;
+        self.with_table(table, |table, cx, _| table.reweigh(mode, cx))
+            .and_then(|(counted, uncounted)| {
+                let mut changed = counted
+                    .into_iter()
+                    .try_for_each(|part| self.increment(part));
+                let old = self.tables.get_mut(table).map(|table| {
+                    table.set_meta(metatable.map(|metatable| Meta {
+                        table: metatable,
+                        mode,
+                    }))
+                });
+                match (listed, weak) {
+                    (false, true) => self.list_weak(table),
+                    (true, false) => self.unlist_weak(table),
+                    (false, false) | (true, true) => {}
+                }
+                for part in uncounted {
+                    changed = changed.and(self.decrement(part));
+                }
+                let old = old.map(|old| old.map_or(Value::Nil, |old| Value::Table(old.table)));
+                changed
+                    .and(old.and_then(|old| self.release(old)))
+                    .and(self.free_pending())
+            })
     }
 
     /// Returns whether the metatable `metatable` has a `__gc` field that isn't `nil`, which marks
@@ -381,17 +409,21 @@ impl Heap {
         match self.events[index] {
             Some(name) => Ok(name),
             None => self
-                .strings
-                .create(event.key(), self.key, &mut self.meter, &mut self.work)
+                .with_room(|heap| {
+                    heap.strings
+                        .create(event.key(), heap.key, &mut heap.meter, &mut heap.work)
+                })
                 .inspect(|&name| self.events[index] = Some(name)),
         }
     }
 
-    /// Marks `object` for finalization, unless it is already marked or the state is being
-    /// dropped, and keeps room in the queue of pending finalizers for it.
-    pub(crate) fn mark(&mut self, object: Marked) -> Result<(), Error> {
+    /// Makes room to mark `object` for finalization, in the list of marks and in the queue of
+    /// pending finalizers, which keeps room for every marked object, and returns whether it needs
+    /// a mark: not when it is marked already or the state is being dropped. The room comes before
+    /// the object changes, so that a refused allocation leaves it as it was.
+    pub(crate) fn mark_room(&mut self, object: Marked) -> Result<bool, Error> {
         if self.closing || self.mark_of(object).is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let queued = self.marked + self.finalizers.len() + 1;
         meter::reserve(
@@ -415,12 +447,16 @@ impl Heap {
                 &mut self.meter,
             )
         })
-        .and_then(|()| {
-            let position = u32::try_from(self.marks.len()).unwrap_or(u32::MAX);
-            self.set_mark(object, position).map(|()| {
-                self.marks.push(object);
-                self.marked += 1;
-            })
+        .map(|()| true)
+    }
+
+    /// Marks `object` for finalization, once [`Heap::mark_room`] made room for it and said it needs
+    /// a mark.
+    pub(crate) fn mark(&mut self, object: Marked) -> Result<(), Error> {
+        let position = u32::try_from(self.marks.len()).unwrap_or(u32::MAX);
+        self.set_mark(object, position).map(|()| {
+            self.marks.push(object);
+            self.marked += 1;
         })
     }
 
@@ -498,13 +534,14 @@ impl Heap {
     }
 
     /// Takes the object whose finalizer runs next from the queue of pending finalizers, with the
-    /// counted reference the queue held, or `None` when no finalizer waits.
+    /// counted reference the queue held, or `None` when no finalizer waits but those held for the
+    /// next collection.
     pub(crate) fn next_finalizer(&mut self) -> Option<Value> {
-        self.finalizers.pop_front()
+        self.finalizers.remove(self.held)
     }
 
-    /// Returns whether a finalizer waits to run.
+    /// Returns whether a finalizer waits to run, apart from those held for the next collection.
     pub(crate) fn has_finalizers(&self) -> bool {
-        !self.finalizers.is_empty()
+        self.finalizers.len() > self.held
     }
 }

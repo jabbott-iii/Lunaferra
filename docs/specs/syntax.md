@@ -411,8 +411,8 @@ state's memory limit). So 16 MB, the default source limit, takes at most 2.75 Gi
 at the end of a parse, when the tokens, the parser's own lists, and the events it returns are all
 held, or at the end of building the tree, when the tokens, the events, and the tree are. Since
 M3.24, reading counts this memory against `limits.memory`, as
-[the budget](#the-budget-for-the-memory-of-reading-a-source) describes, and M3.2 makes a state's
-memory limit pass what the state has left as that budget.
+[the budget](#the-budget-for-the-memory-of-reading-a-source) describes, and since M3.2 a state's
+memory limit passes what the state has left as that budget.
 
 Built in M1.11. Each entry of the lists takes, on a 64-bit target:
 
@@ -466,8 +466,9 @@ dense code and 237 for `f{}`.
 soon as a charge would pass it. They count by a fixed charge for each element of each list that
 reading fills, not by what the allocator returns, so the same source counts the same bytes on
 every target, as ADR-0021 (bytes counted alike on all targets) counts the heap. A state's memory
-limit can then refuse a `load` before the host allocates past it, which M3.2 does by passing the
-bytes the state has left. Built in M3.24 as described here.
+limit can then refuse a `load` before the host allocates past it, which `Vm::load_text` does
+since M3.2 by passing the bytes the state has left, and reports a refusal as the memory limit's
+error ([`vm.md`](vm.md#limits)). Built in M3.24 as described here.
 
 Each charge is the size of what it stands for on a 64-bit target, which unit tests check there, and
 the build fails on any target where a type is larger than its charge:

@@ -225,7 +225,8 @@ impl Context<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     pub fn create_table(&mut self) -> Result<Table, Error> {
         create_table(self)
     }
@@ -234,7 +235,8 @@ impl Context<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     pub fn create_function<A, R, F>(&mut self, function: F) -> Result<Function, Error>
     where
         A: FromLuaMulti,
@@ -248,7 +250,8 @@ impl Context<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
     pub fn create_userdata<T: UserData>(&mut self, value: T) -> Result<UserDataRef, Error> {
         userdata::create(self, value)
     }

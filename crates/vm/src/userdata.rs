@@ -90,9 +90,8 @@ impl Heap {
     pub fn create_userdata(&mut self, data: Rc<dyn Any>, user_values: u16) -> Result<Value, Error> {
         let len = usize::from(user_values);
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(len)
-            .map_err(Error::from)
+        self.make_room(Userdata::CHARGE.saturating_add(meter::charge(len, USER_VALUE_CHARGE)))
+            .and_then(|()| values.try_reserve_exact(len).map_err(Error::from))
             .and_then(|()| {
                 values.resize(len, Value::Nil);
                 let userdata = Userdata {
@@ -170,19 +169,22 @@ impl Heap {
         userdata: Handle,
         metatable: Option<Handle>,
     ) -> Result<(), Error> {
+        let object = crate::meta::Marked::Userdata(userdata);
+        // The room for a mark comes first, so that a refused allocation changes nothing.
         let gc = metatable.map_or(Ok(false), |metatable| self.has_gc(metatable));
-        gc.and_then(|gc| {
+        let marking = gc.and_then(|gc| {
+            if gc {
+                self.mark_room(object)
+            } else {
+                Ok(false)
+            }
+        });
+        marking.and_then(|marking| {
             self.userdata
                 .get_mut(userdata)
-                .map(|object| mem::replace(&mut object.metatable, metatable))
+                .map(|place| mem::replace(&mut place.metatable, metatable))
                 .and_then(|old| self.release(old.map_or(Value::Nil, Value::Table)))
-                .and_then(|()| {
-                    if gc {
-                        self.mark(crate::meta::Marked::Userdata(userdata))
-                    } else {
-                        Ok(())
-                    }
-                })
+                .and_then(|()| if marking { self.mark(object) } else { Ok(()) })
         })
     }
 }

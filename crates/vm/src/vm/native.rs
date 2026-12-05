@@ -178,14 +178,15 @@ impl NativeCall<'_> {
 
     /// Returns the Lua value of `error`, a counted reference that the native function owns, as a
     /// protected call catches it: an error value's own value, or the string of any other error's
-    /// message. An internal error, [`Error::StaleHandle`] or [`Error::InvalidCode`], is returned
-    /// as an error instead, since no protected call catches one.
+    /// message. An internal error, [`Error::StaleHandle`] or [`Error::InvalidCode`], or a limit's,
+    /// [`Error::MemoryLimit`] or [`Error::InstructionLimit`], is returned as an error instead, since
+    /// no protected call catches one ([`Error::is_uncatchable`]).
     ///
     /// # Errors
     ///
-    /// Returns `error` itself when it is an internal error.
+    /// Returns `error` itself when it is an internal error or a limit's.
     pub fn error_value(&mut self, error: Error) -> Result<Value, Error> {
-        if error.is_internal() {
+        if error.is_uncatchable() {
             Err(error)
         } else {
             Ok(self.vm.error_value(error))
@@ -537,13 +538,15 @@ impl Vm {
         let (kind, waiting) = if caller.kind == Kind::Base {
             (Kind::Host, Ok(()))
         } else {
-            let reserved = meter::reserve(
-                &mut self.frames,
-                frames + 1,
-                MAX_SLOTS,
-                FRAME_CHARGE,
-                &mut self.heap.meter,
-            );
+            let reserved = self.heap.with_room(|heap| {
+                meter::reserve(
+                    &mut self.frames,
+                    frames + 1,
+                    MAX_SLOTS,
+                    FRAME_CHARGE,
+                    &mut heap.meter,
+                )
+            });
             (Kind::Plain, reserved.map(|()| self.frames.push(*caller)))
         };
         self.nested += 1;

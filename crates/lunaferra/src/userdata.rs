@@ -536,7 +536,8 @@ impl UserDataRef {
     /// # Errors
     ///
     /// Returns [`Error::StateDropped`] or [`Error::WrongState`] when the userdata or the value
-    /// isn't of `lua`'s state, and [`Error::Memory`] when the system refuses an allocation.
+    /// isn't of `lua`'s state, [`Error::Memory`] when the system refuses an allocation, and
+    /// [`Error::Limit`] when one would pass the memory limit.
     pub fn set_user_value<S: State, V: IntoLua>(
         &self,
         lua: &mut S,

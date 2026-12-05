@@ -15,7 +15,7 @@ use crate::arena::Arena;
 use crate::meter::{self, Meter};
 use crate::number;
 use crate::string::Strings;
-use crate::table::{self, Context, KeyChange, Table};
+use crate::table::{self, Context, KeyChange, Sizes, Table};
 use crate::work::Work;
 use crate::{Arenas, Error, Handle, Heap, Object, Value};
 
@@ -46,6 +46,8 @@ pub(crate) struct Sequence {
     /// The tuple's depth once its hash is worked out: 1, plus the depth of its deepest element
     /// that is a tuple. 0 until a table or a set first needs the hash, and always for a list.
     depth: u8,
+    /// Whether the sequence is a tuple, for the collector, which names the objects it frees.
+    tuple: bool,
 }
 
 impl Object for Sequence {
@@ -55,6 +57,11 @@ impl Object for Sequence {
 }
 
 impl Sequence {
+    /// Returns whether the sequence is a tuple rather than a list.
+    pub(crate) const fn is_tuple(&self) -> bool {
+        self.tuple
+    }
+
     /// Returns the bytes the sequence's buffer counts: 16 for each slot of its capacity.
     pub(crate) fn parts_charge(&self) -> u64 {
         meter::charge(self.values.capacity(), ELEMENT_CHARGE)
@@ -247,9 +254,19 @@ impl Heap {
     /// # }
     /// ```
     pub fn create_list(&mut self, capacity: usize) -> Result<Value, Error> {
+        length(Some(capacity)).and_then(|capacity| {
+            self.with_room(|heap| heap.new_list(capacity))
+                .map(Value::List)
+        })
+    }
+
+    /// Returns the handle of a new, empty list with room for `capacity` values, at most 2^31, as
+    /// [`Heap::create_list`] makes it, without a loop collection.
+    fn new_list(&mut self, capacity: usize) -> Result<Handle, Error> {
         let mut values = Vec::new();
-        length(Some(capacity))
-            .and_then(|capacity| values.try_reserve_exact(capacity).map_err(Error::from))
+        self.meter
+            .admit(Sequence::CHARGE.saturating_add(meter::charge(capacity, ELEMENT_CHARGE)))
+            .and_then(|()| values.try_reserve_exact(capacity).map_err(Error::from))
             .and_then(|()| {
                 // The buffer holds no value yet, so an arena that refuses it leaves nothing counted.
                 let charge = meter::charge(values.capacity(), ELEMENT_CHARGE);
@@ -260,7 +277,6 @@ impl Heap {
                 self.sequences
                     .insert(sequence, &mut self.meter)
                     .inspect(|_| self.meter.charge(charge))
-                    .map(Value::List)
             })
     }
 
@@ -280,7 +296,21 @@ impl Heap {
         kind: fn(Handle) -> Value,
     ) -> Result<Value, Error> {
         length(Some(count))
-            .and_then(|count| {
+            .and_then(|count| self.with_room(|heap| heap.fill_sequence(count, &source, kind)))
+    }
+
+    /// Returns a new list or tuple of `count` values, at most 2^31, as [`Heap::new_sequence`] makes
+    /// it, without a loop collection. The meter admits the whole charge before anything is
+    /// allocated.
+    fn fill_sequence(
+        &mut self,
+        count: usize,
+        source: impl Fn(&Self, usize) -> Value,
+        kind: fn(Handle) -> Value,
+    ) -> Result<Value, Error> {
+        self.meter
+            .admit(Sequence::CHARGE.saturating_add(meter::charge(count, ELEMENT_CHARGE)))
+            .and_then(|()| {
                 self.sequences
                     .insert(Sequence::default(), &mut self.meter)
                     .map(|handle| (count, handle))
@@ -288,9 +318,10 @@ impl Heap {
             .and_then(|(count, handle)| {
                 let sequence = kind(handle);
                 let filled = self.copy_values(count, source).and_then(|values| {
-                    self.sequences
-                        .get_mut(handle)
-                        .map(|place| place.values = values)
+                    self.sequences.get_mut(handle).map(|place| {
+                        place.values = values;
+                        place.tuple = matches!(sequence, Value::Tuple(_));
+                    })
                 });
                 self.release_on_error(sequence, filled).map(|()| sequence)
             })
@@ -367,6 +398,12 @@ impl Heap {
     /// live list or tuple, and [`Error::OutOfMemory`] when the list would hold more than 2^31
     /// values or its buffer can't grow. The list is unchanged after an error.
     pub fn list_append(&mut self, list: Handle, value: Value) -> Result<(), Error> {
+        self.with_room(|heap| heap.append(list, value))
+    }
+
+    /// Adds `value` at the end of the list `list` names, as [`Heap::list_append`] does, without a
+    /// loop collection.
+    fn append(&mut self, list: Handle, value: Value) -> Result<(), Error> {
         // The value's handle is checked first, so that once the buffer has room, nothing can fail.
         self.hold(value, false)
             .and_then(|()| self.sequences.get_mut(list))
@@ -506,8 +543,7 @@ impl Heap {
                 let len = self.len_of(list);
                 self.new_sequence(len, |heap, index| heap.value_at(list, index), Value::Tuple)
             } else {
-                self.sequences
-                    .insert(Sequence::default(), &mut self.meter)
+                self.with_room(|heap| heap.sequences.insert(Sequence::default(), &mut heap.meter))
                     .and_then(|tuple| {
                         let values = self
                             .sequences
@@ -516,6 +552,7 @@ impl Heap {
                             .unwrap_or_default();
                         self.sequences.get_mut(tuple).map(|sequence| {
                             sequence.values = values;
+                            sequence.tuple = true;
                             Value::Tuple(tuple)
                         })
                     })
@@ -529,7 +566,9 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] when the result would hold more than 2^31 values or an
+    /// Returns [`Error::InstructionLimit`] when its work units would pass the instruction limit,
+    /// [`Error::MemoryLimit`] when the result would pass the memory limit after a loop collection,
+    /// and [`Error::OutOfMemory`] when the result would hold more than 2^31 values or an
     /// allocation is refused.
     pub(crate) fn concatenate(
         &mut self,
@@ -539,15 +578,16 @@ impl Heap {
     ) -> Result<Value, Error> {
         let (left, right) = (self.len_of(a), self.len_of(b));
         length(left.checked_add(right)).and_then(|count| {
-            self.work.add(count);
-            self.new_sequence(
-                count,
-                |heap, index| match index.checked_sub(left) {
-                    None => heap.value_at(a, index),
-                    Some(index) => heap.value_at(b, index),
-                },
-                kind,
-            )
+            self.spend(count).and_then(|()| {
+                self.new_sequence(
+                    count,
+                    |heap, index| match index.checked_sub(left) {
+                        None => heap.value_at(a, index),
+                        Some(index) => heap.value_at(b, index),
+                    },
+                    kind,
+                )
+            })
         })
     }
 
@@ -557,9 +597,11 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NoIntegerRepresentation`] for a float count without an integer value, and
-    /// [`Error::OutOfMemory`] when the result would hold more than 2^31 values or an allocation is
-    /// refused.
+    /// Returns [`Error::NoIntegerRepresentation`] for a float count without an integer value,
+    /// [`Error::InstructionLimit`] when its work units would pass the instruction limit,
+    /// [`Error::MemoryLimit`] when the result would pass the memory limit after a loop collection,
+    /// and [`Error::OutOfMemory`] when the result would hold more than 2^31 values or an allocation
+    /// is refused.
     pub(crate) fn repeat(
         &mut self,
         sequence: Handle,
@@ -573,12 +615,13 @@ impl Heap {
                 length(len.checked_mul(times))
             })
             .and_then(|count| {
-                self.work.add(count);
-                self.new_sequence(
-                    count,
-                    |heap, index| heap.value_at(sequence, index % len),
-                    kind,
-                )
+                self.spend(count).and_then(|()| {
+                    self.new_sequence(
+                        count,
+                        |heap, index| heap.value_at(sequence, index % len),
+                        kind,
+                    )
+                })
             })
     }
 
@@ -701,11 +744,14 @@ impl Heap {
     /// Returns the handle of a new, empty set with room for `capacity` members, as
     /// [`Heap::create_set`] makes it.
     fn new_set(&mut self, capacity: usize) -> Result<Handle, Error> {
-        Table::new(0, capacity).and_then(|members| {
-            let charge = members.parts_charge();
-            self.sets
-                .insert(members, &mut self.meter)
-                .inspect(|_| self.meter.charge(charge))
+        Sizes::new(0, capacity).and_then(|sizes| {
+            self.with_room(|heap| {
+                heap.meter
+                    .admit(Table::CHARGE.saturating_add(sizes.charge()))
+                    .and_then(|()| Table::new(sizes))
+                    .and_then(|members| heap.sets.insert(members, &mut heap.meter))
+                    .inspect(|_| heap.meter.charge(sizes.charge()))
+            })
         })
     }
 
@@ -742,6 +788,11 @@ impl Heap {
     /// [`Error::StaleHandle`] when `set` names no live set or `member` refers to no live object,
     /// and [`Error::OutOfMemory`] when the set can't grow. The set is unchanged after an error.
     pub fn set_add(&mut self, set: Handle, member: Value) -> Result<(), Error> {
+        self.with_room(|heap| heap.add_member(set, member))
+    }
+
+    /// Adds `member` to the set `set` names, as [`Heap::set_add`] does, without a loop collection.
+    fn add_member(&mut self, set: Handle, member: Value) -> Result<(), Error> {
         self.sets
             .get(set)
             .map(drop)
@@ -831,18 +882,20 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] when an allocation is refused.
+    /// Returns [`Error::InstructionLimit`] when its work units would pass the instruction limit,
+    /// and [`Error::OutOfMemory`] when an allocation is refused.
     pub(crate) fn subset(&mut self, a: Handle, b: Handle, proper: bool) -> Result<bool, Error> {
         let (left, right) = (self.set_len(a).unwrap_or(0), self.set_len(b).unwrap_or(0));
         if left > right || proper && left == right {
             return Ok(false);
         }
         self.members(a).and_then(|members| {
-            self.work.add(members.len());
-            self.with_set(b, |set, cx, _| {
-                members
-                    .iter()
-                    .all(|&member| set.get(member, cx) != Value::Nil)
+            self.spend(members.len()).and_then(|()| {
+                self.with_set(b, |set, cx, _| {
+                    members
+                        .iter()
+                        .all(|&member| set.get(member, cx) != Value::Nil)
+                })
             })
         })
     }
@@ -866,7 +919,10 @@ impl Heap {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] or [`Error::TableOverflow`] when the new set can't hold them.
+    /// Returns [`Error::InstructionLimit`] when its work units would pass the instruction limit,
+    /// [`Error::MemoryLimit`] when the new set would pass the memory limit after a loop
+    /// collection, and [`Error::OutOfMemory`] or [`Error::TableOverflow`] when the new set can't
+    /// hold them.
     pub(crate) fn set_operation(
         &mut self,
         op: SetOp,
@@ -885,9 +941,8 @@ impl Heap {
             .and_then(|left| self.members(b).map(|right| (left, right)))
             .and_then(|(left, right)| {
                 let count = left.len().saturating_add(right.len());
-                self.work.add(count);
-                kept.try_reserve_exact(count)
-                    .map_err(Error::from)
+                self.spend(count)
+                    .and_then(|()| kept.try_reserve_exact(count).map_err(Error::from))
                     .map(|()| (left, right))
             })
             .and_then(|(left, right)| {

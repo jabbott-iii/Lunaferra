@@ -414,10 +414,10 @@ fn load(call: &mut NativeCall<'_>) -> Result<(), Error> {
     });
     match loaded {
         Ok(function) => call.push(function),
-        Err(Error::Syntax(message)) => {
-            let message = call.heap().create_string(&message).unwrap_or(Value::Nil);
-            failed(call, message)
-        }
+        Err(Error::Syntax(message)) => call
+            .heap()
+            .create_string(&message)
+            .and_then(|message| failed(call, message)),
         Err(other) => call
             .error_value(other)
             .and_then(|message| failed(call, message)),
@@ -464,7 +464,11 @@ fn check_mode(source: &[u8], mode: Option<&[u8]>) -> Result<(), Error> {
 /// Reads the pieces of a chunk from `reader`, a function that `load` calls until it returns `nil`
 /// or an empty string, and returns them joined, or the error that stopped it: the reader's, or
 /// `reader function must return a string` for a piece of another type.
+///
+/// It stops reading once the pieces pass the state's source length, so that the lexer refuses the
+/// chunk without the reader's pieces piling up past it.
 fn read(call: &mut NativeCall<'_>, reader: Value) -> Result<Vec<u8>, Error> {
+    let longest = usize::try_from(call.heap().limits().source_len).unwrap_or(usize::MAX);
     let mut source = Vec::new();
     loop {
         let (end, string, bytes) = call
@@ -482,6 +486,9 @@ fn read(call: &mut NativeCall<'_>, reader: Value) -> Result<Vec<u8>, Error> {
             return Err(raise(call, b"reader function must return a string"));
         }
         source.extend_from_slice(&bytes);
+        if source.len() > longest {
+            return Ok(source);
+        }
     }
 }
 

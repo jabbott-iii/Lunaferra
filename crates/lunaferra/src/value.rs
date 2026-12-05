@@ -194,8 +194,9 @@ pub trait IntoLua: TypeInfo {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StateDropped`] or [`Error::WrongState`] for a handle of another state, and
-    /// [`Error::Memory`] when the system refuses an allocation.
+    /// Returns [`Error::StateDropped`] or [`Error::WrongState`] for a handle of another state,
+    /// [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one would
+    /// pass the memory limit.
     fn into_lua<S: State>(self, lua: &mut S) -> Result<Value, Error>;
 }
 
