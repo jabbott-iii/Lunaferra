@@ -200,10 +200,14 @@ parent reads from `/proc/<pid>/stat` in steps of 10 ms. A child that the system 
 waits for the disk or while other programs use every processor, uses none of its limit, so a busy
 machine doesn't turn a fast input into a hang. By the wall clock, fast inputs once failed while
 swap kept the disk busy, most likely because a write that grows the progress file waited more than
-a second (see M2.16 in the [roadmap](roadmap.md)). A child that makes no progress for 30 times the
-time limit by the wall clock, 30 s by default, is stopped too, and its input is reported as
-`stalled`, so a child that waits forever can't stop the fuzzer. On other systems the time limit
-counts wall-clock time, because `std` can't read another process's CPU time there.
+a second (see M2.16 in the [roadmap](roadmap.md)). A child that sleeps for 30 times the time limit
+without progress, 30 s by default, is stopped too, and its input is reported as `stalled`, so a
+child that waits forever, for a lock or a read that never ends, can't stop the fuzzer. Only the time
+that `/proc/<pid>/stat` shows the child sleeping, in its state `S`, counts toward a stall. Time it
+spends waiting for the disk (`D`) or for a processor (`R`), or stopped by another process (`T`),
+doesn't. The parent looks at the child about once a millisecond, and each look adds at most 10 ms,
+so a long gap while the parent itself was held up counts as no more than that. On other systems both
+limits count wall-clock time, because `std` can't read another process's CPU time or state there.
 
 The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9),
 `fuzz/src/compiler.rs` (M2.16), and `fuzz/src/interpreter.rs` (M3.25), and each reads each input

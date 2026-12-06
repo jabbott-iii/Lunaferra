@@ -158,6 +158,12 @@ fuzzer, and the conformance recorder, on an empty workspace, locally and in CI.
     other jobs' load and a disk busy with swap into false hangs in M2.16's million-run campaigns.
     Other systems still count wall-clock time, because `std` can't read another process's CPU time
     there.
+  - Note: 2026-12-06, the user's choice: on Linux, only the time a child sleeps counts toward a
+    stall, its state `S` in `/proc/<pid>/stat`, and each look adds at most 10 ms. Time it waits for
+    the disk or a processor, or is stopped, no longer counts. The wall-clock rule had stalled the
+    replay test in `fuzz/tests/fuzzer.rs`, whose 100 ms limit gives a 3 s window, at a load average
+    of 44 on 16 threads with `/proc/pressure/io` full near 80%. It would also have stalled a
+    campaign suspended with Ctrl-Z for more than 30 s.
   - Depends: M0.2
   - Do:
     - Build `lunaferra-fuzz` in `fuzz/` as [`04-quality.md`](04-quality.md#lunaferra-fuzz)

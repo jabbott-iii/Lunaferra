@@ -8,9 +8,11 @@
 //! On Linux, the time limit counts the processor (CPU) time that the child uses on an input, which
 //! the kernel reports in `/proc/<pid>/stat`. A child that the system pauses, while it waits for the
 //! disk or while other programs use every processor, uses none of its limit, so a busy machine
-//! doesn't turn a fast input into a hang. A child that makes no progress for [`STALL_FACTOR`] times
-//! the time limit, by the wall clock, is stopped too, so one that waits forever can't stop the
-//! fuzzer. On other systems, the time limit counts wall-clock time.
+//! doesn't turn a fast input into a hang. A child that sleeps for [`STALL_FACTOR`] times the time
+//! limit without progress is stopped too, so one that waits forever, for a lock or a read that
+//! never ends, can't stop the fuzzer. Only the time that the same file shows it sleeping counts, so
+//! a child that waits for the disk or for a processor, or that another process has stopped, doesn't
+//! stall either. On other systems, both limits count wall-clock time.
 //!
 //! [`child`]: crate::child
 
@@ -29,10 +31,14 @@ use crate::target::{Kind, Target};
 /// How long the parent waits between two looks at a child's progress.
 const POLL: Duration = Duration::from_millis(1);
 
-/// How many times the time limit a child may go without progress, by the wall clock, before the
-/// runner stops it as stalled. Only a child that has used less CPU time than the time limit gets
-/// this far: one that the system paused for that long, or one that waits forever.
+/// How many times the time limit a child may sleep without progress before the runner stops it as
+/// stalled. Only a child that has used less CPU time than the time limit gets this far.
 const STALL_FACTOR: u32 = 30;
+
+/// The most time that one look at a sleeping child adds to how long it has slept. A longer gap
+/// since the last look means the runner itself was held up, by a busy machine or by being
+/// stopped, so it can't tell what the child did in that time.
+const LONGEST_GAP: Duration = Duration::from_millis(10);
 
 /// The clock ticks per second in which `/proc/<pid>/stat` gives CPU times: Linux's `USER_HZ`,
 /// which is 100 on x86-64 and AArch64 whatever the kernel's own tick rate.
@@ -103,8 +109,8 @@ pub(crate) enum Failure {
     Panic(String),
     /// The input ran past this time limit.
     Hang(Duration),
-    /// The input made no progress for this long, by the wall clock, while it used less CPU time
-    /// than the time limit.
+    /// The input's child slept for this long without progress, while it used less CPU time than
+    /// the time limit.
     Stall(Duration),
     /// The child process stopped with this status, which isn't the status of a caught panic.
     Crash(ExitStatus),
@@ -145,9 +151,25 @@ enum Ended {
     Exited(ExitStatus),
     /// The runner stopped it, because an input ran past the time limit.
     TimedOut,
-    /// The runner stopped it, because an input made no progress for [`STALL_FACTOR`] times the
-    /// time limit, by the wall clock.
+    /// The runner stopped it, because it slept for [`STALL_FACTOR`] times the time limit without
+    /// progress.
     Stalled,
+}
+
+/// What a child is doing when the runner looks at it, as far as a stall counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// It sleeps until something wakes it, as `sleep`, a lock, or a read on a pipe does: the state
+    /// `S` in `/proc/<pid>/stat`. Only this time counts toward a stall.
+    Sleeping,
+    /// Anything else: it runs or waits for a processor (`R`), waits for the disk (`D`), is stopped
+    /// (`T` or `t`), or has exited (`Z`). The time limit counts what it runs, and the rest is the
+    /// system or another process holding it up.
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(dead_code, reason = "only Linux reads a child's state")
+    )]
+    Other,
 }
 
 impl Runner {
@@ -203,45 +225,63 @@ impl Runner {
         let began = Instant::now();
         let pid = child.id();
         let mut progress = 0;
-        // When the child started its input, by the wall clock and by the time it had used.
-        let mut since = began;
+        // The time the child had used when it started its input, how long it has slept since, and
+        // when the runner last looked at it.
         let mut used_before = Duration::ZERO;
+        let mut asleep = Duration::ZERO;
+        let mut looked = began;
         loop {
             if let Some(status) = child.try_wait().expect(OWN_CHILD) {
                 return Ended::Exited(status);
             }
             // A progress file that can't be read counts as no progress. The read after the child
             // ends reports the error.
-            let now = fs::metadata(progress_file).map_or(0, |metadata| metadata.len());
+            let written = fs::metadata(progress_file).map_or(0, |metadata| metadata.len());
             let used = used(pid, began);
-            if now != progress {
-                progress = now;
-                since = Instant::now();
+            // A child whose state can't be read counts as sleeping, as every child does outside
+            // Linux.
+            let state = state(pid).unwrap_or(State::Sleeping);
+            let looking = Instant::now();
+            if written != progress {
+                progress = written;
                 used_before = used;
-            } else if let Some(ended) = overdue(
-                self.time_limit,
-                used.saturating_sub(used_before),
-                since.elapsed(),
-            ) {
-                child.kill().expect(OWN_CHILD);
-                child.wait().expect(OWN_CHILD);
-                return ended;
+                asleep = Duration::ZERO;
+            } else {
+                asleep = asleep.saturating_add(slept(state, looking.duration_since(looked)));
+                if let Some(ended) =
+                    overdue(self.time_limit, used.saturating_sub(used_before), asleep)
+                {
+                    child.kill().expect(OWN_CHILD);
+                    child.wait().expect(OWN_CHILD);
+                    return ended;
+                }
             }
+            looked = looking;
             thread::sleep(POLL);
         }
     }
 }
 
-/// How a child ends when its input has used `used` of `time_limit` and has run for `waited` by the
-/// wall clock, or `None` while the input may go on. Using up the time limit comes first, so an
-/// input that both used it and stalled is a hang.
-fn overdue(time_limit: Duration, used: Duration, waited: Duration) -> Option<Ended> {
+/// How a child ends when its input has used `used` of `time_limit` and the child has slept for
+/// `asleep` since the input started, or `None` while the input may go on. Using up the time limit
+/// comes first, so an input that both used it and stalled is a hang.
+fn overdue(time_limit: Duration, used: Duration, asleep: Duration) -> Option<Ended> {
     if used >= time_limit {
         Some(Ended::TimedOut)
-    } else if waited >= time_limit.saturating_mul(STALL_FACTOR) {
+    } else if asleep >= time_limit.saturating_mul(STALL_FACTOR) {
         Some(Ended::Stalled)
     } else {
         None
+    }
+}
+
+/// How much of `gap`, the time since the runner last looked at a child, counts as sleep when the
+/// child is in `state` now: all of it up to [`LONGEST_GAP`] for a sleeping child, and none for
+/// another.
+fn slept(state: State, gap: Duration) -> Duration {
+    match state {
+        State::Sleeping => gap.min(LONGEST_GAP),
+        State::Other => Duration::ZERO,
     }
 }
 
@@ -268,6 +308,34 @@ fn cpu_time(pid: u32) -> Option<Duration> {
 #[cfg(not(target_os = "linux"))]
 fn cpu_time(_pid: u32) -> Option<Duration> {
     None
+}
+
+/// The state of process `pid`, from `/proc/<pid>/stat`, or `None` when the file can't be read or
+/// holds no state.
+#[cfg(target_os = "linux")]
+fn state(pid: u32) -> Option<State> {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat_state(&stat))
+}
+
+/// Outside Linux, `std` can't read another process's state, so all the time a child goes without
+/// progress counts toward a stall.
+#[cfg(not(target_os = "linux"))]
+fn state(_pid: u32) -> Option<State> {
+    None
+}
+
+/// Reads the state in `stat`, the text of a `/proc/<pid>/stat` file: its third field, the first
+/// after the program's name, so it is found after the last `)` as [`stat_cpu_time`] finds its
+/// fields.
+#[cfg(target_os = "linux")]
+fn stat_state(stat: &str) -> Option<State> {
+    let (_, after_name) = stat.rsplit_once(')')?;
+    match after_name.split_whitespace().next()? {
+        "S" => Some(State::Sleeping),
+        _ => Some(State::Other),
+    }
 }
 
 /// Reads the CPU time in `stat`, the text of a `/proc/<pid>/stat` file: the sum of its 14th and
@@ -325,7 +393,9 @@ mod tests {
     use std::process::{Command, ExitStatus, Stdio};
     use std::time::Duration;
 
-    use super::{Ended, Failure, Runner, STALL_FACTOR, Verdict, overdue, verdict};
+    use super::{
+        Ended, Failure, LONGEST_GAP, Runner, STALL_FACTOR, State, Verdict, overdue, slept, verdict,
+    };
     use crate::error::Error;
     use crate::target::{self, Kind};
 
@@ -484,6 +554,30 @@ mod tests {
     }
 
     #[test]
+    fn counts_the_time_since_the_last_look_at_a_sleeping_child() {
+        let gap = Duration::from_millis(3);
+        assert_eq!(slept(State::Sleeping, gap), gap);
+        assert_eq!(slept(State::Sleeping, LONGEST_GAP), LONGEST_GAP);
+    }
+
+    #[test]
+    fn counts_at_most_10_ms_for_one_look_at_a_sleeping_child() {
+        assert_eq!(LONGEST_GAP, Duration::from_millis(10));
+        let tick = Duration::from_nanos(1);
+        assert_eq!(slept(State::Sleeping, LONGEST_GAP + tick), LONGEST_GAP);
+        assert_eq!(slept(State::Sleeping, STALL), LONGEST_GAP);
+    }
+
+    #[test]
+    fn counts_no_sleep_for_a_child_that_is_not_sleeping() {
+        assert_eq!(
+            slept(State::Other, Duration::from_millis(3)),
+            Duration::ZERO
+        );
+        assert_eq!(slept(State::Other, STALL), Duration::ZERO);
+    }
+
+    #[test]
     fn describes_each_failure() {
         let status = status_1();
         assert_eq!(
@@ -575,7 +669,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use super::{success, work};
-        use crate::runner::{Ended, Runner, cpu_time, stat_cpu_time};
+        use crate::runner::{Ended, Runner, State, cpu_time, stat_cpu_time, stat_state, state};
 
         /// A time limit far above the CPU time that `sleep` uses, so only a stall stops it.
         const LIMIT: Duration = Duration::from_millis(50);
@@ -629,6 +723,37 @@ mod tests {
         }
 
         #[test]
+        fn reads_the_sleeping_state_after_a_name_that_holds_parentheses() {
+            let stat = "42 (a) (b) c) S 1 42 42 0 -1 4194560 120 0 0 0 250 7 0 0 20 0 1 0 100";
+            assert_eq!(stat_state(stat), Some(State::Sleeping));
+        }
+
+        #[test]
+        fn reads_the_state_after_the_last_parenthesis_of_the_name() {
+            assert_eq!(stat_state("42 (a) S) R 1 42"), Some(State::Other));
+        }
+
+        #[test]
+        fn reads_every_state_but_sleeping_as_other() {
+            for state in ["R", "D", "T", "t", "Z", "X", "I"] {
+                let stat = format!("42 (a) {state} 1 42 42 0 -1 0 0 0 0 0 250 7");
+                assert_eq!(stat_state(&stat), Some(State::Other), "{stat}");
+            }
+        }
+
+        #[test]
+        fn reads_no_state_from_a_stat_line_it_cannot_parse() {
+            for stat in ["42 a S 1 42", "42 (a)", "42 (a)  \n"] {
+                assert_eq!(stat_state(stat), None, "{stat:?}");
+            }
+        }
+
+        #[test]
+        fn reads_no_state_for_a_process_that_does_not_exist() {
+            assert_eq!(state(u32::MAX), None);
+        }
+
+        #[test]
         fn lets_a_child_wait_past_its_time_limit_while_it_uses_no_cpu_time() {
             let folder = work("waits");
             let runner = Runner::new(Path::new("lunaferra-fuzz"), LIMIT, folder.clone()).unwrap();
@@ -640,6 +765,25 @@ mod tests {
             let waited = began.elapsed();
             assert_eq!(ended, Ended::Exited(success()));
             assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        }
+
+        #[test]
+        fn lets_a_child_that_another_process_stops_wait_past_the_stall_limit() {
+            let folder = work("stopped");
+            let runner = Runner::new(Path::new("lunaferra-fuzz"), LIMIT, folder.clone()).unwrap();
+            let mut child = Command::new("sleep").arg("0.3").spawn().unwrap();
+            let pid = child.id().to_string();
+            let signal = |script: &str| {
+                let mut shell = Command::new("sh");
+                shell.args(["-c", script, "sh", &pid]);
+                shell
+            };
+            assert!(signal("kill -STOP \"$1\"").status().unwrap().success());
+            // Stopped for longer than the stall limit, 30 times `LIMIT`, by another process.
+            let mut resumer = signal("sleep 2 && kill -CONT \"$1\"").spawn().unwrap();
+            let ended = runner.wait(&mut child, &folder.join("progress"));
+            assert_eq!(ended, Ended::Exited(success()));
+            assert!(resumer.wait().unwrap().success());
         }
 
         #[test]
