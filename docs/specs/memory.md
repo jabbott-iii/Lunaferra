@@ -38,7 +38,7 @@ list of dying ones, whose objects' counts have reached zero and wait to be freed
 | Lists and tuples | A list's growable array, or a tuple's fixed one, of values (ADR-0025: lists, tuples, and sets beside tables) | Yes |
 | Sets | A hash set of values | Yes |
 | Closures | A Lua function: its prototype and upvalue cells | Yes |
-| Native functions | A Rust function the host or the standard library registered, with its captured values | Yes |
+| Native functions | A Rust function the host or the standard library registered, with the Lua values it holds (ADR-0060) | Yes |
 | Upvalue cells | A captured local after its frame returns | Yes |
 | Userdata | A host's Rust value, with a metatable and user values | Yes |
 | Threads | A coroutine's stack and frames | Yes |
@@ -341,7 +341,8 @@ settled what the design left open:
 
 - **Which objects.** Tables, lists, tuples, sets, Lua functions, native functions, the cells of
   captured locals, and threads can be in a loop, as `lunaferra_vm::Collectable` names them; a
-  native function holds nothing yet, but can be an ephemeron key. A list or a tuple refers to its values, and a set
+  native function refers to the values it holds, since M3.3 (ADR-0060: native functions hold
+  values), and can be an ephemeron key. A list or a tuple refers to its values, and a set
   to its members, and a tuple, which never changes, is in a loop only through a list or a table
   that holds it. Strings and prototypes are never visited. Threads joined in M2.12: a thread refers
   to its stack's values, its comparisons' values, and its error, while it waits, and a cell open on
@@ -552,7 +553,7 @@ Each task that builds a kind of object or a buffer records its charges here:
 | The list of comparisons that wait for a metamethod | 32 bytes for each entry of its capacity: the frame, the instruction, the first level, and the result | M2.18 |
 | A prototype | 232 bytes for its object; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, and 16 and its bytes for each upvalue's name | M2.8 |
 | A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
-| A native function | 24 bytes for its object; a Rust function's closure, which the object holds through an `Rc`, and what the closure captures aren't counted | M2.8, M3.1 |
+| A native function | 24 bytes for its object, and 16 for each of the values it holds, a number fixed when it is made; a Rust function's closure, which the object holds through an `Rc`, and what the closure captures aren't counted | M2.8, M3.1, M3.3 |
 | An upvalue cell | 40 bytes for its object; an open cell names its thread and a slot of 32 bits since M2.12, in the same slot | M2.8, M2.12 |
 | The register stack | 16 bytes for each slot of its capacity, which grows by the rule above, or to the slots a call needs when that is more, up to 1,000,000 slots, and 200 more while the error of an overflow is handled | M2.8, M2.11 |
 | The list of frames that wait for a call to return | 64 bytes for each frame of its capacity | M2.8 |

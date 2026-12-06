@@ -3569,3 +3569,80 @@ it is `Proposed`, and no code may depend on it.
     catch, for the same overflow.
 - **Revisit when:** a host reports a resource that a script released only in `__close` and that
   leaked when a limit stopped the script, or needs a lower call depth than the memory limit gives.
+
+## ADR-0060 — Give native functions values the VM counts, count each byte the string functions make, fuzz the string library, and refuse numbers as `gsub` replacements
+
+- **Status:** Accepted
+- **Date:** 2026-12-05
+- **Context:**
+  - M3.3 (stdlib: strings and patterns) builds the `string` library's functions from `byte` to
+    `upper`, apart from `dump`, `format`, `pack`, `packsize`, and `unpack`, which M3.12, M3.4, and
+    M3.5 build, and the pattern matching of §6.4.1 of the Lua 5.5 manual.
+  - PUC-Rio Lua 5.5.1's `string.gmatch` returns a C closure whose upvalues hold the subject, the
+    pattern, and where the next search starts. A Lunaferra native function holds no Lua value:
+    `Heap::create_native` takes a Rust function, and `Heap::create_native_closure` a Rust closure,
+    whose captures the VM can't count, release, or trace for the loop collector. The memory spec
+    already lists native functions among the objects that can be in a loop, "with its captured
+    values".
+  - The sandbox spec counts one work unit for each byte `string.rep` makes and each step of the
+    pattern matcher. A copy of an existing string counts nothing, so one call of `string.upper` on
+    a string of 100 MB does 100 MB of work for one instruction, and a loop of such calls does work
+    far past what the instruction limit means to allow. M3.25 found the same gap in joins with `+`
+    and in f-strings.
+  - M3.25's note says the `interpreter` fuzz target opens only the base library, so the fuzzer
+    can't reach the pattern matcher, which reads patterns that scripts write.
+  - PUC-Rio's `string.gsub` writes the text of a number that a replacement function or table
+    returns, and takes a number as the replacement itself. ADR-0023 says no library function
+    converts between strings and numbers.
+  - On 2026-12-05 the agent asked the owner four questions: how `gmatch`'s iterator keeps its state,
+    which string functions count work units, whether this task opens the string library in the
+    fuzz target, and what `gsub` does with a number as a replacement.
+- **Decision** (the owner chose the agent's recommendation for each on 2026-12-05):
+  - **Native functions hold values.** A native function can hold Lua values, a number fixed when it
+    is made, as PUC-Rio's C closures hold upvalues. The VM counts 16 bytes for each, holds a counted
+    reference to each, releases them when it frees the function, and the loop collector traces
+    them. A native function without values keeps its charge of 24 bytes. `gmatch`'s iterator keeps
+    its subject, its pattern, and its positions in its values.
+  - **Every string function counts the work it does.** One unit for each byte that `string.sub`,
+    `lower`, `upper`, `reverse`, `rep`, `char`, and `gsub`'s result make, one for each value that
+    `string.byte` returns, one for each byte that a plain `string.find` compares, and one for each
+    step of the pattern matcher. Work known before it starts is counted before it starts, so it
+    stops before it allocates.
+  - **The fuzzer runs the string library.** The `interpreter` fuzz target opens the string library
+    beside the base library, with a corpus program that calls its functions and patterns.
+  - **`gsub` refuses numbers.** A replacement function or table that returns a number raises
+    `invalid replacement value (a number)`, as PUC-Rio's message names any other type, and a number
+    as the replacement argument raises
+    `bad argument #3 to 'gsub' (string/function/table expected, got number)`, as Python's `re.sub`
+    raises for a replacement that isn't a string.
+- **Consequences:**
+  - Good: `gmatch` needs no table or Lua function of its own, and M3.8's `coroutine.wrap` can keep
+    its coroutine in a value of its function, as PUC-Rio's does.
+  - Good: the instruction limit bounds the work of every string function, so no call of one does
+    work in proportion to a string's size without paying for it.
+  - Good: the fuzzer reaches the pattern matcher and the string functions with every program that
+    names them.
+  - Good: a number from a replacement function can't change a string unnoticed, the rule ADR-0023
+    sets for every library function.
+  - Bad: the Lua idiom `s:gsub("%d+", function(d) return tonumber(d) * 2 end)` raises an error; a
+    port writes `tostring(...)` around the result.
+  - Bad: a script runs fewer string operations under the same instruction limit than the sandbox
+    spec promised before.
+  - Follow-up: M3.3 builds the native functions' values, the public `Heap::spend`,
+    `Heap::work_left`, and `Heap::make_room` that the library counts its work and memory with, the
+    library, and the fuzz target's change, and updates the sandbox, memory, VM, and standard
+    library specs. M3.8 keeps `coroutine.wrap`'s coroutine in a value of its function.
+- **Alternatives considered:**
+  - `gmatch`'s iterator as a Lua function, loaded once by the library, that closes over a table of
+    the state and calls a native step function: no change to the VM, but each iterator is a Lua
+    function, each `gmatch` call makes a table and a closure, and an error raised while iterating
+    needs care to name the script's line.
+  - Counting only `string.rep`'s bytes and the matcher's steps, as the sandbox spec said: less
+    work in this task, but copies of a large string stay free.
+  - Leaving the fuzz target to a later task: the pattern matcher, which reads hostile input, would
+    go unfuzzed until then.
+  - Writing a returned number's text, as PUC-Rio does: the idiom keeps working, but a library
+    function converts a number to a string.
+- **Revisit when:** a host's native functions need values that change size after they are made,
+  or the instruction limit stops a string-heavy script that a host expected to finish, by more than
+  the work it does.

@@ -786,7 +786,7 @@ impl Vm {
                     .map(|native| Rc::clone(&native.function))
             })
             .and_then(|function| {
-                let mut call = NativeCall::new(self, first, count, *caller);
+                let mut call = NativeCall::new(self, native, first, count, *caller);
                 let called = function.run(&mut call);
                 request = call.request.take();
                 failed = call.failed.take();

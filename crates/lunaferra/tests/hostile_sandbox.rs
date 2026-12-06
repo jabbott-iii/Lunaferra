@@ -1,8 +1,8 @@
 //! Hostile scripts against the limits a host sets on a state (ADR-0014: the VM is the sandbox).
 //! Each limit stops a script one unit past it, in a plain call and inside `pcall`, `xpcall`, and a
 //! metamethod. A limit's error passes every protected call with no message handler and no `__close`
-//! run for it. Endless loops, deep recursion, a growing string, and keys crafted to collide are each
-//! stopped. Before the memory limit stops a script, a loop collection runs. The instruction limit
+//! run for it. Endless loops, deep recursion, a growing string, keys crafted to collide, and a
+//! pattern that backtracks without end are each stopped. Before the memory limit stops a script, a loop collection runs. The instruction limit
 //! counts each call from the host on its own, finalizers included (ADR-0021: instructions are
 //! limited per call), and the finalizers a limit stops wait for the next collection, or are
 //! skipped with a warning when the state is dropped (ADR-0059: no Lua code runs after a limit stops
@@ -262,6 +262,38 @@ fn work_units_inside_an_operation_stop_it_before_it_starts() {
         })
     };
     assert_eq!(needs(1001), needs(1000) + 1);
+}
+
+#[test]
+fn a_backtracking_pattern_stops_at_the_instruction_limit_in_each_pattern_function() {
+    // 25 optional `a`s, then 25 `a`s, against 24 `a`s: the matcher tries each of the 2^25 ways to
+    // take or skip the optional ones at the first start alone, taking each first, as `?` does, and
+    // finds no match.
+    let calls = [
+        "pcall(string.find, s, p)",
+        "pcall(string.match, s, p)",
+        "pcall(string.gmatch(s, p))",
+        "pcall(string.gsub, s, p, '')",
+    ];
+    for call in calls {
+        let source =
+            format!("local s, p = ('a'):rep(24), ('a?'):rep(25) + ('a'):rep(25) print({call})");
+        assert_eq!(
+            stopped(&source, Limits::default().instructions(1_000_000)),
+            (Vec::new(), Error::Limit(Limit::Instructions(1_000_000))),
+            "{call}"
+        );
+    }
+    // In 50 `a`s, the first way it tries, which takes every optional `a`, matches.
+    let mut lua = state();
+    let output = printed(&mut lua);
+    let script = function(
+        &mut lua,
+        "local s = ('a'):rep(50) print(string.find(s, ('a?'):rep(25) + ('a'):rep(25)))",
+    );
+    lua.set_limits(Limits::default().instructions(1_000_000));
+    assert_eq!(script.call::<_, _, ()>(&mut lua, ()), Ok(()));
+    assert_eq!(*output.borrow(), b"0\t50\n");
 }
 
 /// Returns `count` short strings: when `collide` is set, strings whose hashes under [`SEED`] have

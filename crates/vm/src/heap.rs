@@ -370,10 +370,56 @@ impl Heap {
         }
     }
 
+    /// Returns the work units and instructions that the running call from the host may still take
+    /// before its instruction limit, or `None` when the state runs without one. A native function
+    /// that can't count each step as it goes, such as the pattern matcher, which reads strings
+    /// the heap holds while it runs, stops once its steps pass this many, then counts them with
+    /// [`Heap::spend`], which refuses them.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Heap, Limits};
+    ///
+    /// let mut heap = Heap::with_seed(1);
+    /// assert_eq!(heap.work_left(), None);
+    /// heap.set_limits(Limits::default().instructions(100));
+    /// heap.spend(30)?;
+    /// assert_eq!(heap.work_left(), Some(70));
+    /// # Ok::<(), Error>(())
+    /// ```
+    #[must_use]
+    pub fn work_left(&self) -> Option<u64> {
+        self.limits
+            .instructions
+            .map(|limit| limit.saturating_sub(self.spent()))
+    }
+
     /// Counts `units` work units for work about to be done, or refuses them with
     /// [`Error::InstructionLimit`] when they would take the running call from the host past its
-    /// instruction limit, so that a long operation stops before it starts.
-    pub(crate) fn spend(&mut self, units: usize) -> Result<(), Error> {
+    /// instruction limit, so that a long operation stops before it starts. A native function
+    /// counts its work with it, as the standard library's string functions count each byte they
+    /// make (ADR-0060), so that the instruction limit bounds the work of one call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InstructionLimit`], and counts nothing, when `units` are more than
+    /// [`Heap::work_left`] gives.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Heap, Limits};
+    ///
+    /// let mut heap = Heap::with_seed(1);
+    /// heap.set_limits(Limits::default().instructions(100));
+    /// heap.spend(100)?;
+    /// assert_eq!(heap.work_units(), 100);
+    /// assert_eq!(heap.spend(1), Err(Error::InstructionLimit { limit: 100 }));
+    /// assert_eq!(heap.work_units(), 100);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn spend(&mut self, units: usize) -> Result<(), Error> {
         let wanted = u64::try_from(units).unwrap_or(u64::MAX);
         let left = |limit: u64| limit.saturating_sub(self.spent());
         match self
@@ -410,12 +456,27 @@ impl Heap {
 
     /// Makes sure `bytes` more can be counted without passing the memory limit, running one loop
     /// collection when they can't yet, for allocations about to be made that can't run one
-    /// themselves.
+    /// themselves. It counts nothing itself. A native function that builds a large result in a
+    /// buffer of its own, before [`Heap::create_string`] counts it, asks for the buffer's room
+    /// first, so that the buffer never passes the limit either (ADR-0060).
     ///
     /// # Errors
     ///
     /// Returns [`Error::MemoryLimit`] when they still can't after the collection.
-    pub(crate) fn make_room(&mut self, bytes: u64) -> Result<(), Error> {
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, Heap, Limits};
+    ///
+    /// let mut heap = Heap::with_seed(1);
+    /// heap.set_limits(Limits::default().memory(1000));
+    /// heap.make_room(1000)?;
+    /// assert_eq!(heap.bytes(), 0);
+    /// assert_eq!(heap.make_room(1001), Err(Error::MemoryLimit { limit: 1000 }));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn make_room(&mut self, bytes: u64) -> Result<(), Error> {
         self.with_room(|heap| heap.meter.admit(bytes))
     }
 
@@ -1173,9 +1234,13 @@ impl Arenas for Heap {
             }
             return dropped.map(|()| true);
         }
-        if let Some((_, id)) = self.natives.take_dying_identified(&mut self.meter) {
+        if let Some((native, id)) = self.natives.take_dying_identified(&mut self.meter) {
             self.forget(id.map(Collectable::Native));
-            return Ok(true);
+            self.meter.refund(native.parts_charge());
+            for value in native.take_references() {
+                dropped = dropped.and(self.decrement(value));
+            }
+            return dropped.map(|()| true);
         }
         match self.cells.take_dying(&mut self.meter) {
             Some(Cell::Closed(value)) => return self.decrement(value).map(|()| true),

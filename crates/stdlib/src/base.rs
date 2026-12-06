@@ -181,7 +181,7 @@ pub fn open_base(vm: &mut Vm) -> Result<(), Error> {
 
 /// Returns the registry's `_LOADED`, a counted reference that the caller owns, made first when the
 /// registry has none, as PUC-Rio's `luaL_getsubtable` does.
-fn loaded(heap: &mut Heap, registry: Value) -> Result<Value, Error> {
+pub(crate) fn loaded(heap: &mut Heap, registry: Value) -> Result<Value, Error> {
     get(heap, registry, LOADED).and_then(|loaded| {
         if table_handle(loaded).is_some() {
             Ok(loaded)
@@ -194,7 +194,7 @@ fn loaded(heap: &mut Heap, registry: Value) -> Result<Value, Error> {
 
 /// Sets the field `name` of `table` to `value`, without metamethods; does nothing when `table`
 /// isn't a table.
-fn set(heap: &mut Heap, table: Value, name: &[u8], value: Value) -> Result<(), Error> {
+pub(crate) fn set(heap: &mut Heap, table: Value, name: &[u8], value: Value) -> Result<(), Error> {
     heap.create_string(name).and_then(|key| {
         let set = table_handle(table).map_or(Ok(()), |handle| heap.table_set(handle, key, value));
         heap.release(key).and(set)
@@ -202,7 +202,7 @@ fn set(heap: &mut Heap, table: Value, name: &[u8], value: Value) -> Result<(), E
 }
 
 /// Pushes a copy of `value`, with a counted reference of its own, as a result.
-fn push_copy(call: &mut NativeCall<'_>, value: Value) -> Result<(), Error> {
+pub(crate) fn push_copy(call: &mut NativeCall<'_>, value: Value) -> Result<(), Error> {
     call.heap().increment(value).and_then(|()| call.push(value))
 }
 
@@ -219,7 +219,7 @@ fn push_arguments(call: &mut NativeCall<'_>, from: usize) -> Result<(), Error> {
 }
 
 /// Returns the first of `results`, which the caller owns, releasing the others, or `nil`.
-fn first(call: &mut NativeCall<'_>, results: Vec<Value>) -> Result<Value, Error> {
+pub(crate) fn first(call: &mut NativeCall<'_>, results: Vec<Value>) -> Result<Value, Error> {
     let mut results = results.into_iter();
     let first = results.next().unwrap_or(Value::Nil);
     results

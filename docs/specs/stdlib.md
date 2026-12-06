@@ -10,8 +10,8 @@ changes, each function returns what PUC-Rio Lua 5.5.1 returns and raises the err
 word for word, except for the intended differences in [`memory.md`](memory.md) (`collectgarbage`)
 and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), and object IDs
 where PUC-Rio prints addresses ([Object IDs in output](#object-ids-in-output)). Every function that
-can run long counts its work against the instruction limit. M2.13 built the base library, and the
-rest lands in M3.
+can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 the
+string library's functions from `byte` to `upper`, and the rest lands in M3.
 
 ## Why port behavior and never code
 
@@ -75,9 +75,10 @@ either end is cut to fit, as in Lua and Python
 | `select(i, ...)` | The arguments from i on; a negative i counts back from the last, and one before the first raises `index out of range` | None |
 | `ipairs(t)` | `t[0]`, `t[1]`, and so on, read through `__index`, to the first `nil`; it returns its iteration function, `t`, and -1, the position before the first | |
 | `string.sub(s, i, j)` | Bytes i to j − 1 | j is `#s` |
-| `string.byte(s, i, j)` | Bytes i to j − 1 | i is 0, j is i + 1 |
-| `string.find(s, p, init, plain)` | Searches from `init`, and returns the match's start and its end, so `s:sub(start, stop)` is the match | `init` is 0 |
+| `string.byte(s, i, j)` | Bytes i to j − 1 | i is 0; j is i + 1, or `#s` when i is -1, so that a lone i names one byte at either end |
+| `string.find(s, p, init, plain)` | Searches from `init`, and returns the match's start and its end, so `s:sub(start, stop)` is the match; an `init` past `#s` finds nothing | `init` is 0 |
 | `string.match` and `string.gmatch` | Search from `init`; a position capture `()` gives a 0-based position | `init` is 0 |
+| `string.gsub(s, p, r, n)` | A position capture gives a 0-based position to a replacement function or table, and its decimal text to `%1` to `%9` in a replacement string | |
 | `string.unpack(fmt, s, pos)` | Reads from `pos`, and returns the next position after the values | `pos` is 0 |
 | `table.insert(t, pos, v)` | Inserts at `pos`, from 0 to `#t` | Without `pos`, appends at `#t` |
 | `table.remove(t, pos)` | Removes the element at `pos` | `pos` is `#t - 1` |
@@ -138,6 +139,47 @@ settled what the design left open:
   PUC-Rio Lua 5.5.1's `lua_gc` makes it; a parameter's value above 4,294,967,295 is stored as that.
 - `pairs`, `ipairs`, `rawlen`, and `tostring` of a list, a tuple, or a set come with M3.15, which
   builds the collections' libraries.
+
+Built in M3.3 as `lunaferra_stdlib::open_string`, which puts the string library in a state with
+`string.byte` through `string.upper`, apart from `dump`, `format`, `pack`, `packsize`, `unpack`, and
+`join`, which M3.12, M3.4, M3.5, and M3.15 build. It sets the table `string` in the table of globals
+and in the registry's `_LOADED`, and gives strings a metatable whose `__index` is that table, so
+`s:upper()` calls `string.upper(s)`, as PUC-Rio's `luaopen_string` does. The metatable has no
+arithmetic metamethods, because no string converts to a number (ADR-0023). The code settled what
+the design left open:
+
+- `string.find` tests `plain` by Python's truth ([`language.md`](language.md#truth-adr-0025)), so
+  `0`, `""`, and `{}` search for a pattern, and a `__bool` that returns no boolean raises its error.
+  A pattern without a special byte, one of `^$*+?.([%-`, is searched for as plain text, as in
+  PUC-Rio.
+- `gsub` refuses a number as its replacement, with
+  `bad argument #3 to 'gsub' (string/function/table expected, got number)`, and as what a
+  replacement function or table returns, with `invalid replacement value (a number)` (ADR-0060:
+  native functions hold values, the string functions count their work, the fuzzer runs the string
+  library, and `gsub` refuses numbers). `nil` or `false` from either keeps the match, and a
+  replacement that changes no match returns the subject itself, as in PUC-Rio.
+- The pattern matcher, in `crates/stdlib/src/pattern.rs`, follows PUC-Rio's `lstrlib.c` for every
+  item, class, set, and error message, with its limits: 32 captures, and 200 levels of the matcher
+  calling itself, which each capture adds, and each item with `?`, `*`, `+`, or `-` whose class
+  matches the next byte, past which it raises `pattern too complex`. The classes follow the C
+  locale, so `%a` and the others name ASCII bytes only. Where PUC-Rio's C reads the terminator
+  after a string, the matcher reads a byte 0, so a `%` at the end of a replacement string raises
+  `invalid use of '%' in replacement string`, as it does in PUC-Rio.
+- `gmatch`'s iteration function is a native function that keeps the subject, the pattern, where
+  the next search starts, and where the last match ended in its values (ADR-0060). A `^` at the
+  start of its pattern is a byte to match, as in PUC-Rio.
+- Each function counts its work in work units, before it starts the work wherever it knows the
+  work's size first (ADR-0060): one for each byte that `sub`, `lower`, `upper`, `reverse`, `rep`, and `char` make,
+  for each value that `byte` returns, for each byte of a replacement string, which `gsub` copies
+  before it searches, and for each byte that `gsub` adds to its result; and the matcher's steps. A
+  step is an item tried at a position; a byte tested against a single-character class, which
+  costs the length of the class's text in the pattern, so 1 for `x`, 2 for `%a`, and the whole of
+  `[...]`; a byte that `%b` reads or a back reference compares; a byte that a plain search
+  compares; and a byte of the pattern that `find` reads to see whether it holds a special byte.
+  The matcher stops when its steps would pass the work units left, so a backtracking pattern
+  stops at the instruction limit. A function that builds a result in a buffer of its own makes
+  room for the buffer under the memory limit first, as the heap's own allocations do
+  ([`memory.md`](memory.md#schedule)).
 
 ## Lists, tuples, and sets
 
@@ -245,8 +287,14 @@ The `#` keeps an ID from reading as a number or as an address.
   on, each with a Lua 5.5 reference twin that PUC-Rio runs
   ([`04-quality.md`](../04-quality.md#conformance-scripts)), with argument errors caught by `pcall`
   and printed. The positions and ranges in the table above are checked against output written from
-  this spec in `tests/extensions/positions.lua`.
-- Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests).
+  this spec in `tests/extensions/positions.lua`. Built in M3.3 for the string library as
+  `tests/conformance/string.lua` and `tests/conformance/patterns.lua`, and the property test of
+  `string.sub` in `crates/stdlib/tests/sub.rs`
+  ([`language.md`](language.md#invariants), invariant 4).
+- Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
+  `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
+  within, by bisection, checks the units it counts for each byte, and checks that it stops at the
+  instruction limit and at the memory limit before its work.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
 - Invariant 5: `tests/extensions/object_ids.lua` prints the formats in the table above, and a
@@ -256,6 +304,7 @@ The `#` keeps an ID from reading as a number or as an address.
 - Invariant 6: a test calls every library function with a numeric string where it takes a number,
   and with a number where it takes a string, and checks that each call raises the wrong-type error:
   `no_argument_converts_between_strings_and_numbers` in `crates/stdlib/tests/base.rs` for the base
-  library.
+  library, and `no_string_function_converts_a_number_or_a_numeric_string` in
+  `crates/stdlib/tests/string.rs` for the string library.
 - Invariant 7: `tests/extensions/format.lua` formats numbers and strings with each part of the
   mini-language, against output written from Python's documentation of it.

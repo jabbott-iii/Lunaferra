@@ -1,19 +1,20 @@
-//! The `interpreter` target, which runs each input that loads, in a state with the base library,
-//! under a memory limit and an instruction limit.
+//! The `interpreter` target, which runs each input that loads, in a state with the base and string
+//! libraries, under a memory limit and an instruction limit.
 //!
 //! The limits end every run: a program that loops forever, as many that `generate_program` writes
 //! do, stops at the instruction limit, and one that keeps what it makes stops at the memory limit,
 //! with [`Error::InstructionLimit`] or [`Error::MemoryLimit`], which no protected call in the
 //! program catches (ADR-0014: the VM is the sandbox). So the fuzzer's time limit finds work that
-//! the instruction limit doesn't count, and a panic or a crash finds a bug in the VM or the base
-//! library.
+//! the instruction limit doesn't count, and a panic or a crash finds a bug in the VM or the
+//! libraries. A pattern that makes the matcher backtrack stops at the instruction limit too, since
+//! each step of the matcher counts a work unit (ADR-0060).
 //!
-//! For each input, the target makes a state with [`Vm::with_seed`], opens the base library in it,
-//! sets the limits, and loads the input as `load` reads a string, as the chunk `=fuzz`. It checks
-//! that loading gives a function, a syntax error, or the memory limit's error, since reading a
-//! source counts against the memory left (ADR-0042). It calls the function twice, because the
-//! state must be ready for another call however a call ends, and releases what each call returns,
-//! or the value of the error it raises. Then it releases the function and runs a collection, with
+//! For each input, the target makes a state with [`Vm::with_seed`], opens the base and string
+//! libraries in it, sets the limits, and loads the input as `load` reads a string, as the chunk
+//! `=fuzz`. It checks that loading gives a function, a syntax error, or the memory limit's error,
+//! since reading a source counts against the memory left (ADR-0042). It calls the function twice,
+//! because the state must be ready for another call however a call ends, and releases what each
+//! call returns, or the value of the error it raises. Then it releases the function and runs a collection, with
 //! the finalizers it queues. It checks that no step gives an internal error, which only a bug in
 //! Lunaferra raises (ADR-0051), and that after each call and after the collection, the heap counts
 //! no more bytes than the memory limit allows.
@@ -22,7 +23,7 @@
 //! bug could take. No output sink is set, so what `print` and `warn` write goes nowhere, and the
 //! child process's standard output stays the fuzzer's.
 
-use lunaferra_stdlib::open_base;
+use lunaferra_stdlib::{open_base, open_string};
 use lunaferra_vm::{Arenas, Error, Heap, Limits, Value, Vm};
 
 use crate::syntax::check;
@@ -30,10 +31,10 @@ use crate::syntax::check;
 /// The name of the chunk that the target loads each input as.
 const CHUNK: &[u8] = b"=fuzz";
 
-/// The most bytes a state may hold: 1 MiB, 1,048,576 bytes. The base library takes 5,275 of them,
-/// and reading a source at most 176 for each byte (ADR-0042), so every source of up to 5,927 bytes
-/// can be read: each input of the corpus, and all but one of the programs that `generate_program`
-/// writes from seeds 0 to 199,999, whose median length is 47 bytes. The limit also bounds the
+/// The most bytes a state may hold: 1 MiB, 1,048,576 bytes. The base and string libraries take
+/// 8,189 of them, and reading a source at most 176 for each byte (ADR-0042), so every source of up
+/// to 5,911 bytes can be read: each input of the corpus, and all but two of the programs that
+/// `generate_program` writes from seeds 0 to 199,999, whose median length is 47 bytes. The limit also bounds the
 /// bytes that one instruction can copy, as [`INSTRUCTIONS`] describes.
 const MEMORY: u64 = 1 << 20;
 
@@ -49,11 +50,15 @@ const INSTRUCTIONS: u64 = 10_000;
 /// How many times the target calls the function it loads.
 const CALLS: usize = 2;
 
-/// Runs `input` in a state of its own with the base library, under the target's limits, and
-/// checks how each step ends, as the module's docs describe.
+/// Runs `input` in a state of its own with the base and string libraries, under the target's
+/// limits, and checks how each step ends, as the module's docs describe.
 pub(crate) fn interpreter(input: &[u8]) {
     let ran = Vm::with_seed(0)
-        .and_then(|mut vm| open_base(&mut vm).map(|()| vm))
+        .and_then(|mut vm| {
+            open_base(&mut vm)
+                .and_then(|()| open_string(&mut vm))
+                .map(|()| vm)
+        })
         .and_then(|mut vm| {
             vm.heap_mut().set_limits(limits());
             let loaded = vm.load_text(input, CHUNK, None);

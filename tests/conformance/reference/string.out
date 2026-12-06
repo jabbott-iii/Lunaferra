@@ -1,0 +1,59 @@
+0	3	3	3	3
+true	true
+function	true	true
+2	false	bad argument #1 to 'string.len' (string expected, got no value)
+2	false	bad argument #1 to 'string.len' (string expected, got table)
+2	false	string.lua:17: bad argument #1 to 'len' (string expected, got no value)
+2	false	string.lua:18: calling 'len' on bad self (string expected, got table)
+2	false	string.lua:19: bad argument #1 to 'len' (string expected, got boolean)
+mixed 123 _z@[	MIXED 123 _Z`{
+192	222
+224	254
+	cba	true
+LUNAFERRA	arrefanul	ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB
+2	false	bad argument #1 to 'string.lower' (string expected, got nil)
+2	false	bad argument #1 to 'string.upper' (string expected, got boolean)
+2	false	bad argument #1 to 'string.reverse' (string expected, got no value)
+2	false	string.lua:30: bad argument #1 to 'upper' (string expected, got table)
+ababab	ab, ab, ab	ab
+true	true	true	--
+3000	4998	true
+2	false	resulting string too large
+2	false	resulting string too large
+2	false	resulting string too large
+2	false	bad argument #1 to 'string.rep' (string expected, got no value)
+2	false	bad argument #2 to 'string.rep' (number expected, got no value)
+2	false	bad argument #2 to 'string.rep' (number has no integer representation)
+2	false	bad argument #3 to 'string.rep' (string expected, got table)
+2	false	string.lua:43: bad argument #1 to 'rep' (number expected, got no value)
+Lunaferra	ferra	true	true
+Luna	ferra	true	true	Lunaferra
+ferra	ferr	Lu	true	true
+Lunaferra	true
+true	true	true
+2	false	bad argument #2 to 'string.sub' (number expected, got no value)
+2	false	bad argument #2 to 'string.sub' (number has no integer representation)
+2	false	bad argument #3 to 'string.sub' (number expected, got table)
+2	false	bad argument #1 to 'string.sub' (string expected, got nil)
+2	false	string.lua:56: bad argument #1 to 'sub' (number expected, got no value)
+65	66	67	65
+3	65	66	67
+0
+0
+0
+0
+1	66
+2	65	66
+3	65	66	67
+2	0	255
+2	false	bad argument #2 to 'string.byte' (number has no integer representation)
+2	false	bad argument #3 to 'string.byte' (number has no integer representation)
+2	false	bad argument #1 to 'string.byte' (string expected, got no value)
+2	false	string.lua:72: bad argument #1 to 'byte' (number expected, got table)
+	Lua	true
+Lunaferra
+2	false	bad argument #1 to 'string.char' (value out of range)
+2	false	bad argument #1 to 'string.char' (value out of range)
+2	false	bad argument #3 to 'string.char' (number has no integer representation)
+2	false	bad argument #2 to 'string.char' (number expected, got nil)
+2	false	string.lua:79: bad argument #3 to 'char' (number expected, got table)

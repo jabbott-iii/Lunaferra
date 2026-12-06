@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use lunaferra_stdlib::open_base;
+use lunaferra_stdlib::{open_base, open_string};
 use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Limits, Vm};
 
 use crate::api;
@@ -104,8 +104,8 @@ impl Default for Gc {
     }
 }
 
-/// A Lunaferra state: a heap, its globals, its registry, and the base library, which runs the
-/// chunks the host loads.
+/// A Lunaferra state: a heap, its globals, its registry, and the base and string libraries, which
+/// runs the chunks the host loads.
 ///
 /// A state isn't `Send`, nor is any handle to its values, so it stays on the thread that made it
 /// (ADR-0058: a state stays on one thread). Every handle keeps a weak link to it: using one after
@@ -124,9 +124,9 @@ pub struct Lua {
 }
 
 impl Lua {
-    /// Returns a new state with the base library, whose hash seed, loop collector's schedule, and
-    /// limits `options` fix. The limits hold from the end of this call on: the base library is made
-    /// first, and counts toward the memory limit.
+    /// Returns a new state with the base and string libraries, whose hash seed, loop collector's
+    /// schedule, and limits `options` fix. The limits hold from the end of this call on: the
+    /// libraries are made first, and count toward the memory limit.
     ///
     /// # Errors
     ///
@@ -135,7 +135,11 @@ impl Lua {
         options
             .hash_seed
             .map_or_else(Vm::new, Vm::with_seed)
-            .and_then(|mut vm| open_base(&mut vm).map(|()| vm))
+            .and_then(|mut vm| {
+                open_base(&mut vm)
+                    .and_then(|()| open_string(&mut vm))
+                    .map(|()| vm)
+            })
             .map(|mut vm| {
                 let heap = vm.heap_mut();
                 heap.set_collector_param(CollectorParam::Pause, options.gc.pause);

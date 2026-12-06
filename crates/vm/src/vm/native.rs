@@ -45,6 +45,8 @@ use crate::{Arenas, Error, Handle, Heap, Value};
 #[derive(Debug)]
 pub struct NativeCall<'a> {
     vm: &'a mut Vm,
+    /// The native function that the call runs.
+    native: Handle,
     /// The stack slot of the first argument.
     first: usize,
     /// The number of arguments.
@@ -75,11 +77,18 @@ pub(super) enum Request {
 }
 
 impl<'a> NativeCall<'a> {
-    /// Returns the call of a native function whose `count` arguments start at slot `first` of
-    /// `vm`'s stack, which the frame `caller` made.
-    pub(super) const fn new(vm: &'a mut Vm, first: usize, count: usize, caller: Frame) -> Self {
+    /// Returns the call of the native function `native`, whose `count` arguments start at slot
+    /// `first` of `vm`'s stack, which the frame `caller` made.
+    pub(super) const fn new(
+        vm: &'a mut Vm,
+        native: Handle,
+        first: usize,
+        count: usize,
+        caller: Frame,
+    ) -> Self {
         Self {
             vm,
+            native,
             first,
             count,
             caller,
@@ -127,6 +136,26 @@ impl NativeCall<'_> {
     #[must_use]
     pub fn callee(&self) -> Value {
         self.vm.stack.get(self.first - 1)
+    }
+
+    /// Returns upvalue `n`, counted from 0, of the native function this call runs, without a
+    /// counted reference of its own, or `None` when it has no upvalue `n`, as
+    /// [`Heap::native_upvalue`] gives it. A function made by [`Heap::create_native`] or
+    /// [`Heap::create_native_closure`] has none.
+    #[must_use]
+    pub fn upvalue(&self, n: usize) -> Option<Value> {
+        self.vm.heap.native_upvalue(self.native, n).unwrap_or(None)
+    }
+
+    /// Sets upvalue `n`, counted from 0, of the native function this call runs to `value`, which
+    /// the function then holds a counted reference to, and returns `true`; or returns `false` and
+    /// changes nothing when it has no upvalue `n`, as [`Heap::set_native_upvalue`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `value` names no live object.
+    pub fn set_upvalue(&mut self, n: usize, value: Value) -> Result<bool, Error> {
+        self.vm.heap.set_native_upvalue(self.native, n, value)
     }
 
     /// Returns the name that the Lua function that called this native function gave it, as

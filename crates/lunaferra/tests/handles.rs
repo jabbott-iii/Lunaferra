@@ -414,10 +414,18 @@ fn options_fix_the_loop_collector_s_schedule() {
 fn a_state_debugs_without_its_contents() {
     let mut lua = state();
     let function = lua.create_function(|_, ()| Ok(())).expect("a function");
+    // A `gmatch` iterator is a native function that holds values.
+    assert_eq!(
+        lua.load("global words words = string.gmatch('a b', '%a')")
+            .exec(),
+        Ok(())
+    );
     let text = format!("{lua:?}");
     assert!(text.contains("Shared { .. }"), "{text}");
-    // The heap shows each native function as a Rust function or a function of the VM's own.
+    // The heap shows each native function as a Rust function, a function of the VM's own, or a
+    // function of the VM's own with values.
     assert!(text.contains("Closure"), "{text}");
     assert!(text.contains("Function"), "{text}");
+    assert!(text.contains("Upvalues"), "{text}");
     drop(function);
 }

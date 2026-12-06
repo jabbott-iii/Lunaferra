@@ -1,9 +1,9 @@
 //! `lunaferra` is the embedding API: the crate a Rust program adds to load and run Lunaferra
 //! scripts, give them Rust functions, and hold their values, as the [embedding spec] describes.
 //!
-//! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base
-//! library each state gets, and hosts reach the rest of Lunaferra only through it. M2.14 in the
-//! [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust functions, and the
+//! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base and
+//! string libraries each state gets, and hosts reach the rest of Lunaferra only through it. M2.14
+//! in the [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust functions, and the
 //! errors with their kinds, M3.26 userdata, M3.21 the host's API described once, and M3.2 the
 //! limits a host sets. Later tasks add the libraries a host grants (M3.13), finite limits by
 //! default (M3.20), host functions that yield (M3.22), and the declaration file an [`Api`] writes

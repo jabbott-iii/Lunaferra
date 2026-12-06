@@ -1045,8 +1045,8 @@ impl Heap {
     /// Puts the objects `object` refers to with a counted reference, and that can be in a loop, in
     /// `analysis.children`: a table's metatable, keys, and values, as [`Table::edges`] gives them,
     /// which leaves out an ephemeron table's values of object keys; a list's or a tuple's values; a
-    /// set's members; a Lua function's cells; a closed cell's value, or an open cell's coroutine; a
-    /// userdata's metatable and user values; and a thread's stack values, the values of its
+    /// set's members; a Lua function's cells; a native function's upvalues; a closed cell's value,
+    /// or an open cell's coroutine; a userdata's metatable and user values; and a thread's stack values, the values of its
     /// comparisons in progress, and its error. A running thread's parts are the state's own, so its
     /// object refers to nothing.
     fn children(&self, object: Collectable, analysis: &mut Analysis) -> Result<(), Error> {
@@ -1075,7 +1075,9 @@ impl Heap {
                     closure.cells.iter().map(|&cell| Collectable::Cell(cell)),
                 )
             }),
-            Collectable::Native(handle) => self.natives.get(handle).map(drop),
+            Collectable::Native(handle) => self.natives.get(handle).and_then(|native| {
+                push_all(children, native.references().filter_map(Collectable::of))
+            }),
             Collectable::Cell(handle) => self.cells.get(handle).and_then(|&cell| {
                 let child = match cell {
                     Cell::Closed(value) => Collectable::of(value),
@@ -1244,7 +1246,14 @@ impl Heap {
             Collectable::Native(handle) => self
                 .natives
                 .take_live(handle, &mut self.meter)
-                .map(|(_, identified)| self.forget(identified.then_some(object))),
+                .and_then(|(native, identified)| {
+                    self.forget(identified.then_some(object));
+                    self.meter.refund(native.parts_charge());
+                    push_all(
+                        dropped,
+                        native.take_references().into_iter().map(Reference::Value),
+                    )
+                }),
             Collectable::Cell(handle) => {
                 self.cells
                     .take_live(handle, &mut self.meter)

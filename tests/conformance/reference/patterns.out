@@ -1,0 +1,130 @@
+2	4	7
+2	7	8
+2	9	10
+1	nil
+2	0	0
+2	5	5
+1	nil
+2	2	3
+2	1	2
+1	nil
+2	0	5
+2	1	2
+1	nil
+2	1	3
+2	0	2
+2	1	2
+2	1	2
+2	1	2
+4	0	11	key	value
+4	2	4	2	4
+1	nil
+2	2	4
+123	key	value
+nil	h	nil
+o	nil	$b	nil
+2	2	4
+1	0
+world	o	nil
+trim me	[nested]
+(a(b)c)	nil	'q'
+quick	quick
+		b
+ab	a	nil
+nil	abc	a	b
+<a	<a>> <b	<a>> <b
+	aaa	aaab	b
+color	abc	x
+ba	babababababababababababababababababababababababababababab
+a	52	204	26
+c	33	223	32
+d	10	246	10
+g	94	162	94
+l	26	230	26
+p	32	224	15
+s	6	250	5
+u	26	230	26
+w	62	194	10
+x	22	234	10
+z	1	255	1
+0123456789	ABCDEF	ABCDEFGHIJKLMNOPQRSTUVWXYZ	abcdefghijklmnopqrstuvwxyz	ABCDEFGHIJKLMNOPQRSTUVWXYZ
+9	32
+h*ll* w*rld	*e**o *o***	7
+a_b_c_d_e	a-b_c	___]_	4
+__b	a__	___	3
+a____z	ABC___	a_b	1
+-a-a-a-	-	---	3
+-a-b-c-	x	xaxbxcx	4
+-abc	abc-	bc	1
+hell0 world	hell0 w0rld	2
+Hello world	hello world	0
+aabbcc	a.b.c.	%%%	3
+<hello> <world>	world hello	1
+50%%	x	1
+heLLo	Hello	5
+Lua is 33	2
+A.B.C.	3
+[a]b[c]	3
+abc	-a-b-c-	4
+nil	ab	2
+hello	hello world	hello	0
+a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-a-	30
+one
+two
+three
+a	1
+b	2
+[]
+[aaa]
+[]
+^a
+^a
+l
+[]
+l
+o
+2	0	a
+2	1	b
+2	2	c
+a	b	nil
+2	false	malformed pattern (ends with '%')
+2	false	malformed pattern (missing ']')
+2	false	malformed pattern (missing ']')
+2	false	malformed pattern (missing ']')
+2	false	malformed pattern (missing arguments to '%b')
+2	false	missing '[' after '%f' in pattern
+2	false	missing '[' after '%f' in pattern
+2	false	invalid capture index %1
+2	false	invalid capture index %0
+2	false	invalid capture index %1
+2	true	nil
+2	false	invalid pattern capture
+2	false	unfinished capture
+2	false	unfinished capture
+2	false	unfinished capture
+2	false	unfinished capture
+2	false	too many captures
+34	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+2	false	pattern too complex
+2	0	199
+2	false	invalid capture index %2
+2	false	invalid capture index %2
+2	false	invalid use of '%' in replacement string
+2	false	invalid use of '%' in replacement string
+2	false	invalid replacement value (a boolean)
+2	false	invalid replacement value (a table)
+2	false	patterns.lua:128: inner
+2	false	bad argument #3 to 'string.gsub' (string/function/table expected, got no value)
+2	false	bad argument #3 to 'string.gsub' (string/function/table expected, got boolean)
+2	false	bad argument #4 to 'string.gsub' (number has no integer representation)
+2	false	bad argument #4 to 'string.gsub' (number has no integer representation)
+2	false	bad argument #1 to 'string.gsub' (string expected, got table)
+2	false	bad argument #2 to 'string.gmatch' (string expected, got no value)
+2	false	malformed pattern (ends with '%')
+2	false	bad argument #3 to 'string.find' (number has no integer representation)
+2	false	bad argument #1 to 'string.find' (string expected, got table)
+2	false	bad argument #2 to 'string.find' (string expected, got no value)
+2	false	patterns.lua:139: malformed pattern (missing ']')
+2	false	patterns.lua:140: malformed pattern (ends with '%')
+2	false	patterns.lua:141: bad argument #1 to 'gsub' (string expected, got no value)
+2	false	patterns.lua:142: invalid capture index %9

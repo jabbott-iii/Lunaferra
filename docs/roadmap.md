@@ -2521,7 +2521,31 @@ scripts within limits, and gets every standard library it grants.
     - One million runs of the `interpreter` target from seed 0 find no crash.
   - Verify: `cargo xtask fuzz interpreter --seed 0 --runs 1000000` (expect no new saved input)
 
-- [ ] **M3.3 — stdlib: strings and patterns**
+- [x] **M3.3 — stdlib: strings and patterns**
+  - Note: built on 2026-12-05 as `open_string` in `crates/stdlib/src/string.rs`, with the matcher
+    in `crates/stdlib/src/pattern.rs`, which `Lua::new` and the `interpreter` fuzz target open
+    after the base library. The owner's four choices of 2026-12-05 are ADR-0060: native functions
+    hold Lua values, through `Heap::create_native_with_upvalues`, `NativeCall::upvalue`, and
+    `NativeCall::set_upvalue`, and `gmatch`'s iteration function keeps its state in them; every
+    string function counts its work, with `Heap::spend`, `Heap::work_left`, and `Heap::make_room`,
+    now public; the fuzz target runs the string library, with `fuzz/corpus/interpreter/strings.lua`;
+    and `gsub` refuses numbers. [`specs/stdlib.md`](specs/stdlib.md#libraries) lists what the code
+    settled, such as `byte`'s end for a start of -1 and what a matcher step is.
+  - Note: the library and the strings' metatable take 2,914 bytes of a new state, so the base and
+    string libraries take 8,189. Every stored collection log was recorded again, and each
+    difference read: each first collection's bytes grew by 2,914, or by 87 or 170 less where the
+    script already interns `__index`, or `__index` and `len`; the list of candidates after it
+    doubled to 1,024 bytes; `gc.lua`'s tables moved up two slots, after the library's two tables;
+    and the later collections of `base.lua`, `errors.lua`, `gc.lua`, and `tostring.lua` moved,
+    because the schedule starts from the bytes counted when the table of globals is made, before
+    the libraries. The conformance runner now expects 12 conformance scripts.
+  - Note: `crates/stdlib/tests/sub.rs` checks `string.sub` against Python's slices for 2,000
+    generated strings from seed 0, and `crates/stdlib/tests/string.rs` finds each function's
+    units for a byte by bisection on the instruction limit. The example of `sub` in
+    [`specs/language.md`](specs/language.md#indexes-and-ranges-adr-0023) gave `Ferro` and `lua`
+    for `Lunaf` and `rra`, and now gives what the code returns. A campaign of the `interpreter`
+    fuzz target, `cargo xtask fuzz interpreter --seed 0 --runs 1000000`, ran 1,000,000 inputs
+    from seed 0 with no failed run.
   - Note (from M3.25): The `interpreter` fuzz target opens only the base library, with `open_base`
     in `fuzz/src/interpreter.rs`, under an instruction limit of 10,000, so the fuzzer reaches this
     task's functions, and a pattern that backtracks past the limit, only once that target opens
@@ -2547,6 +2571,12 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.4 — stdlib: `string.format` and number formatting**
+  - Note (from M3.3): `open_string` in `crates/stdlib/src/string.rs` fills the table `string` from
+    `FUNCTIONS`, in the order of PUC-Rio's `strlib`, where `format` takes its place. ADR-0060 has
+    every string function count the bytes it makes as work units, before it makes them wherever it
+    knows their number first: `buffer` there counts them and makes room for them under the memory
+    limit, and `crates/stdlib/tests/string.rs` checks each function's count by bisection on the
+    instruction limit.
   - Note (from M2.13): `Heap::object_id` gives IDs to tables, Lua and native functions, and threads;
     `%p` needs them for strings, lists, tuples, and sets too, whose slots take the flag in the top
     bit of `collector` as the others do, and whose freeing paths in `free_dying` and the loop
@@ -2581,6 +2611,9 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.5 — stdlib: `string.pack`, `string.packsize`, and `string.unpack`**
+  - Note (from M3.3): the three functions go in `FUNCTIONS` in `crates/stdlib/src/string.rs`, which
+    `open_string` puts in the table `string`, and count the bytes they make, as ADR-0060 has every
+    string function do.
   - Depends: M3.3
   - Do:
     - Build every format option of §6.4.2, with `string.unpack`'s positions counted from 0, and add
@@ -2656,6 +2689,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.8 — stdlib: the `coroutine` library**
+  - Note (from M3.3): `Heap::create_native_with_upvalues` makes a native function that holds Lua
+    values, which `NativeCall::upvalue` and `NativeCall::set_upvalue` read and set (ADR-0060: native
+    functions hold values), so `coroutine.wrap` can keep its coroutine in a value of its function,
+    as `gmatch_step` in `crates/stdlib/src/string.rs` keeps `string.gmatch`'s state.
   - Note (from M3.2): A limit's error passes `resume` to the host, and the coroutine it stopped is
     dead, as `crates/vm/tests/coroutines.rs` checks with test-written natives. The sandbox spec's
     tests want a limit inside a coroutine in `crates/lunaferra/tests/hostile_sandbox.rs` too, which

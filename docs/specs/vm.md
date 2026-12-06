@@ -330,7 +330,13 @@ settled what the design left open:
   `NativeCall::write_output` and `NativeCall::warn` write to the host's sinks. Since M3.1,
   `Heap::create_native_closure` makes a native function of a Rust closure, which the native
   function holds through an `Rc` and drops when it is freed, so the embedding API's Rust functions
-  are native functions too ([`lunaferra.md`](lunaferra.md#rust-functions)).
+  are native functions too ([`lunaferra.md`](lunaferra.md#rust-functions)). Since M3.3,
+  `Heap::create_native_with_upvalues` makes a native function that holds Lua values, a number
+  fixed when it is made, as PUC-Rio's C closures hold upvalues (ADR-0060: native functions hold
+  values): the heap holds a counted reference to each, releases them when it frees the function,
+  and the loop collector follows them. The function reads and sets them with `NativeCall::upvalue`
+  and `NativeCall::set_upvalue`, and the host with `Heap::native_upvalue` and
+  `Heap::set_native_upvalue`; `string.gmatch`'s iteration function keeps its state there.
 - **Loading text.** `Vm::load_text` reads a chunk of source text with `lunaferra-syntax`, compiles
   it with `lunaferra-compiler`, names its chunk in each prototype's debug information, and loads it
   as `Vm::load` does, with a chosen `_ENV`, or returns `Error::Syntax` with PUC-Rio Lua 5.5.1's
@@ -518,12 +524,18 @@ are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
   starts, such as joining or repeating a list, takes all its units at once, and stops before it
   allocates when they would pass the limit. A native function calls Lua through `NativeCall::call`
   or a protected call, never through `Vm::call`, so the budget restarts only when the host calls.
+  Since M3.3, a native function counts its own work with `Heap::spend`, which takes the units
+  before the work and refuses them all when they would pass the limit, and reads the units left
+  with `Heap::work_left`, so work it measures as it goes, such as the pattern matcher's steps,
+  stops before it passes the limit (ADR-0060).
 - **The memory limit.** Every allocation admits its charge before it allocates
   ([`memory.md`](memory.md#charges-and-growth)). One that can be tried again whole runs inside
   `Heap::with_room`, which runs one loop collection when the allocation fails for want of memory,
   and tries it once more. One that hands over counted references, such as a closure taking its
   cells, makes room for its bytes first, with `Heap::make_room`, so that it can't fail after it
-  takes them. A second refusal is `Error::MemoryLimit`.
+  takes them. A second refusal is `Error::MemoryLimit`. Since M3.3, `Heap::make_room` is public,
+  so a native function that builds a result in a buffer of its own, as the string library does,
+  makes room for the buffer first.
 - **A limit's error.** `Error::MemoryLimit` and `Error::InstructionLimit` pass every protected call,
   `resume`, and finalizer to the host, as `StaleHandle` does; `Error::is_limit` names them, and
   `NativeCall::error_value` returns them as errors instead of values. They get no position and no
@@ -888,6 +900,7 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 - Invariant 2: the `interpreter` fuzz target, in `fuzz/src/interpreter.rs`, runs generated,
   edited, and mutated programs with the base library under an instruction limit and a memory
   limit, twice in each state, and fails on a panic, a crash, a hang, or an internal error (M3.25).
+  Since M3.3 it opens the string library too (ADR-0060).
   `crates/vm/tests/hostile_code.rs` runs
   prototypes built by hand that break each rule of the verifier that the interpreter meets, and
   checks that each raises `Error::InvalidCode` or reads `nil`.
@@ -979,7 +992,10 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   functions, with its errors; `NativeCall::truth` with `__bool`; and `NativeCall::error_value`.
   Unit tests in `crates/vm/src/arena.rs` check the flag of an object ID beside the collector's
   field, and those in `crates/vm/src/number.rs` check `Value::from_number_text` on each form of
-  numeral.
+  numeral. Since M3.3, `crates/vm/tests/natives.rs` checks a native function's values: kept
+  between calls, counted at 16 bytes each, released when the function is freed or a value is
+  set again, followed by the loop collector, refused when stale, and stopped at the memory limit;
+  and `Heap::spend`, `Heap::work_left`, and `Heap::make_room` at their limits (ADR-0060).
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

@@ -32,11 +32,11 @@ instead, which the collector sees.
 ## The minimal API
 
 Built in M2.14, with the base library in every state, as the crate's documentation describes
-(ADR-0055: every script runs through the embedding API):
+(ADR-0055: every script runs through the embedding API), and the string library too since M3.3:
 
-- `Lua::new(Options)` makes a state and opens the base library. `Options` is `#[non_exhaustive]`,
-  so a host starts from `Options::default()`; its first field, `hash_seed`, is `None` for a random
-  seed, and `Options::hash_seed(seed)` fixes it. M3.1 added `gc`.
+- `Lua::new(Options)` makes a state and opens the base and string libraries. `Options` is
+  `#[non_exhaustive]`, so a host starts from `Options::default()`; its first field, `hash_seed`, is
+  `None` for a random seed, and `Options::hash_seed(seed)` fixes it. M3.1 added `gc`.
 - `Lua::set_output_sink` and `Lua::set_warning_sink` take closures that get what `print` writes,
   in the pieces it writes, and each whole warning, control messages such as `@on` included, which
   the host decides on. A state without a sink drops what would go to it.
@@ -414,7 +414,7 @@ assert_eq!(result, "hello, world");
 - Built in M3.2: `Limits` holds a state's memory limit in bytes, its instruction limit for each
   call from the host, and the longest source it reads, each set with a builder method, as in
   `Limits::default().memory(1 << 20)`; it is `lunaferra_vm::Limits`, re-exported.
-  `Options::limits` sets them when the state is made, after the base library, whose bytes count
+  `Options::limits` sets them when the state is made, after the libraries, whose bytes count
   toward the memory limit. `Lua::set_limits` changes them between calls, and `Lua::limits`
   returns them. The instruction limit applies to each call from the host on its own: `exec`,
   `eval`, a call of a `Function`, and `Lua::collect` ([`sandbox.md`](sandbox.md#limits)).

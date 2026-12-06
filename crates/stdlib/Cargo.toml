@@ -12,3 +12,6 @@ lunaferra-vm.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+lunaferra-testkit.workspace = true

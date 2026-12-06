@@ -77,14 +77,22 @@ closes the `<close>` variables the error leaves, each with the error's value. Co
 the same loop of the interpreter: a Rust function resumes, yields, or closes one, as the
 `coroutine` library will in M3.8, and a coroutine yields across protected calls and metamethods,
 with PUC-Rio Lua 5.5.1's error for a yield where Lua 5.5 forbids one. A Rust function can also call
-a Lua function and go on with its results. The VM compiles source text, as `load` needs, with
+a Lua function and go on with its results, and keep Lua values between its calls, which the VM
+counts and the loop collector follows. The VM compiles source text, as `load` needs, with
 PUC-Rio Lua 5.5.1's message for its first syntax error. The standard library's crate holds the base
 library: Lua 5.5's base functions but `dofile` and `loadfile`, such as `print`, `pcall`, `error`,
 `assert`, `load`, `tonumber`, and `tostring`, with PUC-Rio Lua 5.5.1's results and argument errors,
 word for word, apart from `select` and `ipairs`, which count positions from 0, arguments that never
 convert between strings and numbers, and object IDs in place of addresses, and `set`, which builds
-a set from a list, a tuple, a set, or a table's sequence. The embedding crate, `lunaferra`, makes a
-state with the base library, runs chunks of source text with the arguments the host gives them,
+a set from a list, a tuple, a set, or a table's sequence. It also holds the string library's
+functions from `byte` to `upper`, which every string has as methods, with PUC-Rio Lua 5.5.1's
+results and errors apart from positions that count from 0 and ranges that stop before their end,
+as Python's slices do, so `("Lunaferra"):sub(0, 4)` is `Luna`. The pattern functions `find`,
+`match`, `gmatch`, and `gsub` match Lua 5.5's patterns, and `gsub` refuses a number as a
+replacement. Each string function counts its work against the instruction limit before it does
+it, so a pattern that backtracks without end stops like a loop. `format`, `pack`, `packsize`,
+`unpack`, and `dump` come in later tasks. The embedding crate, `lunaferra`, makes a state with
+the base and string libraries, runs chunks of source text with the arguments the host gives them,
 sends what `print` writes and each warning to closures the host sets, and gives the state's log of
 loop collections. A host holds a script's tables, functions, lists, tuples, sets, and threads
 through handles that keep them alive, with no lifetime, and that return an error when used after
@@ -125,19 +133,19 @@ Lunaferra's code: the lexer, the parser, whose target also resolves and compiles
 the compiler, and the interpreter. The compiler's target checks the bytecode of each input that
 compiles against the rules that the VM's verifier will enforce before it runs code, such as every
 register inside the function's frame and every jump inside its code. It also checks that the VM
-loads exactly the inputs that compile. The interpreter's target runs each input with the base
-library under a memory limit and an instruction limit, so that a program that loops forever
-stops, and reports each input that makes the VM panic, crash, or hang, or gives an internal
+loads exactly the inputs that compile. The interpreter's target runs each input with the base and
+string libraries under a memory limit and an instruction limit, so that a program that loops
+forever stops, and reports each input that makes the VM panic, crash, or hang, or gives an internal
 error. Two more targets test the fuzzer itself. The conformance runner runs each of
-the ten conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
-`arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and `base.lua`, and the
-ten extension scripts through
+the 12 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
+`arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`,
+`string.lua`, and `patterns.lua`, and the 10 extension scripts through
 the embedding API, twice, compares what each prints with its twin's recorded output or its written
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.3 in the [roadmap](docs/roadmap.md): the `string` library, with the pattern
-functions, whose matcher counts its steps against the instruction limit.
+The next task is M3.4 in the [roadmap](docs/roadmap.md): float formatting, every conversion of
+`string.format`, and Python's format mini-language for f-strings and `format`.
 
 ## What is planned
 

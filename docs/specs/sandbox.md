@@ -84,11 +84,14 @@ reader function once its pieces pass the source size, so a reader that never end
 like a source that is too long.
 
 Library functions that can run long count their work against the instruction limit: one unit per
-byte that `string.rep`, `table.concat`, `string.format`, `string.join`, `format`, and f-string
-fields produce, one per element that joining, repeating, comparing, or combining lists, tuples,
-and sets visits or produces (ADR-0025: lists, tuples, and sets), and one per step of the pattern
-matcher in `string.find`, `string.match`, `string.gmatch`, and `string.gsub`. A pattern
-built to make the matcher backtrack is stopped like a loop. Table operations count too
+byte that `string.sub`, `string.lower`, `string.upper`, `string.reverse`, `string.rep`,
+`string.char`, `string.gsub`, `table.concat`, `string.format`, `string.join`, `format`, and f-string
+fields produce, one per value that `string.byte` returns, one per element that joining, repeating,
+comparing, or combining lists, tuples, and sets visits or produces (ADR-0025: lists, tuples, and
+sets), and one per step of the pattern matcher in `string.find`, `string.match`, `string.gmatch`,
+and `string.gsub`, which [`stdlib.md`](stdlib.md#libraries) defines (ADR-0060: every string
+function counts the work it does). A pattern built to make the matcher backtrack is stopped like a
+loop. Table operations count too
 (ADR-0020): each probe step past the first is one unit, so keys crafted to collide are stopped the
 same way.
 
@@ -118,8 +121,9 @@ so the count never passes it. The instruction limit counts each instruction the 
 and each work unit that a table, the intern table, or an operator on lists, tuples, and sets counts.
 An operator that knows its work before it starts, such as `[0] * n`, takes all its units at once, so
 it stops before it allocates. The library functions that count work units land with their libraries:
-`string.rep` and the pattern functions in M3.3, `string.format` and f-string fields with a format
-spec in M3.4, and `table.concat` in M3.6.
+the string functions in M3.3, which count their work before they start it wherever they know its
+size first, `string.format` and f-string fields with a format spec in M3.4, and `table.concat` in
+M3.6.
 
 ### When a limit is reached
 
@@ -199,8 +203,11 @@ is.
   its manifest doesn't list, and a module after changing `package.loaded`, and each fails or
   changes nothing (M14.5).
 
-Built in M3.2 for invariants 2, 3, and 8, apart from the patterns, which M3.3 builds, and a
-coroutine that a script resumes, which waits for M3.8's `coroutine` library. For each of the
+Built in M3.2 for invariants 2, 3, and 8, apart from the patterns, which M3.3 built, and a
+coroutine that a script resumes, which waits for M3.8's `coroutine` library. M3.3 stops a pattern
+that backtracks 2^25 ways at the instruction limit in `find`, `match`, `gmatch`'s iteration
+function, and `gsub`, each inside `pcall`, and runs the same pattern to its match where the first
+way it tries matches. For each of the
 memory and instruction limits, `hostile_sandbox.rs` finds the least limit that a piece of work runs
 within, by bisection, in a plain call, inside `pcall`, inside `xpcall` with `print` as its message
 handler, and inside a `__tostring` metamethod. The host calls `pcall`, `xpcall`, and `tostring`

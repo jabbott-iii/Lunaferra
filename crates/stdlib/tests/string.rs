@@ -1,0 +1,451 @@
+//! Tests of the string library that its conformance scripts can't make: the cases where Lunaferra
+//! differs from PUC-Rio Lua 5.5.1 on purpose, such as arguments that convert nothing (ADR-0023),
+//! `find`'s plain flag tested by Python's truth (ADR-0025), and `gsub`, which refuses numbers
+//! (ADR-0060); results too long for the stack or for memory; and the work units and the memory room
+//! that each function asks for before its work, under the limits a host sets (ADR-0060). Each runs
+//! Lunaferra source in a state with the base and string libraries, through `Vm::load_text`, and
+//! the strings a test needs long are made by the host, which counts no work for them.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use lunaferra_stdlib::{open_base, open_string};
+use lunaferra_vm::{Arenas, Error, Limits, Value, Vm};
+
+/// A state with the base and string libraries, and what it printed.
+struct State {
+    vm: Vm,
+    output: Rc<RefCell<Vec<u8>>>,
+}
+
+impl State {
+    /// Returns a state with seed 0 and the base and string libraries, whose output it keeps.
+    fn new() -> Self {
+        let mut vm = Vm::with_seed(0).expect("a state");
+        open_base(&mut vm).expect("the base library opens");
+        open_string(&mut vm).expect("the string library opens");
+        let output: Rc<RefCell<Vec<u8>>> = Rc::default();
+        let sink = Rc::clone(&output);
+        vm.set_output_sink(move |text| sink.borrow_mut().extend_from_slice(text));
+        Self { vm, output }
+    }
+
+    /// Runs `source` with `arguments` under `limits`, and returns how many results it returned, or
+    /// the error that stopped it. The state has no limits again afterward.
+    fn call(&mut self, source: &str, arguments: &[Value], limits: Limits) -> Result<usize, Error> {
+        let chunk = self
+            .vm
+            .load_text(source.as_bytes(), b"=test", None)
+            .expect("the source compiles");
+        self.vm.heap_mut().set_limits(limits);
+        let results = self.vm.call(chunk, arguments);
+        let heap = self.vm.heap_mut();
+        heap.set_limits(Limits::default());
+        heap.release(chunk).expect("a release");
+        results.map(|values| {
+            let count = values.len();
+            for value in values {
+                heap.release(value).expect("a release");
+            }
+            count
+        })
+    }
+
+    /// Runs `source`, and returns what it printed, or the text of its error.
+    fn run(&mut self, source: &str) -> Result<String, String> {
+        self.output.borrow_mut().clear();
+        match self.call(source, &[], Limits::default()) {
+            Ok(_) => Ok(String::from_utf8_lossy(&self.output.borrow()).into_owned()),
+            Err(error) => {
+                let text = String::from_utf8_lossy(&self.vm.heap().error_text(&error)).into_owned();
+                if let Error::Value(value) = error {
+                    self.vm.heap_mut().release(value).expect("a release");
+                }
+                Err(text)
+            }
+        }
+    }
+
+    /// Returns a string of `len` bytes, each `x`, which the host makes, so it counts no work units.
+    fn subject(&mut self, len: usize) -> Value {
+        self.vm
+            .heap_mut()
+            .create_string(&vec![b'x'; len])
+            .expect("a string")
+    }
+
+    /// Returns `string.<name>`, without a counted reference of its own: the library keeps it.
+    fn function(&mut self, name: &str) -> Value {
+        let chunk = self
+            .vm
+            .load_text(format!("return string.{name}").as_bytes(), b"=get", None)
+            .expect("the source compiles");
+        let results = self.vm.call(chunk, &[]).expect("the chunk runs");
+        let heap = self.vm.heap_mut();
+        heap.release(chunk).expect("a release");
+        let [function] = results[..] else {
+            panic!("the chunk returns one value: {results:?}");
+        };
+        heap.release(function).expect("a release");
+        function
+    }
+
+    /// Runs `source` with a string of `len` bytes made by the host as its argument, under `limits`,
+    /// and returns how many results it returned, or the error that stopped it.
+    fn call_with_subject(
+        &mut self,
+        source: &str,
+        len: usize,
+        limits: Limits,
+    ) -> Result<usize, Error> {
+        let subject = self.subject(len);
+        let results = self.call(source, &[subject], limits);
+        self.vm.heap_mut().release(subject).expect("a release");
+        results
+    }
+}
+
+/// Checks that `source` prints `expected` in a new state.
+#[track_caller]
+fn prints(source: &str, expected: &str) {
+    assert_eq!(
+        State::new().run(source),
+        Ok(expected.to_owned()),
+        "{source}"
+    );
+}
+
+/// Returns the least limit above `low` and up to `high` at which `passes` holds, by bisection,
+/// after checking that it fails at `low` and holds at `high`.
+fn least(mut low: u64, mut high: u64, passes: impl Fn(u64) -> bool) -> u64 {
+    assert!(!passes(low), "the search starts where the script fails");
+    assert!(passes(high), "the search ends where the script runs");
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if passes(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+#[test]
+fn no_string_function_converts_a_number_or_a_numeric_string() {
+    // PUC-Rio converts each of these arguments; Lunaferra converts none (ADR-0023).
+    let string = "string expected, got number";
+    let number = "number expected, got string";
+    let cases = [
+        ("byte", "65", 1, string),
+        ("byte", "'A', '0'", 2, number),
+        ("byte", "'A', 0, '1'", 3, number),
+        ("char", "'65'", 1, number),
+        ("find", "123, '2'", 1, string),
+        ("find", "'123', 2", 2, string),
+        ("find", "'123', '2', '0'", 3, number),
+        ("gmatch", "123, '2'", 1, string),
+        ("gmatch", "'123', 2", 2, string),
+        ("gmatch", "'123', '2', '0'", 3, number),
+        ("gsub", "123, '2', ''", 1, string),
+        ("gsub", "'123', 2, ''", 2, string),
+        ("gsub", "'123', '2', '', '1'", 4, number),
+        ("len", "123", 1, string),
+        ("lower", "123", 1, string),
+        ("match", "123, '2'", 1, string),
+        ("match", "'123', 2", 2, string),
+        ("match", "'123', '2', '0'", 3, number),
+        ("rep", "1, 2", 1, string),
+        ("rep", "'x', '2'", 2, number),
+        ("rep", "'x', 2, 0", 3, string),
+        ("reverse", "123", 1, string),
+        ("sub", "123, 0", 1, string),
+        ("sub", "'123', '0'", 2, number),
+        ("sub", "'123', 0, '1'", 3, number),
+        ("upper", "123", 1, string),
+    ];
+    let mut state = State::new();
+    for (name, arguments, n, message) in cases {
+        let source = format!("print(pcall(string.{name}, {arguments}))");
+        assert_eq!(
+            state.run(&source),
+            Ok(format!(
+                "false\tbad argument #{n} to 'string.{name}' ({message})\n"
+            )),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn strings_index_the_library_and_have_no_arithmetic_metamethods() {
+    prints(
+        "local mt = getmetatable('') \
+         print(mt.__index == string, mt.__add, mt.__unm, ('x'):rep(3), ('%d'):len())",
+        "true\tnil\tnil\txxx\t2\n",
+    );
+    prints(
+        "print(pcall(function() return '10' + 1 end))",
+        "false\ttest:1: attempt to add a 'string' with a 'number'\n",
+    );
+    prints(
+        "print(pcall(function() return (5):len() end))",
+        "false\ttest:1: attempt to index a number value\n",
+    );
+}
+
+#[test]
+fn find_tests_its_plain_flag_by_python_s_truth() {
+    // Where the flag is false, `.` is a pattern that matches the first byte; where it is true, the
+    // search finds the `.` itself.
+    let pattern = "0\t1\n";
+    let plain = "1\t2\n";
+    let cases = [
+        ("nil", pattern),
+        ("false", pattern),
+        ("0", pattern),
+        ("0.0", pattern),
+        ("''", pattern),
+        ("[]", pattern),
+        ("{}", pattern),
+        (
+            "setmetatable({}, {__bool = function() return false end})",
+            pattern,
+        ),
+        ("true", plain),
+        ("1", plain),
+        ("'no'", plain),
+        ("{0}", plain),
+        ("setmetatable({}, {})", plain),
+        (
+            "setmetatable({}, {__bool = function() return true end})",
+            plain,
+        ),
+    ];
+    let mut state = State::new();
+    for (flag, expected) in cases {
+        let source = format!("print(('a.c'):find('.', 0, {flag}))");
+        assert_eq!(state.run(&source), Ok(expected.to_owned()), "{source}");
+    }
+    prints(
+        "print(pcall(string.find, 'a', 'a', 0, setmetatable({}, {__bool = function() return 1 end})))",
+        "false\t'__bool' must return a boolean, not a number value\n",
+    );
+}
+
+#[test]
+fn gsub_refuses_a_number_as_its_replacement_or_from_a_function_or_a_table() {
+    prints(
+        "print(pcall(string.gsub, 'abc', 'b', 1))",
+        "false\tbad argument #3 to 'string.gsub' (string/function/table expected, got number)\n",
+    );
+    prints(
+        "print(pcall(string.gsub, 'abc', 'b'))",
+        "false\tbad argument #3 to 'string.gsub' (string/function/table expected, got no value)\n",
+    );
+    prints(
+        "print(pcall(string.gsub, 'abc', 'b', function() return 1 end))",
+        "false\tinvalid replacement value (a number)\n",
+    );
+    prints(
+        "print(pcall(string.gsub, 'abc', 'b', {b = 2.5}))",
+        "false\tinvalid replacement value (a number)\n",
+    );
+    prints(
+        "print(pcall(function() return ('abc'):gsub('b', {b = 1}) end))",
+        "false\ttest:1: invalid replacement value (a number)\n",
+    );
+}
+
+#[test]
+fn gsub_keeps_a_match_for_nil_or_false_and_refuses_other_values() {
+    prints(
+        "print(string.gsub('abc', '%w', {a = 'A', b = false}))",
+        "Abc\t3\n",
+    );
+    prints(
+        "print(string.gsub('abc', '%w', function(c) if c == 'c' then return 'C' end end))",
+        "abC\t3\n",
+    );
+    prints(
+        "print(pcall(string.gsub, 'abc', 'b', {b = {}}))",
+        "false\tinvalid replacement value (a table)\n",
+    );
+    prints(
+        "print(pcall(string.gsub, 'abc', 'b', function() return true end))",
+        "false\tinvalid replacement value (a boolean)\n",
+    );
+}
+
+#[test]
+fn gsub_raises_for_an_unfinished_capture_only_where_it_reads_the_capture() {
+    // A function or a table always reads the first capture; a replacement string only for `%1`.
+    prints(
+        "print(pcall(string.gsub, 'a', '(a', print))",
+        "false\tunfinished capture\n",
+    );
+    prints(
+        "print(pcall(string.gsub, 'a', '(a', {}))",
+        "false\tunfinished capture\n",
+    );
+    prints(
+        "print(pcall(string.gsub, 'a', '(a', '%1'))",
+        "false\tunfinished capture\n",
+    );
+    prints("print(string.gsub('a', '(a', 'x'))", "x\t1\n");
+}
+
+#[test]
+fn a_result_too_long_for_the_stack_or_for_memory_raises_an_error_a_script_can_catch() {
+    // The register stack holds 1,000,000 values.
+    prints(
+        "print(pcall(string.byte, ('x'):rep(1000001), 0, -1))",
+        "false\tstack overflow (string slice too long)\n",
+    );
+    prints(
+        "local s = ('x'):rep(999990) print(select('#', s:byte(0, #s)))",
+        "999990\n",
+    );
+    // No system gives a string of 2^62 bytes, and PUC-Rio refuses one longer than 2^63 - 1 bytes.
+    prints(
+        "print(pcall(string.rep, 'x', 1 << 62))",
+        "false\tnot enough memory\n",
+    );
+    prints(
+        "print(pcall(string.rep, 'xy', 1 << 62))",
+        "false\tresulting string too large\n",
+    );
+    prints(
+        "print(pcall(string.rep, 'x', 1 << 62, 'y'))",
+        "false\tresulting string too large\n",
+    );
+    prints(
+        "print(#string.rep('', 1 << 62), #string.rep('x', 0), #string.rep('x', -1 << 62))",
+        "0\t0\t0\n",
+    );
+}
+
+/// Sources whose work grows with the length of their argument `s`, a string of `x` bytes, each
+/// with the work units it counts for each byte of `s`.
+const WORK: [(&str, u64); 13] = [
+    // A unit for each byte made, or each value returned.
+    ("local s = ... return s:sub(0)", 1),
+    ("local s = ... return s:upper()", 1),
+    ("local s = ... return s:lower()", 1),
+    ("local s = ... return s:reverse()", 1),
+    ("local s = ... return s:byte(0, #s)", 1),
+    ("local s = ... return s:rep(3)", 3),
+    ("local s = ... return s:rep(2, s)", 3),
+    // The replacement string is copied, then added once for the one match.
+    ("local s = ... return ('x'):gsub('x', s)", 2),
+    // A plain search compares the first byte of the pattern at each start.
+    ("local s = ... return s:find('y')", 1),
+    ("local s = ... return s:find('y', 0, true)", 1),
+    // The matcher tries the item `y` and tests its class at each start.
+    ("local s = ... return s:match('y')", 2),
+    ("local s = ... for _ in s:gmatch('y') do end", 2),
+    ("local s = ... return s:gsub('y', '')", 2),
+];
+
+#[test]
+fn each_string_function_counts_its_work_as_work_units() {
+    // Under the least instruction limit a source runs within, 100 bytes more need 100 units more
+    // for each unit it counts for a byte.
+    let needs = |source: &str, len: usize| {
+        least(0, 1 << 20, |limit| {
+            State::new()
+                .call_with_subject(source, len, Limits::default().instructions(limit))
+                .is_ok()
+        })
+    };
+    for (source, per_byte) in WORK {
+        assert_eq!(
+            needs(source, 1100) - needs(source, 1000),
+            100 * per_byte,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn each_string_function_stops_at_the_instruction_limit_before_its_work() {
+    let limits = Limits::default().instructions(1000);
+    let stopped = Err(Error::InstructionLimit { limit: 1000 });
+    let sources = WORK.map(|(source, _)| source).into_iter().chain([
+        // A replacement from a function is added in one piece, and so is the rest of the subject
+        // after the last match.
+        "local s = ... return ('x'):gsub('x', function() return s end)",
+        "local s = ... return s:gsub('^x', 'y')",
+        // A pattern is scanned for special bytes before a plain search.
+        "local s = ... return ('x'):find(s)",
+    ]);
+    for source in sources {
+        assert_eq!(
+            State::new().call_with_subject(source, 100_000, limits),
+            stopped,
+            "{source}"
+        );
+    }
+    // `char` counts a unit for each of its arguments before it makes the string.
+    let mut state = State::new();
+    let char = state.function("char");
+    state.vm.heap_mut().set_limits(limits);
+    let count = |state: &mut State, arguments: &[Value]| {
+        state.vm.call(char, arguments).map(|results| results.len())
+    };
+    assert_eq!(count(&mut state, &[Value::Integer(65); 1001]), stopped);
+    assert_eq!(count(&mut state, &[Value::Integer(65); 1000]), Ok(1));
+}
+
+#[test]
+fn each_string_function_makes_room_under_the_memory_limit_before_its_work() {
+    let sources = [
+        "local s = ... return s:sub(0)",
+        "local s = ... return s:upper()",
+        "local s = ... return s:byte(0, #s)",
+        "local s = ... return s:rep(2)",
+        "local s = ... return ('x'):gsub('x', s)",
+        "local s = ... return ('x'):gsub('x', function() return s end)",
+        "local s = ... return s:gsub('^x', 'y')",
+        "local s = ... return s:match('(.*)')",
+        // The first capture's string is made, and released when the second's can't be.
+        "local s = ... return s:gsub('(.)(.*)', print)",
+        "local s = ... return s:gsub('(.*)', {})",
+    ];
+    for source in sources {
+        let mut state = State::new();
+        let limit = state.vm.heap().bytes() + 150_000;
+        assert_eq!(
+            state.call_with_subject(source, 100_000, Limits::default().memory(limit)),
+            Err(Error::MemoryLimit { limit }),
+            "{source}"
+        );
+    }
+    let mut state = State::new();
+    let char = state.function("char");
+    let limit = state.vm.heap().bytes() + 50_000;
+    state
+        .vm
+        .heap_mut()
+        .set_limits(Limits::default().memory(limit));
+    assert_eq!(
+        state.vm.call(char, &[Value::Integer(65); 100_000]),
+        Err(Error::MemoryLimit { limit })
+    );
+}
+
+#[test]
+fn opening_the_library_stops_at_the_memory_limit_until_the_limit_holds_it() {
+    let opens = |limit: u64| {
+        let mut vm = Vm::with_seed(0).expect("a state");
+        vm.heap_mut().set_limits(Limits::default().memory(limit));
+        open_string(&mut vm)
+    };
+    let mut vm = Vm::with_seed(0).expect("a state");
+    let start = vm.heap().bytes();
+    open_string(&mut vm).expect("the string library opens");
+    let needed = least(start, 1 << 20, |limit| opens(limit).is_ok());
+    for limit in start..needed {
+        assert_eq!(opens(limit), Err(Error::MemoryLimit { limit }), "{limit}");
+    }
+}

@@ -128,7 +128,7 @@ fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
         })
         .collect();
     names.sort();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 12);
     let failures: Vec<String> = names
         .iter()
         .filter_map(|name| {

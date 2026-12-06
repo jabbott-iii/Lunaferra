@@ -1,10 +1,11 @@
 //! `lunaferra-stdlib` implements Lunaferra's standard libraries: those of Lua 5.5, with positions
 //! that count from 0, and the `list`, `tuple`, and `set` libraries that Lunaferra adds, as the
 //! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
-//! writes, and the `lunaferra` crate, which hosts depend on, will put its libraries in each state.
+//! writes, and the `lunaferra` crate, which hosts depend on, puts the base and string libraries in
+//! each state.
 //!
-//! The base library is built (M2.13), with `set` (M2.14); the other libraries come in M3 of the
-//! [roadmap].
+//! The base library is built (M2.13), with `set` (M2.14), and the string library's functions from
+//! `byte` to `upper` (M3.3); the other libraries come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
@@ -14,6 +15,11 @@
 //!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`, and `set`, which Lunaferra adds
 //!   (ADR-0055). `dofile` and `loadfile` come in M3.9, with the file access policy, and `list`,
 //!   `tuple`, and `format` in M3.15 and M3.4 (ADR-0054).
+//! - [`open_string`] puts the string library in a [`Vm`](lunaferra_vm::Vm): the table `string`,
+//!   with `byte`, `char`, `find`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`, `reverse`,
+//!   `sub`, and `upper`, and a metatable for strings whose `__index` is that table, so that
+//!   `s:upper()` calls `string.upper(s)`. `format` comes in M3.4, `pack`, `packsize`, and `unpack`
+//!   in M3.5, `dump` in M3.12, and `join` in M3.15.
 //! - [`argument_error`] gives the error of a native function's bad argument, worded as the
 //!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
 //!   crate's Rust functions run in.
@@ -48,12 +54,18 @@
 //!   `warn` sends each warning to the warning sink.
 //! - No result contains a memory address: `tostring` names a table, a function, a userdata, or a
 //!   thread by its object ID, as in `table: #1`.
+//! - Each string function counts its work against the state's instruction limit before it does
+//!   it, and makes room for a result it builds under the memory limit first, so a long string or
+//!   a pattern that backtracks stops at a limit (ADR-0060).
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
 mod arguments;
 mod base;
+mod pattern;
+mod string;
 
 pub use arguments::argument_error;
 pub use base::open_base;
+pub use string::open_string;

@@ -279,8 +279,8 @@ print(#primes)                 --> 4
 for i = 0, #primes do
   print(i, primes[i])          --> 0 2, then 1 3, 2 5, and 3 7
 end
-print(("Lunaferra"):sub(0, 5))  --> Ferro
-print(("Lunaferra"):sub(-3))    --> lua
+print(("Lunaferra"):sub(0, 5))  --> Lunaf
+print(("Lunaferra"):sub(-3))    --> rra
 ```
 
 ## Formatted string literals (ADR-0025)
@@ -770,7 +770,9 @@ return { load = function(text) return rules.check(json.decode(text)) end }
   comparison and a conditional expression make, and `tests/extensions/compound_assignment.lua`
   (M4.2) counts calls through metamethods and functions with side effects.
 - Invariant 4: a property test in `lunaferra-stdlib` compares `string.sub` with a slice function
-  written in the test from Python's rules (M3.3), and one in `lunaferra` runs generated numeric
+  written in the test from Python's rules, built in M3.3 as `crates/stdlib/tests/sub.rs`, which
+  checks 2,000 strings of up to 20 bytes of any value, with positions near the strings and at the
+  ends of the 64-bit integers, and one in `lunaferra` runs generated numeric
   `for` loops and compares their iterations with a `range` function written the same way, built in
   M2.14 as `crates/lunaferra/tests/numeric_for.rs`.
 - Invariant 5: the strict-mode tests run every script in `tests/extensions/strict/` in both modes

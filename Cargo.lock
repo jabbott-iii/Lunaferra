@@ -96,6 +96,7 @@ version = "0.1.0"
 name = "lunaferra-stdlib"
 version = "0.1.0"
 dependencies = [
+ "lunaferra-testkit",
  "lunaferra-vm",
 ]
 

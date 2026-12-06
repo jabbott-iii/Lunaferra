@@ -10,7 +10,12 @@
 //! leaves the local's block, the cell is *closed* and holds the value itself, so closures made in
 //! one call share the local and keep it after the call returns. An open cell names the thread
 //! whose stack holds the local, so a closure reads a suspended coroutine's locals too.
+//!
+//! A native function may hold upvalues of its own, Lua values that it keeps between calls, as a C
+//! closure of PUC-Rio Lua 5.5.1 does: `string.gmatch`'s iterator keeps its subject, its pattern,
+//! and where its next search starts in them (ADR-0060).
 
+use std::cell::Cell as Place;
 use std::fmt;
 use std::rc::Rc;
 
@@ -46,6 +51,9 @@ const NAME_CHARGE: u64 = 16;
 
 /// The bytes each cell of a closure counts: a [`Handle`].
 const CELL_CHARGE: u64 = 8;
+
+/// The bytes each upvalue of a native function counts: a [`Value`].
+const NATIVE_UPVALUE_CHARGE: u64 = 16;
 
 /// A function's compiled code in a state: a [`Prototype`] whose constants are values in the heap
 /// and whose children are prototypes in the heap.
@@ -161,19 +169,23 @@ pub(crate) struct Native {
     pub(crate) function: Rc<Callable>,
 }
 
-/// What a native function runs: a Rust function, or a Rust closure.
+/// What a native function runs: a Rust function, a Rust closure, or a Rust function with upvalues.
 pub(crate) enum Callable {
     /// A Rust function.
     Function(NativeFunction),
     /// A Rust closure.
     Closure(Box<NativeClosure>),
+    /// A Rust function and its upvalues, a number fixed when it was made, each a counted reference
+    /// that the native function's object holds. Each sits in a [`Place`], so that the function can
+    /// change one while its call holds the callable.
+    Upvalues(NativeFunction, Box<[Place<Value>]>),
 }
 
 impl Callable {
     /// Runs the function or the closure for `call`.
     pub(crate) fn run(&self, call: &mut NativeCall<'_>) -> Result<(), Error> {
         match self {
-            Self::Function(function) => function(call),
+            Self::Function(function) | Self::Upvalues(function, _) => function(call),
             Self::Closure(closure) => closure(call),
         }
     }
@@ -184,14 +196,48 @@ impl fmt::Debug for Callable {
         f.write_str(match self {
             Self::Function(_) => "Function",
             Self::Closure(_) => "Closure",
+            Self::Upvalues(..) => "Upvalues",
         })
     }
 }
 
 impl Object for Native {
     /// The slot that holds a native function takes 24 bytes on a 64-bit target, and fewer on a
-    /// 32-bit one. What a closure holds isn't counted, as the host owns it.
+    /// 32-bit one. What a closure holds isn't counted, as the host owns it; a function's upvalues
+    /// count on top of this.
     const CHARGE: u64 = 24;
+}
+
+impl Native {
+    /// Returns the places of the native function's upvalues: none for a function or a closure made
+    /// without them.
+    pub(crate) fn upvalues(&self) -> &[Place<Value>] {
+        match &*self.function {
+            Callable::Upvalues(_, upvalues) => upvalues,
+            Callable::Function(_) | Callable::Closure(_) => &[],
+        }
+    }
+
+    /// Returns the bytes the native function's upvalues count: 16 for each.
+    pub(crate) fn parts_charge(&self) -> u64 {
+        charge(self.upvalues().len(), NATIVE_UPVALUE_CHARGE)
+    }
+
+    /// Returns every value the native function holds a counted reference to: its upvalues, in
+    /// order.
+    pub(crate) fn references(&self) -> impl Iterator<Item = Value> + '_ {
+        self.upvalues().iter().map(Place::get)
+    }
+
+    /// Takes the counted references of the native function's upvalues out, leaving `nil` in their
+    /// places, for the function's object being freed: a call that still runs it reads `nil` from
+    /// then on.
+    pub(crate) fn take_references(&self) -> Vec<Value> {
+        self.upvalues()
+            .iter()
+            .map(|place| place.replace(Value::Nil))
+            .collect()
+    }
 }
 
 /// A cell that holds a local variable a closure captured.
@@ -413,6 +459,131 @@ impl Heap {
         self.new_native(Callable::Closure(Box::new(closure)))
     }
 
+    /// Returns a new native function that calls `function`, with `upvalues` as its upvalues, as a
+    /// counted reference that the caller owns, as PUC-Rio Lua 5.5.1's `lua_pushcclosure` makes a C
+    /// closure of the values on its stack. The function reads and changes them in its calls with
+    /// [`NativeCall::upvalue`] and [`NativeCall::set_upvalue`], and the host with
+    /// [`Heap::native_upvalue`] and [`Heap::set_native_upvalue`] (ADR-0060).
+    ///
+    /// The values are borrowed: the native function counts a reference of its own to each, releases
+    /// them when it is freed, and the loop collector follows them, so a native function and a table
+    /// that hold each other are freed as any loop is. It counts 24 bytes, and 16 for each upvalue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when a value names no live object, [`Error::MemoryLimit`] when
+    /// the function would take the bytes the heap counts past its memory limit after a loop
+    /// collection, and [`Error::OutOfMemory`] when the system refuses an allocation, or the arena of
+    /// native functions already holds `u32::MAX` of them. Each leaves the values' counts as they
+    /// were.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, NativeCall, Value, Vm};
+    ///
+    /// /// Returns its upvalue 0, an integer, plus one, and keeps the sum there.
+    /// fn counter(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    ///     let next = match call.upvalue(0) {
+    ///         Some(Value::Integer(n)) => n + 1,
+    ///         _ => 0,
+    ///     };
+    ///     call.set_upvalue(0, Value::Integer(next))?;
+    ///     call.push(Value::Integer(next))
+    /// }
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut vm = Vm::with_seed(1)?;
+    /// let before = vm.heap().bytes();
+    /// let counter = vm
+    ///     .heap_mut()
+    ///     .create_native_with_upvalues(counter, &[Value::Integer(41)])?;
+    /// assert_eq!(vm.heap().bytes(), before + 24 + 16);
+    /// assert_eq!(vm.call(counter, &[])?, [Value::Integer(42)]);
+    /// assert_eq!(vm.call(counter, &[])?, [Value::Integer(43)]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn create_native_with_upvalues(
+        &mut self,
+        function: NativeFunction,
+        upvalues: &[Value],
+    ) -> Result<Value, Error> {
+        let len = upvalues.len();
+        let mut places = Vec::new();
+        self.make_room(Native::CHARGE.saturating_add(charge(len, NATIVE_UPVALUE_CHARGE)))
+            .and_then(|()| places.try_reserve_exact(len).map_err(Error::from))
+            .and_then(|()| {
+                places.resize_with(len, || Place::new(Value::Nil));
+                let native = Native {
+                    function: Rc::new(Callable::Upvalues(function, places.into_boxed_slice())),
+                };
+                let charge = native.parts_charge();
+                self.natives
+                    .insert(native, &mut self.meter)
+                    .inspect(|_| self.meter.charge(charge))
+            })
+            .and_then(|handle| {
+                // Each upvalue is set in turn, so freeing the function after a stale value releases
+                // exactly the values set before it.
+                let set = upvalues.iter().enumerate().try_for_each(|(n, &value)| {
+                    self.set_native_upvalue(handle, n, value).map(|_| ())
+                });
+                let native = Value::Native(handle);
+                match set {
+                    Ok(()) => Ok(native),
+                    Err(error) => self.release(native).and(Err(error)),
+                }
+            })
+    }
+
+    /// Returns upvalue `n`, counted from 0, of the native function `handle` names, without a
+    /// counted reference of its own, or `None` when the function has no upvalue `n`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live native function.
+    pub fn native_upvalue(&self, handle: Handle, n: usize) -> Result<Option<Value>, Error> {
+        self.natives
+            .get(handle)
+            .map(|native| native.upvalues().get(n).map(Place::get))
+    }
+
+    /// Sets upvalue `n`, counted from 0, of the native function `handle` names to `value`, which
+    /// the function then holds a counted reference to, and returns `true`; or returns `false` and
+    /// changes nothing when the function has no upvalue `n`, as [`Heap::set_user_value`] does for a
+    /// userdata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live native function, or `value`
+    /// names no live object.
+    pub fn set_native_upvalue(
+        &mut self,
+        handle: Handle,
+        n: usize,
+        value: Value,
+    ) -> Result<bool, Error> {
+        self.natives
+            .get(handle)
+            .map(|native| n < native.upvalues().len())
+            .and_then(|has| {
+                if !has {
+                    return Ok(false);
+                }
+                self.increment(value).and_then(|()| {
+                    // The function was just found live, with an upvalue `n`.
+                    let old = self.natives.get(handle).map(|native| {
+                        native
+                            .upvalues()
+                            .get(n)
+                            .map_or(Value::Nil, |place| place.replace(value))
+                    });
+                    old.and_then(|old| self.release(old)).map(|()| true)
+                })
+            })
+    }
+
     /// Returns a new native function that runs `callable`, as a counted reference that the caller
     /// owns.
     fn new_native(&mut self, callable: Callable) -> Result<Value, Error> {
@@ -450,6 +621,7 @@ mod tests {
         assert!(size_of::<ByteRange>() as u64 <= SPAN_CHARGE);
         assert!(size_of::<LocalVar>() as u64 <= LOCAL_CHARGE);
         assert!(size_of::<Box<str>>() as u64 <= NAME_CHARGE);
+        assert!(size_of::<Place<Value>>() as u64 <= NATIVE_UPVALUE_CHARGE);
     }
 
     #[test]

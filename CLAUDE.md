@@ -72,13 +72,20 @@ collector, weak tables, and finalizers (M3.26), and the limits a host sets: a me
 before each allocation, which runs one loop collection before it stops a script, and an
 instruction limit for each call from the host that counts work units and finalizers too, whose
 errors no protected call catches and after which no `__close`, message handler, or finalizer runs,
-the finalizers waiting then held for the next collection, and the source length (M3.2);
+the finalizers waiting then held for the next collection, and the source length (M3.2), and
+native functions that hold Lua values, which the heap counts and the loop collector follows, and
+`Heap::spend`, `Heap::work_left`, and `Heap::make_room`, with which a native function counts its
+work and makes room for its memory before it starts (M3.3);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
 ahead of M3.15 (M2.14), and `argument_error`, public for any native function (M3.1), and `load`,
-which stops a reader at the source length (M3.2);
-`lunaferra`, which holds the embedding API: the minimal API, `Lua`, its options, output and warning sinks,
+which stops a reader at the source length (M3.2), and the string library: `string.byte` through
+`string.upper`, with positions from 0 and ranges that stop before their end, the pattern functions
+of §6.4.1, a metatable that makes them methods of every string, the work each counts against the
+instruction limit, and `gsub`, which refuses numbers (M3.3);
+`lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base
+and string libraries, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
 through `FromLua`, and its errors, and the conformance runner in its tests, which runs every
 conformance and extension script through it, and the numeric `for` property test (M2.14), a
@@ -115,13 +122,15 @@ targets (M0.4), the `lexer` and `parser` targets, which also run generated progr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6), and the
 `compiler` target, which checks the code of each input that compiles by the verifier's rules, and
 that the VM loads exactly the inputs that compile (M2.16), and the `interpreter` target, which
-runs each input with the base library under a memory limit and an instruction limit (M3.25); and
+runs each input with the base and string libraries under a memory limit and an instruction limit
+(M3.25, M3.3); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds ten scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, and
-`base.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files, and the stored collection
-logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
+`tests/conformance/` holds 12 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
+`base.lua`, `string.lua`, and `patterns.lua`, and their Lua 5.5 twins with the twins' recorded
+`.out` files, and the stored collection logs of all 12 in `tests/conformance/logs/`, and
+`tests/extensions/` holds `operators.lua`,
 `truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`,
 `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written
 `.out` files.
@@ -129,8 +138,8 @@ logs of all ten in `tests/conformance/logs/`, and `tests/extensions/` holds `ope
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.3,
-the `string` library and its patterns.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.4,
+`string.format` and number formatting.
 
 ## Read before working
 
