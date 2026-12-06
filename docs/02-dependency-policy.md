@@ -93,7 +93,7 @@ Each row is something Lunaferra needs, and how it gets it without a third-party 
 | Seed for string hashing | Randomness from the standard library's `RandomState` | `lunaferra-vm` (M2.3) |
 | String hashing | SipHash-1-3 of Lunaferra's own, checked against the standard library's SipHash-2-4 and CPython's SipHash-1-3 (ADR-0043) | `lunaferra-vm` (M2.3) |
 | `math.random` | xoshiro256**, the generator PUC-Rio Lua 5.5 uses, so seeded sequences match | `lunaferra-stdlib` (M3.7) |
-| Number printing and `string.format` | Float formatting of Lunaferra's own, matching PUC-Rio's output | `lunaferra-stdlib` (M3.4) |
+| Number printing and `string.format` | Float formatting of Lunaferra's own, matching PUC-Rio's output, from the exact digits Rust's standard formatting writes | `lunaferra-vm` and `lunaferra-stdlib` (M3.4) |
 | x86-64 and AArch64 machine code | Encoders of Lunaferra's own | `lunaferra-jit` (M5.2, M13.1) |
 | Executable memory | Each operating system's own calls, declared against the libraries the standard library links | `lunaferra-jit` (M5.3, M13.2, ADR-0013) |
 | Math functions with the same bits on every target | A math library of Lunaferra's own | `lunaferra-math` (M2.19, ADR-0027) |

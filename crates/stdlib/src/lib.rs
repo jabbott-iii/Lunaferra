@@ -4,22 +4,25 @@
 //! writes, and the `lunaferra` crate, which hosts depend on, puts the base and string libraries in
 //! each state.
 //!
-//! The base library is built (M2.13), with `set` (M2.14), and the string library's functions from
-//! `byte` to `upper` (M3.3); the other libraries come in M3 of the [roadmap].
+//! The base library is built (M2.13), with `set` (M2.14) and `format` (M3.4), and the string
+//! library's functions from `byte` to `upper` (M3.3), with `format` (M3.4); the other libraries
+//! come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
 //! - [`open_base`] puts the base library in a [`Vm`](lunaferra_vm::Vm): `assert`,
 //!   `collectgarbage`, `error`, `getmetatable`, `ipairs`, `load`, `next`, `pairs`, `pcall`,
 //!   `print`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`,
-//!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`, and `set`, which Lunaferra adds
-//!   (ADR-0055). `dofile` and `loadfile` come in M3.9, with the file access policy, and `list`,
-//!   `tuple`, and `format` in M3.15 and M3.4 (ADR-0054).
+//!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`, and `set` and `format`, which
+//!   Lunaferra adds (ADR-0055, ADR-0026). `format(value, spec)` writes a value as an f-string's
+//!   field with that spec writes it, by Python's format specification mini-language (ADR-0061).
+//!   `dofile` and `loadfile` come in M3.9, with the file access policy, and `list` and `tuple` in
+//!   M3.15 (ADR-0054).
 //! - [`open_string`] puts the string library in a [`Vm`](lunaferra_vm::Vm): the table `string`,
-//!   with `byte`, `char`, `find`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`, `reverse`,
-//!   `sub`, and `upper`, and a metatable for strings whose `__index` is that table, so that
-//!   `s:upper()` calls `string.upper(s)`. `format` comes in M3.4, `pack`, `packsize`, and `unpack`
-//!   in M3.5, `dump` in M3.12, and `join` in M3.15.
+//!   with `byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`,
+//!   `reverse`, `sub`, and `upper`, and a metatable for strings whose `__index` is that table, so
+//!   that `s:upper()` calls `string.upper(s)`. `pack`, `packsize`, and `unpack` come in M3.5,
+//!   `dump` in M3.12, and `join` in M3.15.
 //! - [`argument_error`] gives the error of a native function's bad argument, worded as the
 //!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
 //!   crate's Rust functions run in.
@@ -53,16 +56,19 @@
 //!   [`Vm::set_output_sink`](lunaferra_vm::Vm::set_output_sink), and drops its output without one.
 //!   `warn` sends each warning to the warning sink.
 //! - No result contains a memory address: `tostring` names a table, a function, a userdata, or a
-//!   thread by its object ID, as in `table: #1`.
-//! - Each string function counts its work against the state's instruction limit before it does
-//!   it, and makes room for a result it builds under the memory limit first, so a long string or
-//!   a pattern that backtracks stops at a limit (ADR-0060).
+//!   thread by its object ID, as in `table: #1`, and `string.format`'s `%p` writes any object's ID,
+//!   as in `#1`.
+//! - `string.format` and `format` write every NaN as `nan`, whatever its sign (ADR-0028).
+//! - Each string function, and `format`, counts its work against the state's instruction limit
+//!   before it does it, and makes room for a result it builds under the memory limit first, so a
+//!   long string, a wide format, or a pattern that backtracks stops at a limit (ADR-0060).
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
 mod arguments;
 mod base;
+mod format;
 mod pattern;
 mod string;
 

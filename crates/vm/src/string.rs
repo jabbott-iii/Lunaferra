@@ -144,12 +144,28 @@ impl Strings {
     }
 
     /// Frees the string that died last, if any, refunding its charges to `meter`, and returns
-    /// whether it freed one. A string holds no references, so freeing it frees nothing else.
-    pub(crate) fn take_dying(&mut self, meter: &mut Meter) -> bool {
-        self.arena
-            .take_dying(meter)
-            .map(|string| meter.refund(byte_charge(string.bytes.len())))
-            .is_some()
+    /// `None` when none was dying, or else its handle when it had an object ID, so the heap can
+    /// remove its entry. A string holds no references, so freeing it frees nothing else.
+    pub(crate) fn take_dying(&mut self, meter: &mut Meter) -> Option<Option<Handle>> {
+        self.arena.take_dying_identified(meter).map(|(string, id)| {
+            meter.refund(byte_charge(string.bytes.len()));
+            id
+        })
+    }
+
+    /// Flags the live string `handle` names as having an object ID, as [`Arena::identify`] flags
+    /// an object, and returns whether it had none before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `handle` names no live string, and the error of `room`
+    /// when the string has no ID yet.
+    pub(crate) fn identify(
+        &mut self,
+        handle: Handle,
+        room: Result<(), Error>,
+    ) -> Result<bool, Error> {
+        self.arena.identify(handle, room)
     }
 }
 
@@ -424,9 +440,9 @@ mod tests {
         strings.decrement(short, &mut meter, &mut work).unwrap();
         assert_eq!(interned(&strings), []);
         assert_eq!(strings.interned.len, 0);
-        assert!(strings.take_dying(&mut meter));
-        assert!(strings.take_dying(&mut meter));
-        assert!(!strings.take_dying(&mut meter));
+        assert_eq!(strings.take_dying(&mut meter), Some(None));
+        assert_eq!(strings.take_dying(&mut meter), Some(None));
+        assert_eq!(strings.take_dying(&mut meter), None);
         assert_eq!(meter.bytes(), 0);
     }
 

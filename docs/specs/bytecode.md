@@ -191,8 +191,11 @@ a larger constructor asks for the most its operands hold, and the collection gro
 An f-string puts its parts in consecutive registers, from left to right: each stretch of text as a
 string constant, and each field's value, through `REPR` when the field asks for `!r` and through
 `FORMAT` when it has a spec ([`language.md`](language.md#formatted-string-literals-adr-0025)). One
-`JOIN` then makes the f-string's one string from all the parts, and a field with no spec, which
-writes `tostring` of its value, needs no instruction of its own. An f-string with more parts than
+`JOIN` then makes the f-string's one string from all the parts. A field with no `!r` and no spec,
+which writes `tostring` of its value, needs no instruction of its own when it is the last field;
+one that another field follows gets a `JOIN` of its register alone, so that it becomes its text
+when it is evaluated, before the next field (ADR-0061: each field is written when it is
+evaluated). A `JOIN` of one string leaves it as it is. An f-string with more parts than
 the registers left free allow joins them in batches, each `JOIN` writing into the first part's
 register, which the next batch starts from ([`compiler.md`](compiler.md#registers)).
 

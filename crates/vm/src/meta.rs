@@ -14,7 +14,7 @@ use crate::table::{Meta, Mode};
 use crate::{Arenas, Error, Handle, Heap, Value};
 
 /// The number of events in [`Event`].
-pub(crate) const EVENTS: usize = 30;
+pub(crate) const EVENTS: usize = 31;
 
 /// The most entries the list of marks holds, so that each position, plus one, fits a slot's link.
 const MAX_MARKS: usize = u32::MAX as usize - 1;
@@ -25,8 +25,9 @@ pub(crate) const MARK_CHARGE: u64 = 16;
 
 /// A metamethod event: a field of a metatable that the VM or the standard library reads, named for
 /// its key without the `__`, such as [`Event::Index`] for `__index`. Lunaferra adds `__contains`,
-/// for `in` (ADR-0024), and `__bool`, for truth (ADR-0026), to the events of §2.4 of the Lua 5.5
-/// manual, and has no `__concat`, because it has no `..`. [`Heap::metamethod`] reads one.
+/// for `in` (ADR-0024), `__bool`, for truth, and `__format`, for formatting (ADR-0026), to the
+/// events of §2.4 of the Lua 5.5 manual, and has no `__concat`, because it has no `..`.
+/// [`Heap::metamethod`] reads one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
@@ -82,6 +83,9 @@ pub enum Event {
     Contains,
     /// `__bool`, which decides a table's truth (ADR-0026).
     Bool,
+    /// `__format`, which formats a value by a spec for an f-string field and `format`
+    /// (ADR-0026).
+    Format,
     /// `__tostring`, which `tostring` and `print` call.
     Tostring,
     /// `__name`, the type's name that `tostring` and argument errors show.
@@ -124,6 +128,7 @@ impl Event {
             Self::Close => b"__close",
             Self::Contains => b"__contains",
             Self::Bool => b"__bool",
+            Self::Format => b"__format",
             Self::Tostring => b"__tostring",
             Self::Name => b"__name",
             Self::Metatable => b"__metatable",

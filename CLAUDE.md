@@ -42,8 +42,8 @@ frames, calls, returns, multiple results, varargs, named vararg tables, proper t
 closures that share the cells of the locals they capture, both `for` loops, and native functions
 (M2.8), and the operators, with Python's results on numbers and PUC-Rio's messages for the errors
 Lua 5.5 shares, the tests of truth by Python's rule, `in`, `is`, numbers written as PUC-Rio writes
-them, and f-strings; a field's format spec, and a field that holds a collection, raise an error
-until M3.4 or M3.15 (M2.9), and metatables, a table's own or its type's, the
+them, and f-strings; a field that holds a collection raises an error until M3.15 (M2.9), and
+metatables, a table's own or its type's, the
 metamethods the VM reads, each Lua one called in a frame of its own, `__contains` and `__bool`
 among them, finalizers at safe points and when a state is dropped, whose errors go as warnings to
 the host's sink, and weak tables, whose `__mode` takes effect at `setmetatable` (M2.10), and the
@@ -75,7 +75,10 @@ errors no protected call catches and after which no `__close`, message handler, 
 the finalizers waiting then held for the next collection, and the source length (M3.2), and
 native functions that hold Lua values, which the heap counts and the loop collector follows, and
 `Heap::spend`, `Heap::work_left`, and `Heap::make_room`, with which a native function counts its
-work and makes room for its memory before it starts (M3.3);
+work and makes room for its memory before it starts (M3.3), and the text of a float as C's
+`printf` writes it, with every digit exact, Python's format specification mini-language for an
+f-string field's spec, `__format`, `NativeCall::format`, each field written when it is evaluated,
+and object IDs for strings, lists, tuples, and sets, which `%p` writes (M3.4);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
@@ -83,7 +86,9 @@ ahead of M3.15 (M2.14), and `argument_error`, public for any native function (M3
 which stops a reader at the source length (M3.2), and the string library: `string.byte` through
 `string.upper`, with positions from 0 and ranges that stop before their end, the pattern functions
 of §6.4.1, a metatable that makes them methods of every string, the work each counts against the
-instruction limit, and `gsub`, which refuses numbers (M3.3);
+instruction limit, and `gsub`, which refuses numbers (M3.3), and `string.format`, with each
+conversion of PUC-Rio's, every NaN as `nan`, and `%p` as an object ID, and the base function
+`format` (M3.4);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base
 and string libraries, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
@@ -109,7 +114,8 @@ expression and the statements that store values, registers allocated in PUC-Rio'
 folding, and PUC-Rio's errors for the limits on registers, local variables, returns, and multiple
 results (M2.6), and the statements that control flow, `goto`, labels, `break`, and `<close>`
 variables, with PUC-Rio's errors for labels and `goto` statements (M2.7), and the span of each
-instruction (M2.20);
+instruction (M2.20), and a `JOIN` after each f-string field that another field follows, so that
+each field is written when it is evaluated (M3.4);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10),
 and its `run` command, which runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
@@ -126,20 +132,20 @@ runs each input with the base and string libraries under a memory limit and an i
 (M3.25, M3.3); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds 12 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`tests/conformance/` holds 13 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
-`base.lua`, `string.lua`, and `patterns.lua`, and their Lua 5.5 twins with the twins' recorded
-`.out` files, and the stored collection logs of all 12 in `tests/conformance/logs/`, and
-`tests/extensions/` holds `operators.lua`,
-`truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`,
+`base.lua`, `string.lua`, `patterns.lua`, and `string_format.lua`, and their Lua 5.5 twins with
+the twins' recorded `.out` files, and the stored collection logs of all 13 in
+`tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
+`truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`, `format.lua`,
 `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written
 `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.4,
-`string.format` and number formatting.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.5,
+`string.pack`, `string.packsize`, and `string.unpack`.
 
 ## Read before working
 

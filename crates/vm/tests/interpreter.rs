@@ -817,11 +817,16 @@ fn jumps_run_without_tests() {
 }
 
 #[test]
+fn a_field_with_a_spec_is_formatted_by_its_spec() {
+    // M3.4 runs `FORMAT`, which raised `Error::NotRunYet` before it (ADR-0047, ADR-0061).
+    returns(r#"local a = 1 return f"{a:>3}""#, &["\"  1\""]);
+}
+
+#[test]
 fn the_work_later_tasks_build_is_not_run_yet() {
-    // A field's format spec comes in M3.4 (ADR-0047), and the text of a list or a tuple in M3.15
-    // (ADR-0054). M2.18 runs the instructions of lists and tuples.
+    // The text of a list or a tuple comes in M3.15 (ADR-0054). M2.18 runs the instructions of
+    // lists and tuples.
     for (source, what) in [
-        (r#"local a = 1 return f"{a:>3}""#, "FORMAT instructions"),
         (r#"local xs = [1] return f"{xs}""#, "tostring of a list"),
         (r#"local t = (1,) return f"{t!r}""#, "tostring of a tuple"),
     ] {
@@ -831,12 +836,12 @@ fn the_work_later_tasks_build_is_not_run_yet() {
 
 #[test]
 fn an_f_string_names_a_table_or_a_function_by_its_object_id() {
-    // M2.13 gives each object its ID the first time its text is asked for (ADR-0019). `REPR`
-    // writes a `!r` field when the field is evaluated, and `JOIN` writes the other fields when it
-    // joins them, so `g` is asked first and gets ID 1.
+    // M2.13 gives each object its ID the first time its text is asked for (ADR-0019). Since M3.4,
+    // each field is written when it is evaluated, from left to right, so `t` is asked first and
+    // gets ID 1 (ADR-0061).
     returns(
         r#"local t = {} local function g() end return f"{t} {g!r} {t} {id}""#,
-        &["\"table: #2 function: #1 table: #2 function: #3\""],
+        &["\"table: #1 function: #2 table: #1 function: #3\""],
     );
 }
 

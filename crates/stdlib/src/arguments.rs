@@ -95,6 +95,27 @@ pub(crate) fn check_integer(call: &mut NativeCall<'_>, n: usize) -> Result<i64, 
     }
 }
 
+/// Returns the number that is argument `n`, as a float, as `luaL_checknumber` does without
+/// converting a string (ADR-0023): an integer becomes the float nearest it, and any other value
+/// raises `number expected`.
+pub(crate) fn check_number(call: &mut NativeCall<'_>, n: usize) -> Result<f64, Error> {
+    match argument(call, n) {
+        Some(Value::Float(float)) => Ok(float),
+        Some(Value::Integer(integer)) => Ok(nearest_float(integer)),
+        _ => Err(type_error(call, n, "number")),
+    }
+}
+
+/// Returns the float nearest `integer`, ties to even, as C's conversion of a `long long` to a
+/// `double` gives it.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "an integer past 2^53 becomes the nearest float, as Lua converts it"
+)]
+const fn nearest_float(integer: i64) -> f64 {
+    integer as f64
+}
+
 /// Returns whether `float` has the value of a 64-bit integer, such as `3.0`.
 fn has_integer_value(float: f64) -> bool {
     float.fract() == 0.0 && (-TWO_TO_63..TWO_TO_63).contains(&float)

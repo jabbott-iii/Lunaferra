@@ -553,6 +553,10 @@ impl Vm {
                 let (named, at) = code.object(pc, rhs);
                 (named, Some(rhs), at)
             }
+            (Error::Format(_), Instruction::Format { value, .. }) => {
+                let (named, at) = code.object(pc, value);
+                (named, Some(value), at)
+            }
             (
                 Error::Arithmetic(_)
                 | Error::Bitwise(_)

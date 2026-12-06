@@ -318,7 +318,11 @@ print(f"{{n}} is {n}")              --> {n} is 3
   `[[fill]align][sign][z][#][0][width][grouping][.precision][type]`, for numbers and strings. A
   value whose metatable has `__format` is formatted by `__format(value, spec)` (ADR-0026). A spec
   may hold fields of its own, as in `{x:>{width}}`.
-  [`stdlib.md`](stdlib.md#formatted-strings) gives the details.
+  [`stdlib.md`](stdlib.md#formatted-strings) gives the details, and the width, the precision, and
+  the fill count UTF-8 characters, as Python counts its characters (ADR-0061).
+- Each field is written when it is evaluated, left to right, as in Python, so in
+  `f"{t} {change(t)}"` the text of `t` is written before `change` runs, and the fields' `__tostring`
+  and `__format` calls run in the order a reader sees them (ADR-0061).
 - Formatting a field is a conversion the code asks for, so f-strings keep ADR-0023's rule that
   nothing converts between strings and numbers on its own.
 - `f"x"` is no longer a call of a function named `f`; that call is written `f("x")` or `f "x"`.
@@ -780,7 +784,12 @@ return { load = function(text) return rules.check(json.decode(text)) end }
 - Invariant 6: a test in `lunaferra-vm` records the heap's size, creates and drops 100,000 instances
   of a class with a parent, and checks the size again (M4.5).
 - Invariant 7: a property test in `lunaferra` generates f-strings and compares each with the same
-  fields formatted by `format` and joined (M3.4).
+  fields formatted by `format` and joined (M3.4). Built in M3.4 as
+  `crates/lunaferra/tests/fstrings.rs`: 2,000 f-strings of up to eight parts of text and fields,
+  each field with a value of each kind, a conversion, `=`, and a spec that may hold fields of its
+  own, run beside the same text joined with `+` and `format`. Both give the same string or raise
+  the same error. It also checks that `f"{x:>{w}.{p}f}"` gives what `format` gives for the same
+  spec.
 - Invariant 8: a property test in `crates/compiler/tests/scoping.rs` generates 2,000 programs of
   nested functions that assign names, declare locals, and declare names `global`, `nonlocal`, or
   `global *`, and checks that only names under a `global` declaration resolve to global writes,

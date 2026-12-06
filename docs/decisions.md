@@ -3646,3 +3646,66 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** a host's native functions need values that change size after they are made,
   or the instruction limit stops a string-heavy script that a host expected to finish, by more than
   the work it does.
+
+## ADR-0061 — Count format widths in UTF-8 characters, word spec errors as Python does, and format each f-string field when it is evaluated
+
+- **Status:** Accepted
+- **Date:** 2026-12-05
+- **Context:**
+  - M3.4 (stdlib: `string.format` and number formatting) builds the format specification
+    mini-language of Python's `format`, which an f-string field's spec, the base function
+    `format(value, spec)`, and a `__format` metamethod use (ADR-0025: f-strings; ADR-0026: their
+    details). The standard library spec's invariant 7 says `format` gives the string Python gives
+    for a number or a string of the same value.
+  - Python's strings hold code points, and its width, precision, and fill count them, so
+    `format("é", "<3")` gives `é` and two spaces. A Lunaferra string holds bytes, as a Lua string
+    does: `#s` and `string.format("%3s")` count bytes, so the same spec counting bytes would give
+    one space, and a fill such as `★`, three bytes in UTF-8, would not parse as one character.
+  - The standard library spec leaves the messages of a bad spec for M3.4 to record. CPython 3.12
+    words them as sentences with capitals and, for some, a final period, such as
+    `Unknown format code 'd' for object of type 'float'` and `Cannot specify ',' with 's'.`, while
+    every Lunaferra message is lowercase with no final period, as PUC-Rio's are.
+  - The compiler writes an f-string's plain fields, those with no `!r` and no spec, when the
+    f-string's `JOIN` joins its parts, and a field with `!r` or a spec when it is evaluated. So in
+    `f"{t} {u!r}"`, `u`'s `__tostring` runs, and `u` takes its object ID, before `t`'s, and in
+    `f"{t} {change(t)}"`, `t` is written after `change` ran. Python writes each field when it is
+    evaluated, left to right. M2.13's note on M3.4 left the order for this task to settle.
+  - On 2026-12-05 the agent asked the owner three questions, one for each point above.
+- **Decision** (the owner chose the agent's recommendation for each on 2026-12-05):
+  - **Widths count UTF-8 characters.** In the mini-language, the width, the precision, and the
+    fill count characters: each sequence of 1 to 4 bytes that `utf8.len` accepts as one code point,
+    and each other byte on its own. A fill may be any one such character, and a precision cuts a
+    string after that many characters, never inside one. `string.format` keeps C's rules and counts
+    bytes.
+  - **Spec errors use Python's words, lowercased.** Each message is CPython 3.12's, with a
+    lowercase first letter, no final period, and Lunaferra's type names, `integer`, `float`, and
+    `string`, so `format(1.5, "d")` raises `unknown format code 'd' for object of type 'float'`. A
+    spec on a value that isn't a number or a string and has no `__format` raises
+    `attempt to format a table value`, in the words of Lunaferra's other `attempt to` errors, where
+    Python's names a method Lunaferra doesn't have.
+  - **Each field is written when it is evaluated.** The compiler adds a `JOIN` of one register
+    after each plain field that another field follows, so every field becomes text before the next
+    is evaluated, as in Python. A `JOIN` of one string leaves it as it is. The last field needs no
+    `JOIN` of its own: the f-string's `JOIN` writes it next, with nothing evaluated between.
+- **Consequences:**
+  - Good: `f"{name:<10}"` and `format(s, "^9")` pad text that isn't ASCII as Python does, so
+    columns of names line up as they would in Python wherever each character takes one column.
+  - Good: a Python programmer finds each spec error by searching for Python's words.
+  - Good: an f-string runs its fields' `__tostring`, `__format`, and side effects in the order a
+    reader sees them, and object IDs are given in that order.
+  - Bad: `format` and `string.format` count differently, so `f"{s:>5}"` and
+    `string.format("%5s", s)` pad a string of two-byte characters differently.
+  - Bad: a field that another field follows costs one more instruction, and one more string when
+    its value isn't a string.
+  - Follow-up: M3.4 builds the mini-language, its messages, and the compiler's `JOIN`, and records
+    them in the standard library, language, VM, and compiler specs.
+- **Alternatives considered:**
+  - Counting bytes, as Lua's strings do: one rule for both kinds of format, but Python's results
+    hold only for ASCII text, and a fill that isn't ASCII needs a rule of its own.
+  - CPython's messages exactly: easier to compare with Python, but unlike every other Lunaferra
+    message.
+  - Writing plain fields at the `JOIN`, as the compiler did: no extra instruction, but the order
+    of metamethods and side effects differs from Python's whenever a later field has `!r`, a spec,
+    or a call.
+- **Revisit when:** a host needs `format`'s widths in terminal columns, for characters such as
+  Chinese ones that take two, or a profile shows the extra `JOIN` of f-string fields.

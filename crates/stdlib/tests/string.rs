@@ -90,6 +90,28 @@ impl State {
         function
     }
 
+    /// Calls `function` with `arguments`, which it doesn't release, under `limits`, and returns how
+    /// many results it returned, or the error that stopped it. The state has no limits again
+    /// afterward.
+    fn call_function(
+        &mut self,
+        function: Value,
+        arguments: &[Value],
+        limits: Limits,
+    ) -> Result<usize, Error> {
+        self.vm.heap_mut().set_limits(limits);
+        let results = self.vm.call(function, arguments);
+        let heap = self.vm.heap_mut();
+        heap.set_limits(Limits::default());
+        results.map(|values| {
+            let count = values.len();
+            for value in values {
+                heap.release(value).expect("a release");
+            }
+            count
+        })
+    }
+
     /// Runs `source` with a string of `len` bytes made by the host as its argument, under `limits`,
     /// and returns how many results it returned, or the error that stopped it.
     fn call_with_subject(
@@ -163,6 +185,12 @@ fn no_string_function_converts_a_number_or_a_numeric_string() {
         ("sub", "'123', '0'", 2, number),
         ("sub", "'123', 0, '1'", 3, number),
         ("upper", "123", 1, string),
+        ("format", "1", 1, string),
+        ("format", "'%d', '1'", 2, number),
+        ("format", "'%x', '1'", 2, number),
+        ("format", "'%c', '65'", 2, number),
+        ("format", "'%f', '1'", 2, number),
+        ("format", "'%a', '1'", 2, number),
     ];
     let mut state = State::new();
     for (name, arguments, n, message) in cases {
@@ -175,6 +203,93 @@ fn no_string_function_converts_a_number_or_a_numeric_string() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn format_takes_no_float_for_an_integer_conversion() {
+    // PUC-Rio takes a float with an integer value; Lunaferra takes none (ADR-0024).
+    for conversion in ["c", "d", "i", "u", "o", "x", "X"] {
+        prints(
+            &format!("print(pcall(string.format, '%{conversion}', 65.0))"),
+            "false\tbad argument #2 to 'string.format' (integer expected, got float)\n",
+        );
+    }
+}
+
+#[test]
+fn format_writes_object_ids_where_puc_rio_writes_addresses() {
+    // ADR-0019: `%p` writes an object's ID, given the first time it is asked for, and `(null)`
+    // for a value that is no object, as PUC-Rio does.
+    prints(
+        "local t, s = {}, 'text' \
+         print(string.format('%p %p %p|%6p|%-6p|%p', t, s, t, print, nil, false), f'{t}')",
+        "#1 #2 #1|    #3|(null)|(null)\ttable: #1\n",
+    );
+}
+
+#[test]
+fn format_counts_a_work_unit_for_each_percent_sign_it_writes() {
+    // `%%` writes one byte, so a format of `count` of them needs `count` units, and one fewer
+    // stops it at the instruction limit before the last.
+    let needs = |count: usize| {
+        least(0, 1 << 20, |limit| {
+            let mut state = State::new();
+            let format = state.function("format");
+            let text = state
+                .vm
+                .heap_mut()
+                .create_string(&b"%%".repeat(count))
+                .expect("a string");
+            let results =
+                state.call_function(format, &[text], Limits::default().instructions(limit));
+            state.vm.heap_mut().release(text).expect("a release");
+            match &results {
+                Ok(count) => assert_eq!(*count, 1),
+                Err(error) => assert_eq!(*error, Error::InstructionLimit { limit }),
+            }
+            results.is_ok()
+        })
+    };
+    assert_eq!(needs(1100) - needs(1000), 100);
+}
+
+#[test]
+fn format_makes_room_for_the_id_that_p_gives_under_the_memory_limit() {
+    // An object's first ID counts 32 bytes, kept while the object lives, so `%p` of an object
+    // without one needs 32 bytes more room than `%p` of one with an ID, and with no room it stops
+    // at the memory limit before it gives one. `run` returns the call's result count, or `()` for
+    // the memory limit, and then the IDs of another table and of the table, asked for in that
+    // order after the call, so the other table gets ID 1 only if the call gave the table none.
+    let run = |named: bool, room: u64| {
+        let mut state = State::new();
+        let format = state.function("format");
+        let heap = state.vm.heap_mut();
+        let spec = heap.create_string(b"%p").expect("a string");
+        let table = heap.create_table(0, 0).expect("a table");
+        let other = heap.create_table(0, 0).expect("a table");
+        if named {
+            assert_eq!(heap.object_id(table), Ok(Some(1)));
+        }
+        // After this collection, the one that the memory limit runs first finds nothing to free.
+        state.vm.collect().expect("a collection");
+        let limit = state.vm.heap().bytes() + room;
+        let results = state
+            .call_function(format, &[spec, table], Limits::default().memory(limit))
+            .map_err(|error| assert_eq!(error, Error::MemoryLimit { limit }));
+        let heap = state.vm.heap_mut();
+        let ids = (heap.object_id(other), heap.object_id(table));
+        for value in [spec, table, other] {
+            heap.release(value).expect("a release");
+        }
+        (results, ids)
+    };
+    assert_eq!(run(false, 0), (Err(()), (Ok(Some(1)), Ok(Some(2)))));
+    let needs = |named| least(0, 1000, |room| run(named, room).0.is_ok());
+    assert_eq!(needs(false) - needs(true), 32);
+    assert_eq!(
+        run(false, needs(false)),
+        (Ok(1), (Ok(Some(2)), Ok(Some(1))))
+    );
 }
 
 #[test]
@@ -327,9 +442,13 @@ fn a_result_too_long_for_the_stack_or_for_memory_raises_an_error_a_script_can_ca
 
 /// Sources whose work grows with the length of their argument `s`, a string of `x` bytes, each
 /// with the work units it counts for each byte of `s`.
-const WORK: [(&str, u64); 13] = [
+const WORK: [(&str, u64); 17] = [
     // A unit for each byte made, or each value returned.
     ("local s = ... return s:sub(0)", 1),
+    ("local s = ... return s:format()", 1),
+    ("local s = ... return ('%s'):format(s)", 1),
+    ("local s = ... return ('%q'):format(s)", 1),
+    ("local s = ... return ('%s|%5.2s'):format(s, s)", 1),
     ("local s = ... return s:upper()", 1),
     ("local s = ... return s:lower()", 1),
     ("local s = ... return s:reverse()", 1),
@@ -411,6 +530,9 @@ fn each_string_function_makes_room_under_the_memory_limit_before_its_work() {
         // The first capture's string is made, and released when the second's can't be.
         "local s = ... return s:gsub('(.)(.*)', print)",
         "local s = ... return s:gsub('(.*)', {})",
+        "local s = ... return s:format()",
+        "local s = ... return ('%s'):format(s)",
+        "local s = ... return ('%q'):format(s)",
     ];
     for source in sources {
         let mut state = State::new();

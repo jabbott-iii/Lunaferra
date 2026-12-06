@@ -1,6 +1,7 @@
 //! The string library, §6.4 of the Lua 5.5 manual: `string.byte` through `string.upper`, as the
-//! [standard library spec] describes them, apart from `dump`, `format`, `pack`, `packsize`, and
-//! `unpack`, which M3.12, M3.4, and M3.5 build, and `join`, which M3.15 builds. Each returns what
+//! [standard library spec] describes them, apart from `dump`, `pack`, `packsize`, and `unpack`,
+//! which M3.12 and M3.5 build, and `join`, which M3.15 builds; `format` is in the
+//! [`format`](crate::format) module. Each returns what
 //! PUC-Rio Lua 5.5.1's returns and raises the errors it raises, apart from the positions that count
 //! from 0, the ranges that stop before their end, as Python's slices do, and the arguments that
 //! convert nothing between strings and numbers (ADR-0023).
@@ -22,14 +23,16 @@ use crate::arguments::{
     type_error, value,
 };
 use crate::base::{first, loaded, push_copy, set};
+use crate::format;
 use crate::pattern::{Captures, Match, Matcher, Piece, Stop};
 
 /// The string functions, by name, in the order of PUC-Rio Lua 5.5.1's `strlib`, without those
 /// that later tasks build.
-const FUNCTIONS: [(&[u8], NativeFunction); 12] = [
+const FUNCTIONS: [(&[u8], NativeFunction); 13] = [
     (b"byte", byte),
     (b"char", char_of),
     (b"find", find),
+    (b"format", format::format),
     (b"gmatch", gmatch),
     (b"gsub", gsub),
     (b"len", len),

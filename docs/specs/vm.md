@@ -278,9 +278,9 @@ first upvalue is the table of globals, its `_ENV`, and whose other upvalues are 
 built the loop with every instruction but the operators (ADR-0046: every instruction but the
 operators in M2.8, with native functions that can't call back), and M2.9 added the operators, the
 tests, and `JOIN` and `REPR`, and M2.10 the metamethods. The loop now runs every instruction of
-[`bytecode.md`](bytecode.md) but `FORMAT`, an f-string field with a format spec, which M3.4
-builds. It raises `Error::NotRunYet` until then, as do `JOIN` and `REPR` of a list, a tuple, or a
-set, whose text M3.15 builds (ADR-0054); M2.13 built the text of tables and functions (ADR-0047:
+[`bytecode.md`](bytecode.md): M3.4 added `FORMAT`, an f-string field with a format spec. `JOIN`
+and `REPR` of a list, a tuple, or a set raise `Error::NotRunYet` until M3.15 builds their text
+(ADR-0054); M2.13 built the text of tables and functions (ADR-0047:
 what M2.9 left to later tasks, `**` without
 errors, and the operators' messages). M2.18 added the instructions of lists and tuples. The code
 settled what the design left open:
@@ -488,13 +488,22 @@ Rust's `{:e}` formatting writes the exact digits, rounded ties to even as glibc'
 them, so the code builds `%g` from it, and reads the text back with `str::parse`, which rounds as
 `strtod` does.
 
+Built in M3.4, `lunaferra_vm::format_float` writes a float's magnitude as C's `%e`, `%f`, or `%g`
+writes it, chosen by a `Notation`, with any precision and with or without the alternate form `#`,
+for `string.format` and the format specification mini-language alike. Every digit is exact, by
+the same rounding: a finite float's exact value has at most 767 significant digits and 1,074
+digits after the point, so every digit past those is 0. Inside the VM the text keeps such a run of
+zeros as a count, so the mini-language counts a precision of a billion digits as work units, and
+makes room for them, before it writes one. The caller writes the sign, and every NaN is `nan`.
+
 ### f-string instructions
 
 `JOIN` joins the text that `tostring` gives for each part. `REPR` writes a string in double quotes,
 as `string.format("%q")` does: with a backslash before `"`, `\`, and a line feed, which stays in
 the text, and each other control byte, 0 to 31 and 127, as `\` and its value in decimal, with
 three digits when a digit follows it. For any other value, `REPR` writes its `tostring` text.
-`FORMAT` raises `Error::NotRunYet` until M3.4 (ADR-0047).
+`FORMAT` writes a field with a spec, as the base function `format` does
+([`stdlib.md`](stdlib.md#formatted-strings)).
 
 Built in M2.13 in `crates/vm/src/vm/text.rs`, as PUC-Rio Lua 5.5.1's `luaL_tolstring` writes a
 value's text (ADR-0054): a value's `__tostring`, called by a plain call, gives it, and must return a
@@ -504,9 +513,29 @@ its metatable's `__name` when that is a string, or by its type, then `: #` and i
 `table: #1` ([`memory.md`](memory.md#object-ids)). A list, a tuple, or a set raises
 `Error::NotRunYet` until M3.15 writes its elements. `JOIN` writes a string's own bytes without
 asking its metatable, since the text between an f-string's fields is a string too. `REPR` writes a
-`!r` field when the field is evaluated, and `JOIN` writes the other fields when it joins them, so
-in `f"{t} {g!r}"` the function `g` gets its ID before the table `t`, and its `__tostring` runs
-first.
+`!r` field when the field is evaluated, and `JOIN` writes the other fields when it joins them.
+
+Built in M3.4 (ADR-0061: format widths count UTF-8 characters, spec errors use Python's words, and
+each f-string field is written when it is evaluated):
+
+- `FORMAT dst value spec` reads a string from the register `spec`; any other value there is
+  `Error::InvalidCode`, which no compiled chunk holds. A value whose metatable has `__format` gets
+  its first result, called by a plain call with the value and the spec, which must be a string, or
+  the call raises `'__format' must return a string`. A number or a string is written by the
+  mini-language of `crates/vm/src/format.rs`, which follows CPython 3.12's `formatter_unicode.c`
+  rule by rule; an empty spec on any other value gives its `tostring` text, and any other spec
+  raises `attempt to format a table value`, named for the value's type, with the variable that held
+  it, as in `(local 't')`. A spec the mini-language refuses raises CPython's message, lowercased.
+- The mini-language knows the length of its text before writing it, so `FORMAT` counts a work unit
+  for each byte and makes room for the text under the memory limit first, as
+  [`sandbox.md`](sandbox.md#limits) asks.
+- The compiler adds a `JOIN` of one register after each plain field that another field follows,
+  so each field becomes text when it is evaluated, left to right, as in Python. A `JOIN` of one
+  string leaves it in place. So in `f"{t} {g!r}"`, the table `t` gets its ID, and its `__tostring`
+  runs, before the function `g`.
+- `NativeCall::format` gives a native function what `format(value, spec)` gives: with no spec, the
+  `tostring` text that a field with no spec writes, and with a spec, even an empty one, what
+  `FORMAT` writes, with the position of the Lua function that called it in its errors.
 
 ### Limits
 
@@ -565,8 +594,9 @@ hold them. M2.13 built `__tostring`, `__name`, `__metatable`, and `__pairs` with
 read them: `tostring`, `print`, and f-strings read `__tostring` and `__name`; `getmetatable` and
 `setmetatable` read `__metatable`; and `pairs` reads `__pairs`, which it calls by a plain call
 (ADR-0054). `lunaferra_vm::Event` names every event, and `Heap::metamethod` reads a value's
-metamethod for one, as PUC-Rio's `luaL_getmetafield` reads it. `__format` comes in M3.4. M2.11
-added `__close` when an error closes a variable, as [Errors](#errors) describes.
+metamethod for one, as PUC-Rio's `luaL_getmetafield` reads it. M3.4 built `__format`, which
+`FORMAT` and the base function `format` read, as [f-string instructions](#f-string-instructions)
+describes. M2.11 added `__close` when an error closes a variable, as [Errors](#errors) describes.
 [`memory.md`](memory.md) describes `__gc` and `__mode`, and the loop collector, which M2.17 built in
 `crates/vm/src/collector.rs` and which runs at the same safe points as finalizers, after the
 instruction whose allocations call for it. The code settled what the design left open:
@@ -996,6 +1026,16 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   between calls, counted at 16 bytes each, released when the function is freed or a value is
   set again, followed by the loop collector, refused when stale, and stopped at the memory limit;
   and `Heap::spend`, `Heap::work_left`, and `Heap::make_room` at their limits (ADR-0060).
+- Formatting, since M3.4: `crates/vm/tests/library.rs` also checks `FORMAT` and
+  `NativeCall::format`: `__format` with its spec, empty for `{t:}`, and `tostring`'s text for a
+  field and a `format` with no spec; each error with its position and variable; the order in
+  which an f-string writes its fields, their side effects, and their IDs; the IDs of strings,
+  lists, tuples, and sets, freed on both paths; and the work units and the memory a field counts
+  before it writes. `crates/vm/tests/hostile_code.rs` checks that a `FORMAT` whose spec register
+  holds no string is invalid code. Unit tests in `crates/vm/src/format.rs` check each rule of the
+  mini-language and each of its errors with the results CPython 3.12 gives, and those in
+  `crates/vm/src/float.rs` check each notation of `format_float`, the choice between fixed and
+  scientific notation, every digit of the subnormal numbers, and precisions past the exact digits.
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

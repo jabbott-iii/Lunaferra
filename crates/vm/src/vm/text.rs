@@ -1,7 +1,8 @@
 //! The text of values: what `tostring` gives for each value, which `print` writes, and what
-//! f-strings write: `JOIN`, which joins the text of its parts, and `REPR`, which writes a field's
-//! `!r` form. A module of its own because the base library and the f-string instructions share
-//! this text, and `string.format("%q")` will share its quoting (M3.4).
+//! f-strings write: `JOIN`, which joins the text of its parts, `REPR`, which writes a field's `!r`
+//! form, and `FORMAT`, which formats a field by its spec. A module of its own because the base
+//! library and the f-string instructions share this text, and `string.format("%q")` shares its
+//! quoting.
 //!
 //! A value's text follows PUC-Rio Lua 5.5.1's `luaL_tolstring`: a `__tostring` metamethod gives
 //! it, called by a plain call; otherwise `nil`, a boolean, a number, and a string have their own,
@@ -10,8 +11,9 @@
 //! list, a tuple, or a set raises [`Error::NotRunYet`] until M3.15 writes its elements (ADR-0054).
 
 use super::{Frame, Vm};
+use crate::format::{self, Formatted, Subject};
 use crate::meta::Event;
-use crate::{Arenas, Error, Value, number};
+use crate::{Arenas, Error, Handle, Value, number};
 
 /// Appends `bytes` to `out`.
 fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
@@ -22,9 +24,25 @@ fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
 
 /// Appends `bytes` to `out` in double quotes, as PUC-Rio Lua 5.5.1's `string.format("%q")` writes
 /// a string: a backslash before `"`, `\`, and a line feed, which stays in the text, and each other
-/// control byte as `\` and its value in decimal, with three digits when a digit follows it. Every
-/// other byte is written as it is, so the text reads back as the same string.
-fn quote(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+/// control byte, 0 to 31 and 127, as `\` and its value in decimal, with three digits when a digit
+/// follows it. Every other byte is written as it is, so the text reads back as the same string. An
+/// f-string field's `!r` writes a string this way too, and [`quoted_len`] gives the length of the
+/// text.
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] when `out` can't grow.
+///
+/// # Example
+///
+/// ```
+/// let mut out = Vec::new();
+/// lunaferra_vm::quote(b"say \"hi\"\n\r1", &mut out)?;
+/// assert_eq!(out, b"\"say \\\"hi\\\"\\\n\\0131\"");
+/// assert_eq!(lunaferra_vm::quoted_len(b"say \"hi\"\n\r1"), out.len());
+/// # Ok::<(), lunaferra_vm::Error>(())
+/// ```
+pub fn quote(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     extend(out, b"\"")
         .and_then(|()| {
             bytes
@@ -50,6 +68,23 @@ fn escape(bytes: &[u8], index: usize, byte: u8, out: &mut Vec<u8>) -> Result<(),
         }
         _ => extend(out, &[byte]),
     }
+}
+
+/// Returns the length of the text [`quote`] writes for `bytes`, so that a caller can count the
+/// work and make room for it before it writes the text.
+#[must_use]
+pub fn quoted_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .enumerate()
+        .map(|(index, &byte)| match byte {
+            b'"' | b'\\' | b'\n' => 2,
+            0..=31 | 127 if bytes.get(index + 1).is_some_and(u8::is_ascii_digit) => 4,
+            0..=9 => 2,
+            10..=31 | 127 => 1 + byte.to_string().len(),
+            _ => 1,
+        })
+        .fold(2, usize::saturating_add)
 }
 
 impl Vm {
@@ -156,6 +191,11 @@ impl Vm {
     /// f-string's fields is a string too, and any other value as `tostring` gives it.
     pub(super) fn join(&mut self, frame: &Frame, first: u8, count: u8) -> Result<(), Error> {
         let start = super::interpreter::slot(frame, first);
+        // A lone string is its own text, so the `JOIN` the compiler adds after an f-string's field
+        // keeps it (ADR-0061).
+        if count == 1 && matches!(self.stack.get(start), Value::String(_)) {
+            return Ok(());
+        }
         let mut joined = Vec::new();
         (0..usize::from(count))
             .try_for_each(|index| match self.stack.get(start + index) {
@@ -185,6 +225,110 @@ impl Vm {
             .and_then(|()| self.heap.create_string(&text))
             .and_then(|string| self.put(super::interpreter::slot(frame, dst), string))
     }
+
+    /// Returns what `format(value, spec)` gives, as a counted reference that the caller owns, for
+    /// the running Lua function `caller` or a native function it called, which is what an f-string
+    /// field with that spec writes (ADR-0026, ADR-0061). With no spec, as for a field with none, it
+    /// is what `tostring` gives. With a spec, even an empty one, it is the first result of
+    /// `value`'s `__format`, called by a plain call with `value` and the spec, which must be a
+    /// string; for a number or a string, its text by Python's format specification mini-language;
+    /// and for an empty spec on any other value, what `tostring` gives.
+    ///
+    /// Each byte of a number's or a string's text counts as a work unit, and room is made for the
+    /// text under the memory limit, before the text is written, as the sandbox spec's "Limits"
+    /// asks.
+    pub(super) fn format(
+        &mut self,
+        caller: &Frame,
+        value: Value,
+        spec: Option<Handle>,
+    ) -> Result<Value, Error> {
+        let Some(spec) = spec else {
+            return self.tostring(caller, value);
+        };
+        self.heap
+            .metamethod(value, Event::Format)
+            .and_then(|handler| match handler {
+                Value::Nil => self.format_itself(caller, value, spec),
+                handler => self.call_format(caller, handler, value, spec),
+            })
+    }
+
+    /// Calls `handler`, the `__format` of `value`, by a plain call with `value` and `spec`, and
+    /// returns its first result, a counted reference that the caller owns, which must be a string.
+    /// The register or the argument that holds `spec` keeps it alive through the call.
+    fn call_format(
+        &mut self,
+        caller: &Frame,
+        handler: Value,
+        value: Value,
+        spec: Handle,
+    ) -> Result<Value, Error> {
+        self.plain_call(caller, handler, &[value, Value::String(spec)])
+            .and_then(|results| self.keep_first(results))
+            .and_then(|first| match first {
+                Value::String(_) => Ok(first),
+                other => self.heap.release(other).and(Err(Error::FormatNotString)),
+            })
+    }
+
+    /// Formats `value`, which has no `__format`, by `spec`, as [`Vm::format`] describes.
+    fn format_itself(
+        &mut self,
+        caller: &Frame,
+        value: Value,
+        spec: Handle,
+    ) -> Result<Value, Error> {
+        match self.with_formatted(value, spec, |formatted| formatted.len())? {
+            None => self.tostring(caller, value),
+            Some(len) => {
+                let len = len
+                    .and_then(|len| usize::try_from(len).ok())
+                    .ok_or(Error::OutOfMemory)?;
+                self.heap.spend(len)?;
+                self.heap
+                    .make_room(u64::try_from(len).unwrap_or(u64::MAX))?;
+                let mut text = Vec::new();
+                text.try_reserve_exact(len)?;
+                self.with_formatted(value, spec, |formatted| formatted.write(&mut text))
+                    .and_then(|_| self.heap.create_string(&text))
+            }
+        }
+    }
+
+    /// Runs `task` on the text of `value`, a number or a string, by `spec`, and returns what it
+    /// returns, or `None` when that text is what `tostring` gives: for an empty spec, or for
+    /// another value with an empty spec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::FormatSpec`] for a spec the mini-language refuses, and
+    /// [`Error::Format`] for a spec on a value that isn't a number or a string.
+    fn with_formatted<T>(
+        &self,
+        value: Value,
+        spec: Handle,
+        task: impl FnOnce(&Formatted<'_>) -> T,
+    ) -> Result<Option<T>, Error> {
+        let subject = match value {
+            Value::String(handle) => self
+                .heap
+                .string_bytes(handle)
+                .map(Subject::String)
+                .map(Some),
+            other => Ok(Subject::of_number(other)),
+        };
+        let spec = self.heap.string_bytes(spec);
+        spec.and_then(|spec| {
+            subject.and_then(|subject| match subject {
+                Some(subject) => format::format(subject, spec)
+                    .map(|formatted| formatted.as_ref().map(task))
+                    .map_err(|message| Error::FormatSpec(message.into_boxed_slice())),
+                None if spec.is_empty() => Ok(None),
+                None => Err(Error::Format(value.type_name())),
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +339,16 @@ mod tests {
         let mut out = Vec::new();
         quote(bytes, &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn the_quoted_length_is_the_length_of_the_quoted_text() {
+        for byte in 0..=u8::MAX {
+            for bytes in [&[byte][..], &[byte, b'7'], &[byte, b'x'], &[b'a', byte]] {
+                assert_eq!(quoted_len(bytes), quoted(bytes).len(), "{bytes:?}");
+            }
+        }
+        assert_eq!(quoted_len(b""), 2);
     }
 
     #[test]

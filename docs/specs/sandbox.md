@@ -122,8 +122,8 @@ and each work unit that a table, the intern table, or an operator on lists, tupl
 An operator that knows its work before it starts, such as `[0] * n`, takes all its units at once, so
 it stops before it allocates. The library functions that count work units land with their libraries:
 the string functions in M3.3, which count their work before they start it wherever they know its
-size first, `string.format` and f-string fields with a format spec in M3.4, and `table.concat` in
-M3.6.
+size first, `string.format`, `format`, and f-string fields with a format spec in M3.4, and
+`table.concat` in M3.6.
 
 ### When a limit is reached
 

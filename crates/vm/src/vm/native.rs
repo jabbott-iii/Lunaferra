@@ -262,6 +262,37 @@ impl NativeCall<'_> {
             })
     }
 
+    /// Returns what `format(value, spec)` gives, as a counted reference that the native function
+    /// owns, which is what an f-string field with that spec writes (ADR-0026, ADR-0061). With no
+    /// spec, as for a field with none, it is what [`NativeCall::tostring`] gives. With a spec, even
+    /// an empty one, it is the first result of `value`'s `__format`, called by a plain call with
+    /// `value` and the spec, which must be a string; for a number or a string, its text by Python's
+    /// format specification mini-language, of which each byte counts as a work unit before it is
+    /// written; and for an empty spec on any other value, what [`NativeCall::tostring`] gives.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `__format`'s call, and with the position of the Lua function that
+    /// called this native function, as PUC-Rio's `luaL_error` gives it, [`Error::FormatNotString`]
+    /// when it returns another value, [`Error::FormatSpec`] for a spec the mini-language refuses,
+    /// [`Error::Format`] for a spec on a value that isn't a number or a string, and the errors of
+    /// [`NativeCall::tostring`]. A text too long for the limits gives
+    /// [`Error::InstructionLimit`] or [`Error::MemoryLimit`], and one too long for memory,
+    /// [`Error::OutOfMemory`].
+    pub fn format(&mut self, value: Value, spec: Option<Handle>) -> Result<Value, Error> {
+        let position = self.position(1);
+        self.calling(|vm, caller| vm.format(caller, value, spec))
+            .map_err(|error| match error {
+                Error::Format(_)
+                | Error::FormatNotString
+                | Error::FormatSpec(_)
+                | Error::TostringNotString => {
+                    Error::Runtime(Box::new(RuntimeError::new(error, position, None)))
+                }
+                other => other,
+            })
+    }
+
     /// Returns `object[key]`, as a counted reference that the native function owns, as PUC-Rio
     /// Lua 5.5.1's `lua_gettable` and `lua_geti` read it: a table's own value, or else its
     /// metatable's `__index`, which is called by a plain call when it is a function and indexed in

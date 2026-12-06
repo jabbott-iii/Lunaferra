@@ -562,7 +562,15 @@ impl Vm {
                     _ => Err(Error::InvalidCode),
                 }
             }
-            Instruction::Format { .. } => Err(Error::NotRunYet("FORMAT instructions")),
+            Instruction::Format { dst, value, spec } => match self.register(frame, spec) {
+                Value::String(spec) => {
+                    let value = self.register(frame, value);
+                    self.format(frame, value, Some(spec))
+                        .and_then(|text| self.put(slot(frame, dst), text))
+                        .map(running)
+                }
+                _ => Err(Error::InvalidCode),
+            },
         }
     }
 

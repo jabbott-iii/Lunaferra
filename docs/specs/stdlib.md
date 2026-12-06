@@ -114,9 +114,9 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 
 Built in M2.13 as `lunaferra_stdlib::open_base`, which puts the base library in a state, with every
 base function but `dofile` and `loadfile`, which M3.9 builds under the file access policy, and
-`list`, `tuple`, `set`, and `format`, which M3.15 and M3.4 build (ADR-0054); M2.14 built `set`
-ahead of M3.15, as [Lists, tuples, and sets](#lists-tuples-and-sets) says (ADR-0055). The code
-settled what the design left open:
+`list` and `tuple`, which M3.15 builds (ADR-0054); M2.14 built `set` ahead of M3.15, as
+[Lists, tuples, and sets](#lists-tuples-and-sets) says (ADR-0055), and M3.4 built `format`, as
+[Formatted strings](#formatted-strings) says. The code settled what the design left open:
 
 - `load` compiles text with the VM's `Vm::load_text`. It reads no precompiled chunk until M3.12,
   which builds the chunk format: a chunk that starts with the byte 27, as a precompiled one does,
@@ -141,8 +141,9 @@ settled what the design left open:
   builds the collections' libraries.
 
 Built in M3.3 as `lunaferra_stdlib::open_string`, which puts the string library in a state with
-`string.byte` through `string.upper`, apart from `dump`, `format`, `pack`, `packsize`, `unpack`, and
-`join`, which M3.12, M3.4, M3.5, and M3.15 build. It sets the table `string` in the table of globals
+`string.byte` through `string.upper`, apart from `dump`, `pack`, `packsize`, `unpack`, and `join`,
+which M3.12, M3.5, and M3.15 build, and `format`, which M3.4 added in its place in PUC-Rio's order,
+as [Number formatting](#number-formatting) says. It sets the table `string` in the table of globals
 and in the registry's `_LOADED`, and gives strings a metatable whose `__index` is that table, so
 `s:upper()` calls `string.upper(s)`, as PUC-Rio's `luaopen_string` does. The metatable has no
 arithmetic metamethods, because no string converts to a number (ADR-0023). The code settled what
@@ -230,10 +231,47 @@ spec ::= [[fill]align][sign]['z']['#']['0'][width][grouping]['.' precision][type
 - Floats use the same exact decimal conversion as `string.format`, below.
 - A value whose metatable has `__format` is formatted by `__format(value, spec)`, which must
   return a string (ADR-0026). A spec on any other value that isn't a number or a string
-  raises an error, and so does a type that doesn't fit the value, such as `d` with a float. M3.4
-  records each message here.
+  raises an error, and so does a type that doesn't fit the value, such as `d` with a float.
 - Each byte a field produces counts as one work unit against the instruction limit, as
   `string.format`'s output does ([`sandbox.md`](sandbox.md#limits)).
+
+Built in M3.4 as described here, in `crates/vm/src/format.rs`, which follows CPython 3.12's
+`formatter_unicode.c` rule by rule, with the base function `format(value [, spec])` in the base
+library and the instruction `FORMAT` in the VM ([`vm.md`](vm.md#f-string-instructions)). The code
+and ADR-0061 (format widths count UTF-8 characters, spec errors use Python's words, and each
+f-string field is written when it is evaluated) settled what the design left open:
+
+- `format(value, spec)` gives what the field `{value:spec}` writes, and `format(value)`, or a `nil`
+  spec, what the field `{value}` writes: `tostring`'s text, without calling `__format`, so that an
+  f-string is its text joined with `format` of each field
+  ([`language.md`](language.md#invariants), invariant 7). An empty spec, as in `{t:}`, calls
+  `__format` with `""`, and gives `tostring`'s text for any other value, as Python's `format` does
+  for `object`. A spec that isn't a string raises `bad argument #2 to 'format' (string expected,
+  got number)`.
+- The width, the precision, and the fill count characters: each sequence of bytes that is one code
+  point in UTF-8, as `utf8.len` accepts it, and each other byte on its own. A fill may be any one
+  such character, and a precision never cuts inside one. `string.format` counts bytes, as C does.
+- A float with neither a type nor a precision writes the digits `tostring` writes, so `{x}` and
+  `{x:>8}` write the same digits: `1e+15` and `0.12345678901234559`, where Python writes
+  `1000000000000000.0` and `0.1234567890123456`, its shortest digits that read back. With a
+  precision and no type, a float writes as `g` does, with at least one digit after the point, as
+  in Python. An integer with a float's type, such as `{42:.2f}`, is converted to the nearest float.
+- Each error has CPython 3.12's message, with a lowercase first letter, no final period, and
+  Lunaferra's type names, `integer`, `float`, and `string`: `unknown format code 'd' for object of
+  type 'float'`, `invalid format specifier 'abc' for object of type 'integer'`, `cannot specify
+  both ',' and '_'`, `cannot specify ',' with 's'`, `format specifier missing precision`, `too many
+  decimal digits in format string`, `precision too big`, `precision not allowed in integer format
+  specifier`, `sign not allowed in string format specifier`, the same for a space, the alternate
+  form (#), and negative zero coercion (z), `'=' alignment not allowed in string format
+  specifier`, `%c arg not in range(0x110000)`, and `sign not allowed with integer format specifier
+  'c'`, with the alternate form (#) too. A spec on another value with no `__format` raises
+  `attempt to format a table value`, named for its type, with the variable that held the value
+  when an f-string field raises it, as in `(local 't')`, and a `__format` that returns another
+  value raises `'__format' must return a string`. Each has the position of the Lua function where
+  the field or the call of `format` is.
+- The work units are counted, and room is made for the text under the memory limit, before any
+  byte is written, so `format(1, ">1000000000")` stops at the instruction limit without
+  allocating.
 
 ## Number formatting
 
@@ -245,6 +283,39 @@ processors give a new NaN different signs and the same script must print the sam
 target (ADR-0028). PUC-Rio prints `-nan` for a NaN whose sign is set, so conformance
 scripts don't print NaN. The VM gives the text `tostring` writes for a number, as
 [`vm.md`](vm.md#number-to-string) describes.
+
+Built in M3.4 as `string.format`, in `crates/stdlib/src/format.rs`, a port of the behavior of
+PUC-Rio Lua 5.5.1's `str_format`, with floats written by `lunaferra_vm::format_float`
+([`vm.md`](vm.md#number-to-string)). The code settled what the design left open:
+
+- Each conversion takes C's flags, width, and precision with PUC-Rio's checks: `d` and `i` take
+  `-`, `+`, `0`, and a space; `u` takes `-` and `0`; `o`, `x`, and `X` take `-`, `#`, and `0`; the
+  float conversions take all five; and `c`, `p`, and `s` take `-` only. The integer and float
+  conversions and `s` take a precision. A width or a
+  precision has at most two digits. A format item that breaks these rules raises `invalid
+  conversion specification: '%100d'`, one too long to read raises `invalid format (too long)`, and
+  an unknown conversion raises `invalid conversion '%y' to 'format'`, as in PUC-Rio.
+- `%a` and `%A` write what glibc's `printf` writes: rounded ties to even, `0x0p+0` for zero, a
+  subnormal number as `0x0.` and its digits with the exponent `p-1022`, and a carry into the
+  leading digit kept, as in `0x2.0p+0` for `%.1a` of 1.96875.
+- `%p` writes `#` and the object ID of a table, a function, a thread, a userdata, a string, a list,
+  a tuple, or a set, and `(null)` for any other value, padded to the width, as PUC-Rio Lua 5.5.1
+  writes `(null)` for a value whose `lua_topointer` is `NULL`.
+- `%q` writes a string quoted as an f-string's `!r` writes it, an integer in decimal, or the least
+  integer as `0x8000000000000000`, a finite float in `%a` form, such as `0x1p+63` for 2^63,
+  `1e9999`, `-1e9999`, and `(0/0)` for the infinities and NaN, and `nil` and the booleans by name,
+  as PUC-Rio does. A value of another type raises `value has no literal form`. Lunaferra
+  raises an error on `0/0`, so `(0/0)` doesn't read back as NaN.
+- A numeric string where a number goes raises `number expected, got string`, and the format itself
+  must be a string (ADR-0023). A float where an integer goes raises
+  `number has no integer representation`, as in PUC-Rio, or `integer expected, got float` when it
+  has an integer value, which PUC-Rio would take (ADR-0024). `%s` takes any value, as `tostring`
+  does.
+- Every NaN prints as `nan`, or `NAN` for `%E`, `%G`, and `%A`, with the flags of an infinity, so
+  `%+f` gives `+nan` whatever the NaN's sign.
+- `string.format` counts a work unit for each byte it writes, of the format's text and of each
+  conversion, and makes room for its buffer under the memory limit before each piece it adds
+  (ADR-0060).
 
 ## Object IDs in output
 
@@ -265,8 +336,10 @@ The `#` keeps an ID from reading as a number or as an address.
   PUC-Rio Lua 5.5.1's `lua`, run on 2026-12-03, printed `function: 0x...` for `print` and for a
   Lua function alike. M2.13 built the IDs of `tostring` and `print`, which an f-string's fields
   write too.
-- For a value with no address, such as `nil` or a number, `%p` prints what PUC-Rio Lua 5.5.1 prints,
-  which M3.4 records here.
+- For a value with no address, such as `nil` or a number, `%p` prints what PUC-Rio Lua 5.5.1
+  prints, `(null)`, padded to the width: `string.format("%8p", nil)` gives `  (null)`. M3.4 built
+  `%p`, with IDs for strings, lists, tuples, and sets, whose text shows no ID; two short strings
+  with the same bytes are one string, with one ID ([`memory.md`](memory.md#object-ids)).
 
 ## Invariants
 
@@ -274,12 +347,16 @@ The `#` keeps an ID from reading as a number or as an address.
    arguments, once each position is moved to count from 0 and each range to stop before its end.
 2. Every function that can run long stops at the instruction limit.
 3. A library the host didn't grant has no function in the state.
-4. Formatting any float with `%.17g` and reading it back with `tonumber` gives the same float.
+4. Formatting any finite float with `%.17g` and reading it back with `tonumber` gives the same
+   float. The infinities and NaN format as `inf`, `-inf`, and `nan`, as in PUC-Rio, and `tonumber`
+   reads none of them.
 5. No result of any library function contains a memory address.
 6. No library function, apart from `print`, `tostring`, `tonumber`, `format`, and
    `string.format`'s `%s`, converts an argument between a string and a number.
 7. For every value and spec that Python's `format` accepts for a number or string of the same
-   value, `format` gives the string Python gives.
+   value, `format` gives the string Python gives, apart from a float with neither a type nor a
+   precision, which writes the digits `tostring` writes, as [Formatted strings](#formatted-strings)
+   says.
 
 ## Tests
 
@@ -290,21 +367,34 @@ The `#` keeps an ID from reading as a number or as an address.
   this spec in `tests/extensions/positions.lua`. Built in M3.3 for the string library as
   `tests/conformance/string.lua` and `tests/conformance/patterns.lua`, and the property test of
   `string.sub` in `crates/stdlib/tests/sub.rs`
-  ([`language.md`](language.md#invariants), invariant 4).
+  ([`language.md`](language.md#invariants), invariant 4), and in M3.4 for `string.format` as
+  `tests/conformance/string_format.lua`, which prints every conversion with its flags, subnormal
+  numbers, the largest and smallest floats, the infinities, and each error, and
+  `tests/extensions/format.lua`, which prints where Lunaferra differs: every NaN as `nan`, and the
+  errors of a numeric string or a float where PUC-Rio would convert it.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
-  instruction limit and at the memory limit before its work.
+  instruction limit and at the memory limit before its work; since M3.4 it checks `string.format`'s
+  too, with the unit each `%%` counts and the 32 bytes of the ID that `%p` gives, and
+  `crates/vm/tests/library.rs` checks those of `format` and f-string fields.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
+  Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal
+  numbers, numbers near both ends of the exponents, integers, and the special values with any sign
+  and payload, and the ends of each class, each of which reads back, or prints its name.
 - Invariant 5: `tests/extensions/object_ids.lua` prints the formats in the table above, and a
   test runs every conformance script and checks that no output contains `0x` followed by 12 or
   more hexadecimal digits. Built in M2.14: the conformance runner checks every conformance and
-  extension script's output this way (ADR-0055).
+  extension script's output this way (ADR-0055). Since M3.4, `object_ids.lua` prints `%p` of each
+  kind of object and of values with no address.
 - Invariant 6: a test calls every library function with a numeric string where it takes a number,
   and with a number where it takes a string, and checks that each call raises the wrong-type error:
   `no_argument_converts_between_strings_and_numbers` in `crates/stdlib/tests/base.rs` for the base
   library, and `no_string_function_converts_a_number_or_a_numeric_string` in
   `crates/stdlib/tests/string.rs` for the string library.
 - Invariant 7: `tests/extensions/format.lua` formats numbers and strings with each part of the
-  mini-language, against output written from Python's documentation of it.
+  mini-language, against output written from Python's documentation of it. Built in M3.4: Python
+  3.12 printed the same lines for the script's first part, its f-strings down to NaN, on
+  2026-12-05, and the rest checks Lunaferra's own rules and each error's message. Unit tests in
+  `crates/vm/src/format.rs` check each rule and error with the results CPython 3.12 gives.

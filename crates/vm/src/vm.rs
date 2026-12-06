@@ -38,6 +38,7 @@ use protect::Protection;
 use thread::State;
 
 pub use native::NativeCall;
+pub use text::{quote, quoted_len};
 pub(crate) use thread::Thread;
 pub use thread::ThreadStatus;
 
@@ -58,10 +59,9 @@ const PROTECTION_CHARGE: u64 = 48;
 ///
 /// [`Vm::load`] puts a chunk's compiled [`Prototype`] in the heap and returns a function of it,
 /// and [`Vm::call`] calls a function with arguments and returns its results. The interpreter runs
-/// every instruction of the [bytecode spec] but an f-string field's format spec, which M3.4 builds:
-/// until then, it raises [`Error::NotRunYet`] (ADR-0047), as does an f-string field that holds a
-/// list, a tuple, or a set, whose text M3.15 builds. [`Vm::load_text`] compiles source text and
-/// loads it the same way.
+/// every instruction of the [bytecode spec]. It raises [`Error::NotRunYet`] for an f-string field
+/// that holds a list, a tuple, or a set, whose text M3.15 builds (ADR-0054). [`Vm::load_text`]
+/// compiles source text and loads it the same way.
 ///
 /// # What the standard library gets
 ///

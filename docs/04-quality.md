@@ -169,11 +169,12 @@ counters while a program runs. It makes up for that in three ways:
   constructors and an f-string long enough that `SETLIST`, `APPEND`, and `JOIN` take their parts
   in more than one batch, and a source of the statements that control flow. The `interpreter`
   target's corpus holds programs that call the base and string libraries, which generated programs
-  never do. Five run to their end under the target's limits: errors and protected calls, the
+  never do. Six run to their end under the target's limits: errors and protected calls, the
   metamethods of the operators, of indexing, and of calls, finalizers and weak tables with the loop
-  collector, lists, tuples, sets, f-strings, and `load`, and each string function with each kind
-  of pattern item and the errors of bad patterns. The sixth runs to the memory limit, with loops of
-  garbage for the collector on the way.
+  collector, lists, tuples, sets, f-strings, and `load`, each string function with each kind of
+  pattern item and the errors of bad patterns, and each conversion of `string.format`, f-string
+  fields with specs, `format`, and `__format`, with their errors. The seventh runs to the memory
+  limit, with loops of garbage for the collector on the way.
 - **Generation:** a target with a generator, which the `lexer`, `parser`, `compiler`, and
   `interpreter` targets have, makes each run's input in one of three ways, each about as likely: a
   valid program that `generate_program` writes, such a program changed by one to eight edits, or a
