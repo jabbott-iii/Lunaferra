@@ -632,8 +632,10 @@ mod tests {
         fn lets_a_child_wait_past_its_time_limit_while_it_uses_no_cpu_time() {
             let folder = work("waits");
             let runner = Runner::new(Path::new("lunaferra-fuzz"), LIMIT, folder.clone()).unwrap();
-            let mut child = Command::new("sleep").arg("0.3").spawn().unwrap();
+            // The clock starts before the spawn, because `sleep` starts counting as soon as it
+            // runs, and this thread may wait to run again after the spawn returns.
             let began = Instant::now();
+            let mut child = Command::new("sleep").arg("0.3").spawn().unwrap();
             let ended = runner.wait(&mut child, &folder.join("progress"));
             let waited = began.elapsed();
             assert_eq!(ended, Ended::Exited(success()));
