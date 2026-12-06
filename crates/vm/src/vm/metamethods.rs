@@ -353,6 +353,53 @@ impl Vm {
         })
     }
 
+    /// Sets `object[key]` to `value`, through `__newindex` metamethods, as [`Vm::set_into`] does,
+    /// for a native function that the running frame `caller` called: a `__newindex` function is
+    /// called by a plain call, and its results dropped.
+    pub(super) fn set_plain(
+        &mut self,
+        caller: &Frame,
+        object: Value,
+        key: Value,
+        value: Value,
+    ) -> Result<(), Error> {
+        let mut object = object;
+        for _ in 0..MAX_TAG_LOOP {
+            match self.new_index_step(object, key)? {
+                Step::Done(Value::Table(table)) => return self.heap.table_set(table, key, value),
+                Step::Done(Value::List(list)) => return self.heap.list_store(list, key, value),
+                Step::Call(handler) => {
+                    return self
+                        .plain_call(caller, handler, &[object, key, value])
+                        .and_then(|results| self.keep_first(results))
+                        .and_then(|first| self.heap.release(first));
+                }
+                // As in `set_into`, a step that finds a table or a list to store into is an arm
+                // above, so `Done` here never happens; it shares the arm that goes on.
+                Step::Done(next) | Step::Next(next) => object = next,
+            }
+        }
+        Err(Error::NewIndexChain)
+    }
+
+    /// Returns `#value`, as a counted reference that the caller owns, as PUC-Rio Lua 5.5.1's
+    /// `lua_len` finds it, for a native function that the running frame `caller` called: the first
+    /// result of the value's `__len`, called by a plain call with the value twice, as the `LEN`
+    /// instruction calls it, or without one, what [`Vm::raw_length`] gives. A string, a list, a
+    /// tuple, or a set never calls `__len`.
+    pub(super) fn length_plain(&mut self, caller: &Frame, value: Value) -> Result<Value, Error> {
+        let handler = match value {
+            Value::String(_) | Value::List(_) | Value::Tuple(_) | Value::Set(_) => Ok(Value::Nil),
+            _ => self.heap.metamethod(value, Event::Len),
+        }?;
+        if handler == Value::Nil {
+            self.raw_length(value)
+        } else {
+            self.plain_call(caller, handler, &[value, value])
+                .and_then(|results| self.keep_first(results))
+        }
+    }
+
     /// Returns what indexing `object` with `key` does next. A list or a tuple indexed by a number
     /// gives its element, and by any other key goes to its type's `__index`, as a string does.
     fn index_step(&mut self, object: Value, key: Value) -> Result<Step, Error> {

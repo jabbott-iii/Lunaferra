@@ -78,7 +78,10 @@ native functions that hold Lua values, which the heap counts and the loop collec
 work and makes room for its memory before it starts (M3.3), and the text of a float as C's
 `printf` writes it, with every digit exact, Python's format specification mini-language for an
 f-string field's spec, `__format`, `NativeCall::format`, each field written when it is evaluated,
-and object IDs for strings, lists, tuples, and sets, which `%p` writes (M3.4);
+and object IDs for strings, lists, tuples, and sets, which `%p` writes (M3.4), and
+`NativeCall::set_index`, `length`, `less_than`, `equal`, and `can_push`, which store, measure, and
+compare as the instructions do, calling metamethods by plain calls, and `Heap::pivot_bits`, random
+bits for `table.sort` from the state's seed (M3.6);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
@@ -90,9 +93,13 @@ instruction limit, and `gsub`, which refuses numbers (M3.3), and `string.format`
 conversion of PUC-Rio's, every NaN as `nan`, and `%p` as an object ID, and the base function
 `format` (M3.4), and `string.pack`, `string.packsize`, and `string.unpack`, with every format
 option of §6.4.2, `unpack`'s positions from 0, and the sizes, alignment, and byte order PUC-Rio
-has on x86-64 Linux on every target (M3.5);
-`lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base
-and string libraries, its options, output and warning sinks,
+has on x86-64 Linux on every target (M3.5), and the table library: `table.concat` through
+`table.sort`, with positions that are PUC-Rio's minus 1, so that a negative one names a negative
+key, reads, writes, and lengths through metamethods, a length that must be an integer, a work unit
+for each element each function touches, and PUC-Rio's quicksort, with its random pivots from the
+state's seed (M3.6);
+`lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base,
+string, and table libraries, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
 through `FromLua`, and its errors, and the conformance runner in its tests, which runs every
 conformance and extension script through it, and the numeric `for` property test (M2.14), a
@@ -134,11 +141,11 @@ runs each input with the base and string libraries under a memory limit and an i
 (M3.25, M3.3); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds 14 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`tests/conformance/` holds 15 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
-`base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, and `pack.lua`, and their Lua 5.5
-twins with the twins' recorded `.out` files, and the stored collection logs of all 14 in
-`tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
+`base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, and `table.lua`, and
+their Lua 5.5 twins with the twins' recorded `.out` files, and the stored collection logs of all 15
+in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
 `truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`, `format.lua`,
 `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written
 `.out` files.
@@ -146,8 +153,8 @@ twins with the twins' recorded `.out` files, and the stored collection logs of a
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.6,
-the `table` library.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.15,
+the `list`, `tuple`, and `set` libraries.
 
 ## Read before working
 

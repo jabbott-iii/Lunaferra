@@ -4,6 +4,7 @@
 //! its stack for the arguments and the results, its frames for positions, and its loop for plain
 //! calls (ADR-0051, ADR-0053).
 
+use super::compare::Question;
 use super::metamethods::MAX_NESTED;
 use super::{FRAME_CHARGE, Frame, Kind, ThreadStatus, Vm, position_at_level};
 use crate::error::{Position, RuntimeError, Variable};
@@ -317,6 +318,77 @@ impl NativeCall<'_> {
     /// that isn't a boolean.
     pub fn truth(&mut self, value: Value) -> Result<bool, Error> {
         self.calling(|vm, caller| vm.truth_plain(caller, value))
+    }
+
+    /// Sets `object[key]` to `value`, as PUC-Rio Lua 5.5.1's `lua_settable` and `lua_seti` set it:
+    /// a table's own entry when it has the key or no `__newindex`, and otherwise its metatable's
+    /// `__newindex`, which is called by a plain call when it is a function and assigned to in turn
+    /// when it is any other value. A list indexed by a number stores its element.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotIndexable`] for a value along the way that isn't a table and has no
+    /// `__newindex`, [`Error::NewIndexChain`] after 2,000 `__newindex` values that aren't
+    /// functions, the error of a `__newindex` function's call, the errors of
+    /// [`Heap::table_set`], [`Error::IndexIsNil`] among them, and for a list indexed by a number,
+    /// [`Error::IndexOutOfRange`] or [`Error::NoIntegerRepresentation`].
+    pub fn set_index(&mut self, object: Value, key: Value, value: Value) -> Result<(), Error> {
+        self.calling(|vm, caller| vm.set_plain(caller, object, key, value))
+    }
+
+    /// Returns `#value`, as a counted reference that the native function owns, as PUC-Rio Lua
+    /// 5.5.1's `lua_len` finds it: the first result of the value's `__len`, called by a plain call,
+    /// whatever its type; and without one, a string's length in bytes, a list's, a tuple's, or a
+    /// set's length, or a table's border. A string, a list, a tuple, or a set never calls `__len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Length`] for a value of any other type that has no `__len`, and the error
+    /// of `__len`'s call.
+    pub fn length(&mut self, value: Value) -> Result<Value, Error> {
+        self.calling(|vm, caller| vm.length_plain(caller, value))
+    }
+
+    /// Returns whether `a < b`, as the `<` operator finds it and PUC-Rio Lua 5.5.1's `lua_compare`
+    /// with `LUA_OPLT` does: two numbers by value, two strings by their bytes, two lists or two
+    /// tuples by the first pair of elements that isn't equal, or by their lengths, two sets as a
+    /// subset of the other, and any other pair by the truth of the first result of the `__lt`
+    /// metamethod of the first that has one (ADR-0050, ADR-0062). Each metamethod, `__eq` and
+    /// `__lt` for elements included, is called by a plain call, and each pair of elements counts a
+    /// work unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Compare`] for a pair with no order and no `__lt`,
+    /// [`Error::CStackOverflow`] for lists or tuples nested more than 200 deep, the errors of the
+    /// metamethods' calls, and [`Error::BoolNotBoolean`] when a `__bool` of a result returns a
+    /// value that isn't a boolean.
+    pub fn less_than(&mut self, a: Value, b: Value) -> Result<bool, Error> {
+        self.calling(|vm, caller| vm.compare_plain(caller, Question::Order(a, b, false)))
+    }
+
+    /// Returns whether `a == b`, as the `==` operator finds it and PUC-Rio Lua 5.5.1's
+    /// `lua_compare` with `LUA_OPEQ` does: two tables, or two userdata, that aren't the same object
+    /// by the truth of the first result of the `__eq` metamethod of the first that has one, two
+    /// lists or two tuples by their lengths and each pair of elements, two sets by their members,
+    /// and every other pair without metamethods. Each metamethod is called by a plain call, and
+    /// each pair of elements counts a work unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CStackOverflow`] for lists or tuples nested more than 200 deep, the errors
+    /// of the metamethods' calls, and [`Error::BoolNotBoolean`] when a `__bool` of a result returns
+    /// a value that isn't a boolean.
+    pub fn equal(&mut self, a: Value, b: Value) -> Result<bool, Error> {
+        self.calling(|vm, caller| vm.compare_plain(caller, Question::Equal(a, b)))
+    }
+
+    /// Returns whether the stack has room for `count` more values, so that the call can push them
+    /// as results, as PUC-Rio Lua 5.5.1's `lua_checkstack` tells a C function: the stack holds at
+    /// most 1,000,000 slots, its arguments and every running function's registers included.
+    #[must_use]
+    pub fn can_push(&self, count: usize) -> bool {
+        self.vm.stack.len().saturating_add(count) <= MAX_SLOTS
     }
 
     /// Calls `function` with `arguments`, and returns its results, as counted references that the

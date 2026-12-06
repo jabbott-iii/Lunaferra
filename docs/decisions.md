@@ -3709,3 +3709,84 @@ it is `Proposed`, and no code may depend on it.
     or a call.
 - **Revisit when:** a host needs `format`'s widths in terminal columns, for characters such as
   Chinese ones that take two, or a profile shows the extra `JOIN` of f-string fields.
+
+## ADR-0062 — Shift the table library's positions without counting back, seed `table.sort`'s random pivots from the state, count each element the table functions touch, and refuse a float length
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+- **Context:**
+  - M3.6 (stdlib: the `table` library) builds §6.6 of the Lua 5.5 manual: `table.create`,
+    `concat`, `insert`, `move`, `pack`, `remove`, `sort`, and `unpack`, with the positions of the
+    standard library spec, and `sort` following PUC-Rio Lua 5.5.1's algorithm.
+  - ADR-0023 (Python's operators and 0-based indexes) says every library position counts from 0,
+    and that a negative one counts back from the end. The standard library spec's table of
+    positions gives `table.insert` the positions 0 to `#t`. PUC-Rio's table functions take any
+    integer as a key, so `table.unpack(t, -1, 1)` gives `t[-1]`, `t[0]`, and `t[1]`: a table,
+    unlike a string, can hold keys below its first position.
+  - PUC-Rio's `sort` is a quicksort that picks the middle element as its pivot. After a partition
+    whose smaller side holds fewer than 1/128 as many elements as its larger side, it picks later
+    pivots at random, from `luaL_makeseed`, which mixes the current time and a stack address. Its
+    order of equal elements in such arrays therefore changes from run to run. ADR-0028 has
+    Lunaferra give the same results on every target, and `#` already takes the random bits
+    PUC-Rio takes from its state's seed from the heap's seed (ADR-0043: SipHash-1-3 of
+    Lunaferra's own).
+  - The sandbox spec counts `table.concat`'s bytes as work units, and no other table function's
+    work. `table.move` over a range of absent keys, such as `table.move({}, 0, 2^40, 0)`, loops once
+    for each key inside one instruction, so the standard library spec's invariant 2, that every
+    function that can run long stops at the instruction limit, needs more.
+  - PUC-Rio's `luaL_len` takes a `__len` result of `2.0` as the length 2. ADR-0024 refuses a float
+    with an integer value where a library parameter takes an integer.
+  - On 2026-12-06 the agent asked the owner four questions, one for each point above.
+- **Decision** (the owner chose the agent's recommendation for each on 2026-12-06):
+  - **Positions shift by one and never count back.** Each position a table function takes is
+    PUC-Rio's minus 1, so a negative position names a negative key, as in Lua. `table.insert` takes
+    0 to `#t`, and `table.remove` 0 to `#t` besides its default, `#t - 1`; any other position
+    raises `position out of bounds`, negative ones included. Python's negative indexes are left to
+    lists, whose library M3.15 builds.
+  - **`table.sort` takes its random pivots from the state's seed.** Wherever PUC-Rio's `sort` calls
+    `luaL_makeseed`, Lunaferra's takes the low 32 bits of the next output of a SplitMix64 stream
+    that the heap starts from its seed, after the three outputs that make the hash key and the
+    bits of `#`.
+  - **The table functions count each element they touch.** One work unit for each element that
+    `insert`, `remove`, `move`, `unpack`, `concat`, `pack`, and `sort` read or write, one for each
+    byte `concat` makes, and one for each slot `table.create` makes, each counted before the work
+    wherever the function knows its size first.
+  - **A float length is refused.** A `__len` result that isn't an integer, `2.0` included, raises
+    `object length is not an integer`.
+- **Consequences:**
+  - Good: every table function returns and raises what PUC-Rio's does for the same table with each
+    integer key one higher, so the conformance script and its twin compare every result, the
+    keys below 0 included.
+  - Good: the same seed gives the same order of equal elements after `sort` on every target, and a
+    script that doesn't know its state's seed can't choose an array that makes `sort` take
+    quadratic time.
+  - Good: the instruction limit bounds the work of every table function, as it bounds the string
+    functions' (ADR-0060).
+  - Bad: `table.remove(t, -1)` raises an error where a Python programmer expects the last element,
+    and `table.remove(t)` on an empty table reads and clears `t[-1]`, as PUC-Rio's reads and clears
+    `t[0]`.
+  - Bad: two states with different seeds can leave equal elements of a long array in different
+    orders, as two runs of PUC-Rio can, so conformance scripts avoid sorting such arrays.
+  - Bad: a script runs fewer table operations under the same instruction limit than the sandbox
+    spec promised before, and a `__len` that returns `2.0` works in PUC-Rio and fails here.
+  - Follow-up: M3.6 builds the library, the heap's stream of pivot bits, and the plain-call
+    operations a native function needs for `__newindex`, `__len`, `<`, and `==`, and updates the
+    standard library, sandbox, and VM specs. M3.15 gives lists Python's negative indexes.
+- **Alternatives considered:**
+  - Counting back from the end in `insert` and `remove` only, as Python's `list.pop` and
+    `list.insert` do: useful where PUC-Rio raises an error, but the two functions would follow a
+    rule the other table functions don't.
+  - Counting back everywhere, as ADR-0023's sentence reads: `table.unpack(t, -2)` would give the
+    last two elements, but these functions could no longer reach keys below 0.
+  - A fixed value for the random pivot, as a comment in PUC-Rio's `ltablib.c` suggests for those
+    who don't want randomness: every state sorts alike, but a script can craft input that makes
+    `sort` take quadratic time, bounded only by the instruction limit.
+  - Counting only `table.concat`'s bytes, as the sandbox spec said, or every element but
+    `table.create`'s slots, which the memory limit bounds: less to count, but a call of
+    `table.move` or `table.create` could still do work in proportion to its arguments without
+    paying for it.
+  - Taking `2.0` as a length, as PUC-Rio does: one less difference from Lua, but the one place a
+    float would stand in for an integer in the libraries.
+- **Revisit when:** a script ported from Lua needs `table.remove(t, -1)` to remove the last element,
+  a host needs equal elements in the same order under every seed, or the instruction limit stops a
+  table-heavy script that a host expected to finish.

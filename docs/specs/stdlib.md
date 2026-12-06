@@ -81,7 +81,7 @@ either end is cut to fit, as in Lua and Python
 | `string.gsub(s, p, r, n)` | A position capture gives a 0-based position to a replacement function or table, and its decimal text to `%1` to `%9` in a replacement string | |
 | `string.unpack(fmt, s, pos)` | Reads from `pos`, and returns the next position after the values; a negative `pos` counts back from the end, one before the start reads from 0, and one past `#s` raises `initial position out of string` | `pos` is 0 |
 | `table.insert(t, pos, v)` | Inserts at `pos`, from 0 to `#t` | Without `pos`, appends at `#t` |
-| `table.remove(t, pos)` | Removes the element at `pos` | `pos` is `#t - 1` |
+| `table.remove(t, pos)` | Removes the element at `pos`, from 0 to `#t`; a `pos` of `#t - 1` isn't checked, so on an empty table it removes `t[-1]` | `pos` is `#t - 1` |
 | `table.concat(t, sep, i, j)` and `table.unpack(t, i, j)` | Elements i to j − 1 | i is 0, j is `#t` |
 | `table.move(a1, f, e, t, a2)` | Copies `a1[f]` to `a1[e - 1]` into `a2` from `a2[t]` on | `a2` is `a1` |
 | `table.pack(...)` | Stores the arguments at 0 to n − 1, and n in the field `n` | |
@@ -90,6 +90,10 @@ either end is cut to fit, as in Lua and Python
 | `utf8.codes(s)` | Gives each character's 0-based byte position and its code point | |
 | `math.random(m, n)` | An integer from m to n − 1; `math.random(n)` is from 0 to n − 1, and `math.random(0)` an integer whose bits are all random (ADR-0024) | |
 | `debug.getlocal`, `setlocal`, `getupvalue`, `setupvalue`, `upvalueid`, and `upvaluejoin` | Locals and upvalues from 0; a negative number names a vararg, with -1 the first (ADR-0024) | |
+
+A table function's position is PUC-Rio's position minus 1, so it never counts back from the end:
+a negative position names a negative key, as `table.unpack(t, -1, 1)` returns `t[-1]` and `t[0]`
+(ADR-0062: the table library's positions are shifted, and only shifted).
 
 Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and the fields of
 `os.date` and `os.time` don't change: `%1` is still the first capture, and a month is still 1 to
@@ -184,6 +188,48 @@ left open:
   stops at the instruction limit. A function that builds a result in a buffer of its own makes
   room for the buffer under the memory limit first, as the heap's own allocations do
   ([`memory.md`](memory.md#schedule)).
+
+Built in M3.6 as `lunaferra_stdlib::open_table`, which puts the table library in a state, with
+`concat`, `create`, `insert`, `pack`, `unpack`, `remove`, `move`, and `sort`, in PUC-Rio's order,
+in the table `table`, which it sets in the table of globals and in the registry's `_LOADED`, as
+PUC-Rio's `luaopen_table` does. Each function is a port of PUC-Rio Lua 5.5.1's `ltablib.c`. The
+code settled what the design left open (ADR-0062: shifted positions, pivots from the state's seed,
+work units for each element, and lengths that must be integers):
+
+- Each function reads elements through `__index`, writes them through `__newindex`, and takes a
+  length through `__len`, as PUC-Rio's `lua_geti`, `lua_seti`, and `luaL_len` do, by plain calls
+  through `NativeCall::index`, `set_index`, and `length` ([`vm.md`](vm.md)). A value that isn't a
+  table stands in for one when its metatable has the metamethods the function needs, as PUC-Rio's
+  `checktab` allows: `__index` to read, `__newindex` to write, and `__len` for the length, which a
+  string doesn't need. Anything else raises `table expected`.
+- A length must be an integer: a `__len` that returns `2.0` or `"2"`, which PUC-Rio takes, raises
+  `object length is not an integer`, as one that returns `2.5` does in PUC-Rio.
+- `concat` joins strings only, so a number in the table raises
+  `invalid value (number) at index 0 in table for 'concat'`, with the element's 0-based position
+  (ADR-0023).
+- `create(nseq, nrec)` takes each size from 0 to 2^31 − 1, and raises `out of range` for any other.
+  A hash part of more than 2^30 nodes raises `table overflow`, as in PUC-Rio.
+- `move` compares its two tables with `==`, through `NativeCall::equal`, which calls `__eq`, only
+  when the ranges overlap, as PUC-Rio's `lua_compare` does, to choose whether to copy from the
+  first element or from the last.
+- `unpack` returns at most 2^31 − 1 values, and no more than the stack has room for, which
+  `NativeCall::can_push` tells it, as PUC-Rio's `lua_checkstack` does; past either it raises
+  `too many results to unpack`.
+- `sort` is PUC-Rio's quicksort: it orders the first, the middle, and the last element of a range,
+  partitions the range around the middle one, sorts the smaller part first, and raises
+  `invalid order function for sorting` where PUC-Rio's does, so equal elements end in the same
+  order. It compares with `<` through `NativeCall::less_than`, which calls `__lt`, or calls its
+  order function by a plain call, so the order function can't yield (ADR-0053), and tests the
+  function's first result by Python's truth ([`language.md`](language.md#truth-adr-0025)). Once a
+  partition leaves its smaller part shorter than a 128th of its larger part, PUC-Rio picks the
+  pivot of each range of more than 100 elements that it sorts after that at random, from bits that
+  `luaL_makeseed` makes from the current time and a stack address; `sort` takes them from
+  `Heap::pivot_bits`, a stream from the state's seed, so a state with the same seed sorts the same
+  way on every run, and a script that doesn't know the seed can't make every partition uneven.
+- Each function counts a work unit for each element it reads or writes, `concat` one for each byte
+  it makes, and `create` one for each slot of its array part and each node of its hash part, which
+  holds the next power of two of `nrec`, before it starts the work wherever it knows the work's
+  size first. `sort` counts each read and write as it makes it.
 
 ## Lists, tuples, and sets
 
@@ -434,14 +480,25 @@ The `#` keeps an ID from reading as a number or as an address.
   `string.pack`, `string.packsize`, and `string.unpack` as `tests/conformance/pack.lua`, which packs
   every option in each byte order and alignment and prints each error, and in
   `crates/stdlib/tests/string.rs`, which checks the errors of a numeric string or a float where
-  PUC-Rio would convert it.
+  PUC-Rio would convert it. Built in M3.6 for the table library as `tests/conformance/table.lua`,
+  which runs each function on tables, on tables whose metamethods stand in for elements, and on
+  strings, prints the order of equal elements after `sort`, and prints each error;
+  `tests/extensions/positions.lua`, which prints the table functions' positions and the errors of a
+  numeric string or a float where PUC-Rio would convert it; and `crates/stdlib/tests/table.rs`,
+  which checks a userdata that stands in for a table, a length that isn't an integer, an error in a
+  metamethod partway through each function, an order function that yields, and the count of
+  results that fits on the stack.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
   instruction limit and at the memory limit before its work; since M3.4 it checks `string.format`'s
   too, with the unit each `%%` counts and the 32 bytes of the ID that `%p` gives, and since M3.5
   those of `string.pack`, `string.packsize`, and `string.unpack`, and `crates/vm/tests/library.rs`
-  checks those of `format` and f-string fields.
+  checks those of `format` and f-string fields. Since M3.6, `crates/stdlib/tests/table.rs` checks
+  the units each table function counts, that `sort` stops with the limit's error at every limit
+  below the one it needs, that `concat`, `pack`, and `unpack` stop at the memory limit, and that a
+  sort against McIlroy's adversary (a comparator that orders the elements as the sort asks, to make
+  each partition as uneven as it can) draws its pivots from the state's seed.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal
@@ -455,8 +512,10 @@ The `#` keeps an ID from reading as a number or as an address.
 - Invariant 6: a test calls every library function with a numeric string where it takes a number,
   and with a number where it takes a string, and checks that each call raises the wrong-type error:
   `no_argument_converts_between_strings_and_numbers` in `crates/stdlib/tests/base.rs` for the base
-  library, and `no_string_function_converts_a_number_or_a_numeric_string` in
-  `crates/stdlib/tests/string.rs` for the string library.
+  library, `no_string_function_converts_a_number_or_a_numeric_string` in
+  `crates/stdlib/tests/string.rs` for the string library, and
+  `no_table_function_converts_a_number_or_a_numeric_string` in `crates/stdlib/tests/table.rs` for
+  the table library.
 - Invariant 7: `tests/extensions/format.lua` formats numbers and strings with each part of the
   mini-language, against output written from Python's documentation of it. Built in M3.4: Python
   3.12 printed the same lines for the script's first part, its f-strings down to NaN, on

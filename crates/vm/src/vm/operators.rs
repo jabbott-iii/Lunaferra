@@ -249,19 +249,30 @@ impl Vm {
             (value, value),
             Event::Len,
             needs,
-            |vm, value, _| match value {
-                Value::String(handle) => vm
-                    .heap
-                    .string_bytes(handle)
-                    .map(|bytes| integer(bytes.len())),
-                Value::Table(handle) => vm.heap.table_length(handle).map(Value::Integer),
-                Value::List(handle) | Value::Tuple(handle) => {
-                    vm.heap.elements(handle).map(|values| integer(values.len()))
-                }
-                Value::Set(handle) => vm.heap.set_len(handle).map(integer),
-                other => Err(Error::Length(other.type_name())),
-            },
+            |vm, value, _| vm.raw_length(value),
         )
+    }
+
+    /// Returns `#value` without a metamethod: a string's length in bytes, a list's, a tuple's, or
+    /// a set's exact length, or a table's border.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Length`] for a value of any other type.
+    pub(super) fn raw_length(&mut self, value: Value) -> Result<Value, Error> {
+        match value {
+            Value::String(handle) => self
+                .heap
+                .string_bytes(handle)
+                .map(|bytes| integer(bytes.len())),
+            Value::Table(handle) => self.heap.table_length(handle).map(Value::Integer),
+            Value::List(handle) | Value::Tuple(handle) => self
+                .heap
+                .elements(handle)
+                .map(|values| integer(values.len())),
+            Value::Set(handle) => self.heap.set_len(handle).map(integer),
+            other => Err(Error::Length(other.type_name())),
+        }
     }
 
     /// Runs `EQ` on `a` and `b`, skipping the next instruction unless their equality is `jump_if`:

@@ -2687,7 +2687,36 @@ scripts within limits, and gets every standard library it grants.
     - The script prints its recorded output, including each error for a malformed format.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.6 — stdlib: the `table` library**
+- [x] **M3.6 — stdlib: the `table` library**
+  - Note: built in `crates/stdlib/src/table.rs`, a port of PUC-Rio Lua 5.5.1's `ltablib.c`, and
+    `Lua::new` opens it after the base and string libraries. On 2026-12-06 the owner chose four
+    answers, recorded in ADR-0062: each position is PUC-Rio's minus 1, with no counting back from
+    the end, so a negative position names a negative key; `sort` draws its random pivots from the
+    state's seed, through `Heap::pivot_bits`, not from the clock; each function counts a work unit
+    for each element it reads or writes, `concat` one for each byte it makes, and `create` one for
+    each slot; and a length from `__len` must be an integer, so `2.0` is refused.
+  - Note: the VM gained what the library needs to call metamethods by plain calls (ADR-0053):
+    `NativeCall::set_index`, `length`, `less_than`, `equal`, and `can_push`, which store, measure,
+    and compare as the instructions do, the comparisons through a `Site::Native` mode of
+    `crates/vm/src/vm/compare.rs`, and `Heap::pivot_bits`, the outputs of the heap's SplitMix64
+    stream that follow the SipHash key and the border bits of `#`. `crates/vm/tests/library.rs`
+    checks each method.
+  - Note: `table.lua` writes 112 lines, recorded from PUC-Rio Lua 5.5.1 for its twin, whose `show`
+    turns each `at index N` in an error back into the position from 0, and sorts no array of 128
+    elements or more, where PUC-Rio may draw a pivot from the clock. Its stored log is two
+    collections. The library adds 1,293 bytes to every state, so each stored collection log under
+    `tests/conformance/logs/` was recorded again, with `LUNAFERRA_RECORD_LOGS=1` set for the
+    conformance runner: each baseline rose by 1,293 bytes and each table slot in `gc.log` by one;
+    in `base.log`, `gc.log`, `pack.log`, `patterns.log`, and `string.log` a collection runs at
+    another instruction, and `tostring.log` has one fewer, with nothing else changed.
+  - Note: `crates/stdlib/tests/table.rs` checks invariants 1, 2, and 6 of
+    [`specs/stdlib.md`](specs/stdlib.md#invariants) for the table functions: each function's work
+    units, `sort` stopping at the instruction limit at every step of a 24-element sort, an order
+    function that makes partitions uneven (McIlroy's adversary) drawing random pivots on 600
+    elements and none on 127, and the stack and memory limits of `pack`, `unpack`, and `concat`.
+    `tests/extensions/positions.lua` adds the table functions' positions and integer arguments.
+  - Note: left for later: the `interpreter` fuzz target still opens only the base and string
+    libraries.
   - Note (from M2.12): `table.sort` calls its comparator with `NativeCall::call`, where a yield
     raises PUC-Rio's `attempt to yield across a C-call boundary`, as `crates/vm/tests/coroutines.rs`
     checks with a test-written `sort` (ADR-0053).
@@ -2701,6 +2730,10 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
 - [ ] **M3.15 — stdlib: the `list`, `tuple`, and `set` libraries**
+  - Note (from M3.6): `NativeCall::equal` and `NativeCall::less_than` now let a native function
+    compare as `==` and `<` do, calling `__eq` and `__lt` by plain calls, so `index`, `count`, and
+    `remove` can compare elements with `NativeCall::equal`; `NativeCall::set_index` and `length`
+    store and measure through `__newindex` and `__len`.
   - Note (from M2.14): 2026-12-03, the owner's choice (ADR-0055): the base function `set` moved
     to M2.14, which built it as `set_of` in `crates/stdlib/src/base.rs`, with its tests in
     `crates/stdlib/tests/base.rs`. It reads a table's values without metamethods, as `rawlen` and

@@ -1,0 +1,112 @@
+table	0	nil
+0	1
+nil	0
+false	bad argument #1 to 'table.create' (out of range)
+false	bad argument #1 to 'table.create' (out of range)
+false	bad argument #2 to 'table.create' (out of range)
+false	bad argument #2 to 'table.create' (out of range)
+false	bad argument #1 to 'table.create' (number has no integer representation)
+false	bad argument #1 to 'table.create' (number expected, got no value)
+alphabetagammadelta
+alpha, beta, gamma, delta
+beta-gamma-delta
+beta-gamma
+gamma
+[]
+[]
+[]
+xyz
+false	invalid value (table) at index 1 in table for 'concat'
+false	invalid value (nil) at index 2 in table for 'concat'
+false	bad argument #2 to 'table.concat' (string expected, got table)
+false	bad argument #3 to 'table.concat' (number has no integer representation)
+false	bad argument #1 to 'table.concat' (table expected, got no value)
+false	invalid value (nil) at index 0 in table for 'concat'
+false	table.lua:50: invalid value (boolean) at index 0 in table for 'concat'
+4	10	20	30	40
+5	5	10	20	30	40
+6	5	10	15	20	30	40
+7	5	10	15	20	30	40	50
+false	bad argument #2 to 'table.insert' (position out of bounds)
+false	bad argument #2 to 'table.insert' (position out of bounds)
+false	wrong number of arguments to 'insert'
+false	wrong number of arguments to 'insert'
+false	bad argument #1 to 'table.insert' (table expected, got nil)
+false	bad argument #2 to 'table.insert' (number has no integer representation)
+false	table.lua:69: wrong number of arguments to 'insert'
+e	4
+a	3
+3	b	c	d
+c	2
+2	b	d
+nil	2
+nil	nil
+minus one	nil	minus two
+false	bad argument #2 to 'table.remove' (position out of bounds)
+false	bad argument #2 to 'table.remove' (position out of bounds)
+false	bad argument #2 to 'table.remove' (position out of bounds)
+false	bad argument #2 to 'table.remove' (position out of bounds)
+false	bad argument #1 to 'table.remove' (table expected, got number)
+true
+5	1	2	1	2	3
+5	3	4	5	4	5
+4	x	1	2	3
+0
+true
+false	bad argument #3 to 'table.move' (too many elements to move)
+false	bad argument #4 to 'table.move' (destination wrap around)
+false	bad argument #4 to 'table.move' (number expected, got no value)
+false	bad argument #5 to 'table.move' (table expected, got number)
+false	bad argument #1 to 'table.move' (table expected, got number)
+3	1	nil	3	nil
+0	nil
+1	2	3
+2	3
+1	2
+3	nil	nil
+0	0
+minus one	zero
+nil	nil	nil
+1000
+false	too many results to unpack
+false	too many results to unpack
+false	bad argument #2 to 'table.unpack' (number has no integer representation)
+false	bad argument #1 to 'table.unpack' (table expected, got no value)
+false	bad argument #1 to 'table.unpack' (table expected, got number)
+one two three
+zero one two three four
+one	zero two three four
+zero two zero two
+two two zero zero
+two	zero
+p,q,r
+p,q,r,n,m,l
+false	table.lua:153: no read
+false	table.lua:153: no read
+false	object length is not an integer
+true	nil
+true	two
+true	
+false	bad argument #1 to 'table.sort' (array too big)
+false	table.lua:161: no length
+false	table.lua:162: object length is not an integer
+10	0	1	2	3	4	5	6	7	8	9
+10	9	8	7	6	5	4	3	2	1	0
+apple banana cherry fig kiwi pear
+fig pear kiwi apple banana cherry
+Kai:0 Ed:0 Bo:0 Hal:0 Ivy:1 Lu:1 Flo:1 Cy:1 Di:2 Gus:2 Jo:2 Ana:2
+Ana Gus Di Jo Flo Cy Lu Ivy Hal Ed Bo Kai
+6	-1	0.5	1.5	2	2.0	3
+0 20 8 12 16 24 36 32 28 4 1 29 17 33 5 25 37 13 9 21 26 22 34 18 6 2 38 10 14 30 35 31 19 23 3 27 7 15 11 39
+true	120	0	446	995
+995	445	0
+1	2	3
+true
+false	attempt to compare two table values
+false	attempt to compare string with number
+false	bad argument #2 to 'table.sort' (function expected, got number)
+false	invalid order function for sorting
+false	invalid order function for sorting
+false	table.lua:218: order
+false	bad argument #1 to 'table.sort' (table expected, got no value)
+false	table.lua:220: invalid order function for sorting

@@ -1,10 +1,11 @@
--- Positions that count from 0 in the base and string libraries (ADR-0023): `select(i, ...)` gives
--- the arguments from position i on, and from the end for a negative i; `ipairs` visits t[0], t[1],
--- and so on, to the first nil; and the string functions take bytes i to j - 1, as Python's slices
--- do, and give 0-based positions. A position is an integer: a numeric string, which PUC-Rio Lua
--- would convert, raises the wrong-type error, and so does a float, even one with an integer value
--- (ADR-0024). The expected output, positions.out, is written from the standard library spec, and
--- the conformance runner compares it with what this script prints (ADR-0054).
+-- Positions that count from 0 in the base, string, and table libraries (ADR-0023): `select(i, ...)`
+-- gives the arguments from position i on, and from the end for a negative i; `ipairs` visits t[0],
+-- t[1], and so on, to the first nil; the string functions take bytes i to j - 1, as Python's slices
+-- do, and give 0-based positions; and the table functions take elements i to j - 1, where a
+-- negative position names a negative key (ADR-0062). A position is an integer: a numeric string,
+-- which PUC-Rio Lua would convert, raises the wrong-type error, and so does a float, even one with
+-- an integer value (ADR-0024). The expected output, positions.out, is written from the standard
+-- library spec, and the conformance runner compares it with what this script prints (ADR-0054).
 
 -- select from the start, and past the end.
 print(select(0, "a", "b", "c"))
@@ -74,3 +75,34 @@ print(pcall(string.sub, "abc", "1"))
 print(pcall(string.sub, "abc", 1.0))
 print(pcall(string.byte, "abc", 0, 1.5))
 print(pcall(string.find, "abc", "b", 1.0))
+
+-- The table functions take positions from 0, and ranges that stop before their end: insert from 0
+-- to #t, remove from 0 to #t with #t - 1 by default, concat and unpack from i to j - 1, move from
+-- a1[f] to a1[e - 1], and pack from 0, with the count in n. A negative position names a negative
+-- key, not one counted back from the end, and remove doesn't check a position of #t - 1.
+local letters = {"a", "b", "c"}
+table.insert(letters, 0, "z")
+print(table.concat(letters, " "), table.remove(letters), table.remove(letters, 0), table.concat(letters, " "))
+print(table.concat({"a", "b", "c", "d"}, "", 1, 3), table.unpack({"a", "b", "c"}, 1, 2))
+print(table.unpack(table.move({"a", "b", "c"}, 0, 2, 1)))
+local packed = table.pack("a", "b")
+print(packed.n, packed[0], packed[1], packed[2])
+local negatives = {[-1] = "minus one", "zero"}
+print(table.unpack(negatives, -1, 1))
+print(pcall(table.insert, negatives, -1, "x"))
+print(table.remove(negatives, 0), table.remove(negatives, -1), negatives[-1])
+
+-- A table function's position is an integer too, and so is the length that __len gives it: a
+-- numeric string, a float with an integer value, and a __len of 2.0 each raise an error, and
+-- concat joins strings only (ADR-0062).
+print(pcall(table.insert, {}, "0", "x"))
+print(pcall(table.insert, {}, 0.0, "x"))
+print(pcall(table.remove, {"a"}, 0.0))
+print(pcall(table.concat, {"a"}, "", "0"))
+print(pcall(table.unpack, {"a"}, 0, 1.0))
+print(pcall(table.move, {"a"}, 0, 1, "0"))
+print(pcall(table.create, "2"))
+print(pcall(table.create, 2.0))
+print(pcall(table.insert, setmetatable({}, {__len = function() return 2.0 end}), "x"))
+print(pcall(table.concat, {1, 2}))
+print(pcall(table.concat, {"a", "b"}, 0))

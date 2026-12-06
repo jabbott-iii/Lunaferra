@@ -1,7 +1,8 @@
 //! What the VM gives the standard library (ADR-0054): object IDs and the objects' text, the load of
 //! source text, the registry, the output and warning sinks, and the operations of a native
-//! function's call that make plain calls: `tostring`, an index, and a test of truth, with the name
-//! a call gives the native function. Each test runs Lunaferra source through `Vm::load_text`, with
+//! function's call that make plain calls: `tostring`, an index, a store, a length, a test of truth,
+//! and the comparisons `<` and `==` (ADR-0062), with the name a call gives the native function and
+//! the room it has to push results. Each test runs Lunaferra source through `Vm::load_text`, with
 //! native functions of the test's own that call the operation it checks.
 
 use std::cell::RefCell;
@@ -39,6 +40,41 @@ fn index(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let (object, key) = (argument(call, 0), argument(call, 1));
     let value = call.index(object, key)?;
     call.push(value)
+}
+
+/// Stores its third argument in its first at the key that is its second, through `__newindex`.
+fn store(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let (object, key, value) = (argument(call, 0), argument(call, 1), argument(call, 2));
+    call.set_index(object, key, value)
+}
+
+/// Returns the length of its argument, through `__len`.
+fn length(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let length = call.length(argument(call, 0))?;
+    call.push(length)
+}
+
+/// Returns whether its first argument is less than its second, as `<` finds it.
+fn less(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let less = call.less_than(argument(call, 0), argument(call, 1))?;
+    call.push(Value::Boolean(less))
+}
+
+/// Returns whether its two arguments are equal, as `==` finds it.
+fn equal(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let equal = call.equal(argument(call, 0), argument(call, 1))?;
+    call.push(Value::Boolean(equal))
+}
+
+/// Returns whether the call has room to push as many results as its argument, an integer, says;
+/// a negative one asks for more than any stack holds.
+fn fits(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let count = match argument(call, 0) {
+        Value::Integer(count) => usize::try_from(count).unwrap_or(usize::MAX),
+        _ => 0,
+    };
+    let fits = call.can_push(count);
+    call.push(Value::Boolean(fits))
 }
 
 /// Returns the truth of its argument.
@@ -181,12 +217,17 @@ fn error(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// The native functions the tests' sources call by name.
-const NATIVES: [(&str, NativeFunction); 17] = [
+const NATIVES: [(&str, NativeFunction); 22] = [
     ("setmetatable", setmetatable),
     ("error", error),
     ("text", text),
     ("format", format),
     ("index", index),
+    ("store", store),
+    ("length", length),
+    ("less", less),
+    ("equal", equal),
+    ("fits", fits),
     ("truth", truth),
     ("name", name),
     ("callee", callee),
@@ -761,6 +802,185 @@ fn a_native_function_indexes_through_index_metamethods() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn a_native_function_stores_through_newindex_metamethods() {
+    // A table's own key, or a table without `__newindex`, takes the value; `__newindex` goes on
+    // through a table to the end of the chain, into a list's element, or into a function's call,
+    // whose results are dropped.
+    returns(
+        "local own = {} store(own, 'k', 1) \
+         local log = {} \
+         local logged = setmetatable({}, {__newindex = function(t, k, v) log[k] = v return 'dropped' end}) \
+         store(logged, 'k', 2) \
+         local inner = {} \
+         local chained = setmetatable({}, {__newindex = setmetatable({}, {__newindex = inner})}) \
+         store(chained, 'k', 3) \
+         local list = [0, 0] \
+         store(setmetatable({}, {__newindex = list}), 1, 'into the list') \
+         store(list, 0, 'list') \
+         local kept = setmetatable({k = 'old'}, {__newindex = function() error('not called') end}) \
+         store(kept, 'k', 'new') \
+         return own.k, log.k, logged.k, inner.k, chained.k, list[0], list[1], kept.k",
+        &["1", "2", "nil", "3", "nil", "list", "into the list", "new"],
+    );
+    for (source, error) in [
+        ("store(5, 'k', 0)", Error::NotIndexable("number")),
+        (
+            "local mt = {} local loop = setmetatable({}, mt) mt.__newindex = loop \
+             store(loop, 'k', 0)",
+            Error::NewIndexChain,
+        ),
+        ("store([1], 5, 0)", Error::IndexOutOfRange("list")),
+        ("store({}, nil, 0)", Error::IndexIsNil),
+    ] {
+        assert_eq!(
+            run(source).map_err(|error| error.kind().clone()),
+            Err(error),
+            "{source}"
+        );
+    }
+    let mut vm = state();
+    let error = run_in(
+        &mut vm,
+        "store(setmetatable({}, {__newindex = function() error('refused') end}), 'k', 0)",
+    )
+    .expect_err("an error");
+    assert_eq!(vm.heap().error_text(&error), b"refused");
+}
+
+#[test]
+fn a_native_function_takes_a_length_through_len() {
+    // A string, a list, a tuple, and a set have their own lengths; a table calls its `__len` with
+    // itself twice and keeps the first result, whatever its type, or without one has its border.
+    returns(
+        "local counted = setmetatable({1, 2}, \
+             {__len = function(t, again) return again == t and 'same' or 'other', 'dropped' end}) \
+         return length('abc'), length([1, 2]), length((1, 2, 3)), length(set(1, 2, 3, 4)), \
+             length({1, 2, 3, 4, 5}), length(setmetatable({1}, {})), length(counted)",
+        &["3", "2", "3", "4", "5", "1", "same"],
+    );
+    for (source, error) in [
+        ("return length(5)", Error::Length("number")),
+        ("return length(nil)", Error::Length("nil")),
+    ] {
+        assert_eq!(
+            run(source).map_err(|error| error.kind().clone()),
+            Err(error),
+            "{source}"
+        );
+    }
+    let mut vm = state();
+    let error = run_in(
+        &mut vm,
+        "return length(setmetatable({}, {__len = function() error('no length') end}))",
+    )
+    .expect_err("an error");
+    assert_eq!(vm.heap().error_text(&error), b"no length");
+}
+
+#[test]
+fn a_native_length_makes_room_for_the_name_of_len_the_first_time() {
+    // The heap makes the name `__len` the first time it looks for the metamethod in a metatable,
+    // so with no room under the memory limit that look stops the call, and once the name is made
+    // the same call needs no room.
+    let mut vm = state();
+    let heap = vm.heap_mut();
+    let length = heap.create_native(length).expect("a native");
+    let text = heap.create_string(b"abc").expect("a string");
+    let table = heap.create_table(0, 0).expect("a table");
+    let metatable = heap.create_table(0, 0).expect("a table");
+    let Value::Table(handle) = metatable else {
+        unreachable!("a table");
+    };
+    heap.set_metatable(table, Some(handle))
+        .expect("a metatable");
+    // A string's length looks for no name, and leaves the stack the room the calls take.
+    assert_eq!(vm.call(length, &[text]), Ok(vec![Value::Integer(3)]));
+    let call_without_room = |vm: &mut Vm| {
+        vm.collect().expect("a collection");
+        let limit = vm.heap().bytes();
+        vm.heap_mut().set_limits(Limits::default().memory(limit));
+        let result = vm.call(length, &[table]);
+        vm.heap_mut().set_limits(Limits::default());
+        (result, limit)
+    };
+    let (result, limit) = call_without_room(&mut vm);
+    assert_eq!(result, Err(Error::MemoryLimit { limit }));
+    assert_eq!(vm.call(length, &[table]), Ok(vec![Value::Integer(0)]));
+    assert_eq!(call_without_room(&mut vm).0, Ok(vec![Value::Integer(0)]));
+    for value in [length, text, table, metatable] {
+        vm.heap_mut().release(value).expect("a release");
+    }
+}
+
+#[test]
+fn a_native_function_compares_as_the_operators_do() {
+    // Numbers by value, strings by their bytes, lists and tuples by their first pair of elements
+    // that isn't equal, sets by inclusion, and tables by `__lt` and `__eq`, called by plain calls
+    // inside a comparison of lists too, and whose results count by Python's truth.
+    returns(
+        "local order = {__lt = function(a, b) return a.n < b.n end, \
+             __eq = function(a, b) return a.n == b.n end} \
+         local function v(n) return setmetatable({n = n}, order) end \
+         local zero = setmetatable({}, {__lt = function() return 0 end}) \
+         return less(1, 2), less(2, 1.5), less('a', 'b'), less([1, 2], [1, 3]), \
+             less((1,), (1, 0)), less(set(1), set(1, 2)), less(v(1), v(2)), less([v(2)], [v(1)]), \
+             less(zero, zero), equal(1, 1.0), equal(v(1), v(1)), \
+             equal([v(1), 'x'], [v(1), 'x']), equal(set(1, 2), set(2, 1)), equal({}, {})",
+        &[
+            "true", "false", "true", "true", "true", "true", "true", "false", "false", "true",
+            "true", "true", "true", "false",
+        ],
+    );
+    for (source, expected) in [
+        (
+            "return less(1, 'x')",
+            "attempt to compare number with string",
+        ),
+        ("return less({}, {})", "attempt to compare two table values"),
+        (
+            "local a, b = [1], [2] for i = 0, 300 do a, b = [a], [b] end return less(a, b)",
+            "C stack overflow",
+        ),
+    ] {
+        assert_eq!(message(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_native_comparison_that_fails_leaves_no_level_behind() {
+    // An error inside `__lt` stops a comparison of lists in the middle, and the next comparison,
+    // from a native function or an instruction, starts afresh.
+    let mut vm = state();
+    let error = run_in(
+        &mut vm,
+        "local unordered = {__lt = function() error('no order') end} \
+         local a, b = setmetatable({}, unordered), setmetatable({}, unordered) \
+         return less([1, a], [1, b])",
+    )
+    .expect_err("an error");
+    assert_eq!(vm.heap().error_text(&error), b"no order");
+    assert_eq!(
+        run_in(
+            &mut vm,
+            "return less([[1, 2]], [[1, 3]]), [[1, 3]] < [[1, 2]], equal([1], [1])"
+        ),
+        Ok(vec![
+            "true".to_owned(),
+            "false".to_owned(),
+            "true".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn a_native_function_can_push_until_the_stack_holds_a_million_slots() {
+    returns(
+        "return fits(0), fits(1000), fits(999000), fits(1000000), fits(-1)",
+        &["true", "true", "true", "false", "false"],
+    );
 }
 
 #[test]

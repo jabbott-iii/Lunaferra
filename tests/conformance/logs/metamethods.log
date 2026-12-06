@@ -1,4 +1,4 @@
-instruction 1: 42698 -> 41674 bytes, freed nothing
-instruction 1213: 51895 -> 49847 bytes, freed nothing
-instruction 1231: 49975 -> 49847 bytes, freed nothing
-instruction 1270: 51247 -> 50991 bytes, freed nothing
+instruction 1: 43906 -> 42882 bytes, freed nothing
+instruction 1213: 53103 -> 51055 bytes, freed nothing
+instruction 1231: 51183 -> 51055 bytes, freed nothing
+instruction 1270: 52455 -> 52199 bytes, freed nothing

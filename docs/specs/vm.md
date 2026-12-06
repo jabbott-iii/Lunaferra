@@ -29,7 +29,11 @@ The hash is SipHash-1-3, a keyed hash whose output no one can predict without it
 `lunaferra-vm` (ADR-0043: strings hash with SipHash-1-3 of Lunaferra's own). A state's 64-bit seed
 expands into SipHash's 128-bit key as the first two outputs of SplitMix64 started from the seed, so
 the same seed gives the same hashes on every target and with every Rust release, and so the same
-`pairs` order (ADR-0020: reference keys hashed by handle, and probe steps bounded).
+`pairs` order (ADR-0020: reference keys hashed by handle, and probe steps bounded). Since M3.6,
+`Heap::pivot_bits` gives `table.sort` its random pivots, 32 bits at a time: the low 32 bits of the
+outputs of the same SplitMix64 stream after the first three, which make the key and the bits that
+`#` searches with, so a state with the same seed sorts the same way (ADR-0062: the table library's
+pivots come from the state's seed).
 
 Built in M2.3 as `lunaferra_vm::Heap`, which holds a state's strings and its seed, and
 `lunaferra_vm::Value`, which holds a number, a boolean, `nil`, or a string's handle until later
@@ -235,8 +239,11 @@ what the design left open:
   the metamethod returns, so a metamethod may compare collections in turn. Collections nested more
   than 200 deep in one comparison raise `C stack overflow`, which stops a comparison of two lists
   that each hold themselves. An error that leaves a frame drops its levels and its waiting
-  comparison. Two sets compare by their members, without metamethods: `==` by having the same
-  ones, `<=` as a subset, and `<` as a proper one.
+  comparison. Since M3.6, a native function compares through `NativeCall::less_than` and
+  `NativeCall::equal`, which keep their levels in the same list but call each metamethod by a plain
+  call, so they never wait, and an error drops the levels they added (ADR-0062). Two sets compare
+  by their members, without metamethods: `==` by having the same ones, `<=` as a subset, and `<`
+  as a proper one.
 - **Operators.** `+` joins two lists or two tuples; `*` repeats a list or a tuple a number of times
   with an integer value, in either order, giving an empty one for 0 or less; `-` gives two sets'
   difference; and `|`, `&`, and `^` their union, intersection, and symmetric difference. These take
@@ -336,7 +343,13 @@ settled what the design left open:
   values): the heap holds a counted reference to each, releases them when it frees the function,
   and the loop collector follows them. The function reads and sets them with `NativeCall::upvalue`
   and `NativeCall::set_upvalue`, and the host with `Heap::native_upvalue` and
-  `Heap::set_native_upvalue`; `string.gmatch`'s iteration function keeps its state there.
+  `Heap::set_native_upvalue`; `string.gmatch`'s iteration function keeps its state there. Since
+  M3.6 it gets what the table library needs (ADR-0062): `NativeCall::set_index` stores through
+  `__newindex`, as PUC-Rio's `lua_settable` does; `NativeCall::length` takes a length through
+  `__len`, as `lua_len` does; `NativeCall::less_than` and `NativeCall::equal` compare as `<` and
+  `==` do, as `lua_compare` does; each calls a Lua metamethod by a plain call; and
+  `NativeCall::can_push` tells whether the stack has room for a number of results, as
+  `lua_checkstack` does.
 - **Loading text.** `Vm::load_text` reads a chunk of source text with `lunaferra-syntax`, compiles
   it with `lunaferra-compiler`, names its chunk in each prototype's debug information, and loads it
   as `Vm::load` does, with a chosen `_ENV`, or returns `Error::Syntax` with PUC-Rio Lua 5.5.1's
@@ -1020,6 +1033,12 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   sinks; the names `NativeCall::called_as` gives for a call, a tail call, a method, a field, a
   generic `for`'s iterator, and a metamethod; `NativeCall::index` through `__index` tables and
   functions, with its errors; `NativeCall::truth` with `__bool`; and `NativeCall::error_value`.
+  Since M3.6 it also checks `NativeCall::set_index` through `__newindex` tables, functions, and
+  lists, with its errors; `NativeCall::length` of each type, through `__len`, and the room the name
+  `__len` takes the first time; `NativeCall::less_than` and `NativeCall::equal` on numbers, strings,
+  collections, and tables with metamethods, inside comparisons of lists too, and a comparison that
+  an error stops, which leaves no level behind; and `NativeCall::can_push`. A unit test in
+  `crates/vm/src/hash.rs` checks that the pivot bits are SplitMix64's outputs after the third.
   Unit tests in `crates/vm/src/arena.rs` check the flag of an object ID beside the collector's
   field, and those in `crates/vm/src/number.rs` check `Value::from_number_text` on each form of
   numeral. Since M3.3, `crates/vm/tests/natives.rs` checks a native function's values: kept

@@ -98,14 +98,19 @@ it, so a pattern that backtracks without end stops like a loop. `string.format` 
 conversion as PUC-Rio Lua 5.5.1 does, with every digit of a float exact, every NaN as `nan`, and
 `%p` as an object ID. `pack` writes values as binary data and `unpack` reads them back, with the
 sizes and byte order PUC-Rio Lua 5.5.1 has on x86-64 Linux on every target, and `packsize` gives
-the length a format packs; `dump` comes in a later task. The embedding
-crate, `lunaferra`, makes a state with
-the base and string libraries, runs chunks of source text with the arguments the host gives them,
-sends what `print` writes and each warning to closures the host sets, and gives the state's log of
-loop collections. A host holds a script's tables, functions, lists, tuples, sets, and threads
-through handles that keep them alive, with no lifetime, and that return an error when used after
-their state is gone or with another state. Values convert between Rust and Lua types, a `Vec` to
-and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a table among them.
+the length a format packs; `dump` comes in a later task. The table library's `insert`, `remove`,
+`concat`, `unpack`, `move`, `pack`, `create`, and `sort` take positions from 0, read and write
+through a table's metamethods, and otherwise give PUC-Rio Lua 5.5.1's results and errors, apart
+from `concat`, which joins no number, and a length from `__len`, which can't be a float. `sort` is
+PUC-Rio's quicksort, so equal elements end in the order PUC-Rio leaves them, but it draws its
+random pivots from the state's seed, not from the clock. The embedding crate, `lunaferra`, makes
+a state with the base, string, and table libraries, runs chunks of source text with the arguments
+the host gives them, sends what `print` writes and each warning to closures the host sets, and
+gives the state's log of loop collections. A host holds a script's tables, functions, lists, tuples,
+sets, and threads through handles that keep them alive, with no lifetime, and that return an error
+when used after their state is gone or with another state. Values convert between Rust and Lua
+types, a `Vec` to and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a
+table among them.
 Scripts call the host's Rust functions, which get their arguments converted, raise PUC-Rio's
 argument errors, and can call back into the script. A host gives scripts values of its own Rust
 types as userdata, with the methods, fields, and metamethods each type describes, and keeps the
@@ -145,14 +150,16 @@ loads exactly the inputs that compile. The interpreter's target runs each input 
 string libraries under a memory limit and an instruction limit, so that a program that loops
 forever stops, and reports each input that makes the VM panic, crash, or hang, or gives an internal
 error. Two more targets test the fuzzer itself. The conformance runner runs each of
-the 14 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
+the 15 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
 `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`,
-`string.lua`, `patterns.lua`, `string_format.lua`, and `pack.lua`, and the 11 extension scripts
+`string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, and `table.lua`, and the 11 extension
+scripts
 through the embedding API, twice, compares what each prints with its twin's recorded output or
 its written output, and compares each conformance script's collection log with the one stored for
 it. Its binary pass runs each conformance script through `lunaferra run` too. The continuous
 integration (CI) workflow runs every check on each pull request, and each of its jobs must pass
-before a merge. The next task is M3.6 in the [roadmap](docs/roadmap.md): the `table` library.
+before a merge. The next task is M3.15 in the [roadmap](docs/roadmap.md): the `list`, `tuple`, and
+`set` libraries.
 
 ## What is planned
 

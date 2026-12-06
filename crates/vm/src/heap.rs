@@ -173,6 +173,8 @@ pub struct Heap {
     seed: u64,
     pub(crate) key: Key,
     pub(crate) border: u32,
+    /// The SplitMix64 state from which [`Heap::pivot_bits`] draws `table.sort`'s random pivots.
+    pivots: u64,
     /// The name of each metamethod event, such as `__index`, a counted reference made the first
     /// time a lookup needs it.
     pub(crate) events: [Option<Handle>; EVENTS],
@@ -280,6 +282,7 @@ impl Heap {
             seed,
             key: Key::from_seed(seed),
             border: hash::border_bits(seed),
+            pivots: hash::pivot_state(seed),
             events: [None; EVENTS],
             type_metatables: [None; SHARED_METATABLES],
             marks: Vec::new(),
@@ -301,6 +304,27 @@ impl Heap {
     #[must_use]
     pub const fn seed(&self) -> u64 {
         self.seed
+    }
+
+    /// Returns 32 random bits for `table.sort` to pick a pivot with, where PUC-Rio Lua 5.5.1's
+    /// `sort` takes them from `luaL_makeseed`, the time and a stack address: the low 32 bits of
+    /// the next output of a SplitMix64 stream started from the heap's seed, after the three outputs
+    /// that make the hash key and the bits `#` searches with (ADR-0062). Heaps with the same seed
+    /// give the same bits in the same order on every target, and a script that doesn't know the
+    /// seed can't predict them.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::Heap;
+    ///
+    /// let (mut a, mut b) = (Heap::with_seed(7), Heap::with_seed(7));
+    /// let first = a.pivot_bits();
+    /// assert_eq!(b.pivot_bits(), first);
+    /// assert_ne!(a.pivot_bits(), first);
+    /// ```
+    pub const fn pivot_bits(&mut self) -> u32 {
+        hash::pivot_bits(&mut self.pivots)
     }
 
     /// Returns the bytes the heap counts, by the fixed charges of the memory spec.

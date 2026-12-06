@@ -76,6 +76,27 @@ pub(crate) const fn border_bits(seed: u64) -> u32 {
     split_mix(&mut state) as u32
 }
 
+/// Returns the SplitMix64 state from which a heap draws `table.sort`'s random pivots: the state
+/// started from `seed` after the three outputs that make the key and the border bits, so the
+/// pivots tell a script nothing of either (ADR-0062: `sort`'s random pivots come from the seed).
+pub(crate) const fn pivot_state(seed: u64) -> u64 {
+    let mut state = seed;
+    split_mix(&mut state);
+    split_mix(&mut state);
+    split_mix(&mut state);
+    state
+}
+
+/// Returns the low 32 bits of the next output of the SplitMix64 `state`, which it advances: the
+/// bits that PUC-Rio Lua 5.5.1's `sort` takes from `luaL_makeseed` to randomize its pivots.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the pivot takes 32 bits, as PUC-Rio's `unsigned int` has"
+)]
+pub(crate) const fn pivot_bits(state: &mut u64) -> u32 {
+    split_mix(state) as u32
+}
+
 /// Returns a seed from the standard library's `RandomState`, which takes random keys from the
 /// operating system for each thread, and changes them for each new `RandomState`. Two calls
 /// therefore give different seeds, and a script can't predict either.
@@ -262,6 +283,22 @@ mod tests {
             let third = reference.next_u64().to_le_bytes();
             let low = u32::from_le_bytes([third[0], third[1], third[2], third[3]]);
             assert_eq!(border_bits(seed), low);
+        }
+    }
+
+    #[test]
+    fn the_pivot_bits_are_splitmix64s_outputs_after_the_third() {
+        for seed in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let mut reference = SplitMix64::new(seed);
+            for _ in 0..3 {
+                reference.next_u64();
+            }
+            let mut state = pivot_state(seed);
+            for _ in 0..4 {
+                let next = reference.next_u64().to_le_bytes();
+                let low = u32::from_le_bytes([next[0], next[1], next[2], next[3]]);
+                assert_eq!(pivot_bits(&mut state), low);
+            }
         }
     }
 
