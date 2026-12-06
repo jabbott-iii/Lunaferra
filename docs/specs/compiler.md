@@ -263,6 +263,13 @@ text of a field's `=` included, as one string constant, and each field's value, 
 an f-string of its own, in the register after the value's. An f-string with no field is the string
 constant of its text.
 
+Since M3.4, each plain field, one with no `!r` and no spec, that another field follows gets a
+`JOIN` of its register alone after its value, so it becomes its text before the next field is
+evaluated, as Python writes each field when it is evaluated (ADR-0061). The last field needs none:
+the f-string's `JOIN` writes it next, with nothing evaluated between. A field with `!r` or a spec
+is already text after its `REPR` or `FORMAT`. So `f"{a} {b}"` compiles to `JOIN` of `a`'s register,
+then the text and `b`, then the `JOIN` of all three.
+
 ### Constant folding
 
 An operation on constants is evaluated at compile time where it gives the value the VM computes
@@ -337,8 +344,8 @@ code that settles the value takes that span whenever it is emitted.
 - A store takes its target: `t.x` in `t.x = 1`, a function statement's name, such as `m.a.b`, and
   a table constructor's field, such as `name = value` or `[k] = v`.
 - A closure takes the function expression or the whole function statement, a constructor its
-  brackets and what they hold, and an f-string the whole literal; a field's conversion and format
-  take the field's expression.
+  brackets and what they hold, and an f-string the whole literal; a field's conversion and format,
+  and the `JOIN` that writes a plain field another field follows, take the field's expression.
 - A loop's own instructions take its header, from `for` to the end of its last value: `FORPREP`,
   `FORLOOP`, `TFORPREP`, `TFORCALL`, `TFORLOOP`, and the default step of a numeric loop. A
   `<close>` variable's `TBC` takes its name. A `goto`, a `break`, a `return`, and the `LOADNIL` that

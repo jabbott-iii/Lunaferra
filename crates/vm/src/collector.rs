@@ -1219,14 +1219,16 @@ impl Heap {
             Collectable::List(handle) | Collectable::Tuple(handle) => self
                 .sequences
                 .take_live(handle, &mut self.meter)
-                .and_then(|(sequence, _)| {
+                .and_then(|(sequence, identified)| {
+                    self.forget(identified.then_some(object));
                     self.meter.refund(sequence.parts_charge());
                     push_all(dropped, sequence.values.into_iter().map(Reference::Value))
                 }),
             Collectable::Set(handle) => {
                 self.sets
                     .take_live(handle, &mut self.meter)
-                    .and_then(|(set, _)| {
+                    .and_then(|(set, identified)| {
+                        self.forget(identified.then_some(object));
                         self.meter.refund(set.parts_charge());
                         push_all(dropped, set.into_references().map(Reference::Value))
                     })

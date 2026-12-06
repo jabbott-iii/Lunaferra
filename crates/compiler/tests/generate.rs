@@ -1537,15 +1537,63 @@ fn an_f_string_puts_its_parts_in_registers_and_joins_them() {
 }
 
 #[test]
+fn each_plain_field_another_field_follows_is_joined_alone() {
+    // A field with no `!r` and no spec, `!s` included, becomes text before the next field is
+    // evaluated, inside a spec too, as in Python (ADR-0061). `REPR` and `FORMAT` write the others
+    // when they are evaluated, and the f-string's `JOIN` writes the last field.
+    assert_eq!(
+        code("local a = ... return f'{a}{a!s} {a!r}{a:x}{a}{a:{a}{a}}-{a}'"),
+        [
+            "Vararg 0 2",
+            "Move 1 0",
+            "Join 1 1",
+            "Move 2 0",
+            "Join 2 1",
+            "LoadK 3 0",
+            "Move 4 0",
+            "Repr 4 4",
+            "Move 5 0",
+            "LoadK 6 1",
+            "Format 5 5 6",
+            "Move 6 0",
+            "Join 6 1",
+            "Move 7 0",
+            "Move 8 0",
+            "Join 8 1",
+            "Move 9 0",
+            "Join 8 2",
+            "Format 7 7 8",
+            "LoadK 8 2",
+            "Move 9 0",
+            "Join 1 9",
+            "Return1 1",
+            "Return0"
+        ]
+    );
+}
+
+#[test]
 fn a_long_f_string_joins_its_parts_in_batches() {
     let fields = "{a}".repeat(120);
+    // Each field but the last is joined alone, into its text, before the next is evaluated
+    // (ADR-0061), and each batch of 51 parts is joined into the first.
+    let alone = |registers: std::ops::RangeInclusive<u32>| {
+        registers.map(|register| format!("Join {register} 1"))
+    };
+    let expected: Vec<String> = alone(1..=51)
+        .chain(["Join 1 51".to_owned()])
+        .chain(alone(2..=51))
+        .chain(["Join 1 51".to_owned()])
+        .chain(alone(2..=19))
+        .chain(["Join 1 20".to_owned()])
+        .collect();
     assert_eq!(
         batches(&format!("local a = ... return f'{fields}'")),
-        ["Join 1 51", "Join 1 51", "Join 1 20"]
+        expected
     );
     assert_eq!(
         batches(&format!("{}return f'{{l0}}{{l0}}{{l0}}'", locals(180))),
-        ["Join 180 2", "Join 180 2"]
+        ["Join 180 1", "Join 181 1", "Join 180 2", "Join 180 2"]
     );
 }
 
@@ -2827,8 +2875,10 @@ fn loops_constructors_f_strings_and_conditionals_take_their_own_spans() {
             // A block's `CLOSE` takes the span of the token that ends it.
             ("Close 0", "end"),
             ("GetTabUp 0 0 4", "a"),
-            // An f-string's text and its `JOIN` take its span, and a field's conversion the
-            // field's.
+            // A field's conversion takes the field's span: the `JOIN` that writes a field another
+            // field follows (ADR-0061), and `REPR`. An f-string's text and its own `JOIN` take
+            // its span.
+            ("Join 0 1", "a"),
             ("LoadK 1 5", "f'{a}-{b!r}'"),
             ("GetTabUp 2 0 6", "b"),
             ("Repr 2 2", "b"),

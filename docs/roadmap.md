@@ -2570,7 +2570,48 @@ scripts within limits, and gets every standard library it grants.
     - `string.sub` returns what Python's slices return in the property test.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.4 — stdlib: `string.format` and number formatting**
+- [x] **M3.4 — stdlib: `string.format` and number formatting**
+  - Note: 2026-12-05, the owner's choices (ADR-0061): widths, precisions, and fills of the
+    mini-language count UTF-8 characters, and `string.format` counts bytes, as C does; a spec's
+    errors use CPython 3.12's messages, lowercased, with no final period and Lunaferra's type names;
+    a spec on a value that isn't a number or a string and has no `__format` raises
+    `attempt to format a <type> value`; and each f-string field is written when it is evaluated,
+    left to right, by a `JOIN r 1` the compiler adds after each plain field that another field
+    follows. A `JOIN` of one string keeps it, so the extra instruction copies nothing.
+  - Note: built in `crates/vm/src/float.rs` (`format_float`, C's `%e`, `%f`, and `%g` with every
+    digit exact), `crates/vm/src/format.rs` (the mini-language, rule by rule from CPython 3.12's
+    `formatter_unicode.c`), `FORMAT` and `NativeCall::format` in `crates/vm/src/vm/text.rs`, and
+    `crates/stdlib/src/format.rs` (`string.format`, a port of PUC-Rio's `str_format` with glibc's
+    `printf` for each conversion). `Error::NotRunYet` now names only the text of collections, which
+    M3.15 builds.
+  - Note: `format(value)` with no spec, or with `nil`, gives `tostring`'s text, what a field with no
+    spec writes, so the f-string invariant holds for every field; `format(value, spec)` with any
+    string spec, even an empty one, calls `__format` as `{value:spec}` does. ADR-0026 says only
+    that `format` gives what a field gives, so this reading is for the owner to confirm.
+  - Note: `%p` gives `(null)` for `nil`, booleans, and numbers, as PUC-Rio does, and an object ID
+    for each object, strings, lists, tuples, and sets included; two short strings with the same
+    bytes are one string with one ID. `tests/extensions/object_ids.lua` checks both.
+  - Note: `%q` writes NaN as PUC-Rio's `(0/0)`, which raises `attempt to divide by zero` when
+    Lunaferra reads it back, because `/` by zero is an error under Python's operators (ADR-0023:
+    Python's operators and indexes from 0). The spec keeps PUC-Rio's text; changing it needs a
+    decision.
+  - Note: NaN is checked in `tests/extensions/format.lua`, not in `string_format.lua`, because
+    PUC-Rio, through glibc's `printf`, writes `-nan` for a NaN with its sign bit set, where
+    Lunaferra writes `nan` (ADR-0028). `string_format.lua` writes 105 lines, recorded from
+    PUC-Rio Lua 5.5.1, and its stored log is one collection,
+    `instruction 1: 39579 -> 38555 bytes, freed nothing`.
+  - Note: the two new `format` functions, base and string, add 134 bytes to every state, so each
+    stored collection log under `tests/conformance/logs/` was recorded again, with
+    `LUNAFERRA_RECORD_LOGS=1` set for the conformance runner: each baseline rose by 134 bytes, so in
+    `gc.log`, `string.log`, and `tostring.log` some collections run at other instructions, and
+    `patterns.log` has one fewer, with nothing else changed.
+  - Note: `crates/stdlib/tests/format.rs` checks that `%.17g` reads back 20,000 floats made from
+    random bits, from the property runner's default seed 0, and each end of each class of float.
+    `crates/lunaferra/tests/fstrings.rs` checks language invariant 7 on 2,000 generated f-strings
+    from seed 0, of which 918 give a string and the rest an error that `format` raises too, plus
+    nested specs, as in `f"{x:>{w}.{p}f}"`.
+  - Note: `FORMAT` and `string.format` count each byte they write as a work unit, but a plain
+    field's `JOIN` and `+` still copy without counting, as M3.25's note says.
   - Note (from M3.3): `open_string` in `crates/stdlib/src/string.rs` fills the table `string` from
     `FUNCTIONS`, in the order of PUC-Rio's `strlib`, where `format` takes its place. ADR-0060 has
     every string function count the bytes it makes as work units, before it makes them wherever it

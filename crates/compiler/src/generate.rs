@@ -335,8 +335,9 @@ enum Task {
     },
     /// Compiles the part `at` of an f-string.
     FStringPart { parts: List<FStringPart>, at: usize },
-    /// Puts the value on top of an f-string's field in its register, and converts it.
-    FStringField { field: FStringField },
+    /// Puts the value on top of an f-string's field in its register, and converts it, to text at
+    /// once when another field follows it.
+    FStringField { field: FStringField, followed: bool },
     /// Formats the value in `register`, of the field whose expression is at `span`, with the spec
     /// on top.
     FStringFormat { register: u8, span: ByteRange },
@@ -930,7 +931,7 @@ impl Generator<'_> {
             Task::ConstructorEnd => self.constructor_end(),
             Task::FString { parts, span } => self.fstring(parts, span),
             Task::FStringPart { parts, at } => self.fstring_part(parts, at),
-            Task::FStringField { field } => self.fstring_field(field),
+            Task::FStringField { field, followed } => self.fstring_field(field, followed),
             Task::FStringFormat { register, span } => {
                 let mut spec = self.pop();
                 let f = self.f();
@@ -2787,7 +2788,10 @@ impl Generator<'_> {
                 }
                 self.flush_text();
                 self.make_room();
-                self.tasks.push(Task::FStringField { field });
+                let followed = list[at + 1..]
+                    .iter()
+                    .any(|part| matches!(part, FStringPart::Field(_)));
+                self.tasks.push(Task::FStringField { field, followed });
                 self.tasks.push(Task::Expr(field.expr));
             }
         }
@@ -2833,8 +2837,11 @@ impl Generator<'_> {
 
     /// Puts the value on top of the f-string's field `field` in its register, then writes it as
     /// the field asks: with `!r`, which `=` alone implies, through `REPR`, and with a spec
-    /// through `FORMAT`, after `tostring` for `!s`.
-    fn fstring_field(&mut self, field: FStringField) {
+    /// through `FORMAT`, after `tostring` for `!s`. A field with neither is written by a `JOIN` of
+    /// its register alone when another field of the f-string follows it, `followed`, so that each
+    /// field becomes text before the next is evaluated (ADR-0061); the f-string's own `JOIN`
+    /// writes the last.
+    fn fstring_field(&mut self, field: FStringField, followed: bool) {
         let mut value = self.pop();
         let span = value.span;
         let f = self.f();
@@ -2846,6 +2853,15 @@ impl Generator<'_> {
                 Instruction::Repr {
                     dst: register,
                     src: register,
+                },
+                span,
+            );
+        }
+        if followed && !repr && field.spec.is_none() {
+            f.emit_at(
+                Instruction::Join {
+                    first: register,
+                    count: 1,
                 },
                 span,
             );

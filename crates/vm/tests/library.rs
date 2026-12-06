@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use lunaferra_vm::{
-    Arenas, Error, Heap, NativeCall, NativeFunction, RuntimeError, Value, VariableKind, Vm,
+    Arenas, Error, Heap, Limits, NativeCall, NativeFunction, RuntimeError, Value, VariableKind, Vm,
 };
 
 /// Returns the argument at `index`, `nil` past the last.
@@ -20,6 +20,17 @@ fn argument(call: &NativeCall<'_>, index: usize) -> Value {
 fn text(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let value = argument(call, 0);
     let text = call.tostring(value)?;
+    call.push(text)
+}
+
+/// Returns its first argument formatted by its second, a string, or as a field with no spec
+/// writes it when it has no second, as `format` formats it.
+fn format(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let spec = match argument(call, 1) {
+        Value::String(spec) => Some(spec),
+        _ => None,
+    };
+    let text = call.format(argument(call, 0), spec)?;
     call.push(text)
 }
 
@@ -170,10 +181,11 @@ fn error(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// The native functions the tests' sources call by name.
-const NATIVES: [(&str, NativeFunction); 16] = [
+const NATIVES: [(&str, NativeFunction); 17] = [
     ("setmetatable", setmetatable),
     ("error", error),
     ("text", text),
+    ("format", format),
     ("index", index),
     ("truth", truth),
     ("name", name),
@@ -267,26 +279,28 @@ fn object_ids_count_from_one_in_the_order_they_are_asked_for() {
     assert_eq!(ids, [Ok(Some(1)), Ok(Some(2)), Ok(Some(3)), Ok(Some(4))]);
     // Asking again gives the same IDs.
     assert_eq!(heap.object_id(objects[0]), Ok(Some(4)));
-    // A value that names no object, a string, and a collection have none.
-    let (string, list, tuple) = (
-        heap.create_string(b"s").expect("a string"),
-        heap.create_list(0).expect("a list"),
-        heap.create_tuple(&[]).expect("a tuple"),
-    );
-    let set = heap.create_set(0).expect("a set");
+    // A value that names no object has none.
     for value in [
         Value::Nil,
         Value::Boolean(true),
         Value::Integer(1),
         Value::Float(1.5),
         Value::Unassigned,
-        string,
-        list,
-        tuple,
-        set,
     ] {
         assert_eq!(heap.object_id(value), Ok(None));
     }
+    // A string and a collection have IDs too, which `string.format("%p")` writes (M3.4).
+    let (string, list, tuple) = (
+        heap.create_string(b"s").expect("a string"),
+        heap.create_list(0).expect("a list"),
+        heap.create_tuple(&[]).expect("a tuple"),
+    );
+    let set = heap.create_set(0).expect("a set");
+    let ids: Vec<_> = [string, list, tuple, set]
+        .iter()
+        .map(|&object| heap.object_id(object))
+        .collect();
+    assert_eq!(ids, [Ok(Some(5)), Ok(Some(6)), Ok(Some(7)), Ok(Some(8))]);
     // A freed object has no ID to give.
     let table = objects[0];
     for value in objects {
@@ -300,7 +314,7 @@ fn an_object_with_an_id_counts_32_bytes_until_it_is_freed() {
     let mut vm = state();
     let chunk = vm
         .load_text(
-            b"return {}, function() end, fresh(), thread(fresh)",
+            b"return {}, function() end, fresh(), thread(fresh), text(1.5), [1], (1,), set(1)",
             b"=o",
             None,
         )
@@ -309,8 +323,11 @@ fn an_object_with_an_id_counts_32_bytes_until_it_is_freed() {
     for value in vm.call(chunk, &[]).expect("runs") {
         vm.heap_mut().release(value).expect("a release");
     }
+    // A collection empties the loop collector's list of candidates, whose room a release may
+    // take and a scheduled collection may free, so that both counts leave it out.
+    vm.collect().expect("a collection");
     let baseline = vm.heap().bytes();
-    for (index, id) in (0..4).zip(1..) {
+    for (index, id) in (0..8).zip(1..) {
         let objects = vm.call(chunk, &[]).expect("runs");
         let heap = vm.heap_mut();
         let before = heap.bytes();
@@ -322,7 +339,8 @@ fn an_object_with_an_id_counts_32_bytes_until_it_is_freed() {
         for value in objects {
             heap.release(value).expect("a release");
         }
-        assert_eq!(heap.bytes(), baseline);
+        vm.collect().expect("a collection");
+        assert_eq!(vm.heap().bytes(), baseline, "index {index}");
     }
 }
 
@@ -333,6 +351,9 @@ fn the_loop_collector_frees_an_object_with_an_id_and_its_entry() {
         "local t = {} t.f = function() return t end id(t.f)",
         "local t = {} t.self = t t.native = fresh() id(t.native)",
         "local co; co = thread(function() return co end) id(co)",
+        "local t = {} local xs = [t] t.xs = xs id(xs)",
+        "local t = {} local pair = (t, 1) t.pair = pair id(pair)",
+        "local t = {} local s = set(t) t.s = s id(s)",
     ];
     for source in sources {
         let mut vm = state();
@@ -431,6 +452,164 @@ fn the_text_of_a_collection_is_not_run_yet() {
         assert_eq!(
             run(source).map_err(|error| error.kind().clone()),
             Err(Error::NotRunYet(what)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn format_writes_a_number_or_a_string_by_its_spec_and_anything_else_by_tostring() {
+    returns(
+        "return format(1, '>3'), format(2.5, '.2f'), format('ab', '*^6'), format(7, ''), \
+         format({}, ''), f\"{1:+}|{'é':_<3}\"",
+        &["  1", "2.50", "**ab**", "7", "table: #1", "+1|é__"],
+    );
+}
+
+#[test]
+fn an_f_string_writes_each_field_when_it_is_evaluated() {
+    // As in Python, `t` is written before `bump` runs, and again after it (ADR-0061).
+    returns(
+        "local n = 0 \
+         local t = setmetatable({}, {__tostring = function() return f\"t{n}\" end}) \
+         local function bump() nonlocal n n = n + 1 return n end \
+         return f\"{t} {bump()} {t}\"",
+        &["t0 1 t1"],
+    );
+}
+
+#[test]
+fn format_calls_a_format_metamethod_with_the_value_and_the_spec() {
+    returns(
+        "local t = setmetatable({}, {__format = function(value, spec) return 'spec ' + spec end}) \
+         return format(t, 'x>5'), f\"{t:abc}\", format(t, ''), f\"{t:}\", format(1)",
+        &["spec x>5", "spec abc", "spec ", "spec ", "1"],
+    );
+}
+
+#[test]
+fn format_with_no_spec_writes_what_a_field_with_no_spec_writes() {
+    // A field with no spec writes `tostring`'s text, and calls no `__format` (ADR-0026).
+    returns(
+        "local t = setmetatable({}, {__format = function() return 'spec' end, \
+         __tostring = function() return 'text' end}) \
+         return format(t), f\"{t}\", format(1.5), format('s'), format(nil)",
+        &["text", "text", "1.5", "s", "nil"],
+    );
+}
+
+/// Returns the message of the error that `source` raises.
+fn message(source: &str) -> String {
+    run(source).expect_err(source).to_string()
+}
+
+#[test]
+fn format_errors_have_the_position_of_the_lua_function() {
+    let returns_one = "local t = setmetatable({}, {__format = function() return 1 end}) ";
+    let bad_text = "local u = setmetatable({}, {__tostring = function() return true end}) ";
+    for (source, expected) in [
+        (
+            format!("{returns_one} return format(t, 'x')"),
+            "test:1: '__format' must return a string",
+        ),
+        (
+            format!("{returns_one} return f\"{{t:x}}\""),
+            "test:1: '__format' must return a string",
+        ),
+        (
+            "return format({}, '>5')".to_owned(),
+            "test:1: attempt to format a table value",
+        ),
+        (
+            "local t = {} return f\"{t:>5}\"".to_owned(),
+            "test:1: attempt to format a table value (local 't')",
+        ),
+        (
+            "return f\"{nil:>5}\"".to_owned(),
+            "test:1: attempt to format a nil value",
+        ),
+        (
+            "return format(true, 'd')".to_owned(),
+            "test:1: attempt to format a boolean value",
+        ),
+        (
+            "return format(1.5, 'd')".to_owned(),
+            "test:1: unknown format code 'd' for object of type 'float'",
+        ),
+        (
+            "return f\"{'a':=5}\"".to_owned(),
+            "test:1: '=' alignment not allowed in string format specifier",
+        ),
+        (
+            format!("{bad_text} return format(u, '')"),
+            "test:1: '__tostring' must return a string",
+        ),
+    ] {
+        assert_eq!(message(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn an_error_inside_a_format_metamethod_passes_as_it_is() {
+    let mut vm = state();
+    let error = run_in(
+        &mut vm,
+        "return format(setmetatable({}, {__format = function() error('inside') end}), 'x')",
+    )
+    .expect_err("an error");
+    assert_eq!(vm.heap().error_text(&error), b"inside");
+}
+
+/// Returns the least instruction limit that `source` runs within.
+fn least_instruction_limit(source: &str) -> u64 {
+    let runs_within = |limit: u64| {
+        let mut vm = state();
+        vm.heap_mut()
+            .set_limits(Limits::default().instructions(limit));
+        run_in(&mut vm, source).is_ok()
+    };
+    let (mut low, mut high) = (0, 1_000_000);
+    assert!(runs_within(high), "{source}");
+    while low + 1 < high {
+        let middle = u64::midpoint(low, high);
+        if runs_within(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+#[test]
+fn format_counts_a_work_unit_for_each_byte_of_its_text() {
+    let short = least_instruction_limit("return format(1, '>1000'), f\"{2.5:>1000}\"");
+    let long = least_instruction_limit("return format(1, '>2000'), f\"{2.5:>3000}\"");
+    assert_eq!(long - short, 3_000);
+}
+
+#[test]
+fn format_stops_at_a_limit_before_it_writes_its_text() {
+    let mut vm = state();
+    vm.heap_mut()
+        .set_limits(Limits::default().instructions(10_000));
+    let error = run_in(&mut vm, "return format(1, '>20000')").expect_err("the limit");
+    assert_eq!(error, Error::InstructionLimit { limit: 10_000 });
+    let mut vm = state();
+    vm.heap_mut().set_limits(Limits::default().memory(100_000));
+    let error = run_in(&mut vm, "return f\"{1:>200000}\"").expect_err("the limit");
+    assert_eq!(error, Error::MemoryLimit { limit: 100_000 });
+}
+
+#[test]
+fn format_refuses_a_text_longer_than_memory_can_hold() {
+    for source in [
+        "return format(1, '>9223372036854775807')",
+        "return format('a', '★<9223372036854775807')",
+    ] {
+        assert_eq!(
+            run(source).map_err(|error| error.kind().clone()),
+            Err(Error::OutOfMemory),
             "{source}"
         );
     }

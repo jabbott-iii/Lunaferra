@@ -24,6 +24,22 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Object, Value};
 /// room around them.
 const ID_CHARGE: u64 = 32;
 
+/// An object that can have an ID: one the loop collector knows, or a string, which holds no
+/// references and so is never part of a loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Named {
+    /// A table, a list, a tuple, a set, a function, a userdata, or a thread.
+    Object(Collectable),
+    /// A string.
+    String(Handle),
+}
+
+impl From<Collectable> for Named {
+    fn from(object: Collectable) -> Self {
+        Self::Object(object)
+    }
+}
+
 /// The heap of one state: the objects its [`Value`]s refer to, the count of their bytes, the count
 /// of the work units its hash tables' probes take, and the seed that its hashes use.
 ///
@@ -193,7 +209,7 @@ pub struct Heap {
     /// object with an entry has the flag of [`IDENTIFIED`](crate::arena::IDENTIFIED) in its slot,
     /// so freeing it removes its entry. Its keys are handles the heap gives out, so a fixed hash
     /// suits it, and the table is never walked, so its order never shows.
-    ids: HashMap<Collectable, u64, BuildHasherDefault<DefaultHasher>>,
+    ids: HashMap<Named, u64, BuildHasherDefault<DefaultHasher>>,
     /// The last ID given, 0 before the first.
     last_id: u64,
 }
@@ -609,9 +625,10 @@ impl Heap {
     /// objects are freed, so they depend only on the order of the requests. Each object with an ID
     /// counts 32 bytes more until it is freed.
     ///
-    /// Tables, Lua and native functions, userdata, and threads have IDs, which `tostring` names;
-    /// any other value gives `None`. Strings, lists, tuples, and sets get IDs in M3.4, which `%p`
-    /// needs.
+    /// Tables, Lua and native functions, userdata, and threads have IDs, which `tostring` names,
+    /// and so do strings, lists, tuples, and sets, which `string.format("%p")` names; `nil`, a
+    /// boolean, and a number give `None`. Two short strings with the same bytes are one object
+    /// (see [Strings](Heap#strings)), so they have one ID.
     ///
     /// # Errors
     ///
@@ -648,35 +665,44 @@ impl Heap {
             .meter
             .admit(ID_CHARGE)
             .and_then(|()| self.ids.try_reserve(1).map_err(Error::from));
-        let (object, flagged) = match value {
+        let (object, flagged): (Named, _) = match value {
+            Value::String(handle) => (Named::String(handle), self.strings.identify(handle, room)),
             Value::Table(handle) => (
-                Collectable::Table(handle),
+                Collectable::Table(handle).into(),
                 self.tables.identify(handle, room),
             ),
+            Value::List(handle) => (
+                Collectable::List(handle).into(),
+                self.sequences.identify(handle, room),
+            ),
+            Value::Tuple(handle) => (
+                Collectable::Tuple(handle).into(),
+                self.sequences.identify(handle, room),
+            ),
+            Value::Set(handle) => (
+                Collectable::Set(handle).into(),
+                self.sets.identify(handle, room),
+            ),
             Value::Function(handle) => (
-                Collectable::Function(handle),
+                Collectable::Function(handle).into(),
                 self.closures.identify(handle, room),
             ),
             Value::Native(handle) => (
-                Collectable::Native(handle),
+                Collectable::Native(handle).into(),
                 self.natives.identify(handle, room),
             ),
             Value::Userdata(handle) => (
-                Collectable::Userdata(handle),
+                Collectable::Userdata(handle).into(),
                 self.userdata.identify(handle, room),
             ),
             Value::Thread(handle) => (
-                Collectable::Thread(handle),
+                Collectable::Thread(handle).into(),
                 self.threads.identify(handle, room),
             ),
             Value::Nil
             | Value::Boolean(_)
             | Value::Integer(_)
             | Value::Float(_)
-            | Value::String(_)
-            | Value::List(_)
-            | Value::Tuple(_)
-            | Value::Set(_)
             | Value::Unassigned => return Ok(None),
         };
         flagged.map(|first| {
@@ -691,7 +717,7 @@ impl Heap {
 
     /// Gives `object`, whose slot was just flagged, and whose entry the table of IDs has room for,
     /// the next ID, and returns it.
-    fn assign_id(&mut self, object: Collectable) -> u64 {
+    fn assign_id(&mut self, object: Named) -> u64 {
         // The count goes up by one for each object, so 64 bits never run out.
         self.last_id += 1;
         self.ids.insert(object, self.last_id);
@@ -700,9 +726,9 @@ impl Heap {
     }
 
     /// Removes the ID of `object`, an object being freed whose slot said it had one, if any.
-    pub(crate) fn forget(&mut self, object: Option<Collectable>) {
+    pub(crate) fn forget(&mut self, object: Option<impl Into<Named>>) {
         if let Some(object) = object {
-            self.ids.remove(&object);
+            self.ids.remove(&object.into());
             self.meter.refund(ID_CHARGE);
         }
     }
@@ -1189,7 +1215,8 @@ impl Arenas for Heap {
     /// Every reference an object held is dropped, even after one fails, so that no count is left
     /// high.
     fn free_dying(&mut self) -> Result<bool, Error> {
-        if self.strings.take_dying(&mut self.meter) {
+        if let Some(id) = self.strings.take_dying(&mut self.meter) {
+            self.forget(id.map(Named::String));
             return Ok(true);
         }
         let mut dropped = Ok(());
@@ -1211,14 +1238,21 @@ impl Arenas for Heap {
             }
             return dropped.map(|()| true);
         }
-        if let Some(sequence) = self.sequences.take_dying(&mut self.meter) {
+        if let Some((sequence, id)) = self.sequences.take_dying_identified(&mut self.meter) {
+            let kind = if sequence.is_tuple() {
+                Collectable::Tuple
+            } else {
+                Collectable::List
+            };
+            self.forget(id.map(kind));
             self.meter.refund(sequence.parts_charge());
             for value in sequence.values {
                 dropped = dropped.and(self.decrement(value));
             }
             return dropped.map(|()| true);
         }
-        if let Some(set) = self.sets.take_dying(&mut self.meter) {
+        if let Some((set, id)) = self.sets.take_dying_identified(&mut self.meter) {
+            self.forget(id.map(Collectable::Set));
             self.meter.refund(set.parts_charge());
             for member in set.into_references() {
                 dropped = dropped.and(self.decrement(member));

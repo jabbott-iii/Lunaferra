@@ -273,6 +273,10 @@ fn no_argument_converts_between_strings_and_numbers() {
             "tonumber(10, 16)",
             "bad argument #1 to 'tonumber' (string expected, got number)",
         ),
+        (
+            "format(1, 1)",
+            "bad argument #2 to 'format' (string expected, got number)",
+        ),
     ] {
         assert_eq!(
             state.run(&format!("print(pcall(function() return {call} end))")),
@@ -284,6 +288,33 @@ fn no_argument_converts_between_strings_and_numbers() {
     assert_eq!(
         state.run("local n = {0} print(load(function() n[0] = n[0] + 1 if n[0] == 1 then return 1 end end))"),
         Ok("nil\ttest:1: reader function must return a string\n".to_owned())
+    );
+}
+
+#[test]
+fn format_writes_a_value_by_a_spec_as_an_f_string_field_does() {
+    prints(
+        "local t = {} \
+         print(format(3.14159, '.2f'), format('ab', '>4'), format(7), format(nil), \
+         format(t) == f'{t}')",
+        "3.14\t  ab\t7\tnil\ttrue\n",
+    );
+    // With no spec, or `nil`, `format` writes what a field with no spec writes, `tostring`'s text;
+    // an empty spec calls `__format`, as `{p:}` does.
+    prints(
+        "local p = setmetatable({}, {__format = function(p, spec) return '<' + spec + '>' end, \
+         __tostring = function() return 'P' end}) \
+         print(format(p), format(p, 'x'), format(p, nil), format(p, ''), \
+         f'{p:y}', f'{p}', f'{p:}')",
+        "P\t<x>\tP\t<>\t<y>\tP\t<>\n",
+    );
+    prints(
+        "print(pcall(format)) \
+         print(pcall(function() return format({}, 'x') end)) \
+         print(pcall(function() return format(1.5, 'd') end))",
+        "false\tbad argument #1 to 'format' (value expected)\n\
+         false\ttest:1: attempt to format a table value\n\
+         false\ttest:1: unknown format code 'd' for object of type 'float'\n",
     );
 }
 

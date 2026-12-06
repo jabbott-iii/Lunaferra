@@ -2,8 +2,9 @@
 //! `print`, `pcall`, and `select`, as the [standard library spec] describes them. Each returns what
 //! PUC-Rio Lua 5.5.1's returns and raises the errors it raises, apart from the positions that
 //! count from 0, the arguments that convert nothing, and the object IDs in place of addresses.
-//! `set`, which Lunaferra adds, builds a set from a collection or a table's sequence (ADR-0055).
-//! `dofile` and `loadfile` come in M3.9, and `list`, `tuple`, and `format` in M3.15 and M3.4
+//! `set`, which Lunaferra adds, builds a set from a collection or a table's sequence (ADR-0055),
+//! and `format` writes a value as an f-string's field with that spec writes it (ADR-0026: what
+//! f-strings leave open). `dofile` and `loadfile` come in M3.9, and `list` and `tuple` in M3.15
 //! (ADR-0054).
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md#libraries
@@ -26,7 +27,7 @@ const IPAIRS: &[u8] = b"_IPAIRS";
 
 /// The base functions, by name, in the order of PUC-Rio Lua 5.5.1's `base_funcs`, then the one
 /// Lunaferra adds.
-const FUNCTIONS: [(&[u8], NativeFunction); 22] = [
+const FUNCTIONS: [(&[u8], NativeFunction); 23] = [
     (b"assert", assert),
     (b"collectgarbage", collectgarbage),
     (b"error", error),
@@ -49,6 +50,7 @@ const FUNCTIONS: [(&[u8], NativeFunction); 22] = [
     (b"type", type_of),
     (b"xpcall", xpcall),
     (b"set", set_of),
+    (b"format", format_value),
 ];
 
 /// The options of `collectgarbage`, in the order of PUC-Rio's `opts`.
@@ -812,6 +814,18 @@ fn integer_in_base(text: &[u8], base: u32) -> Option<i64> {
 fn tostring(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let value = check_any(call, 1)?;
     call.tostring(value).and_then(|text| call.push(text))
+}
+
+/// `format(value [, spec])`: returns the text of `value` by `spec`, as an f-string's field with
+/// that spec writes it (ADR-0026, ADR-0061). With no spec, or `nil`, it is what `tostring` gives,
+/// as for a field with no spec. With a spec, even an empty one, it is the result of `value`'s
+/// `__format`, called with `value` and `spec`, which must be a string; for a number or a string,
+/// its text by Python's format specification mini-language; and for an empty spec on any other
+/// value, what `tostring` gives.
+fn format_value(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let value = check_any(call, 1)?;
+    let spec = opt_string(call, 2)?;
+    call.format(value, spec).and_then(|text| call.push(text))
 }
 
 /// `type(v)`: returns the name of `v`'s type.

@@ -137,10 +137,13 @@ Lunaferra shows the object's ID instead (ADR-0019: objects print as IDs, never a
   program (see "Determinism" below).
 
 Built in M2.13 as `Heap::object_id`, which `tostring`, `print`, and f-strings ask, as described
-here, for tables, Lua and native functions, and threads; M3.4 extends it to strings, lists, tuples,
-and sets for `%p`. The side table is a hash table keyed by the object, never walked, so its order
-never shows, and each entry counts 32 bytes until its object is freed, whether its last reference
-goes or the loop collector frees it (ADR-0054).
+here, for tables, Lua and native functions, and threads; M3.4 extended it to strings, lists,
+tuples, and sets for `%p`, whose slots take the same flag. Two short strings with the same bytes are
+one interned string, so they share one ID, while two long strings are two objects with two IDs. The
+side table is a hash table keyed by the object, never walked, so its order never shows, and each
+entry counts 32 bytes until its object is freed, whether its last reference goes or the loop
+collector frees it (ADR-0054); a string, which the loop collector never frees, leaves it when its
+last reference goes.
 
 ## Counting
 

@@ -1,0 +1,58 @@
+[ab    ][    ab][  ab  ][  ab   ][**ab***][ab--][ab]
+[42    ][    42][  42  ][-   42][-00042][42____][-****42]
+[ab    ][    42][   1.5][  -1.5]
+[+1][-1][1][-1][ 1][-1][+1.5][-0.0][ 0.0][-2.5]
+[0.0][0.000000][0.00][-0.00][0.0e+00][0][0.0]
+0xff 0XFF 0o377 0b101 1. 1.00000 1.e+00 0x0 -0xff
+[00042][-0042][0001.500][-001.500][ab000][42000][0x000000ff][-01.50e+00]
+1,234,567 1_234_567 -1,234,567 1,234,567.89 1_234_567.9 00,012,345
+1111_1111 ffff 455_3207 inf 123 -1,234.5
+1010 A 10 10 ff FF 1234567 -1010 7fffffffffffffff 0 ☃
+1.234568e+03 1.234568E+03 1234.567800 1234.567800 1234.57 1.234E-05 1234.57 25.000000%
+1.23e+03 1234.57 1.2e+03 1234.5678 12.5% 2 4 50%
+42.00 4.200000e+01 4200.000000% 42 -7.0 1e+16 1e-05 1.23457E+08
+1.0 1.2e+03 0.0001 1e-05 1.23e+08 2e+00 2e+00 0.5
+inf -INF inf -INF inf% +inf 0000000inf -inf  |
+nan nan +nan +nan 0000000nan nan% NAN   nan  |
+ab |a    |   ab| abc  |abc
+[é  ][   日本][★★ab★★][é][  naïve  ]
+1e+15    1e+15 1e+15 0.30000000000000004   1e+100
+3	4	3	日本
+[   é]	[    é]	true
+   3.14159|x=   3.14159|  "ab"|x=3.14159|x=3.14|'s'="s"|3.14159 |
+[     3.14]	true
+42	-1.5	s	nil	true	2a	
+true	true	true
+T|<>|<>5>|T|custom=T|  T|
+T	<>	<abc>
+a b"c"Td	abcTd
+false	format.lua:100: unknown format code 'd' for object of type 'float'
+false	format.lua:100: unknown format code 'f' for object of type 'string'
+false	format.lua:100: invalid format specifier 'abc' for object of type 'integer'
+false	format.lua:100: cannot specify both ',' and '_'
+false	format.lua:100: cannot specify ',' with 's'
+false	format.lua:100: cannot specify '_' with 'c'
+false	format.lua:100: format specifier missing precision
+false	format.lua:100: too many decimal digits in format string
+false	format.lua:100: precision not allowed in integer format specifier
+false	format.lua:100: negative zero coercion (z) not allowed in integer format specifier
+false	format.lua:100: sign not allowed in string format specifier
+false	format.lua:100: space not allowed in string format specifier
+false	format.lua:100: alternate form (#) not allowed in string format specifier
+false	format.lua:100: negative zero coercion (z) not allowed in string format specifier
+false	format.lua:100: '=' alignment not allowed in string format specifier
+false	format.lua:100: %c arg not in range(0x110000)
+false	format.lua:100: %c arg not in range(0x110000)
+false	format.lua:100: sign not allowed with integer format specifier 'c'
+false	format.lua:100: alternate form (#) not allowed with integer format specifier 'c'
+false	format.lua:100: precision too big
+false	format.lua:126: attempt to format a table value (upvalue 't')
+false	format.lua:127: '__format' must return a string
+false	bad argument #2 to 'format' (string expected, got number)
+false	bad argument #1 to 'format' (value expected)
+nan nan nan nan +nan   nan| NAN  | (0/0)
+false	bad argument #2 to 'string.format' (number expected, got string)
+false	bad argument #2 to 'string.format' (number expected, got string)
+false	bad argument #2 to 'string.format' (integer expected, got float)
+false	bad argument #2 to 'string.format' (integer expected, got float)
+false	bad argument #1 to 'string.format' (string expected, got number)

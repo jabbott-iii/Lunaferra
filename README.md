@@ -52,15 +52,18 @@ operators give Python's results on numbers: integers wrap around, `//` and `%` r
 infinity, and division by zero is an error. `+` joins strings, nothing converts between strings
 and numbers, and truth follows Python's rule, so `0` and `""` are false. Numbers print as PUC-Rio
 Lua 5.5.1 prints them, and f-strings run, writing a table, a function, or a thread as its type and
-an object ID, as in `table: #1`, never an address; a field that holds a list, a tuple, or a set,
-and a field's format spec, don't run yet. Lists, tuples, and sets run: a list
+an object ID, as in `table: #1`, never an address. A field's format spec formats its value by
+Python's format specification mini-language, as in `f"{x:>8.2f}"`, or by the value's `__format`,
+and each field is written when it is evaluated, left to right, as in Python; a field that holds a
+list, a tuple, or a set doesn't run yet. Lists, tuples, and sets run: a list
 holds `nil` and has an exact length, an index outside it is an error, `in`, `==`, and the orderings
 compare elements as Python does, calling their metamethods, a tuple is a key by its values, and a
 `for` loop visits a collection's values. Values take
-metatables, and the VM calls their metamethods, including `__contains` for `in` and `__bool` for
-truth. A table marked for finalization runs its `__gc` once its last reference goes, an error in
-one becomes a warning for the host, and a weak table lets go of the tables and functions that only
-it holds. A deterministic loop collector frees the tables, collections, functions, and captured
+metatables, and the VM calls their metamethods, including `__contains` for `in`, `__bool` for
+truth, and `__format` for a field's spec. A table marked for finalization runs its `__gc` once
+its last reference goes, an error in one becomes a warning for the host, and a weak table lets go
+of the tables and functions that only it holds.
+A deterministic loop collector frees the tables, collections, functions, and captured
 locals that only loops of references keep alive, on request or once the bytes allocated since the last
 collection pass a set share of those in use. It runs the finalizers of the tables it finds, and
 lets an entry of a table with weak keys keep its value only while its key lives too. Two runs with
@@ -84,14 +87,17 @@ library: Lua 5.5's base functions but `dofile` and `loadfile`, such as `print`, 
 `assert`, `load`, `tonumber`, and `tostring`, with PUC-Rio Lua 5.5.1's results and argument errors,
 word for word, apart from `select` and `ipairs`, which count positions from 0, arguments that never
 convert between strings and numbers, and object IDs in place of addresses, and `set`, which builds
-a set from a list, a tuple, a set, or a table's sequence. It also holds the string library's
+a set from a list, a tuple, a set, or a table's sequence, and `format`, which formats a value as an
+f-string's field with that spec does. It also holds the string library's
 functions from `byte` to `upper`, which every string has as methods, with PUC-Rio Lua 5.5.1's
 results and errors apart from positions that count from 0 and ranges that stop before their end,
 as Python's slices do, so `("Lunaferra"):sub(0, 4)` is `Luna`. The pattern functions `find`,
 `match`, `gmatch`, and `gsub` match Lua 5.5's patterns, and `gsub` refuses a number as a
 replacement. Each string function counts its work against the instruction limit before it does
-it, so a pattern that backtracks without end stops like a loop. `format`, `pack`, `packsize`,
-`unpack`, and `dump` come in later tasks. The embedding crate, `lunaferra`, makes a state with
+it, so a pattern that backtracks without end stops like a loop. `string.format` writes each
+conversion as PUC-Rio Lua 5.5.1 does, with every digit of a float exact, every NaN as `nan`, and
+`%p` as an object ID. `pack`, `packsize`, `unpack`, and `dump` come in later tasks. The embedding
+crate, `lunaferra`, makes a state with
 the base and string libraries, runs chunks of source text with the arguments the host gives them,
 sends what `print` writes and each warning to closures the host sets, and gives the state's log of
 loop collections. A host holds a script's tables, functions, lists, tuples, sets, and threads
@@ -137,15 +143,15 @@ loads exactly the inputs that compile. The interpreter's target runs each input 
 string libraries under a memory limit and an instruction limit, so that a program that loops
 forever stops, and reports each input that makes the VM panic, crash, or hang, or gives an internal
 error. Two more targets test the fuzzer itself. The conformance runner runs each of
-the 12 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
+the 13 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
 `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`,
-`string.lua`, and `patterns.lua`, and the 10 extension scripts through
+`string.lua`, `patterns.lua`, and `string_format.lua`, and the 11 extension scripts through
 the embedding API, twice, compares what each prints with its twin's recorded output or its written
 output, and compares each conformance script's collection log with the one stored for it. Its
 binary pass runs each conformance script through `lunaferra run` too. The continuous integration
 (CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.4 in the [roadmap](docs/roadmap.md): float formatting, every conversion of
-`string.format`, and Python's format mini-language for f-strings and `format`.
+The next task is M3.5 in the [roadmap](docs/roadmap.md): `string.pack`, `string.packsize`, and
+`string.unpack`.
 
 ## What is planned
 

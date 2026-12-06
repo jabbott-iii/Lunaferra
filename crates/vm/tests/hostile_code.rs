@@ -334,6 +334,23 @@ fn a_stale_argument_from_the_host_is_the_internal_error_and_changes_nothing() {
 }
 
 #[test]
+fn a_format_whose_spec_is_not_a_string_is_invalid() {
+    let code = [
+        Instruction::LoadNil { first: 0, count: 2 },
+        Instruction::Format {
+            dst: 0,
+            value: 0,
+            spec: 1,
+        },
+        Instruction::Return1 { src: 0 },
+    ];
+    assert_eq!(
+        run(prototype(&code, Vec::new(), 2)),
+        Err(Error::InvalidCode)
+    );
+}
+
+#[test]
 fn a_join_past_the_frame_writes_nil_for_each_missing_part() {
     let code = [
         Instruction::Join {

@@ -43,10 +43,9 @@ pub enum Error {
     /// A table was asked for an array part of more than 2^31 slots, or a hash part of more than
     /// 2^30 nodes. Its message is PUC-Rio Lua 5.5.1's.
     TableOverflow,
-    /// The interpreter met work that a later task builds, which the error names: an f-string
-    /// field's with a format spec, `FORMAT instructions`, which M3.4 builds (ADR-0047), or the text
-    /// of a list, a tuple, or a set, such as `tostring of a list`, which M3.15 builds (ADR-0054).
-    /// M3.15 removes this kind.
+    /// The interpreter met work that a later task builds, which the error names: the text of a
+    /// list, a tuple, or a set, such as `tostring of a list`, which M3.15 builds (ADR-0054). M3.15
+    /// removes this kind.
     NotRunYet(&'static str),
     /// The interpreter met code that breaks a rule the bytecode verifier checks, such as a word
     /// that decodes to no instruction, a jump past the code's end, or an index past a prototype's
@@ -155,6 +154,17 @@ pub enum Error {
     /// A `__tostring` metamethod that returned a value other than a string or a number. Its
     /// message is PUC-Rio Lua 5.5.1's.
     TostringNotString,
+    /// A format spec, on an f-string field or given to `format`, for a value that isn't a number
+    /// or a string and has no `__format` metamethod, whose type the error names (ADR-0061: the
+    /// details of the format mini-language).
+    Format(&'static str),
+    /// A `__format` metamethod that returned a value other than a string (ADR-0026).
+    FormatNotString,
+    /// A format spec that the mini-language refuses for its value, with CPython 3.12's message
+    /// lowercased and without a final period, such as
+    /// `unknown format code 'd' for object of type 'float'` (ADR-0061). The message is bytes,
+    /// since it may quote the spec, which need not be valid UTF-8.
+    FormatSpec(Box<[u8]>),
     /// An index of a list or a tuple, whose type the error names, outside `-#c` to `#c - 1`, in a
     /// read or an assignment. Its message is Python's `IndexError`'s (ADR-0050: Python's messages
     /// for collections).
@@ -629,6 +639,9 @@ impl fmt::Display for Error {
                 write!(f, "'__bool' must return a boolean, not a {name} value")
             }
             Self::TostringNotString => f.write_str("'__tostring' must return a string"),
+            Self::Format(name) => write!(f, "attempt to format a {name} value"),
+            Self::FormatNotString => f.write_str("'__format' must return a string"),
+            Self::FormatSpec(message) => f.write_str(&String::from_utf8_lossy(message)),
             Self::IndexOutOfRange(name) => write!(f, "{name} index out of range"),
             Self::Unhashable(name) => write!(f, "unhashable type: '{name}'"),
             Self::Value(value) => {
@@ -821,6 +834,25 @@ mod tests {
         assert_eq!(
             Error::TostringNotString.to_string(),
             "'__tostring' must return a string"
+        );
+    }
+
+    #[test]
+    fn the_format_errors_name_the_type_or_give_python_s_words() {
+        assert_eq!(
+            Error::Format("table").to_string(),
+            "attempt to format a table value"
+        );
+        assert_eq!(
+            Error::FormatNotString.to_string(),
+            "'__format' must return a string"
+        );
+        assert_eq!(
+            Error::FormatSpec(Box::from(
+                &b"invalid format specifier '\xff' for object of type 'string'"[..]
+            ))
+            .to_string(),
+            "invalid format specifier '\u{fffd}' for object of type 'string'"
         );
     }
 

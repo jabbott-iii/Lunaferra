@@ -18,12 +18,14 @@
 //! - [`Vm`] is a state that runs code: it loads a compiled
 //!   [`Prototype`](lunaferra_bytecode::Prototype) into its heap as a function, or compiles source
 //!   text with [`Vm::load_text`], which uses `lunaferra-syntax` and `lunaferra-compiler`
-//!   (ADR-0054), and calls functions with [`Vm::call`]. Its interpreter runs every instruction but
-//!   an f-string field's format spec, which M3.4 builds (ADR-0047); until then, it raises
-//!   [`Error::NotRunYet`]. An f-string writes a value's text as `tostring` gives it, with a table,
-//!   a function, a userdata, or a thread named by its object ID, as in `table: #1`, never by an
-//!   address (ADR-0019). Its operators give Python's results on numbers, `+` joins strings, and
-//!   nothing converts between strings and numbers (ADR-0023). Lists and tuples compare element by
+//!   (ADR-0054), and calls functions with [`Vm::call`]. Its interpreter runs every instruction. An
+//!   f-string writes a value's text as `tostring` gives it, with a table, a function, a userdata,
+//!   or a thread named by its object ID, as in `table: #1`, never by an address (ADR-0019), and a
+//!   field with a spec by Python's format specification mini-language, or the value's `__format`
+//!   (ADR-0061); [`quote`] writes a string as `!r` and `string.format("%q")` do, and
+//!   [`format_float`] writes a float's digits in a [`Notation`], as `string.format` does. Its
+//!   operators give Python's results on numbers, `+` joins strings, and nothing converts between
+//!   strings and numbers (ADR-0023). Lists and tuples compare element by
 //!   element, calling their elements' metamethods (ADR-0050). It calls the metamethods the VM
 //!   reads, runs finalizers at its safe points and when it is dropped, and sends their errors as
 //!   warnings to the host's sink (ADR-0048). It runs the protected calls native functions ask for,
@@ -50,14 +52,15 @@
 //!   `collectgarbage` sets. [`Value`] is what a register or a table holds: a number, a boolean,
 //!   `nil`, or a counted reference to an object in a heap. [`Heap::truth`] tests a value's truth by
 //!   Python's rule (ADR-0025), [`Value::to_number_text`] writes a number as `tostring` does, and
-//!   [`Value::from_number_text`] reads one as `tonumber` does. [`Heap::object_id`] gives a table, a
-//!   function, a userdata, or a thread the ID that its text shows, and [`Heap::metamethod`] reads a
-//!   value's metamethod for an [`Event`].
+//!   [`Value::from_number_text`] reads one as `tonumber` does. [`Heap::object_id`] gives an object
+//!   the ID that its text and `string.format("%p")` show, and [`Heap::metamethod`] reads a value's
+//!   metamethod for an [`Event`].
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
 //!   arguments, the heap, the place for its results, plain calls of functions, ways to end its call
 //!   with a protected call or a coroutine's resume, yield, or close, the positions of the Lua
-//!   functions that called it, and what the standard library needs: a value's text, an index and a
-//!   test of truth through metamethods, the name its call gives it, and loading text.
+//!   functions that called it, and what the standard library needs: a value's text, its text by a
+//!   format spec, an index and a test of truth through metamethods, the name its call gives it, and
+//!   loading text.
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
 //!   each with a [`Handle`]. It counts the references to each object, and moves an object whose
 //!   count reaches 0 to its dying list.
@@ -170,6 +173,8 @@ mod arenas;
 mod collection;
 mod collector;
 mod error;
+mod float;
+mod format;
 mod function;
 mod hash;
 mod heap;
@@ -189,6 +194,7 @@ pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
 pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::{Error, Hint, Position, RuntimeError, Variable, VariableKind};
+pub use float::{Notation, format_float};
 pub use function::{NativeClosure, NativeFunction};
 pub use heap::Heap;
 pub use limits::Limits;
@@ -196,4 +202,4 @@ pub use lunaferra_bytecode::ByteRange;
 pub use meta::Event;
 pub use meter::Meter;
 pub use value::Value;
-pub use vm::{NativeCall, ThreadStatus, Vm};
+pub use vm::{NativeCall, ThreadStatus, Vm, quote, quoted_len};

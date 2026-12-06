@@ -1,13 +1,13 @@
-instruction 1: 22209 -> 21185 bytes, freed nothing
-instruction 22: 22339 -> 22067 bytes, freed table 7.0
-instruction 481: 40659 -> 38611 bytes, freed nothing
-instruction 561: 41819 -> 22243 bytes, freed table 7.1 table 8.0 table 9.0 table 10.0 table 11.0 table 12.0 table 13.0 table 14.0 table 15.0 table 16.0 table 17.0 table 18.0 table 19.0 table 20.0 table 21.0 table 22.0 table 23.0 table 24.0 table 25.0 table 26.0 table 27.0 table 28.0 table 29.0 table 30.0 table 31.0 table 32.0 table 33.0 table 34.0 table 35.0 table 36.0 table 37.0 table 38.0 table 39.0 table 40.0 table 41.0 table 42.0 table 43.0 table 44.0 table 45.0 table 46.0 table 47.0 table 48.0 table 49.0 table 50.0 table 51.0 table 52.0 table 53.0 table 54.0 table 55.0 table 56.0 table 57.0 table 58.0 table 59.0 table 60.0 table 61.0 table 62.0 table 63.0 table 64.0 table 65.0 table 66.0 table 67.0 table 68.0 table 69.0 table 70.0 table 71.0 table 72.0 table 73.0 table 74.0 table 75.0 table 76.0 table 77.0 table 78.0 table 79.0 table 80.0 table 81.0 table 82.0 table 83.0 table 84.0 table 85.0 table 86.0 table 87.0 table 88.0 table 89.0 table 90.0 table 91.0 table 92.0 table 93.0 table 94.0 table 95.0 table 96.0 table 97.0 table 98.0 table 99.0 table 100.0 table 101.0 table 102.0 table 103.0 table 104.0 table 105.0 table 106.0 table 107.0 table 108.0 table 109.0 table 110.0 table 111.0
-instruction 579: 22667 -> 22299 bytes, freed table 111.1 function 5.0 cell 2.0
-instruction 605: 22813 -> 22453 bytes, freed table 111.2 function 6.0
-instruction 614: 22661 -> 22597 bytes, freed nothing
-instruction 616: 22661 -> 22597 bytes, freed nothing
-instruction 685: 24133 -> 23629 bytes, freed table 106.1 table 107.1
-instruction 748: 24997 -> 24741 bytes, freed nothing
-instruction 791: 24869 -> 24157 bytes, freed table 102.1 table 103.1 table 104.1 function 8.0
-instruction 843: 24285 -> 24157 bytes, freed nothing
-instruction 845: 24221 -> 24157 bytes, freed nothing
+instruction 1: 22343 -> 21319 bytes, freed nothing
+instruction 22: 22473 -> 22201 bytes, freed table 7.0
+instruction 486: 40977 -> 38929 bytes, freed nothing
+instruction 561: 41953 -> 22377 bytes, freed table 7.1 table 8.0 table 9.0 table 10.0 table 11.0 table 12.0 table 13.0 table 14.0 table 15.0 table 16.0 table 17.0 table 18.0 table 19.0 table 20.0 table 21.0 table 22.0 table 23.0 table 24.0 table 25.0 table 26.0 table 27.0 table 28.0 table 29.0 table 30.0 table 31.0 table 32.0 table 33.0 table 34.0 table 35.0 table 36.0 table 37.0 table 38.0 table 39.0 table 40.0 table 41.0 table 42.0 table 43.0 table 44.0 table 45.0 table 46.0 table 47.0 table 48.0 table 49.0 table 50.0 table 51.0 table 52.0 table 53.0 table 54.0 table 55.0 table 56.0 table 57.0 table 58.0 table 59.0 table 60.0 table 61.0 table 62.0 table 63.0 table 64.0 table 65.0 table 66.0 table 67.0 table 68.0 table 69.0 table 70.0 table 71.0 table 72.0 table 73.0 table 74.0 table 75.0 table 76.0 table 77.0 table 78.0 table 79.0 table 80.0 table 81.0 table 82.0 table 83.0 table 84.0 table 85.0 table 86.0 table 87.0 table 88.0 table 89.0 table 90.0 table 91.0 table 92.0 table 93.0 table 94.0 table 95.0 table 96.0 table 97.0 table 98.0 table 99.0 table 100.0 table 101.0 table 102.0 table 103.0 table 104.0 table 105.0 table 106.0 table 107.0 table 108.0 table 109.0 table 110.0 table 111.0
+instruction 579: 22801 -> 22433 bytes, freed table 111.1 function 5.0 cell 2.0
+instruction 605: 22947 -> 22587 bytes, freed table 111.2 function 6.0
+instruction 614: 22795 -> 22731 bytes, freed nothing
+instruction 616: 22795 -> 22731 bytes, freed nothing
+instruction 685: 24267 -> 23763 bytes, freed table 106.1 table 107.1
+instruction 748: 25131 -> 24875 bytes, freed nothing
+instruction 791: 25003 -> 24291 bytes, freed table 102.1 table 103.1 table 104.1 function 8.0
+instruction 843: 24419 -> 24291 bytes, freed nothing
+instruction 845: 24355 -> 24291 bytes, freed nothing
