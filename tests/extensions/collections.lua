@@ -71,6 +71,52 @@ local function at(x)
 end
 print([at(1), at(2)] == [at(1), at(2)], at(2) in [at(1), at(2)], (at(3),) == (at(4),), calls)
 
+-- Nested lists and tuples order as one level does. Each level finds its first pair that isn't equal
+-- by `==`, so `__eq` runs once more at each level down, and only the innermost pair calls `__lt` or
+-- `__le`; `>` and `>=` run as `<` and `<=` with their operands swapped. `[[` starts a long string,
+-- so a list whose first element is a list takes a space: `[ [high] ]` is a list, and `[[high]]` is
+-- the string "high".
+local trace = ""
+local function note(call)
+  nonlocal trace
+  trace = call if trace == "" else trace + " " + call
+end
+local function traced()
+  nonlocal trace
+  local calls = trace
+  trace = ""
+  return calls
+end
+local ranked = {}
+ranked.__lt = function(x, y)
+  note(f"{x.n}<{y.n}")
+  return x.n < y.n
+end
+ranked.__le = function(x, y)
+  note(f"{x.n}<={y.n}")
+  return x.n <= y.n
+end
+ranked.__eq = function(x, y)
+  note(f"{x.n}=={y.n}")
+  return x.n == y.n
+end
+local function rank(n)
+  return setmetatable({n = n}, ranked)
+end
+local high, low, five, other = rank(2), rank(1), rank(5), rank(5)
+print([[high]] < [[low]], type([[high]]))
+local high2, low2, high3, low3 = [ [high] ], [ [low] ], [ [ [high] ] ], [ [ [low] ] ]
+print(high2 < low2, traced(), high2 <= low2, traced())
+print(high2 > low2, traced(), high2 >= low2, traced())
+print(high3 < low3, traced(), high3 <= low3, traced())
+print(high3 > low3, traced(), high3 >= low3, traced())
+print([ ((high,),) ] < [ ((low,),) ], traced(), [ (high,) ] >= [ (low,) ], traced())
+-- When `__eq` finds a pair equal, the next pair decides, or the lengths when there is none.
+print([ [five, 1] ] < [ [other, 2] ], traced(), [ [ [five, 1] ] ] < [ [ [other, 2] ] ], traced())
+local five3, other3 = [ [ [five] ] ], [ [ [other] ] ]
+print(five3 < other3, five3 <= other3, five3 > other3, five3 >= other3, traced())
+print([ [five] ] < [ [other], 0 ], traced(), [ [five], 0 ] <= [ [other] ], traced())
+
 -- A list that holds itself, and a list held by a tuple it holds, stay until a collection.
 local cache = setmetatable({}, {__mode = "v"})
 local loop = [nil]

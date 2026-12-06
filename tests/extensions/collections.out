@@ -14,5 +14,14 @@ second	none	nil	2
 3	10	none	30
 15
 true	true	false	5
+true	string
+false	2==1 2==1 2<1	false	2==1 2==1 2<=1
+true	1==2 1==2 1<2	true	1==2 1==2 1<=2
+false	2==1 2==1 2==1 2<1	false	2==1 2==1 2==1 2<=1
+true	1==2 1==2 1==2 1<2	true	1==2 1==2 1==2 1<=2
+false	2==1 2==1 2==1 2<1	true	1==2 1==2 1<=2
+true	5==5 5==5	true	5==5 5==5 5==5
+false	true	false	true	5==5 5==5 5==5 5==5
+true	5==5	false	5==5
 false	false
 true	true

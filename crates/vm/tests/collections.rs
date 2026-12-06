@@ -529,6 +529,130 @@ fn elements_order_with_their_metamethods() {
 }
 
 #[test]
+fn nested_elements_order_with_their_metamethods_at_every_level() {
+    // Each level finds its first pair that isn't equal by `==`, so `__eq` runs once more at each
+    // level down, and only the innermost pair calls `__lt` or `__le`, as Python's lists call them.
+    // `>` and `>=` run as `<` and `<=` with their operands swapped. `traced()` returns the calls
+    // made since it last ran, and `[[` would start a long string, so each `[ [` takes a space.
+    let prelude = r#"local trace = ""
+        local function note(call)
+          nonlocal trace
+          trace = call if trace == "" else trace + " " + call
+        end
+        local function traced()
+          nonlocal trace
+          local calls = trace
+          trace = ""
+          return calls
+        end
+        local mt = {}
+        mt.__lt = function(a, b) note(f"{a.v}<{b.v}") return a.v < b.v end
+        mt.__le = function(a, b) note(f"{a.v}<={b.v}") return a.v <= b.v end
+        mt.__eq = function(a, b) note(f"{a.v}=={b.v}") return a.v == b.v end
+        local function object(v) return setmetatable({v = v}, mt) end
+        local high, low, five, other = object(2), object(1), object(5), object(5)"#;
+    let traces = |body: &str, expected: &[&str]| returns(&format!("{prelude}\n{body}"), expected);
+    // `__eq` finds the pair unequal at each level, and `__lt` or `__le` orders it.
+    traces(
+        "local h, l = [ [high] ], [ [low] ]
+        return h < l, traced(), h <= l, traced(), h > l, traced(), h >= l, traced()",
+        &[
+            "false",
+            r#""2==1 2==1 2<1""#,
+            "false",
+            r#""2==1 2==1 2<=1""#,
+            "true",
+            r#""1==2 1==2 1<2""#,
+            "true",
+            r#""1==2 1==2 1<=2""#,
+        ],
+    );
+    traces(
+        "local h, l = [ ([high],) ], [ ([low],) ]
+        return h < l, traced(), h <= l, traced(), h > l, traced(), h >= l, traced()",
+        &[
+            "false",
+            r#""2==1 2==1 2==1 2<1""#,
+            "false",
+            r#""2==1 2==1 2==1 2<=1""#,
+            "true",
+            r#""1==2 1==2 1==2 1<2""#,
+            "true",
+            r#""1==2 1==2 1==2 1<=2""#,
+        ],
+    );
+    // `__eq` finds the pair equal at each level, and a later pair or the lengths decide.
+    traces(
+        "local f, o = [ [ [five] ] ], [ [ [other] ] ]
+        return f < o, f <= o, f > o, f >= o, traced(),
+            [ [five, 1] ] < [ [other, 2] ], traced(),
+            [ [ [five, 1] ] ] > [ [ [other, 0] ] ], traced(),
+            [ [five] ] < [ [other], 0 ], traced(),
+            [ [ [five] ], 0 ] <= [ [ [other] ] ], traced()",
+        &[
+            "false",
+            "true",
+            "false",
+            "true",
+            r#""5==5 5==5 5==5 5==5""#,
+            "true",
+            r#""5==5 5==5""#,
+            "true",
+            r#""5==5 5==5 5==5""#,
+            "true",
+            r#""5==5""#,
+            "false",
+            r#""5==5""#,
+        ],
+    );
+}
+
+#[test]
+fn a_metamethod_may_order_nested_collections_while_a_nested_comparison_waits() {
+    // Each metamethod compares nested lists of its own while the nested comparison that called it
+    // waits, and the inner objects' metamethods do the same once more.
+    returns(
+        "local mt = {}
+        mt.__lt = function(a, b) return [ [a.v] ] < [ [b.v] ] end
+        mt.__le = function(a, b) return [ [ [a.v] ] ] <= [ [ [b.v] ] ] end
+        mt.__eq = function(a, b) return [ [a.v] ] == [ [b.v] ] end
+        local function box(v) return setmetatable({v = v}, mt) end
+        local one, two, three = box(box(1)), box(box(2)), box(box(3))
+        return [ [two] ] < [ [one] ], [ [one] ] < [ [two] ], [ [ [two] ] ] <= [ [ [box(box(2))] ] ],
+            [ [ [three] ] ] >= [ [ [two] ] ], [ [one, 1] ] > [ [box(box(1)), 0] ]",
+        &["false", "true", "true", "true", "true"],
+    );
+}
+
+#[test]
+fn nested_elements_without_an_order_raise_the_compare_error() {
+    raises(
+        "return [ [{}] ] < [ [{}] ]",
+        Error::Compare {
+            left: "table",
+            right: "table",
+        },
+    );
+    // There is no `__le` from `__lt` three levels down, as at the top.
+    raises(
+        "local mt = {__lt = function(a, b) return true end}
+        return [ [ [setmetatable({}, mt)] ] ] <= [ [ [setmetatable({}, mt)] ] ]",
+        Error::Compare {
+            left: "table",
+            right: "table",
+        },
+    );
+    // `>` swaps its operands before the first level, so the error names them swapped.
+    raises(
+        r#"return [ ([1],) ] > [ (["a"],) ]"#,
+        Error::Compare {
+            left: "string",
+            right: "number",
+        },
+    );
+}
+
+#[test]
 fn plus_joins_and_times_repeats() {
     returns(
         "return [1] + [2, 3], (1,) + (), [1, 2] * 2, 3 * (0,), [1] * 0, [1] * -1, [1] * 2.0,
