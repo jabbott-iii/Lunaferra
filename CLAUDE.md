@@ -88,7 +88,9 @@ which stops a reader at the source length (M3.2), and the string library: `strin
 of §6.4.1, a metatable that makes them methods of every string, the work each counts against the
 instruction limit, and `gsub`, which refuses numbers (M3.3), and `string.format`, with each
 conversion of PUC-Rio's, every NaN as `nan`, and `%p` as an object ID, and the base function
-`format` (M3.4);
+`format` (M3.4), and `string.pack`, `string.packsize`, and `string.unpack`, with every format
+option of §6.4.2, `unpack`'s positions from 0, and the sizes, alignment, and byte order PUC-Rio
+has on x86-64 Linux on every target (M3.5);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base
 and string libraries, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
@@ -132,10 +134,10 @@ runs each input with the base and string libraries under a memory limit and an i
 (M3.25, M3.3); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds 13 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`tests/conformance/` holds 14 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
-`base.lua`, `string.lua`, `patterns.lua`, and `string_format.lua`, and their Lua 5.5 twins with
-the twins' recorded `.out` files, and the stored collection logs of all 13 in
+`base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, and `pack.lua`, and their Lua 5.5
+twins with the twins' recorded `.out` files, and the stored collection logs of all 14 in
 `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
 `truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`, `format.lua`,
 `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written
@@ -144,8 +146,8 @@ the twins' recorded `.out` files, and the stored collection logs of all 13 in
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.5,
-`string.pack`, `string.packsize`, and `string.unpack`.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.6,
+the `table` library.
 
 ## Read before working
 

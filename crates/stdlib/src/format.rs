@@ -529,7 +529,7 @@ fn add(call: &mut NativeCall<'_>, out: &mut Vec<u8>, bytes: &[u8]) -> Result<(),
 /// Counts a work unit for each of `more` bytes about to be added to `out`, makes room under the
 /// memory limit for `out` with them, and reserves them, so that the work stops at either limit
 /// before it is done (ADR-0060).
-fn room(call: &mut NativeCall<'_>, out: &mut Vec<u8>, more: usize) -> Result<(), Error> {
+pub(crate) fn room(call: &mut NativeCall<'_>, out: &mut Vec<u8>, more: usize) -> Result<(), Error> {
     let total = u64::try_from(out.len().saturating_add(more)).unwrap_or(u64::MAX);
     call.heap().spend(more)?;
     call.heap().make_room(total)?;

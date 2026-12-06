@@ -110,6 +110,9 @@ holds on each, so code that only one operating system compiles is covered on tha
 - **NaN.** Processors give a new NaN different signs, so every NaN prints as `nan`, as Python
   prints it. `string.pack` still writes a NaN's bits as the processor made them, the one place
   they can differ (ADR-0028).
+- **Packed strings.** `string.pack`'s sizes, alignment, and byte order are those PUC-Rio has on
+  x86-64 Linux, on every target, so `l` takes 8 bytes even where C's `long` takes 4
+  ([`specs/stdlib.md`](specs/stdlib.md#packing-binary-data)).
 - **Stacks.** Mobile threads and browsers give smaller stacks than desktop threads, so the
   hostile-input tests of the parser and the compiler at their nesting limit also run on a thread
   with a 256 KB stack. A native function's plain calls nest in Rust, up to 200 levels, which took

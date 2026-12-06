@@ -2651,7 +2651,31 @@ scripts within limits, and gets every standard library it grants.
       the same spec.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.5 — stdlib: `string.pack`, `string.packsize`, and `string.unpack`**
+- [x] **M3.5 — stdlib: `string.pack`, `string.packsize`, and `string.unpack`**
+  - Note: built in `crates/stdlib/src/pack.rs`, a port of the packing code of PUC-Rio's
+    `lstrlib.c`. The native sizes are fixed at those PUC-Rio has on x86-64 Linux: `h` takes 2
+    bytes, `i` and `I` 4, `l`, `L`, `j`, `J`, `T`, `n`, `d`, and `s` 8, and `!` with no size
+    aligns to 16, with `=` little-endian, so `string.pack` writes the same bytes on every target
+    apart from a NaN's bits (ADR-0028: the same results on every target).
+  - Note: each item of a format counts one work unit, an `X` and the option it reads counting
+    once; `pack` adds one for each byte it writes, padding included, and `unpack` one for each
+    byte of each string it returns, each counted before the bytes are made (ADR-0060).
+    `crates/stdlib/tests/string.rs` checks each count by bisection on the instruction limit.
+  - Note: kept from PUC-Rio: a format ends at its first zero byte; a size stops before a digit
+    that could take it past the largest integer, and the next option starts at that digit;
+    `integral size (%d) out of limits [1,16]` shows the low 32 bits of the size as a C `int`; and
+    `pack` marks the end of its arguments with a nil, so a missing argument gives `got nil`, not
+    `got no value`.
+  - Note: `pack.lua` writes 93 lines, recorded from PUC-Rio Lua 5.5.1 for its twin, and packs no
+    NaN. Its stored log is two collections. The three new functions add 330 bytes to every state,
+    so each stored collection log under `tests/conformance/logs/` was recorded again, with
+    `LUNAFERRA_RECORD_LOGS=1` set for the conformance runner: each baseline rose by 330 bytes, and
+    in `base.log`, `gc.log`, `patterns.log`, `string.log`, and `tostring.log` some collections run
+    at other instructions, with nothing else changed.
+  - Note: `crates/stdlib/tests/pack.rs` checks the round trip of
+    [`specs/stdlib.md`](specs/stdlib.md#invariants), invariant 8, on 2,000 generated formats from
+    seed 0, and `fuzz/corpus/interpreter/pack.lua` gives the interpreter target each option and
+    each error to start from.
   - Note (from M3.3): the three functions go in `FUNCTIONS` in `crates/stdlib/src/string.rs`, which
     `open_string` puts in the table `string`, and count the bytes they make, as ADR-0060 has every
     string function do.

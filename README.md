@@ -96,7 +96,9 @@ as Python's slices do, so `("Lunaferra"):sub(0, 4)` is `Luna`. The pattern funct
 replacement. Each string function counts its work against the instruction limit before it does
 it, so a pattern that backtracks without end stops like a loop. `string.format` writes each
 conversion as PUC-Rio Lua 5.5.1 does, with every digit of a float exact, every NaN as `nan`, and
-`%p` as an object ID. `pack`, `packsize`, `unpack`, and `dump` come in later tasks. The embedding
+`%p` as an object ID. `pack` writes values as binary data and `unpack` reads them back, with the
+sizes and byte order PUC-Rio Lua 5.5.1 has on x86-64 Linux on every target, and `packsize` gives
+the length a format packs; `dump` comes in a later task. The embedding
 crate, `lunaferra`, makes a state with
 the base and string libraries, runs chunks of source text with the arguments the host gives them,
 sends what `print` writes and each warning to closures the host sets, and gives the state's log of
@@ -143,15 +145,14 @@ loads exactly the inputs that compile. The interpreter's target runs each input 
 string libraries under a memory limit and an instruction limit, so that a program that loops
 forever stops, and reports each input that makes the VM panic, crash, or hang, or gives an internal
 error. Two more targets test the fuzzer itself. The conformance runner runs each of
-the 13 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
+the 14 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
 `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`,
-`string.lua`, `patterns.lua`, and `string_format.lua`, and the 11 extension scripts through
-the embedding API, twice, compares what each prints with its twin's recorded output or its written
-output, and compares each conformance script's collection log with the one stored for it. Its
-binary pass runs each conformance script through `lunaferra run` too. The continuous integration
-(CI) workflow runs every check on each pull request, and each of its jobs must pass before a merge.
-The next task is M3.5 in the [roadmap](docs/roadmap.md): `string.pack`, `string.packsize`, and
-`string.unpack`.
+`string.lua`, `patterns.lua`, `string_format.lua`, and `pack.lua`, and the 11 extension scripts
+through the embedding API, twice, compares what each prints with its twin's recorded output or
+its written output, and compares each conformance script's collection log with the one stored for
+it. Its binary pass runs each conformance script through `lunaferra run` too. The continuous
+integration (CI) workflow runs every check on each pull request, and each of its jobs must pass
+before a merge. The next task is M3.6 in the [roadmap](docs/roadmap.md): the `table` library.
 
 ## What is planned
 

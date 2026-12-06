@@ -66,12 +66,14 @@ impl State {
         }
     }
 
+    /// Returns a string of `bytes`, which the host makes, so it counts no work units.
+    fn string(&mut self, bytes: &[u8]) -> Value {
+        self.vm.heap_mut().create_string(bytes).expect("a string")
+    }
+
     /// Returns a string of `len` bytes, each `x`, which the host makes, so it counts no work units.
     fn subject(&mut self, len: usize) -> Value {
-        self.vm
-            .heap_mut()
-            .create_string(&vec![b'x'; len])
-            .expect("a string")
+        self.string(&vec![b'x'; len])
     }
 
     /// Returns `string.<name>`, without a counted reference of its own: the library keeps it.
@@ -191,6 +193,17 @@ fn no_string_function_converts_a_number_or_a_numeric_string() {
         ("format", "'%c', '65'", 2, number),
         ("format", "'%f', '1'", 2, number),
         ("format", "'%a', '1'", 2, number),
+        ("pack", "1", 1, string),
+        ("pack", "'i4', '1'", 2, number),
+        ("pack", "'I4', '1'", 2, number),
+        ("pack", "'d', '1'", 2, number),
+        ("pack", "'c1', 1", 2, string),
+        ("pack", "'s', 1", 2, string),
+        ("pack", "'z', 1", 2, string),
+        ("packsize", "4", 1, string),
+        ("unpack", "1, 'x'", 1, string),
+        ("unpack", "'b', 1", 2, string),
+        ("unpack", "'b', 'x', '0'", 3, number),
     ];
     let mut state = State::new();
     for (name, arguments, n, message) in cases {
@@ -214,6 +227,26 @@ fn format_takes_no_float_for_an_integer_conversion() {
             "false\tbad argument #2 to 'string.format' (integer expected, got float)\n",
         );
     }
+}
+
+#[test]
+fn pack_and_unpack_take_no_float_for_an_integer() {
+    // PUC-Rio takes a float with an integer value; Lunaferra takes none (ADR-0024).
+    for option in ["b", "B", "h", "H", "i", "I", "l", "L", "j", "J", "T", "i16"] {
+        prints(
+            &format!("print(pcall(string.pack, '{option}', 65.0))"),
+            "false\tbad argument #2 to 'string.pack' (integer expected, got float)\n",
+        );
+    }
+    prints(
+        "print(pcall(string.unpack, 'b', 'x', 0.0))",
+        "false\tbad argument #3 to 'string.unpack' (integer expected, got float)\n",
+    );
+    // A float for a float option and an integer for one both work.
+    prints(
+        "print(string.unpack('<d f', string.pack('<d f', 2, 0.5)))",
+        "2.0\t0.5\t12\n",
+    );
 }
 
 #[test]
@@ -438,11 +471,29 @@ fn a_result_too_long_for_the_stack_or_for_memory_raises_an_error_a_script_can_ca
         "print(#string.rep('', 1 << 62), #string.rep('x', 0), #string.rep('x', -1 << 62))",
         "0\t0\t0\n",
     );
+    // `unpack` returns each value and the position after them, as PUC-Rio's `luaL_checkstack`
+    // allows.
+    prints(
+        "print(pcall(string.unpack, ('b'):rep(1000001), ('x'):rep(1000001)))",
+        "false\tstack overflow (too many results)\n",
+    );
+    prints(
+        "print(pcall(string.unpack, ('f'):rep(1000001), ('\\0'):rep(4000004)))",
+        "false\tstack overflow (too many results)\n",
+    );
+    prints(
+        "local s = ('x'):rep(999989) print(select('#', ('b'):rep(#s):unpack(s)))",
+        "999990\n",
+    );
+    prints(
+        "print(pcall(string.pack, string.format('c%d', 1 << 62), ''))",
+        "false\tnot enough memory\n",
+    );
 }
 
 /// Sources whose work grows with the length of their argument `s`, a string of `x` bytes, each
 /// with the work units it counts for each byte of `s`.
-const WORK: [(&str, u64); 17] = [
+const WORK: [(&str, u64); 25] = [
     // A unit for each byte made, or each value returned.
     ("local s = ... return s:sub(0)", 1),
     ("local s = ... return s:format()", 1),
@@ -464,6 +515,22 @@ const WORK: [(&str, u64); 17] = [
     ("local s = ... return s:match('y')", 2),
     ("local s = ... for _ in s:gmatch('y') do end", 2),
     ("local s = ... return s:gsub('y', '')", 2),
+    // A unit for each item a format holds, here each `x`, and for each byte `pack` writes or each
+    // byte of a string `unpack` returns.
+    ("local s = ... return s:packsize()", 1),
+    ("local s = ... return s:pack()", 2),
+    ("local s = ... return s:unpack(s)", 1),
+    ("local s = ... return ('b'):rep(#s):unpack(s)", 2),
+    ("local s = ... return string.pack('z', s)", 1),
+    ("local s = ... return string.pack('s', s)", 1),
+    (
+        "local s = ... return string.pack(string.format('c%d', #s), '')",
+        1,
+    ),
+    (
+        "local s = ... return string.unpack(string.format('c%d', #s), s)",
+        1,
+    ),
 ];
 
 #[test]
@@ -517,6 +584,56 @@ fn each_string_function_stops_at_the_instruction_limit_before_its_work() {
 }
 
 #[test]
+fn pack_and_unpack_stop_at_the_instruction_limit_before_an_items_bytes() {
+    let mut state = State::new();
+    let (pack, unpack) = (state.function("pack"), state.function("unpack"));
+    // Each call: the function, its format and its other argument, the units it counts, and how
+    // many results it returns. Each item of a format counts a unit, and then `pack` counts one for
+    // each byte it writes for the item, and `unpack` one for each byte of a string it returns, so
+    // a limit one unit short of a call's units stops it at its last item's bytes.
+    let cases = [
+        (pack, &b"i4"[..], Value::Integer(-1), 5, 1),
+        (pack, b"I4", Value::Integer(1), 5, 1),
+        (pack, b"f", Value::Float(1.5), 5, 1),
+        (pack, b"d", Value::Float(1.5), 9, 1),
+        (pack, b"c5", state.string(b"abc"), 6, 1),
+        // The length of 1 byte, then the string.
+        (pack, b"s1", state.string(b"abc"), 5, 1),
+        // The string, then a zero byte.
+        (pack, b"z", state.string(b"abc"), 5, 1),
+        (pack, b"x", Value::Nil, 2, 1),
+        // `!4`, `b` and its byte, and `X` with the 3 bytes it pads to align `i4`.
+        (pack, b"!4bXi4", Value::Integer(1), 7, 1),
+        (unpack, b"c3", state.string(b"abc"), 4, 2),
+        (unpack, b"s1", state.string(b"\x03abc"), 4, 2),
+        (unpack, b"z", state.string(b"abc\0"), 4, 2),
+        // An integer returns no string, so it counts only its item.
+        (unpack, b"<i4", state.string(b"abcd"), 2, 2),
+    ];
+    for (function, format, argument, units, results) in cases {
+        let label = String::from_utf8_lossy(format);
+        let format = state.string(format);
+        let arguments = [format, argument];
+        let limits = Limits::default().instructions(units);
+        assert_eq!(
+            state.call_function(function, &arguments, limits),
+            Ok(results),
+            "{label}"
+        );
+        let limit = units - 1;
+        let limits = Limits::default().instructions(limit);
+        assert_eq!(
+            state.call_function(function, &arguments, limits),
+            Err(Error::InstructionLimit { limit }),
+            "{label}"
+        );
+        for value in arguments {
+            state.vm.heap_mut().release(value).expect("a release");
+        }
+    }
+}
+
+#[test]
 fn each_string_function_makes_room_under_the_memory_limit_before_its_work() {
     let sources = [
         "local s = ... return s:sub(0)",
@@ -533,6 +650,10 @@ fn each_string_function_makes_room_under_the_memory_limit_before_its_work() {
         "local s = ... return s:format()",
         "local s = ... return ('%s'):format(s)",
         "local s = ... return ('%q'):format(s)",
+        "local s = ... return s:pack()",
+        "local s = ... return string.pack('z', s)",
+        "local s = ... return string.pack(string.format('c%d', #s), '')",
+        "local s = ... return string.unpack(string.format('c%d', #s), s)",
     ];
     for source in sources {
         let mut state = State::new();

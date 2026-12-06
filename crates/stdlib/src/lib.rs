@@ -5,8 +5,8 @@
 //! each state.
 //!
 //! The base library is built (M2.13), with `set` (M2.14) and `format` (M3.4), and the string
-//! library's functions from `byte` to `upper` (M3.3), with `format` (M3.4); the other libraries
-//! come in M3 of the [roadmap].
+//! library's functions from `byte` to `upper` (M3.3), with `format` (M3.4) and `pack`, `packsize`,
+//! and `unpack` (M3.5); the other libraries come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
@@ -20,9 +20,9 @@
 //!   M3.15 (ADR-0054).
 //! - [`open_string`] puts the string library in a [`Vm`](lunaferra_vm::Vm): the table `string`,
 //!   with `byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`,
-//!   `reverse`, `sub`, and `upper`, and a metatable for strings whose `__index` is that table, so
-//!   that `s:upper()` calls `string.upper(s)`. `pack`, `packsize`, and `unpack` come in M3.5,
-//!   `dump` in M3.12, and `join` in M3.15.
+//!   `reverse`, `sub`, `upper`, `pack`, `packsize`, and `unpack`, and a metatable for strings whose
+//!   `__index` is that table, so that `s:upper()` calls `string.upper(s)`. `dump` comes in M3.12,
+//!   and `join` in M3.15.
 //! - [`argument_error`] gives the error of a native function's bad argument, worded as the
 //!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
 //!   crate's Rust functions run in.
@@ -59,6 +59,8 @@
 //!   thread by its object ID, as in `table: #1`, and `string.format`'s `%p` writes any object's ID,
 //!   as in `#1`.
 //! - `string.format` and `format` write every NaN as `nan`, whatever its sign (ADR-0028).
+//! - `string.pack` writes the same bytes on every target, apart from a NaN's bits: its sizes,
+//!   alignment, and byte order are those PUC-Rio has on x86-64 Linux (ADR-0028).
 //! - Each string function, and `format`, counts its work against the state's instruction limit
 //!   before it does it, and makes room for a result it builds under the memory limit first, so a
 //!   long string, a wide format, or a pattern that backtracks stops at a limit (ADR-0060).
@@ -69,6 +71,7 @@
 mod arguments;
 mod base;
 mod format;
+mod pack;
 mod pattern;
 mod string;
 

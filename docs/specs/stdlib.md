@@ -10,8 +10,8 @@ changes, each function returns what PUC-Rio Lua 5.5.1 returns and raises the err
 word for word, except for the intended differences in [`memory.md`](memory.md) (`collectgarbage`)
 and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), and object IDs
 where PUC-Rio prints addresses ([Object IDs in output](#object-ids-in-output)). Every function that
-can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 the
-string library's functions from `byte` to `upper`, and the rest lands in M3.
+can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 to
+M3.5 the string library apart from `dump` and `join`, and the rest lands in M3.
 
 ## Why port behavior and never code
 
@@ -79,7 +79,7 @@ either end is cut to fit, as in Lua and Python
 | `string.find(s, p, init, plain)` | Searches from `init`, and returns the match's start and its end, so `s:sub(start, stop)` is the match; an `init` past `#s` finds nothing | `init` is 0 |
 | `string.match` and `string.gmatch` | Search from `init`; a position capture `()` gives a 0-based position | `init` is 0 |
 | `string.gsub(s, p, r, n)` | A position capture gives a 0-based position to a replacement function or table, and its decimal text to `%1` to `%9` in a replacement string | |
-| `string.unpack(fmt, s, pos)` | Reads from `pos`, and returns the next position after the values | `pos` is 0 |
+| `string.unpack(fmt, s, pos)` | Reads from `pos`, and returns the next position after the values; a negative `pos` counts back from the end, one before the start reads from 0, and one past `#s` raises `initial position out of string` | `pos` is 0 |
 | `table.insert(t, pos, v)` | Inserts at `pos`, from 0 to `#t` | Without `pos`, appends at `#t` |
 | `table.remove(t, pos)` | Removes the element at `pos` | `pos` is `#t - 1` |
 | `table.concat(t, sep, i, j)` and `table.unpack(t, i, j)` | Elements i to j − 1 | i is 0, j is `#t` |
@@ -141,13 +141,14 @@ base function but `dofile` and `loadfile`, which M3.9 builds under the file acce
   builds the collections' libraries.
 
 Built in M3.3 as `lunaferra_stdlib::open_string`, which puts the string library in a state with
-`string.byte` through `string.upper`, apart from `dump`, `pack`, `packsize`, `unpack`, and `join`,
-which M3.12, M3.5, and M3.15 build, and `format`, which M3.4 added in its place in PUC-Rio's order,
-as [Number formatting](#number-formatting) says. It sets the table `string` in the table of globals
-and in the registry's `_LOADED`, and gives strings a metatable whose `__index` is that table, so
-`s:upper()` calls `string.upper(s)`, as PUC-Rio's `luaopen_string` does. The metatable has no
-arithmetic metamethods, because no string converts to a number (ADR-0023). The code settled what
-the design left open:
+`string.byte` through `string.upper`, apart from `dump` and `join`, which M3.12 and M3.15 build.
+M3.4 added `format` in its place in PUC-Rio's order, as [Number formatting](#number-formatting)
+says, and M3.5 added `pack`, `packsize`, and `unpack` after `upper`, as [Packing binary
+data](#packing-binary-data) says. It sets the table `string` in the table of globals and in the
+registry's `_LOADED`, and gives strings a metatable whose `__index` is that table, so `s:upper()`
+calls `string.upper(s)`, as PUC-Rio's `luaopen_string` does. The metatable has no arithmetic
+metamethods, because no string converts to a number (ADR-0023). The code settled what the design
+left open:
 
 - `string.find` tests `plain` by Python's truth ([`language.md`](language.md#truth-adr-0025)), so
   `0`, `""`, and `{}` search for a pattern, and a `__bool` that returns no boolean raises its error.
@@ -177,6 +178,8 @@ the design left open:
   costs the length of the class's text in the pattern, so 1 for `x`, 2 for `%a`, and the whole of
   `[...]`; a byte that `%b` reads or a back reference compares; a byte that a plain search
   compares; and a byte of the pattern that `find` reads to see whether it holds a special byte.
+  `pack`, `packsize`, and `unpack` count the units that
+  [Packing binary data](#packing-binary-data) lists.
   The matcher stops when its steps would pass the work units left, so a backtracking pattern
   stops at the instruction limit. A function that builds a result in a buffer of its own makes
   room for the buffer under the memory limit first, as the heap's own allocations do
@@ -317,6 +320,58 @@ PUC-Rio Lua 5.5.1's `str_format`, with floats written by `lunaferra_vm::format_f
   conversion, and makes room for its buffer under the memory limit before each piece it adds
   (ADR-0060).
 
+## Packing binary data
+
+`string.pack`, `string.packsize`, and `string.unpack` read a format, a string of options such as
+`<i4 z d`, as §6.4.2 of the manual describes, and write the values it lists as bytes or read them
+back. A packed string reads back the same on every target, so the sizes and the byte order that
+PUC-Rio takes from its C compiler are fixed: each is the one PUC-Rio Lua 5.5.1 has on x86-64
+Linux, where the conformance scripts' output is recorded, and only a NaN's bits can differ between
+targets (ADR-0028: the same results on every target). PUC-Rio built with Microsoft's compiler packs
+`l` in 4 bytes, for example, and on macOS for AArch64 a `!` without a size aligns to 8; Lunaferra
+packs and aligns as on x86-64 Linux everywhere.
+
+| Option | Lunaferra, on every target |
+| :- | :- |
+| `h` and `H` | 2 bytes |
+| `i` and `I` without a size | 4 bytes |
+| `l`, `L`, `j`, `J`, and `T` | 8 bytes |
+| `s` without a size | A length of 8 bytes before the string |
+| `f`, and `d` and `n` | 4 bytes, and 8 bytes |
+| `=` | Little-endian, as `<` sets |
+| `!` without a size | Aligns to 16 bytes, the alignment of C's `long double` on x86-64 Linux |
+
+Built in M3.5 as described here, in `crates/stdlib/src/pack.rs`, a port of the behavior of PUC-Rio
+Lua 5.5.1's `str_pack`, `str_packsize`, and `str_unpack`, and of `getoption` and `getdetails`, which
+read a format. The code settled what the design left open:
+
+- `string.unpack` starts at `pos`, 0 by default, and returns the position after the last byte it
+  read, counted from 0, so `string.unpack("b", "abc", 1)` returns 98 and 2. A negative `pos` counts
+  back from the end, one before the start reads from 0, and one past `#s` raises
+  `initial position out of string`, as in PUC-Rio. Alignment counts from the start of the string,
+  not from `pos`, as in PUC-Rio.
+- A format ends at its first zero byte, where PUC-Rio's C string ends, so
+  `string.packsize("i\0i")` is 4.
+- A size stops before a digit that could take it past the largest integer, and the next item
+  starts at that digit, so `c9223372036854775807` raises `invalid format option '7'`, as in
+  PUC-Rio. An integer's size outside 1 to 16 raises `integral size (17) out of limits [1,16]`, with
+  the size's low 32 bits written as a C `int`, because PUC-Rio passes a `size_t` where
+  `luaL_error`'s `%d` reads an `int`: `i4294967297` names a size of 1.
+- `string.pack` marks the end of its arguments with a `nil`, as PUC-Rio's `str_pack` pushes one, so
+  a missing value raises `bad argument #2 to 'pack' (number expected, got nil)`, where the other
+  functions write `got no value`.
+- No option converts between strings and numbers: `i4` refuses `"1"`, and `z` refuses 1
+  (ADR-0023). An integer option refuses a float, even one with an integer value such as `2.0`,
+  with `integer expected, got float` (ADR-0024). A float option takes an integer, converted to the
+  nearest float, as in PUC-Rio.
+- `string.unpack` raises `stack overflow (too many results)` when its values would fill the register
+  stack's 1,000,000 slots, as PUC-Rio's `luaL_checkstack` does.
+- Each function counts a work unit for each item of the format it reads, where an item is an option
+  with its size, such as `i4`, `c10`, or `<`, or an `X` with the option after it. `string.pack`
+  counts one more for each byte it writes, padding included, and `string.unpack` one for each byte
+  of each string it returns; each is counted, and room is made for the bytes under the memory
+  limit, before they are made (ADR-0060).
+
 ## Object IDs in output
 
 Where PUC-Rio Lua prints an address, Lunaferra prints the object's ID from
@@ -357,6 +412,10 @@ The `#` keeps an ID from reading as a number or as an address.
    value, `format` gives the string Python gives, apart from a float with neither a type nor a
    precision, which writes the digits `tostring` writes, as [Formatted strings](#formatted-strings)
    says.
+8. For every format that `string.pack` accepts and values that fit it, `string.unpack` returns the
+   values, each string of fixed size padded with zeros to its size, then the position after the
+   packed bytes, and `string.packsize` gives the packed string's length when the format holds no
+   `s` or `z`.
 
 ## Tests
 
@@ -371,13 +430,18 @@ The `#` keeps an ID from reading as a number or as an address.
   `tests/conformance/string_format.lua`, which prints every conversion with its flags, subnormal
   numbers, the largest and smallest floats, the infinities, and each error, and
   `tests/extensions/format.lua`, which prints where Lunaferra differs: every NaN as `nan`, and the
-  errors of a numeric string or a float where PUC-Rio would convert it.
+  errors of a numeric string or a float where PUC-Rio would convert it. Built in M3.5 for
+  `string.pack`, `string.packsize`, and `string.unpack` as `tests/conformance/pack.lua`, which packs
+  every option in each byte order and alignment and prints each error, and in
+  `crates/stdlib/tests/string.rs`, which checks the errors of a numeric string or a float where
+  PUC-Rio would convert it.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
   instruction limit and at the memory limit before its work; since M3.4 it checks `string.format`'s
-  too, with the unit each `%%` counts and the 32 bytes of the ID that `%p` gives, and
-  `crates/vm/tests/library.rs` checks those of `format` and f-string fields.
+  too, with the unit each `%%` counts and the 32 bytes of the ID that `%p` gives, and since M3.5
+  those of `string.pack`, `string.packsize`, and `string.unpack`, and `crates/vm/tests/library.rs`
+  checks those of `format` and f-string fields.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal
@@ -398,3 +462,9 @@ The `#` keeps an ID from reading as a number or as an address.
   3.12 printed the same lines for the script's first part, its f-strings down to NaN, on
   2026-12-05, and the rest checks Lunaferra's own rules and each error's message. Unit tests in
   `crates/vm/src/format.rs` check each rule and error with the results CPython 3.12 gives.
+- Invariant 8: a property test, `unpack_reads_back_what_pack_writes` in
+  `crates/stdlib/tests/pack.rs`, built in M3.5, packs and unpacks 2,000 generated formats from
+  seed 0, with every option, byte order, and alignment, integers at the ends of their sizes, and
+  floats of any bits, NaNs among them for `d` and `n`, read from 0, from a later position, and from
+  a negative one. Unit tests in `crates/stdlib/src/pack.rs` check the reading of each option and
+  setting, and each format error.

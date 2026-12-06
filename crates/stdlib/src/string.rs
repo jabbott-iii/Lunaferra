@@ -1,7 +1,7 @@
 //! The string library, §6.4 of the Lua 5.5 manual: `string.byte` through `string.upper`, as the
-//! [standard library spec] describes them, apart from `dump`, `pack`, `packsize`, and `unpack`,
-//! which M3.12 and M3.5 build, and `join`, which M3.15 builds; `format` is in the
-//! [`format`](crate::format) module. Each returns what
+//! [standard library spec] describes them, apart from `dump`, which M3.12 builds, and `join`,
+//! which M3.15 builds; `format` is in the [`format`](crate::format) module, and `pack`,
+//! `packsize`, and `unpack` in the [`pack`](crate::pack) module. Each returns what
 //! PUC-Rio Lua 5.5.1's returns and raises the errors it raises, apart from the positions that count
 //! from 0, the ranges that stop before their end, as Python's slices do, and the arguments that
 //! convert nothing between strings and numbers (ADR-0023).
@@ -24,11 +24,12 @@ use crate::arguments::{
 };
 use crate::base::{first, loaded, push_copy, set};
 use crate::format;
+use crate::pack;
 use crate::pattern::{Captures, Match, Matcher, Piece, Stop};
 
 /// The string functions, by name, in the order of PUC-Rio Lua 5.5.1's `strlib`, without those
 /// that later tasks build.
-const FUNCTIONS: [(&[u8], NativeFunction); 13] = [
+const FUNCTIONS: [(&[u8], NativeFunction); 16] = [
     (b"byte", byte),
     (b"char", char_of),
     (b"find", find),
@@ -42,6 +43,9 @@ const FUNCTIONS: [(&[u8], NativeFunction); 13] = [
     (b"reverse", reverse),
     (b"sub", sub),
     (b"upper", upper),
+    (b"pack", pack::pack),
+    (b"packsize", pack::packsize),
+    (b"unpack", pack::unpack),
 ];
 
 /// The largest size of a string: the largest integer, PUC-Rio's `MAX_SIZE` on a 64-bit target.
@@ -116,12 +120,12 @@ fn set_string_metatable(heap: &mut Heap, library: Value) -> Result<(), Error> {
 
 /// Returns the bytes of the string `handle`, which an argument of the running call or a value of
 /// its function keeps alive.
-fn text(heap: &Heap, handle: Handle) -> &[u8] {
+pub(crate) fn text(heap: &Heap, handle: Handle) -> &[u8] {
     heap.string_bytes(handle).unwrap_or_default()
 }
 
 /// Returns `n`, a size or a position, as an integer value.
-fn integer(n: usize) -> Value {
+pub(crate) fn integer(n: usize) -> Value {
     Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
@@ -136,7 +140,7 @@ fn clamp(i: i64, len: usize) -> usize {
 /// Returns where a search from `init` starts in a subject of `len` bytes, as `string.find`,
 /// `string.match`, and `string.gmatch` place it: a negative `init` counts back from the end, cut to
 /// 0, and an `init` past the end gives `None`, because no match starts there.
-fn search_start(init: i64, len: usize) -> Option<usize> {
+pub(crate) fn search_start(init: i64, len: usize) -> Option<usize> {
     let after = i64::try_from(len).unwrap_or(i64::MAX);
     (init <= after).then(|| clamp(init, len))
 }
@@ -144,7 +148,7 @@ fn search_start(init: i64, len: usize) -> Option<usize> {
 /// Returns an empty buffer for `len` bytes about to be made, after counting a work unit for each
 /// and making room for them under the memory limit, so that the work stops at either limit before
 /// it starts (ADR-0060).
-fn buffer(call: &mut NativeCall<'_>, len: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn buffer(call: &mut NativeCall<'_>, len: usize) -> Result<Vec<u8>, Error> {
     let room = u64::try_from(len).unwrap_or(u64::MAX);
     call.heap()
         .spend(len)
@@ -160,7 +164,7 @@ fn buffer(call: &mut NativeCall<'_>, len: usize) -> Result<Vec<u8>, Error> {
 }
 
 /// Pushes a new string of `bytes` as a result.
-fn push_bytes(call: &mut NativeCall<'_>, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn push_bytes(call: &mut NativeCall<'_>, bytes: &[u8]) -> Result<(), Error> {
     call.heap()
         .create_string(bytes)
         .and_then(|string| call.push(string))

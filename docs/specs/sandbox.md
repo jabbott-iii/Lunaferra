@@ -89,11 +89,12 @@ byte that `string.sub`, `string.lower`, `string.upper`, `string.reverse`, `strin
 fields produce, one per value that `string.byte` returns, one per element that joining, repeating,
 comparing, or combining lists, tuples, and sets visits or produces (ADR-0025: lists, tuples, and
 sets), and one per step of the pattern matcher in `string.find`, `string.match`, `string.gmatch`,
-and `string.gsub`, which [`stdlib.md`](stdlib.md#libraries) defines (ADR-0060: every string
-function counts the work it does). A pattern built to make the matcher backtrack is stopped like a
-loop. Table operations count too
-(ADR-0020): each probe step past the first is one unit, so keys crafted to collide are stopped the
-same way.
+and `string.gsub`, which [`stdlib.md`](stdlib.md#libraries) defines (ADR-0060: every string function
+counts the work it does). `string.pack`, `string.packsize`, and `string.unpack` count one unit per
+item of the format they read, `string.pack` one more per byte it writes, and `string.unpack` one per
+byte of each string it returns ([`stdlib.md`](stdlib.md#packing-binary-data)). A pattern built to
+make the matcher backtrack is stopped like a loop. Table operations count too (ADR-0020): each probe
+step past the first is one unit, so keys crafted to collide are stopped the same way.
 
 The instruction limit counts each call from the host on its own (ADR-0021: instructions
 are limited per call, a collection's finalizers included, and bytes are counted alike on every
