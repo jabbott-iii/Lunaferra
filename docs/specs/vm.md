@@ -943,7 +943,8 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 - Invariant 2: the `interpreter` fuzz target, in `fuzz/src/interpreter.rs`, runs generated,
   edited, and mutated programs with the base library under an instruction limit and a memory
   limit, twice in each state, and fails on a panic, a crash, a hang, or an internal error (M3.25).
-  Since M3.3 it opens the string library too (ADR-0060).
+  Since M3.3 it opens the string library too (ADR-0060), and since M3.6 the table library
+  (ADR-0062).
   `crates/vm/tests/hostile_code.rs` runs
   prototypes built by hand that break each rule of the verifier that the interpreter meets, and
   checks that each raises `Error::InvalidCode` or reads `nil`.

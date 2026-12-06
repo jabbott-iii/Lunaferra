@@ -137,8 +137,8 @@ targets (M0.4), the `lexer` and `parser` targets, which also run generated progr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6), and the
 `compiler` target, which checks the code of each input that compiles by the verifier's rules, and
 that the VM loads exactly the inputs that compile (M2.16), and the `interpreter` target, which
-runs each input with the base and string libraries under a memory limit and an instruction limit
-(M3.25, M3.3); and
+runs each input with the base, string, and table libraries under a memory limit and an
+instruction limit (M3.25, M3.3, M3.6); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
 `tests/conformance/` holds 15 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,

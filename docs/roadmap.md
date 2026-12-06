@@ -2717,6 +2717,21 @@ scripts within limits, and gets every standard library it grants.
     `tests/extensions/positions.lua` adds the table functions' positions and integer arguments.
   - Note: left for later: the `interpreter` fuzz target still opens only the base and string
     libraries.
+  - Note (2026-12-06): the `interpreter` fuzz target now opens the table library after the base and
+    string libraries, with `open_table` in `fuzz/src/interpreter.rs`. A new state with the three
+    takes 9,946 bytes of the target's 1 MiB limit, so every source of up to 5,901 bytes can be read;
+    the doc of the limit had said 8,189 bytes and 5,911 since M3.3 (the string library), though the
+    `format` functions of M3.4 and the `string.pack` functions of M3.5 brought the base and string
+    libraries to 8,653. All but two of the programs `generate_program` writes from seeds 0 to
+    199,999 still fit. `fuzz/corpus/interpreter/table.lua` calls each table function and raises
+    each of its errors, and runs to its end in both calls, with 4,450 and 4,459 instructions and
+    work units of the 10,000 allowed. Two tests in `fuzz/src/interpreter.rs`,
+    `opens_the_base_string_and_table_libraries_in_9946_bytes` and
+    `passes_programs_whose_table_functions_stop_at_the_instruction_limit`, check the state and four
+    table calls that stop at the instruction limit; both fail without `open_table`.
+    `cargo xtask fuzz interpreter --seed 0 --seconds 60`, as CI runs it, ran 32,000 inputs with no
+    failed run, in a debug build on an Intel Core i7-11800H with other builds and tests loading the
+    machine.
   - Note (from M2.12): `table.sort` calls its comparator with `NativeCall::call`, where a yield
     raises PUC-Rio's `attempt to yield across a C-call boundary`, as `crates/vm/tests/coroutines.rs`
     checks with a test-written `sort` (ADR-0053).

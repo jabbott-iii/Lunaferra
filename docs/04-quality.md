@@ -168,13 +168,16 @@ counters while a program runs. It makes up for that in three ways:
   values. A run's edits can pass each limit and reach its error. The corpus also holds
   constructors and an f-string long enough that `SETLIST`, `APPEND`, and `JOIN` take their parts
   in more than one batch, and a source of the statements that control flow. The `interpreter`
-  target's corpus holds programs that call the base and string libraries, which generated programs
-  never do. Six run to their end under the target's limits: errors and protected calls, the
-  metamethods of the operators, of indexing, and of calls, finalizers and weak tables with the loop
-  collector, lists, tuples, sets, f-strings, and `load`, each string function with each kind of
-  pattern item and the errors of bad patterns, and each conversion of `string.format`, f-string
-  fields with specs, `format`, and `__format`, with their errors. The seventh runs to the memory
-  limit, with loops of garbage for the collector on the way.
+  target's corpus holds programs that call the base, string, and table libraries, which generated
+  programs never do. Eight run to their end under the target's limits, one for each of these:
+  errors and protected calls; the metamethods of the operators, of indexing, and of calls;
+  finalizers and weak tables with the loop collector; lists, tuples, sets, f-strings, and `load`;
+  each string function with each kind of pattern item and the errors of bad patterns; each
+  conversion of `string.format`, f-string fields with specs, `format`, and `__format`, with their
+  errors; each option of `string.pack` and `string.unpack`, with the errors of bad formats; and
+  each table function, with a sort of more than 100 elements and the errors of bad positions,
+  ranges, lengths, and order functions. The ninth runs to the memory limit, with loops of garbage
+  for the collector on the way.
 - **Generation:** a target with a generator, which the `lexer`, `parser`, `compiler`, and
   `interpreter` targets have, makes each run's input in one of three ways, each about as likely: a
   valid program that `generate_program` writes, such a program changed by one to eight edits, or a
@@ -228,17 +231,19 @@ against its own memory limit:
   a line and a span inside the input, and that each compile error's span lies inside it. Last, it
   checks that `Vm::load_text` gives a function for each input that compiles and a syntax error for
   any other.
-- `interpreter` runs the input in a new state with the base and string libraries, under a memory
-  limit of 1 MiB and an instruction limit of 10,000 instructions and work units for each call
-  (M3.2), so that a program that loops forever, as many generated programs do, stops at a limit,
-  and so does a pattern that makes the matcher backtrack, since each of its steps is a work unit
-  (ADR-0060: the string functions count their work, and the fuzzer runs the string library). It loads
-  the input as `load` reads a string, and checks that this gives a function, a syntax error, or
-  the memory limit's error. It calls the function twice, since the state must be ready for
-  another call however a call ends, releases each call's results or error value, releases the
-  function, and runs a collection. It checks that no step gives an internal error, which only a
-  bug in Lunaferra raises, and that the heap counts no more bytes than the memory limit after each
-  call and after the collection. A hang shows work that the instruction limit doesn't count.
+- `interpreter` runs the input in a new state with the base, string, and table libraries, under a
+  memory limit of 1 MiB and an instruction limit of 10,000 instructions and work units for each
+  call (M3.2), so that a program that loops forever, as many generated programs do, stops at a
+  limit. So does a pattern that makes the matcher backtrack, since each of its steps is a work unit
+  (ADR-0060: the string functions count their work, and the fuzzer runs the string library), and
+  so does a table function given a long range, since each element it reads or writes is a work
+  unit (ADR-0062: the table functions count each element they touch). It loads the input as
+  `load` reads a string, and checks that this gives a function, a syntax error, or the memory
+  limit's error. It calls the function twice, since the state must be ready for another call
+  however a call ends, releases each call's results or error value, releases the function, and
+  runs a collection. It checks that no step gives an internal error, which only a bug in Lunaferra
+  raises, and that the heap counts no more bytes than the memory limit after each call and after
+  the collection. A hang shows work that the instruction limit doesn't count.
   Joining strings with `+` is such work: it copies the strings' bytes and counts no work units, so
   one instruction can copy up to the memory limit's bytes. Under the target's limits, 10,000
   instructions of it take 0.14 s in a debug build on an Intel Core i7-11800H, a seventh of the

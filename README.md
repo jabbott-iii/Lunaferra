@@ -146,10 +146,10 @@ Lunaferra's code: the lexer, the parser, whose target also resolves and compiles
 the compiler, and the interpreter. The compiler's target checks the bytecode of each input that
 compiles against the rules that the VM's verifier will enforce before it runs code, such as every
 register inside the function's frame and every jump inside its code. It also checks that the VM
-loads exactly the inputs that compile. The interpreter's target runs each input with the base and
-string libraries under a memory limit and an instruction limit, so that a program that loops
-forever stops, and reports each input that makes the VM panic, crash, or hang, or gives an internal
-error. Two more targets test the fuzzer itself. The conformance runner runs each of
+loads exactly the inputs that compile. The interpreter's target runs each input with the base,
+string, and table libraries under a memory limit and an instruction limit, so that a program that
+loops forever stops, and reports each input that makes the VM panic, crash, or hang, or gives an
+internal error. Two more targets test the fuzzer itself. The conformance runner runs each of
 the 15 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
 `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`,
 `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, and `table.lua`, and the 11 extension
