@@ -194,6 +194,40 @@ pub(crate) fn loaded(heap: &mut Heap, registry: Value) -> Result<Value, Error> {
     })
 }
 
+/// Puts a library in `vm` as PUC-Rio's `luaL_newlib` and `luaL_requiref` leave one: a table with
+/// room for `fields` keys, holding a new native function for each of `functions`, by name, and the
+/// fields `more` sets, which is `name` in the table of globals and in the registry's `_LOADED`.
+pub(crate) fn open_library(
+    vm: &mut Vm,
+    name: &[u8],
+    functions: &[(&[u8], NativeFunction)],
+    fields: usize,
+    more: impl FnOnce(&mut Heap, Value) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let globals = vm.globals();
+    vm.registry().and_then(|registry| {
+        let heap = vm.heap_mut();
+        heap.create_table(0, fields).and_then(|library| {
+            let opened = functions
+                .iter()
+                .try_for_each(|&(name, function)| {
+                    heap.create_native(function).and_then(|native| {
+                        let set = set(heap, library, name, native);
+                        heap.release(native).and(set)
+                    })
+                })
+                .and_then(|()| more(heap, library))
+                .and_then(|()| set(heap, globals, name, library))
+                .and_then(|()| loaded(heap, registry))
+                .and_then(|loaded| {
+                    let set = set(heap, loaded, name, library);
+                    heap.release(loaded).and(set)
+                });
+            heap.release(library).and(opened)
+        })
+    })
+}
+
 /// Sets the field `name` of `table` to `value`, without metamethods; does nothing when `table`
 /// isn't a table.
 pub(crate) fn set(heap: &mut Heap, table: Value, name: &[u8], value: Value) -> Result<(), Error> {

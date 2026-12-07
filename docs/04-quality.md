@@ -168,17 +168,21 @@ counters while a program runs. It makes up for that in three ways:
   can pass each limit and reach its error. The corpus also holds constructors and an f-string long
   enough that `SETLIST`, `APPEND`, and `JOIN` take their parts in more than one batch, and a source
   of the statements that control flow. The `interpreter` target's corpus holds programs that call
-  the base, string, table, `list`, `tuple`, and `set` libraries, which generated programs never do.
-  Nine run to their end under the target's limits, one for each of these: errors and protected
-  calls; the metamethods of the operators, of indexing, and of calls; finalizers and weak tables
-  with the loop collector; lists, tuples, sets, f-strings, and `load`; each string function with
-  each kind of pattern item and the errors of bad patterns; each conversion of `string.format`,
-  f-string fields with specs, `format`, and `__format`, with their errors; each option of
-  `string.pack` and `string.unpack`, with the errors of bad formats; each table function, with a
-  sort of more than 100 elements and the errors of bad positions, ranges, lengths, and order
-  functions; and each function of the `list`, `tuple`, and `set` libraries, with a sort of more than
-  100 elements, collections that hold themselves, and the errors of bad arguments and missing
-  values. The tenth runs to the memory limit, with loops of garbage for the collector on the way.
+  the base, string, table, `list`, `tuple`, `set`, `math`, and `utf8` libraries, which generated
+  programs never do. Eleven run to their end under the target's limits, one for each of these:
+  errors and protected calls; the metamethods of the operators, of indexing, and of calls;
+  finalizers and weak tables with the loop collector; lists, tuples, sets, f-strings, and `load`;
+  each string function with each kind of pattern item and the errors of bad patterns; each
+  conversion of `string.format`, f-string fields with specs, `format`, and `__format`, with their
+  errors; each option of `string.pack` and `string.unpack`, with the errors of bad formats; each
+  table function, with a sort of more than 100 elements and the errors of bad positions, ranges,
+  lengths, and order functions; each function of the `list`, `tuple`, and `set` libraries, with a
+  sort of more than 100 elements, collections that hold themselves, and the errors of bad arguments
+  and missing values; each math function at its edges, with `math.random` from a script's seed and
+  from the state's, and the errors of bad arguments, empty ranges, and comparisons; and each `utf8`
+  function, with `lax`, positions at both ends, and the errors of bad positions and of bytes that
+  start no character. The twelfth runs to the memory limit, with loops of garbage for the collector
+  on the way.
 - **Generation:** a target with a generator, which the `lexer`, `parser`, `compiler`, and
   `interpreter` targets have, makes each run's input in one of three ways, each about as likely: a
   valid program that `generate_program` writes, such a program changed by one to eight edits, or a

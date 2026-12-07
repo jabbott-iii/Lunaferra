@@ -2,10 +2,11 @@
 -- entries and no metatable are false, and every other value is true, a NaN included, unless a
 -- table's `__bool` says otherwise (ADR-0026). `places` tests a value in each place that tests
 -- truth: `if`, `while`, `repeat`, `not`, `and`, `or`, and a conditional expression, and prints what
--- each decided. An empty list, tuple, or set is false too, and one that holds `nil` is true. Lua
--- 5.5 has no counterpart to compare with, so truth.out holds the output written from the language
--- spec's "Truth", which the conformance runner compares with what this script prints. `set` is the
--- base library's (ADR-0055).
+-- each decided. An empty list, tuple, or set is false too, and one that holds `nil` is true. The
+-- `lax` argument of `utf8.len`, `utf8.codepoint`, and `utf8.codes` tests truth by the same rule
+-- (ADR-0064). Lua 5.5 has no counterpart to compare with, so truth.out holds the output written
+-- from the language spec's "Truth", which the conformance runner compares with what this script
+-- prints. `set` is the base library's (ADR-0055).
 
 local function places(name, v)
   local by_if = false
@@ -74,3 +75,18 @@ print(calls.n)
 local count = 0
 count = count or 10
 print(not 0, not "", not 0.0, 0 or "zero", "" and 1, nil or 0, count, 0 and 1, "a" and "b")
+
+-- utf8's `lax` tests truth by the same rule: 0, 0.0, "", and an empty table are false, so a
+-- surrogate, which only `lax` decodes, is invalid with them, and `__bool` decides for a table.
+local surrogate = "\u{D800}"
+print(utf8.len(surrogate, 0, 3, 0))
+print(utf8.len(surrogate, 0, 3, ""))
+print(utf8.len(surrogate, 0, 3, {}))
+print(utf8.len(surrogate, 0, 3, 1), utf8.len(surrogate, 0, 3, "lax"), utf8.len(surrogate, 0, 3, {0}))
+print(pcall(utf8.codepoint, surrogate, 0, 1, 0.0))
+print(utf8.codepoint(surrogate, 0, 1, 0.5))
+local yes = setmetatable({}, {__bool = function(t) return true end})
+local no = setmetatable({1}, {__bool = function(t) return false end})
+print(utf8.len(surrogate, 0, 3, yes), utf8.len(surrogate, 0, 3, no))
+for p, c in utf8.codes(surrogate, yes) do print(p, c) end
+print(pcall(function() for p, c in utf8.codes(surrogate, "") do print(p, c) end end))

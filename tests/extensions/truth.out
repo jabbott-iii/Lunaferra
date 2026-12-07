@@ -31,3 +31,12 @@ table whose __bool is true	true	true	true	false	true	true	true
 counted	false	false	false	true	false	false	false
 8
 true	true	true	zero		0	10	0	b
+nil	0
+nil	0
+nil	0
+1	1	1
+false	invalid UTF-8 code
+55296
+1	nil	0
+0	55296
+false	truth.lua:92: invalid UTF-8 code

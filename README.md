@@ -108,8 +108,16 @@ give each collection Python's methods, such as `xs:append(v)`, `xs:sort()`, `t:c
 `list((1, 2))` and `set([1, 1])` do. `list.sort` keeps equal elements in their order, as Python's
 does, `string.join` joins the strings of a collection, `tostring` writes a collection as
 `[1, "a"]` or `set([2])`, with `...` where a collection holds itself, and `ipairs` walks a list to
-its length, `nil` included. The embedding crate, `lunaferra`, makes a state with the base, string,
-table, `list`, `tuple`, and `set` libraries, runs chunks of source text with the arguments
+its length, `nil` included. The `math` library gives PUC-Rio Lua 5.5.1's results, apart from
+converting no string to a number. Its float functions come from Lunaferra's own math crate, which
+gives the same bits on every target, and its random numbers from PUC-Rio's generator, xoshiro256**
+(a fast generator that isn't meant for cryptography). `math.random(m, n)` stops before `n`, so
+`math.randomseed(42)` followed by `math.random(1, 101)` draws what PUC-Rio's `math.random(1, 100)`
+draws, and the generator's first seed comes from the state's seed. The `utf8` library counts byte
+positions from 0, and `utf8.offset` counts characters from 0, so `utf8.offset(s, 1)` finds the
+second character.
+The embedding crate, `lunaferra`, makes a state with the base, string, table, `list`, `tuple`,
+`set`, `math`, and `utf8` libraries, runs chunks of source text with the arguments
 the host gives them, sends what `print` writes and each warning to closures the host sets, and
 gives the state's log of loop collections. A host holds a script's tables, functions, lists, tuples,
 sets, and threads through handles that keep them alive, with no lifetime, and that return an error
@@ -152,18 +160,18 @@ the compiler, and the interpreter. The compiler's target checks the bytecode of 
 compiles against the rules that the VM's verifier will enforce before it runs code, such as every
 register inside the function's frame and every jump inside its code. It also checks that the VM
 loads exactly the inputs that compile. The interpreter's target runs each input with the base,
-string, table, `list`, `tuple`, and `set` libraries under a memory limit and an instruction limit,
-so that a program that loops forever stops, and reports each input that makes the VM panic, crash,
-or hang, or gives an internal error. Two more targets test the fuzzer itself. The conformance runner
-runs each of the 15 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
-`base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, and `table.lua`, and the
-11 extension scripts through the embedding API, twice, compares what each prints with its twin's
-recorded output or its written output, and compares each conformance script's collection log with
-the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
-continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.7 in the [roadmap](docs/roadmap.md): the `math` and
-`utf8` libraries.
+string, table, `list`, `tuple`, `set`, `math`, and `utf8` libraries under a memory limit and an
+instruction limit, so that a program that loops forever stops, and reports each input that makes
+the VM panic, crash, or hang, or gives an internal error. Two more targets test the fuzzer itself.
+The conformance runner runs each of the 17 conformance scripts, `hello.lua`, `lexer.lua`,
+`syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`,
+`errors.lua`, `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`,
+`table.lua`, `math.lua`, and `utf8.lua`, and the 11 extension scripts through the embedding API,
+twice, compares what each prints with its twin's recorded output or its written output, and compares
+each conformance script's collection log with the one stored for it. Its binary pass runs each
+conformance script through `lunaferra run` too. The continuous integration (CI) workflow runs every
+check on each pull request, and each of its jobs must pass before a merge. The next task is M3.8 in
+the [roadmap](docs/roadmap.md): the `coroutine` library.
 
 ## What is planned
 

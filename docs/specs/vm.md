@@ -33,7 +33,13 @@ the same seed gives the same hashes on every target and with every Rust release,
 `Heap::pivot_bits` gives `table.sort` its random pivots, 32 bits at a time: the low 32 bits of the
 outputs of the same SplitMix64 stream after the first three, which make the key and the bits that
 `#` searches with, so a state with the same seed sorts the same way (ADR-0062: the table library's
-pivots come from the state's seed).
+pivots come from the state's seed). Since M3.7, `Heap::make_seed` gives `math.random` its seeds,
+where PUC-Rio takes them from the time and an address: SipHash-1-3 of the number of seeds it gave
+before, as eight little-endian bytes, under a second key that the heap makes as it makes the hash
+key, but from the seed's bitwise complement. A state with the same seed gives the same seeds, and
+since `math.randomseed()` returns its seed to the script, the seeds come from a key of their own,
+which gives away neither the hash key nor the stream of pivot bits, as one whole output of
+SplitMix64 would (ADR-0064: `math.random`'s seeds come from a keyed hash of the state's seed).
 
 Built in M2.3 as `lunaferra_vm::Heap`, which holds a state's strings and its seed, and
 `lunaferra_vm::Value`, which holds a number, a boolean, `nil`, or a string's handle until later
@@ -1055,7 +1061,9 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `NativeCall::equal` on numbers, strings, collections, and tables with metamethods, inside
   comparisons of lists too, and a comparison that an error stops, which leaves no level behind; and
   `NativeCall::can_push`. A unit test in `crates/vm/src/hash.rs` checks that the pivot bits are
-  SplitMix64's outputs after the third. Unit tests in `crates/vm/src/arena.rs` check the flag of an
+  SplitMix64's outputs after the third. Since M3.7, unit tests in `crates/vm/src/hash.rs` and
+  `crates/vm/src/heap.rs` check that `Heap::make_seed`'s key is the one SplitMix64 makes from the
+  seed's complement, not the hash key, and that each seed is SipHash-1-3 of the count before it. Unit tests in `crates/vm/src/arena.rs` check the flag of an
   object ID beside the collector's field, and those in `crates/vm/src/number.rs` check
   `Value::from_number_text` on each form of numeral. Since M3.3, `crates/vm/tests/natives.rs` checks
   a native function's values: kept between calls, counted at 16 bytes each, released when the

@@ -117,8 +117,17 @@ const fn nearest_float(integer: i64) -> f64 {
 }
 
 /// Returns whether `float` has the value of a 64-bit integer, such as `3.0`.
-fn has_integer_value(float: f64) -> bool {
+pub(crate) fn has_integer_value(float: f64) -> bool {
     float.fract() == 0.0 && (-TWO_TO_63..TWO_TO_63).contains(&float)
+}
+
+/// Returns the number that is argument `n`, as a float, or `default` when it is `nil` or absent, as
+/// `luaL_optnumber` does, with the checks of [`check_number`].
+pub(crate) fn opt_number(call: &mut NativeCall<'_>, n: usize, default: f64) -> Result<f64, Error> {
+    match argument(call, n) {
+        None | Some(Value::Nil) => Ok(default),
+        Some(_) => check_number(call, n),
+    }
 }
 
 /// Returns the integer that is argument `n`, or `default` when it is `nil` or absent, as

@@ -1,13 +1,14 @@
 //! `lunaferra-stdlib` implements Lunaferra's standard libraries: those of Lua 5.5, with positions
 //! that count from 0, and the `list`, `tuple`, and `set` libraries that Lunaferra adds, as the
 //! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
-//! writes, and the `lunaferra` crate, which hosts depend on, puts the base, string, table, `list`,
-//! `tuple`, and `set` libraries in each state.
+//! writes, and on `lunaferra-math` for the math functions, and the `lunaferra` crate, which hosts
+//! depend on, puts the base, string, table, `list`, `tuple`, `set`, `math`, and `utf8` libraries in
+//! each state.
 //!
 //! The base library is built (M2.13), with `format` (M3.4), the string library's functions from
 //! `byte` to `upper` (M3.3), with `format` (M3.4), `pack`, `packsize`, and `unpack` (M3.5), and
-//! `join` (M3.15), the table library (M3.6), and the `list`, `tuple`, and `set` libraries (M3.15);
-//! the other libraries come in M3 of the [roadmap].
+//! `join` (M3.15), the table library (M3.6), the `math` and `utf8` libraries (M3.7), and the
+//! `list`, `tuple`, and `set` libraries (M3.15); the other libraries come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
@@ -29,6 +30,14 @@
 //!   `concat`, `create`, `insert`, `pack`, `unpack`, `remove`, `move`, and `sort`, whose positions
 //!   are PUC-Rio's minus 1, so that a negative one names a negative key, and whose `sort` is
 //!   PUC-Rio's quicksort, with its random pivots drawn from the state's seed (ADR-0062).
+//! - [`open_math`] puts the math library in a [`Vm`](lunaferra_vm::Vm): the table `math`, with
+//!   `abs` through `type`, `pi`, `huge`, `maxinteger`, and `mininteger`, and `random` and
+//!   `randomseed`, which share PUC-Rio's xoshiro256** generator, first seeded from the state's seed
+//!   (ADR-0064). `math.random(m, n)` draws from m to n − 1, as PUC-Rio's `math.random(m, n - 1)`
+//!   draws.
+//! - [`open_utf8`] puts the `utf8` library in a [`Vm`](lunaferra_vm::Vm): the table `utf8`, with
+//!   `offset`, `codepoint`, `char`, `len`, `codes`, and `charpattern`, whose byte positions count
+//!   from 0, and whose `offset` counts characters from 0 (ADR-0064).
 //! - [`open_list`], [`open_tuple`], and [`open_set`] put the `list`, `tuple`, and `set` libraries
 //!   in a [`Vm`](lunaferra_vm::Vm): each a table of Python's methods for its type, which builds a
 //!   collection when called, as `list((1, 2))` does, and a metatable shared by every value of the
@@ -81,6 +90,11 @@
 //! - Each function of the `list`, `tuple`, and `set` libraries counts a work unit for each element
 //!   it reads, writes, or compares, and `string.join` one for each byte it makes, and a missing
 //!   value's error, such as `list.remove(x): x not in list`, doesn't write the value (ADR-0063).
+//! - Each `utf8` function counts a work unit for each byte it reads or makes, and `math.min` and
+//!   `math.max` one for each argument after the first (ADR-0064).
+//! - A state with a fixed seed draws the same `math.random` numbers on every run and every target,
+//!   and the math functions that IEEE 754 doesn't define exactly give the same bits on every
+//!   target (ADR-0027).
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
@@ -90,17 +104,21 @@ mod base;
 mod collection;
 mod format;
 mod list;
+mod math;
 mod pack;
 mod pattern;
 mod sequence;
 mod set;
 mod string;
 mod table;
+mod utf8;
 
 pub use arguments::argument_error;
 pub use base::open_base;
 pub use list::open_list;
+pub use math::open_math;
 pub use sequence::open_tuple;
 pub use set::open_set;
 pub use string::open_string;
 pub use table::open_table;
+pub use utf8::open_utf8;

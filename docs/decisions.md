@@ -3889,3 +3889,85 @@ it is `Proposed`, and no code may depend on it.
     value, but `ipairs([1, nil, 3])` gives one element of three.
 - **Revisit when:** a host needs `type(set) == "function"`, a script needs `list.sort` to take a
   comparator of two arguments, or a user asks for the value in a missing value's error.
+
+## ADR-0064 — Seed `math.random` from a keyed hash of the state's seed, count `utf8.offset`'s characters from 0, and count a work unit for each byte the `utf8` functions touch
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+- **Context:**
+  - M3.7 (stdlib: `math` and `utf8`) builds §6.7 and §6.5 of the Lua 5.5 manual. The standard
+    library spec says that `math.random` uses xoshiro256** seeded as PUC-Rio seeds it, and that
+    `math.randomseed()` with no argument takes its seed from `RandomState`, or from the host's
+    seed. It doesn't say where the generator's first seed comes from when a state opens the
+    library.
+  - PUC-Rio Lua 5.5.1 seeds the generator when it opens the library, and on `math.randomseed()`
+    without arguments, from `luaL_makeseed`, which mixes the time and an address, and `randomseed`
+    returns the two integers it seeded with. A Lunaferra state's seed comes from the standard
+    library's `RandomState` by default, or from `Options::hash_seed`, which a host sets so that runs
+    repeat exactly. The state's SipHash-1-3 key and `table.sort`'s pivot bits are outputs of a
+    SplitMix64 stream started from that seed (ADR-0043: strings hash with SipHash-1-3; ADR-0062:
+    `sort`'s pivots come from the seed). One whole output of SplitMix64 gives away the state of its
+    stream, so a seed that `randomseed` returned from that stream would give away the hash key, with
+    which a script could choose keys that collide.
+  - The spec's table of positions says that `utf8.offset(s, n, i)` gives the start and the end of
+    character n, counting from byte i, with n = 0 the character that holds byte i. PUC-Rio's n
+    counts from 1: `utf8.offset(s, 1)` is the first character, and `utf8.offset(s, -1)` the last.
+  - The string functions count a work unit for each byte they make or compare (ADR-0060), and the
+    table functions one for each element they touch (ADR-0062). A `utf8` function reads a string
+    from one end to the other, and `math.min` and `math.max` compare every argument, through `__lt`
+    when one has it.
+  - On 2026-12-06 the agent asked the owner four questions: one for each point above, and whether
+    to accept the four smaller rules below.
+- **Decision** (the owner chose the agent's recommendation for each of the four questions on
+  2026-12-06):
+  - **`math.random` takes its seeds from a keyed hash of the state's seed.** `Heap::make_seed`
+    gives SipHash-1-3 of a count of the seeds it has given before, under a second key, which it
+    makes as the hash key is made but from the seed's bitwise complement. The library seeds its
+    generator with one when it opens, as PUC-Rio's `luaopen_math` does with `luaL_makeseed`, and
+    `math.randomseed()` with no argument takes one as its first seed and the generator's next
+    output as its second, as PUC-Rio's does. A state whose seed comes from `RandomState` gets a new
+    sequence on each run, a state with a fixed seed gets the same one, and a seed that `randomseed`
+    returns says nothing of the hash key.
+  - **`utf8.offset` counts characters from 0.** `utf8.offset(s, 0, i)` gives the character that
+    holds byte i; with n > 0, the nth character after it, which PUC-Rio's n + 1 names; and with a
+    negative n, the character n back from byte i, as in PUC-Rio. So `utf8.offset(s, 1)` gives the
+    second character and `utf8.offset(s, -1)` the last, as Python's `s[1]` and `s[-1]` do. It
+    returns the position of the character's first byte and the position after its last, so
+    `s:sub(utf8.offset(s, n))` is the character.
+  - **The `utf8` functions count a work unit for each byte.** Each counts one for each byte it
+    reads or makes, and `math.min` and `math.max` one for each argument after the first, each of
+    which they compare. The other `math` functions do a fixed amount of work and count none.
+  - **The smaller rules:**
+    - The `lax` argument of `utf8.len`, `utf8.codepoint`, and `utf8.codes` is tested by Python's
+      truth, as `string.find`'s `plain` is (ADR-0025: Python's truth), so `0` and `""` are false.
+    - `math.tointeger("8")` returns `fail`, as for any other value that isn't a number, where
+      PUC-Rio converts the string (ADR-0023: no conversion between strings and numbers);
+      `math.tointeger(3.0)` returns 3, as ADR-0024 says.
+    - `utf8.codepoint(s, i)`'s j is the position after i once i is placed, as PUC-Rio's `pose`
+      defaults to its `posi`, so `utf8.codepoint(s, -1)` reads the last byte.
+    - `math.ldexp(x, e)` takes the low 32 bits of `e` as a C `int`, as PUC-Rio's cast does on
+      x86-64 Linux, so `math.ldexp(1, 4294967297)` is 2.0.
+- **Consequences:**
+  - Good: a host that fixes the seed replays a script's `math.random` calls exactly, those before
+    any `randomseed` included, and a script whose state has a random seed can't predict them.
+  - Good: `math.randomseed(42)` gives PUC-Rio's sequence, each integer moved by the ranges that
+    start at 0 and stop before their end.
+  - Good: `utf8.offset`'s n names a character as an index from 0, as every other position does.
+  - Bad: Lua code that calls `utf8.offset(s, n)` with n > 0 must pass n − 1 when it is ported.
+  - Bad: `math.tointeger` of a numeric string gives `fail` where PUC-Rio gives an integer.
+  - Follow-up: M3.7 builds `Heap::make_seed` and the two libraries, and records each rule in the
+    standard library spec; M3.16 brings the host's seed, which `make_seed` then draws from with no
+    change of its own.
+- **Alternatives considered:**
+  - For the seed, new bits from `RandomState` each time the library opens and each time
+    `randomseed()` runs: closer to PUC-Rio's clock, but a host that fixes the seed couldn't replay a
+    script that never seeds the generator, and tests couldn't fix its sequence. Drawing from the
+    SplitMix64 stream of `table.sort`'s pivots: rejected, because `randomseed()` returns its seed,
+    which would give away that stream and the hash key.
+  - For `utf8.offset`, PUC-Rio's n, with only the byte positions moved: Lua code ports unchanged,
+    but `utf8.offset(s, 1)` would name the first character while every other index 1 names the
+    second.
+  - For the work units, one for each character: fewer units for text outside ASCII, but the units a
+    malformed string costs would depend on where decoding stops.
+- **Revisit when:** a host needs `math.random` to differ between runs under a fixed seed, or users
+  porting Lua code report `utf8.offset`'s n as a common mistake.

@@ -87,6 +87,14 @@ pub(crate) const fn pivot_state(seed: u64) -> u64 {
     state
 }
 
+/// Returns the key under which a heap hashes the seeds it makes for `math.random`'s generator: the
+/// key [`Key::from_seed`] makes from the bitwise complement of `seed`. It is a key apart from the
+/// hash key, so the seeds it gives, which `math.randomseed` returns to a script, tell the script
+/// nothing of the hash key (ADR-0064: `math.random`'s seeds come from a keyed hash).
+pub(crate) const fn seed_key(seed: u64) -> Key {
+    Key::from_seed(!seed)
+}
+
 /// Returns the low 32 bits of the next output of the SplitMix64 `state`, which it advances: the
 /// bits that PUC-Rio Lua 5.5.1's `sort` takes from `luaL_makeseed` to randomize its pivots.
 #[expect(
@@ -299,6 +307,19 @@ mod tests {
                 let low = u32::from_le_bytes([next[0], next[1], next[2], next[3]]);
                 assert_eq!(pivot_bits(&mut state), low);
             }
+        }
+    }
+
+    #[test]
+    fn the_seed_key_is_the_key_of_the_seeds_complement_and_not_the_hash_key() {
+        for seed in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let mut reference = SplitMix64::new(!seed);
+            let expected = Key {
+                k0: reference.next_u64(),
+                k1: reference.next_u64(),
+            };
+            assert_eq!(seed_key(seed), expected);
+            assert_ne!(seed_key(seed), Key::from_seed(seed));
         }
     }
 

@@ -11,8 +11,9 @@ word for word, except for the intended differences in [`memory.md`](memory.md) (
 and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), and object IDs
 where PUC-Rio prints addresses ([Object IDs in output](#object-ids-in-output)). Every function that
 can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 to
-M3.5 the string library apart from `dump` and `join`, M3.6 the table library, and M3.15 the `list`,
-`tuple`, and `set` libraries and `string.join`, and the rest lands in M3.
+M3.5 the string library apart from `dump` and `join`, M3.6 the table library, M3.7 the `math` and
+`utf8` libraries, and M3.15 the `list`, `tuple`, and `set` libraries and `string.join`, and the rest
+lands in M3.
 
 ## Why port behavior and never code
 
@@ -86,9 +87,9 @@ either end is cut to fit, as in Lua and Python
 | `table.concat(t, sep, i, j)` and `table.unpack(t, i, j)` | Elements i to j − 1 | i is 0, j is `#t` |
 | `table.move(a1, f, e, t, a2)` | Copies `a1[f]` to `a1[e - 1]` into `a2` from `a2[t]` on | `a2` is `a1` |
 | `table.pack(...)` | Stores the arguments at 0 to n − 1, and n in the field `n` | |
-| `utf8.codepoint(s, i, j)` and `utf8.len(s, i, j)` | Characters that start in bytes i to j − 1 | i is 0; j is i + 1 for `codepoint` and `#s` for `len` |
-| `utf8.offset(s, n, i)` | The start and the end of character n, counting from byte i; n = 0 is the character that contains byte i, and a negative n counts back | i is 0 when n ≥ 0, and `#s` otherwise |
-| `utf8.codes(s)` | Gives each character's 0-based byte position and its code point | |
+| `utf8.codepoint(s, i, j)` and `utf8.len(s, i, j)` | Characters that start in bytes i to j − 1; `len`'s `fail` comes with the 0-based position of the first byte that starts no character | i is 0; j is the byte after i for `codepoint`, once a negative i is counted from the end, so `utf8.codepoint(s, -1)` reads the last byte, and `#s` for `len` |
+| `utf8.offset(s, n, i)` | Character n, counting from the one that contains byte i: 0 is that character, 1 the next, and -1 the one before (ADR-0064); it returns the position of the character's first byte and the position after its last, so `s:sub(utf8.offset(s, n))` is the character | i is 0 when n ≥ 0, and `#s` otherwise |
+| `utf8.codes(s)` | Gives each character's 0-based byte position and its code point; it returns its iteration function, `s`, and -1, the position before the first | |
 | `math.random(m, n)` | An integer from m to n − 1; `math.random(n)` is from 0 to n − 1, and `math.random(0)` an integer whose bits are all random (ADR-0024) | |
 | `debug.getlocal`, `setlocal`, `getupvalue`, `setupvalue`, `upvalueid`, and `upvaluejoin` | Locals and upvalues from 0; a negative number names a vararg, with -1 the first (ADR-0024) | |
 
@@ -108,9 +109,9 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 | `coroutine` | Every function in §6.2, including `close` and `isyieldable` |
 | `package` | `require`, which exists in every state and finds the host's modules first (ADR-0036: modules a host adds for `require`), and, in a package, resolves each name in that package's namespaces (ADR-0038, proposed: packages and modules; [`package.md`](package.md#names-in-require)), `package.loaded`, `package.preload`, `package.path`, `package.searchpath`, and a Lua searcher that reads files through the host's loader; `package.loadlib` returns `nil` and an error message, and `package.cpath` has no searcher (ADR-0017) |
 | `string` | Patterns per §6.4.1, `format` with every conversion PUC-Rio supports, `pack`, `packsize`, and `unpack` with every format option, `dump` in Lunaferra's chunk format, and `join` (ADR-0026) |
-| `utf8` | Every function, with Lua 5.5's `lax` argument and the end position from `utf8.offset` |
+| `utf8` | Every function, with Lua 5.5's `lax` argument, tested by Python's truth, and the end position from `utf8.offset` |
 | `table` | `create`, `concat`, `insert`, `move`, `pack`, `remove`, `sort`, and `unpack`; `sort` uses PUC-Rio's algorithm, so equal elements end up in the same order and `invalid order function for sorting` is raised in the same cases |
-| `math` | Every function IEEE 754 doesn't define exactly comes from `lunaferra-math`, with the same bits on every target (ADR-0027: six platforms, the same results everywhere); `math.random` uses xoshiro256**, seeded as PUC-Rio seeds it, so `math.randomseed(42)` gives the same sequence; `math.randomseed()` with no argument takes its seed from `RandomState`, or from the host's seed where the standard library has no source of randomness |
+| `math` | Every function IEEE 754 doesn't define exactly comes from `lunaferra-math`, with the same bits on every target (ADR-0027: six platforms, the same results everywhere); `math.random` uses xoshiro256**, seeded as PUC-Rio seeds it, so `math.randomseed(42)` gives the same sequence; the generator's first seed, and the seed that `math.randomseed()` takes without an argument, come from `Heap::make_seed`, a keyed hash of the state's seed (ADR-0064: seeds from the state's seed, `utf8.offset` from 0, and a work unit for each byte) |
 | `io` | File handles as userdata with `__close` and `__gc`, shown by their IDs; opened only under the file access policy |
 | `os` | Time functions always, from the host's clock where the standard library has none, as on the web ([`lunaferra.md`](lunaferra.md)); the rest only when granted; `os.exit` returns an exit error to the host |
 | `debug` | Every function in §6.10, working on Lunaferra's frames, locals, and upvalues; `upvalueid` returns an integer ID |
@@ -235,6 +236,84 @@ work units for each element, and lengths that must be integers):
   it makes, and `create` one for each slot of its array part and each node of its hash part, which
   holds the next power of two of `nrec`, before it starts the work wherever it knows the work's
   size first. `sort` counts each read and write as it makes it.
+
+Built in M3.7 as `lunaferra_stdlib::open_math`, which puts the math library in a state, with `abs`
+through `type` in PUC-Rio's order, then `pi`, `huge`, `maxinteger`, `mininteger`, `random`, and
+`randomseed`, in the table `math`, which it sets in the table of globals and in the registry's
+`_LOADED`, as PUC-Rio's `luaopen_math` does. Each function is a port of PUC-Rio Lua 5.5.1's
+`lmathlib.c`. The code settled what the design left open (ADR-0064):
+
+- `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, and `log` come from `lunaferra-math`
+  ([`math.md`](math.md)). `sqrt`, `floor`, `ceil`, `fmod`, `modf`, `frexp`, `ldexp`, `deg`, and
+  `rad` are exact operations of IEEE 754, or a single multiplication, which the module computes
+  itself: `ldexp` multiplies by powers of two as musl's `scalbn` does, so a result among the
+  subnormal numbers rounds once, and `frexp` gives a zero, an infinity, or a NaN with an exponent of
+  0, as glibc's does.
+- `abs`, `floor`, `ceil`, `fmod`, `modf`, and `tointeger` keep an integer an integer, and `floor`,
+  `ceil`, and `modf` give an integer for a float result that one holds, as PUC-Rio's `pushnumint`
+  does, so `math.floor(2.5)` is 2 and `math.floor(1e300)` is the float `1e+300`.
+- `fmod` of two integers raises the argument error `zero` for a divisor of 0, and gives 0 for -1,
+  so `math.fmod(math.mininteger, -1)` doesn't overflow, as in PUC-Rio.
+- `tointeger` returns `fail` for a string, a numeric one included, as for any value that isn't a
+  number, where PUC-Rio converts the string.
+- `ldexp(x, e)` takes the low 32 bits of `e` as a C `int`, as PUC-Rio's cast does on x86-64 Linux,
+  so `math.ldexp(1, 4294967297)` is 2.0.
+- `min` and `max` compare with `<` through `NativeCall::less_than`, which calls `__lt` by a plain
+  call, so they take strings and values with `__lt` as PUC-Rio's `lua_compare` does, and raise
+  what `<` raises, such as `attempt to compare number with table`. They count a work unit for each
+  argument after the first; the other functions do a fixed amount of work and count none.
+- `random` and `randomseed` share one xoshiro256** generator, which `Generator::seeded` seeds as
+  PUC-Rio's `setseed` does: the words n1, 255, n2, and 0, then 16 outputs dropped. `random` draws
+  before it checks its arguments, so a call that raises an error still advances the generator, as
+  in PUC-Rio, and projects a draw onto a range by keeping the low bits of the least number of the
+  form 2^k − 1 that holds the range and drawing again while they fall past it, as PUC-Rio's
+  `project` does. So `math.random(m, n)` draws what PUC-Rio's `math.random(m, n - 1)` draws, and
+  `math.randomseed(42)` gives PUC-Rio's sequence. A range with no integer raises
+  `interval is empty`, and more than two arguments `wrong number of arguments`.
+- The generator's first seeds are `Heap::make_seed()` and 0, and `math.randomseed()` without an
+  argument takes `Heap::make_seed()` and the generator's next output, and returns both, as
+  PUC-Rio's takes `luaL_makeseed` and its next output. `Heap::make_seed` hashes a count of the
+  seeds it gave before with SipHash-1-3, under a key made from the bitwise complement of the
+  state's seed, so a state with a fixed seed draws the same numbers on every run, and a seed that
+  `randomseed` returns gives away neither the hash key nor `table.sort`'s pivots
+  ([`vm.md`](vm.md)).
+
+Built in M3.7 as `lunaferra_stdlib::open_utf8`, which puts the `utf8` library in a state, with
+`offset`, `codepoint`, `char`, `len`, `codes`, and `charpattern`, in the table `utf8`, which it sets
+in the table of globals and in the registry's `_LOADED`, as PUC-Rio's `luaopen_utf8` does. Each
+function is a port of PUC-Rio Lua 5.5.1's `lutf8lib.c`. The code settled what the design left open
+(ADR-0064):
+
+- Without `lax`, `len`, `codepoint`, and `codes` decode code points up to U+10FFFF, surrogates
+  excepted; with it, any up to 2^31 − 1, in up to six bytes. Either way an encoding longer than its
+  code point needs, a byte from 0x80 to 0xBF or from 0xFE up where a character starts, and too few
+  continuation bytes encode none. `lax` is tested by Python's truth
+  ([`language.md`](language.md#truth-adr-0025)), so `0` and `""` decode strictly, and `codes` reads
+  it before its string, as PUC-Rio does.
+- `char` encodes each code point from 0 to 2^31 − 1 as PUC-Rio's `luaO_utf8esc` does, and raises
+  `value out of range` for any other integer.
+- `codepoint` raises `out of bounds` for an i before the start or a j past the end, returns nothing
+  for an empty range, raises `stack overflow (string slice too long)` for a range of more bytes
+  than the stack has room for values, as PUC-Rio's `luaL_checkstack` does, and raises
+  `invalid UTF-8 code` for a byte sequence that encodes no code point.
+- `offset` raises `position out of bounds` for an i outside the string, and
+  `initial position is a continuation byte` for an i in the middle of a character with an n other
+  than 0, or where the character it reaches starts with a continuation byte. It returns `fail`
+  when the string ends before character n. The place just past the last character counts as one
+  more character, which `offset` gives as `#s` and `#s + 1`, where PUC-Rio gives `#s + 1` twice.
+- `codes` returns the same iteration function on every call, one for strict decoding and one for
+  `lax`, which its native function keeps, as PUC-Rio returns the same C function. The iteration
+  function starts from the byte after its control value, skips continuation bytes, and raises
+  `invalid UTF-8 code` at a byte sequence that encodes no code point or is followed by a
+  continuation byte. A control value that isn't an integer stands for -1, the first, as PUC-Rio's
+  `lua_tointeger` reads a value it can't convert as 0, its first; a float is no integer, even one
+  with an integer value (ADR-0024).
+- Each function counts a work unit for each byte it reads or makes: `len` and `codepoint` one for
+  each byte of their range, before they read it; `offset` one for each byte it moves its position
+  over; the iteration function one for each byte from its position to the end of the character it
+  returns; and `char` one for each byte it makes, before it makes them, with room for them under the
+  memory limit. A scan that can't know its length first stops after the units left, so a long run
+  of continuation bytes stops at the instruction limit.
 
 ## Lists, tuples, and sets
 
@@ -569,7 +648,16 @@ The `#` keeps an ID from reading as a number or as an address.
   numeric string or a float where PUC-Rio would convert it; and `crates/stdlib/tests/table.rs`,
   which checks a userdata that stands in for a table, a length that isn't an integer, an error in a
   metamethod partway through each function, an order function that yields, and the count of
-  results that fits on the stack.
+  results that fits on the stack. Built in M3.7 for the `math` and `utf8` libraries as
+  `tests/conformance/math.lua`, which prints each float with `%.12g` so a last-bit difference from
+  the C library doesn't show, and `tests/conformance/utf8.lua`, each with every function, its edges,
+  and each error; `tests/extensions/positions.lua`, which prints the `utf8` functions' positions,
+  `utf8.offset`'s characters from 0, and `math.random`'s ranges; `tests/extensions/truth.lua`, which
+  prints `lax` tested by Python's truth; and `crates/stdlib/tests/math.rs` and
+  `crates/stdlib/tests/utf8.rs`, which check `math.random`'s seeds from the state's seed and from
+  `randomseed`, a draw before a failing call's error, `min` and `max` through `__lt`, the count of
+  `utf8.codepoint`'s results that fits on the stack, a `lax` whose `__bool` raises an error, and
+  the control value of `codes`'s iteration function.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
@@ -584,7 +672,10 @@ The `#` keeps an ID from reading as a number or as an address.
   `crates/stdlib/tests/collections.rs` checks the units each function of the `list`, `tuple`, and
   `set` libraries and `string.join` counts, by bisection, and that `sort` and `join` stop at the
   memory limit before their work, and `crates/vm/tests/library.rs` checks the units and room that
-  the text of a collection takes.
+  the text of a collection takes. Since M3.7, `crates/stdlib/tests/math.rs` checks that `min` and
+  `max` count a unit for each argument after the first and the other math functions none, and
+  `crates/stdlib/tests/utf8.rs` the units each `utf8` function counts, a long run of continuation
+  bytes among them, by bisection.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal
@@ -601,7 +692,9 @@ The `#` keeps an ID from reading as a number or as an address.
   library, `no_string_function_converts_a_number_or_a_numeric_string` in
   `crates/stdlib/tests/string.rs` for the string library, and
   `no_table_function_converts_a_number_or_a_numeric_string` in `crates/stdlib/tests/table.rs` for
-  the table library.
+  the table library, and `no_math_function_converts_a_numeric_string` in
+  `crates/stdlib/tests/math.rs` and `no_utf8_function_converts_a_number_or_a_numeric_string` in
+  `crates/stdlib/tests/utf8.rs` for the `math` and `utf8` libraries.
 - Invariant 7: `tests/extensions/format.lua` formats numbers and strings with each part of the
   mini-language, against output written from Python's documentation of it. Built in M3.4: Python
   3.12 printed the same lines for the script's first part, its f-strings down to NaN, on

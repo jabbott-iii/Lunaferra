@@ -2842,11 +2842,48 @@ scripts within limits, and gets every standard library it grants.
     - `tostring` of a list that holds itself writes `...` at the repeat and stops.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.7 — stdlib: `math` and `utf8`**
+- [x] **M3.7 — stdlib: `math` and `utf8`**
   - Note: 2026-11-24, the owner's choice (ADR-0027): the math functions come from `lunaferra-math`.
   - Note (from M2.19): `math.log(x, base)` is `lunaferra_math::log_base(x, base)`, which already
     gives `log2` for base 2 and `log10` for base 10, as Lua 5.5 does, and `math.atan(y, x)` is
     `atan2(y, x)`, with `x` 1 when it is left out.
+  - Note: built in `crates/stdlib/src/math.rs`, a port of PUC-Rio Lua 5.5.1's `lmathlib.c` with its
+    xoshiro256** generator, and `crates/stdlib/src/utf8.rs`, a port of `lutf8lib.c`. `Lua::new`
+    opens both after the `set` library. On 2026-12-06 the owner chose four answers, recorded in
+    ADR-0064: the generator's seeds come from `Heap::make_seed`, SipHash-1-3 of a count under a
+    second key made from the state's seed, so a fixed seed replays `math.random` and a seed that
+    `randomseed` returns says nothing of the hash key; `utf8.offset` counts characters from 0, so
+    `utf8.offset(s, 1)` names the second; the `utf8` functions count a work unit for each byte they
+    read or make, and `math.min` and `math.max` one for each argument after the first; and four
+    smaller rules: `lax` by Python's truth, `math.tointeger("8")` gives `fail`, `codepoint`'s j
+    defaults to the position after i, and `ldexp` keeps the low 32 bits of its exponent.
+  - Note: `math.lua` writes 108 lines and `utf8.lua` 110, recorded from PUC-Rio Lua 5.5.1 for
+    their twins. `math.lua` prints each float with `%.12g` through its `num` helper, and its seeded
+    loop prints the ten numbers of `math.random(1, 101)` that the twin's `math.random(1, 100)`
+    prints. Their stored logs are two collections and one. The two libraries add 5,588 bytes to
+    every state, so each stored log was recorded again, with `LUNAFERRA_RECORD_LOGS=1` set for the
+    conformance runner: each baseline rose by 5,588 bytes and each table slot in `gc.log` by two; in
+    `base.log`, `errors.log`, `pack.log`, `patterns.log`, and `table.log` a collection runs at
+    another instruction, and `tostring.log` has one fewer, with nothing else changed. The two
+    runners that count the scripts, in `crates/lunaferra/tests/conformance.rs` and
+    `crates/cli/tests/run.rs`, now expect 17.
+  - Note: `crates/stdlib/tests/math.rs` and `crates/stdlib/tests/utf8.rs` check invariants 1, 2, and
+    6 of [`specs/stdlib.md`](specs/stdlib.md#invariants) for the two libraries: no numeric string
+    and no float stands in for a number or an integer, the generator's first seed and
+    `randomseed()`'s seeds come from `Heap::make_seed`, `random` draws before it checks its
+    arguments, each function's work units, `codepoint`'s stack limit, and a `lax` whose `__bool`
+    raises an error. `tests/extensions/positions.lua` adds the `utf8` positions and `math.random`'s
+    ranges, and `tests/extensions/truth.lua` adds `lax`.
+  - Note: the `interpreter` fuzz target opens the two libraries after the other six. A new state
+    with the eight takes 22,759 bytes of the target's 1 MiB limit, so every source of up to 5,828
+    bytes can be read, and all but three of the programs `generate_program` writes from seeds 0 to
+    199,999 still fit. `fuzz/corpus/interpreter/math.lua` and `utf8.lua` call each function and
+    raise each of its errors, and run to their end in both calls: `math.lua` with 3,301 and 3,309
+    instructions and work units of the 10,000 allowed, and `utf8.lua` with 5,741 and 5,754. The test
+    `opens_the_eight_libraries_in_22759_bytes` fails without `open_math` and `open_utf8`.
+    `cargo xtask fuzz interpreter --seed 0 --seconds 60`, as CI runs it, ran 45,000 inputs with no
+    failed run, in a debug build on an Intel Core i7-11800H with another project's build loading
+    the machine.
   - Depends: M2.13, M2.19
   - Do:
     - Build §6.7 on `lunaferra-math`, with xoshiro256** seeded as PUC-Rio seeds it, and §6.5 with Lua
@@ -2922,6 +2959,9 @@ scripts within limits, and gets every standard library it grants.
 - [ ] **M3.16 — lunaferra: a clock and a hash seed from the host**
   - Note: added on 2026-11-24, when the owner chose the web as a platform (ADR-0027). It is listed
     where it is to be done, before M3.9, whose time functions use it.
+  - Note (from M3.7): `math.random`'s seeds come from `Heap::make_seed`, which draws from the
+    state's seed, so they follow the host's seed once this task passes it, with no change of their
+    own (ADR-0064: seeds from a keyed hash of the state's seed).
   - Depends: M3.1
   - Do:
     - Add `Options::clock`, and use it and `Options::hash_seed` where the standard library has no

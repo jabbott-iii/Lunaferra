@@ -175,6 +175,10 @@ pub struct Heap {
     pub(crate) border: u32,
     /// The SplitMix64 state from which [`Heap::pivot_bits`] draws `table.sort`'s random pivots.
     pivots: u64,
+    /// The key under which [`Heap::make_seed`] hashes its count, a key apart from the hash key.
+    seed_key: Key,
+    /// The number of seeds [`Heap::make_seed`] has made.
+    seeds_made: u64,
     /// The name of each metamethod event, such as `__index`, a counted reference made the first
     /// time a lookup needs it.
     pub(crate) events: [Option<Handle>; EVENTS],
@@ -283,6 +287,8 @@ impl Heap {
             key: Key::from_seed(seed),
             border: hash::border_bits(seed),
             pivots: hash::pivot_state(seed),
+            seed_key: hash::seed_key(seed),
+            seeds_made: 0,
             events: [None; EVENTS],
             type_metatables: [None; SHARED_METATABLES],
             marks: Vec::new(),
@@ -325,6 +331,30 @@ impl Heap {
     /// ```
     pub const fn pivot_bits(&mut self) -> u32 {
         hash::pivot_bits(&mut self.pivots)
+    }
+
+    /// Returns a new seed for `math.random`'s generator, where PUC-Rio Lua 5.5.1 takes one from
+    /// `luaL_makeseed`, the time and an address: SipHash-1-3 of the number of seeds made before,
+    /// as eight little-endian bytes, under a key that the heap makes from its seed as it makes the
+    /// hash key, but from the seed's bitwise complement (ADR-0064: `math.random`'s seeds come from
+    /// a keyed hash). Heaps with the same seed give the same seeds in the same order on every
+    /// target, and a seed tells a script nothing of the hash key or of the next seed.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::Heap;
+    ///
+    /// let (mut a, mut b) = (Heap::with_seed(7), Heap::with_seed(7));
+    /// let first = a.make_seed();
+    /// assert_eq!(b.make_seed(), first);
+    /// assert_ne!(a.make_seed(), first);
+    /// assert_ne!(Heap::with_seed(8).make_seed(), first);
+    /// ```
+    pub fn make_seed(&mut self) -> u64 {
+        let seed = self.seed_key.hash(&self.seeds_made.to_le_bytes());
+        self.seeds_made = self.seeds_made.wrapping_add(1);
+        seed
     }
 
     /// Returns the bytes the heap counts, by the fixed charges of the memory spec.
@@ -1330,6 +1360,15 @@ impl Arenas for Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_seed_is_siphash_of_the_count_before_it_under_the_seed_key() {
+        let mut heap = Heap::with_seed(42);
+        let key = hash::seed_key(42);
+        for count in 0_u64..3 {
+            assert_eq!(heap.make_seed(), key.hash(&count.to_le_bytes()));
+        }
+    }
 
     #[test]
     fn a_value_that_names_no_object_is_always_live() {

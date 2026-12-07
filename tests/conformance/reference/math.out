@@ -1,0 +1,108 @@
+3.14159265359	inf	-inf	9223372036854775807	-9223372036854775808
+integer	float	float	nil	nil	nil
+false	bad argument #1 to 'math.type' (value expected)
+3	3	0	-9223372036854775808	9223372036854775807
+2.5	0.0	inf
+false	bad argument #1 to 'math.abs' (number expected, got no value)
+2	-3	7	0	0
+3	-2	7	0	0
+9.22337203685e+18	-9223372036854775808	1e+300
+-9.22337203685e+18	inf	-inf
+nan
+false	bad argument #1 to 'math.floor' (number expected, got table)
+false	bad argument #1 to 'math.ceil' (number expected, got no value)
+1	-1	1	-1	0
+0	0	5
+1.5	-1.5	2.0	nan	1.0
+nan	-0.0	1.25
+false	bad argument #2 to 'math.fmod' (zero)
+false	bad argument #2 to 'math.fmod' (number expected, got no value)
+false	bad argument #1 to 'math.fmod' (number expected, got nil)
+3	0.7
+-3	-0.7
+5	0.0
+0	-0.5
+inf	0.0
+-inf	0.0
+1e+300	0.0
+nan	nan
+false	bad argument #1 to 'math.modf' (number expected, got no value)
+3	3	0	nil
+nil	-9223372036854775808
+nil	nil	nil
+false	bad argument #1 to 'math.tointeger' (value expected)
+true	false	false	true	false
+true	true
+false	bad argument #2 to 'math.ult' (number expected, got no value)
+false	bad argument #2 to 'math.ult' (number has no integer representation)
+2.0	1.41421356237	-0.0	inf	nan
+0.0	0.841470984808	-0.479425538604	1.22464679915e-16	-0.852200849767
+1.0	0.540302305868	-1.0	-0.9899924966	nan
+0.0	1.55740772465	-14.1014199472	1.0
+0.0	0.523598775598	1.57079632679	-1.57079632679	nan
+0.0	1.0471975512	1.57079632679	3.14159265359	nan
+0.0	0.785398163397	-0.785398163397	1.57079632679	-1.57079632679
+2.35619449019	-2.35619449019	3.14159265359	-3.14159265359	1.57079632679
+0.0	-0.0	0.785398163397	0.643501108793
+1.0	2.71828182846	0.367879441171	inf	0.0
+0.0	2.0	-inf	nan	inf
+3.0	10.0	2.0	3.0	3.0
+0.69314718056	-1.0	1.0	nan	-1.0
+180.0	57.2957795131	-28.6478897565	3.14159265359	0.0174532925199	-1.57079632679
+false	bad argument #1 to 'math.sin' (number expected, got no value)
+false	bad argument #2 to 'math.log' (number expected, got table)
+false	bad argument #2 to 'math.atan' (number expected, got boolean)
+0.5	4
+-0.75	0
+0.5	1
+0.0	0
+-0.0	0
+inf	0
+0.5	-1073
+1.0	1024
+8.0	4.94065645841e-324	8.98846567431e+307	inf	-12.0
+0.0	9.88131291682e-324	0.0	9.88131291682e-324
+8.98846567431e+307	inf	0.0	0.0
+2.0	1.0	-0.0
+false	bad argument #1 to 'math.frexp' (number expected, got no value)
+false	bad argument #2 to 'math.ldexp' (number expected, got no value)
+false	bad argument #2 to 'math.ldexp' (number has no integer representation)
+3	3	2	2.0	2.5
+1	1	2	2.0	-2.5
+7	7.5	-9223372036854775808	9223372036854775807
+b	a
+true	true	true
+false	bad argument #1 to 'math.max' (value expected)
+false	bad argument #1 to 'math.min' (value expected)
+false	attempt to compare number with table
+false	attempt to compare string with number
+false	attempt to compare two table values
+42	0
+50
+76
+86
+54
+64
+7
+25
+3
+24
+24
+1351074849451138816	0	2	0.931689305977
+0	5	-4048306103081716727
+3672190198671438312	-9223372036854775808
+-1	7
+6336208947141810292	0.755312250565	270705
+0	0
+4554719557422691265	4331835599999590920
+7	0
+false	bad argument #1 to 'math.random' (interval is empty)
+false	wrong number of arguments
+false	bad argument #1 to 'math.random' (number has no integer representation)
+false	bad argument #1 to 'math.random' (interval is empty)
+false	bad argument #1 to 'math.random' (number expected, got nil)
+-7384142652034340835
+false	bad argument #1 to 'math.randomseed' (number has no integer representation)
+false	bad argument #1 to 'math.randomseed' (number expected, got nil)
+false	bad argument #2 to 'math.randomseed' (number expected, got table)
+integer	integer	2

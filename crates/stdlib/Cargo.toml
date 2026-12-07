@@ -8,6 +8,7 @@ repository.workspace = true
 description = "The standard libraries of Lunaferra: Lua 5.5's, with positions that start at 0."
 
 [dependencies]
+lunaferra-math.workspace = true
 lunaferra-vm.workspace = true
 
 [lints]

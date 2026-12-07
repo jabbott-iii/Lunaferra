@@ -4,7 +4,9 @@
 
 use std::rc::Rc;
 
-use lunaferra_stdlib::{open_base, open_list, open_set, open_string, open_table, open_tuple};
+use lunaferra_stdlib::{
+    open_base, open_list, open_math, open_set, open_string, open_table, open_tuple, open_utf8,
+};
 use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Limits, Vm};
 
 use crate::api;
@@ -105,7 +107,7 @@ impl Default for Gc {
 }
 
 /// A Lunaferra state: a heap, its globals, its registry, and the base, string, table, `list`,
-/// `tuple`, and `set` libraries, which runs the chunks the host loads.
+/// `tuple`, `set`, `math`, and `utf8` libraries, which runs the chunks the host loads.
 ///
 /// A state isn't `Send`, nor is any handle to its values, so it stays on the thread that made it
 /// (ADR-0058: a state stays on one thread). Every handle keeps a weak link to it: using one after
@@ -124,9 +126,10 @@ pub struct Lua {
 }
 
 impl Lua {
-    /// Returns a new state with the base, string, table, `list`, `tuple`, and `set` libraries,
-    /// whose hash seed, loop collector's schedule, and limits `options` fix. The limits hold from
-    /// the end of this call on: the libraries are made first, and count toward the memory limit.
+    /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, and `utf8`
+    /// libraries, whose hash seed, loop collector's schedule, and limits `options` fix. The hash
+    /// seed fixes `math.random`'s first seed too. The limits hold from the end of this call on: the
+    /// libraries are made first, and count toward the memory limit.
     ///
     /// # Errors
     ///
@@ -142,6 +145,8 @@ impl Lua {
                     .and_then(|()| open_list(&mut vm))
                     .and_then(|()| open_tuple(&mut vm))
                     .and_then(|()| open_set(&mut vm))
+                    .and_then(|()| open_math(&mut vm))
+                    .and_then(|()| open_utf8(&mut vm))
                     .map(|()| vm)
             })
             .map(|mut vm| {

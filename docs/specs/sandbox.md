@@ -126,7 +126,10 @@ the string functions in M3.3, which count their work before they start it wherev
 size first, `string.format`, `format`, and f-string fields with a format spec in M3.4, and the
 table functions in M3.6, which count a unit for each element they read or write, for each byte
 `table.concat` makes, and for each slot `table.create` makes, and `table.sort` as it goes
-(ADR-0062: the table functions count each element they touch).
+(ADR-0062: the table functions count each element they touch), and the `utf8` functions in M3.7,
+which count a unit for each byte they read or make, with `math.min` and `math.max`, which count one
+for each argument after the first (ADR-0064: a work unit for each byte the `utf8` functions
+touch).
 
 ### When a limit is reached
 

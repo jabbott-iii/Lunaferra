@@ -40,8 +40,12 @@ Two of them follow Lua 5.5's own code where it differs from a plain call to the 
   times. For other inputs it is `log(x) / log(base)`, so `log_base(3, 1)` is `inf`, as in Lua.
 - `pow(x, 2)` is `x * x`, as in Lua 5.5's `luai_numpow`.
 
-`math.sqrt`, `math.floor`, `math.ceil`, `math.fmod`, and `math.abs` need no entry: IEEE 754 defines
-each of them exactly, so the VM and the library compute them directly.
+`math.sqrt`, `math.floor`, `math.ceil`, `math.fmod`, `math.abs`, `math.modf`, `math.frexp`, and
+`math.ldexp` need no entry: IEEE 754 defines each of them exactly, so the VM and the library compute
+them directly. `math.ldexp` multiplies by powers of two, as musl's `scalbn` does, so a result among
+the subnormal numbers rounds once, and `math.deg` and `math.rad` are one multiplication each, which
+IEEE 754 rounds exactly too. Since M3.7, the `math` library of `lunaferra-stdlib` calls each
+function in the table above for its Lua names ([`stdlib.md`](stdlib.md#libraries)).
 
 ## Accuracy and method
 
