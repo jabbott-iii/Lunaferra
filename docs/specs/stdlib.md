@@ -11,7 +11,8 @@ word for word, except for the intended differences in [`memory.md`](memory.md) (
 and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), and object IDs
 where PUC-Rio prints addresses ([Object IDs in output](#object-ids-in-output)). Every function that
 can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 to
-M3.5 the string library apart from `dump` and `join`, and the rest lands in M3.
+M3.5 the string library apart from `dump` and `join`, M3.6 the table library, and M3.15 the `list`,
+`tuple`, and `set` libraries and `string.join`, and the rest lands in M3.
 
 ## Why port behavior and never code
 
@@ -103,7 +104,7 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 
 | Library | Notes |
 | :- | :- |
-| Base | `print` writes through the host's output sink, each argument's text as soon as it is made, as PUC-Rio's does, and the sink drops it when the host set none; `warn` joins its arguments into one warning for the host's warning sink, control messages such as `@on` included, which the host decides on; `load` and `loadfile` accept mode `"t"`, and `"b"` only when the host allows precompiled chunks; `collectgarbage` follows [`memory.md`](memory.md#collectgarbage); `_VERSION` is `"Lua 5.5"`; `assert` tests truth as [`language.md`](language.md#truth-adr-0025) defines it; `type` also returns `"list"`, `"tuple"`, and `"set"`; and `list`, `tuple`, `set`, and `format` are new |
+| Base | `print` writes through the host's output sink, each argument's text as soon as it is made, as PUC-Rio's does, and the sink drops it when the host set none; `warn` joins its arguments into one warning for the host's warning sink, control messages such as `@on` included, which the host decides on; `load` and `loadfile` accept mode `"t"`, and `"b"` only when the host allows precompiled chunks; `collectgarbage` follows [`memory.md`](memory.md#collectgarbage); `_VERSION` is `"Lua 5.5"`; `assert` tests truth as [`language.md`](language.md#truth-adr-0025) defines it; `type` also returns `"list"`, `"tuple"`, and `"set"`; `format` is new; and `list`, `tuple`, and `set` are libraries of their own, below |
 | `coroutine` | Every function in §6.2, including `close` and `isyieldable` |
 | `package` | `require`, which exists in every state and finds the host's modules first (ADR-0036: modules a host adds for `require`), and, in a package, resolves each name in that package's namespaces (ADR-0038, proposed: packages and modules; [`package.md`](package.md#names-in-require)), `package.loaded`, `package.preload`, `package.path`, `package.searchpath`, and a Lua searcher that reads files through the host's loader; `package.loadlib` returns `nil` and an error message, and `package.cpath` has no searcher (ADR-0017) |
 | `string` | Patterns per §6.4.1, `format` with every conversion PUC-Rio supports, `pack`, `packsize`, and `unpack` with every format option, `dump` in Lunaferra's chunk format, and `join` (ADR-0026) |
@@ -113,14 +114,14 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 | `io` | File handles as userdata with `__close` and `__gc`, shown by their IDs; opened only under the file access policy |
 | `os` | Time functions always, from the host's clock where the standard library has none, as on the web ([`lunaferra.md`](lunaferra.md)); the rest only when granted; `os.exit` returns an exit error to the host |
 | `debug` | Every function in §6.10, working on Lunaferra's frames, locals, and upvalues; `upvalueid` returns an integer ID |
-
 | `list`, `tuple`, and `set` | The methods of [Lists, tuples, and sets](#lists-tuples-and-sets) |
 
 Built in M2.13 as `lunaferra_stdlib::open_base`, which puts the base library in a state, with every
-base function but `dofile` and `loadfile`, which M3.9 builds under the file access policy, and
-`list` and `tuple`, which M3.15 builds (ADR-0054); M2.14 built `set` ahead of M3.15, as
-[Lists, tuples, and sets](#lists-tuples-and-sets) says (ADR-0055), and M3.4 built `format`, as
-[Formatted strings](#formatted-strings) says. The code settled what the design left open:
+base function but `dofile` and `loadfile`, which M3.9 builds under the file access policy
+(ADR-0054); M3.4 built `format`, as [Formatted strings](#formatted-strings) says. M2.14 built `set`
+in it ahead of M3.15 (ADR-0055: `set` built for the scripts that need it), and M3.15 moved it to
+the `set` library, as [Lists, tuples, and sets](#lists-tuples-and-sets) says (ADR-0063: callable
+collection libraries). The code settled what the design left open:
 
 - `load` compiles text with the VM's `Vm::load_text`. It reads no precompiled chunk until M3.12,
   which builds the chunk format: a chunk that starts with the byte 27, as a precompiled one does,
@@ -141,18 +142,22 @@ base function but `dofile` and `loadfile`, which M3.9 builds under the file acce
   and raises `'__tostring' must return a string` for anything else.
 - `collectgarbage` returns `fail` for every option inside a finalizer, and -1 for `param`, as
   PUC-Rio Lua 5.5.1's `lua_gc` makes it; a parameter's value above 4,294,967,295 is stored as that.
-- `pairs`, `ipairs`, `rawlen`, and `tostring` of a list, a tuple, or a set come with M3.15, which
-  builds the collections' libraries.
+- Since M3.15, `ipairs` gives every position of a list or a tuple from 0 to `#xs - 1` with its
+  element, `nil` included, reading each element as it is when its turn comes, as `for v in xs`
+  does, and `pairs` of a list or a tuple without a `__pairs` gives the same as `ipairs`
+  (ADR-0063). A set has no positions, so `pairs` gives it `next`, which takes tables only, as for
+  any other value. `rawlen` gives a collection's length, and `tostring` writes a collection as
+  [Lists, tuples, and sets](#lists-tuples-and-sets) says.
 
 Built in M3.3 as `lunaferra_stdlib::open_string`, which puts the string library in a state with
-`string.byte` through `string.upper`, apart from `dump` and `join`, which M3.12 and M3.15 build.
-M3.4 added `format` in its place in PUC-Rio's order, as [Number formatting](#number-formatting)
-says, and M3.5 added `pack`, `packsize`, and `unpack` after `upper`, as [Packing binary
-data](#packing-binary-data) says. It sets the table `string` in the table of globals and in the
-registry's `_LOADED`, and gives strings a metatable whose `__index` is that table, so `s:upper()`
-calls `string.upper(s)`, as PUC-Rio's `luaopen_string` does. The metatable has no arithmetic
-metamethods, because no string converts to a number (ADR-0023). The code settled what the design
-left open:
+`string.byte` through `string.upper`, apart from `dump`, which M3.12 builds, and `join`. M3.4 added
+`format` in its place in PUC-Rio's order, as [Number formatting](#number-formatting) says, M3.5
+added `pack`, `packsize`, and `unpack` after `upper`, as [Packing binary data](#packing-binary-data)
+says, and M3.15 added `join` after them, as [Lists, tuples, and sets](#lists-tuples-and-sets) says.
+It sets the table `string` in the table of globals and in the registry's `_LOADED`, and gives
+strings a metatable whose `__index` is that table, so `s:upper()` calls `string.upper(s)`, as
+PUC-Rio's `luaopen_string` does. The metatable has no arithmetic metamethods, because no string
+converts to a number (ADR-0023). The code settled what the design left open:
 
 - `string.find` tests `plain` by Python's truth ([`language.md`](language.md#truth-adr-0025)), so
   `0`, `""`, and `{}` search for a pattern, and a `__bool` that returns no boolean raises its error.
@@ -237,8 +242,7 @@ Each collection's methods live in its library, which its shared metatable's `__i
 `xs:append(v)` calls `list.append(xs, v)`
 ([`language.md`](language.md#lists-tuples-and-sets-adr-0025)). The names and meanings are Python's,
 and an argument Python passes by keyword, such as `reverse`, comes last by position. Positions count
-from 0 and ranges stop before their end, as everywhere else. M3.15 settles each signature and
-records it here.
+from 0 and ranges stop before their end, as everywhere else.
 
 | Library | Functions |
 | :- | :- |
@@ -246,14 +250,8 @@ records it here.
 | `tuple` | `index`, `count`, `slice`, `unpack` |
 | `set` | `add`, `remove`, `discard`, `pop`, `clear`, `copy`, `union`, `intersection`, `difference`, `symmetric_difference`, `issubset`, `issuperset`, `isdisjoint` |
 
-- The base functions `list(c)`, `tuple(c)`, and `set(c)` build a collection from a list, a tuple, a
-  set, or a table's sequence 0 to `#t - 1`, and an empty one with no argument. Built in M2.14 for
-  `set` alone, ahead of M3.15, which builds `list` and `tuple` (ADR-0055: `set` built for the
-  scripts that need it): `nil` or no argument gives an empty set, and a table's values are read
-  without metamethods, as `rawlen` and `rawget` read them, which M3.15 settles for all three. Any
-  other value raises `bad argument #1 to 'set' (list, tuple, set, or table expected, got number)`,
-  and an element that can't be a member raises the error a set raises for it, such as
-  `unhashable type: 'list'` or `table index is nil`.
+- `list(c)`, `tuple(c)`, and `set(c)` build a collection from a list, a tuple, a set, or a table's
+  sequence 0 to `#t - 1`, and an empty one with no argument.
 - `pairs` and `ipairs` accept a list or a tuple and give its positions and values; `next`,
   `rawget`, and `rawset` take tables only. `#` and `rawlen` give a collection's length.
 - `tostring` of a collection writes its elements as an f-string's `!r` does, as in `[1, "a"]`,
@@ -261,6 +259,88 @@ records it here.
 - `string.join(sep, c)` joins the strings in a collection, so `(", "):join(xs)` works as Python's
   `", ".join(xs)` does.
 - The `table` library stays, for tables.
+
+Built in M3.15 as `lunaferra_stdlib::open_list`, `open_tuple`, and `open_set`, each of which puts
+its library in a state, with `string.join` in `open_string` and the text of a collection in the VM
+([`vm.md`](vm.md)). M2.14 built `set` as a base function ahead of them (ADR-0055), which
+`open_set` replaces. The code settled what the design left open (ADR-0063: callable libraries,
+Python's sort, errors without the missing value, and `ipairs` to a list's length):
+
+- **Callable libraries.** Each opener sets the table `list`, `tuple`, or `set` in the table of
+  globals and in the registry's `_LOADED`, gives it a metatable whose `__call` builds a
+  collection, and gives the type a metatable shared by every value of it, whose `__index` is the
+  table, as `open_string` does for strings. So `type(set)` is `"table"`, and a state without the
+  `set` library has no `set`.
+- **Signatures.** Every function takes its collection first, so `xs:f(...)` and `list.f(xs, ...)`
+  are the same call. `i` and `j` are the bounds of a Python slice: a negative one counts back from
+  the end, each is cut to fit, and `nil` stands for 0 and the length.
+
+  | Function | What it does |
+  | :- | :- |
+  | `list([c])`, `tuple([c])`, `set([c])` | Return a new collection of the values of `c`, or an empty one when `c` is `nil` or absent |
+  | `list.append(xs, v)` | Adds `v` at the end |
+  | `list.extend(xs, c)` | Adds the values of `c` at the end, in order, as they were when it was called, so `xs:extend(xs)` doubles `xs` |
+  | `list.insert(xs, i, v)` | Inserts `v` before position `i`, which counts back from the end when negative: one before the start inserts at the start, and one past the end at the end |
+  | `list.pop(xs [, i])` | Removes and returns the element at `i`, the last by default, which counts back from the end when negative |
+  | `list.remove(xs, x)` | Removes the first element equal to `x` |
+  | `list.clear(xs)` | Removes every element |
+  | `list.index(xs, x [, i [, j]])`, `tuple.index` | Returns the first position from `i` to `j - 1` whose element equals `x` |
+  | `list.count(xs, x)`, `tuple.count` | Returns how many elements equal `x` |
+  | `list.sort(xs [, key [, reverse]])` | Sorts the elements in place, as the next item says |
+  | `list.reverse(xs)` | Reverses the order of the elements in place |
+  | `list.copy(xs)` | Returns a new list of the elements |
+  | `list.slice(xs [, i [, j]])`, `tuple.slice` | Returns a new list or tuple, of the kind of `xs`, of the elements from `i` to `j - 1` |
+  | `list.unpack(xs [, i [, j]])`, `tuple.unpack` | Returns the elements from `i` to `j - 1` |
+  | `set.add(s, x)` | Adds `x`, unless `s` holds an equal member already |
+  | `set.remove(s, x)`, `set.discard(s, x)` | Remove the member equal to `x`; `discard` does nothing when there is none |
+  | `set.pop(s)` | Removes and returns the member `next` would visit first |
+  | `set.clear(s)` | Removes every member |
+  | `set.copy(s)` | Returns a new set of the members |
+  | `set.union(s, ...)`, `set.intersection(s, ...)`, `set.difference(s, ...)` | Return a new set of the members of `s` combined with each later argument in turn, or a copy of `s` without one |
+  | `set.symmetric_difference(s, c)` | Returns a new set of the members of one of `s` and `c` but not both |
+  | `set.issubset(s, c)`, `set.issuperset(s, c)`, `set.isdisjoint(s, c)` | Return whether `c` holds every member of `s`, `s` every member of `c`, or the two no member in common |
+  | `string.join(sep, c)` | Returns the strings of `c` with `sep` between each two |
+
+- **Other collections.** The constructors, `extend`, the set functions after `copy`, and
+  `string.join` read a list's or a tuple's elements, a set's members in the order `next` visits
+  them, or a table's values at the keys 0 to `#t - 1`, read without metamethods, as `rawlen` and
+  `rawget` read them. Any other value raises
+  `bad argument #2 to 'extend' (list, tuple, set, or table expected, got number)`, and a
+  constructor, which is the library called through `__call`, writes the argument as `#1` and names
+  the function as its call names it, or by its type: `bad argument #1 to 'list' (...)`. A set
+  function builds a set of another collection's values for the call, and a set refuses a value
+  that can't be a member with the error a set raises for it, such as `unhashable type: 'list'`,
+  `table index is nil`, or `table index is NaN`.
+- **Comparisons.** `index`, `count`, and `remove` compare each element with `==`, element first,
+  as `in` compares them, calling `__eq`, and read each element as it is when its turn comes, since
+  an `__eq` may change the list. An error in `__eq` stops the search.
+- **Sorting.** `sort` is a stable merge sort, as Python's is: elements whose keys neither is less
+  than the other keep their order. It compares with `<`, calling `__lt`, or, given a `key`
+  function, calls it once for each element by a plain call before it compares any, and sorts by
+  the keys it returns. A true `reverse`, by Python's truth, reverses the elements, sorts them, and
+  reverses them again, so equal elements still keep their order. The list is empty while it sorts,
+  as in CPython, so a `key` or an `__lt` that reads it finds it empty; a change to it in that time
+  raises `list modified during sort` once the sorted elements are back, and an error in `key` or
+  `__lt` leaves the elements in their order before the sort.
+- **Errors.** A missing value's error doesn't write the value, since writing it could call
+  `__tostring`: `list.remove(x): x not in list`, `list.index(x): x not in list`,
+  `tuple.index(x): x not in tuple`, `set.remove(x): x not in set`, `pop from empty list`,
+  `pop index out of range`, and `pop from an empty set`. `unpack` raises
+  `too many results to unpack` when the stack has no room for its results, as `table.unpack`
+  does. `string.join` checks that every value is a string before it joins any, and raises
+  `sequence item 1: expected string instance, number found` for the first one that isn't, at its
+  position from 0 (ADR-0061: CPython's messages, lowercased, with Lunaferra's type names).
+- **The text of a collection.** The VM writes it: each element as an f-string's `!r` writes it, a
+  string in double quotes, `", "` between elements, `(1,)` for a tuple of one element, `set()` for
+  an empty set, and `[...]`, `(...)`, or `set(...)` where a collection holds itself, so a list that
+  holds itself writes `[[...]]`. Each level of collections counts as a nested call, so more than
+  200 at once raise `C stack overflow`, and each byte of the text counts a work unit, with room
+  made for it under the memory limit first.
+- **Work units.** Each function counts a work unit for each element or member it reads, writes,
+  moves, or compares, and `string.join` one for each value it reads and each byte it makes, before
+  it starts the work wherever it knows the work's size first, as the table functions do (ADR-0062).
+  `sort` counts one for each element, then one for each comparison as it makes it, and makes room
+  under the memory limit for its buffers of the list's length before it starts.
 
 ## Formatted strings
 
@@ -462,6 +542,8 @@ The `#` keeps an ID from reading as a number or as an address.
    values, each string of fixed size padded with zeros to its size, then the position after the
    packed bytes, and `string.packsize` gives the packed string's length when the format holds no
    `s` or `z`.
+9. `list.sort` keeps elements whose keys neither is less than the other in the order they had,
+   with or without `reverse`.
 
 ## Tests
 
@@ -498,7 +580,11 @@ The `#` keeps an ID from reading as a number or as an address.
   the units each table function counts, that `sort` stops with the limit's error at every limit
   below the one it needs, that `concat`, `pack`, and `unpack` stop at the memory limit, and that a
   sort against McIlroy's adversary (a comparator that orders the elements as the sort asks, to make
-  each partition as uneven as it can) draws its pivots from the state's seed.
+  each partition as uneven as it can) draws its pivots from the state's seed. Since M3.15,
+  `crates/stdlib/tests/collections.rs` checks the units each function of the `list`, `tuple`, and
+  `set` libraries and `string.join` counts, by bisection, and that `sort` and `join` stop at the
+  memory limit before their work, and `crates/vm/tests/library.rs` checks the units and room that
+  the text of a collection takes.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal
@@ -527,3 +613,11 @@ The `#` keeps an ID from reading as a number or as an address.
   floats of any bits, NaNs among them for `d` and `n`, read from 0, from a later position, and from
   a negative one. Unit tests in `crates/stdlib/src/pack.rs` check the reading of each option and
   setting, and each format error.
+- Invariant 9: `sort_is_stable_by_lt_or_by_key_and_reverses_on_request` in
+  `crates/stdlib/tests/collections.rs`, built in M3.15, sorts 50 tuples by a key with five values
+  and checks the order Rust's stable sort gives, and sorts by key in reverse, where equal keys keep
+  their order; `tests/extensions/collections.lua` prints the same for a list of words. The other
+  tests in `collections.rs` check each function's outcomes and errors, an `__eq` that changes the
+  list it searches, a `key` or `__lt` that changes or reads the list it sorts, and that every
+  function releases each value it counts, and `collections.lua` prints the results and errors of
+  each function against output written from this spec.

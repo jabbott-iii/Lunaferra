@@ -96,7 +96,7 @@ pub(crate) const TARGETS: &[Target] = &[
     },
     Target {
         name: "interpreter",
-        about: "runs the input with the base, string, and table libraries under memory and instruction limits",
+        about: "runs the input with the base, string, table, and collection libraries under memory and instruction limits",
         replays_as: Kind::Passed,
         run: interpreter::interpreter,
         generate: Some(generate_program),

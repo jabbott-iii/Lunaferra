@@ -2,16 +2,17 @@
 //! `print`, `pcall`, and `select`, as the [standard library spec] describes them. Each returns what
 //! PUC-Rio Lua 5.5.1's returns and raises the errors it raises, apart from the positions that
 //! count from 0, the arguments that convert nothing, and the object IDs in place of addresses.
-//! `set`, which Lunaferra adds, builds a set from a collection or a table's sequence (ADR-0055),
-//! and `format` writes a value as an f-string's field with that spec writes it (ADR-0026: what
-//! f-strings leave open). `dofile` and `loadfile` come in M3.9, and `list` and `tuple` in M3.15
-//! (ADR-0054).
+//! `format`, which Lunaferra adds, writes a value as an f-string's field with that spec writes it
+//! (ADR-0026: what f-strings leave open). `ipairs` and `pairs` take a list or a tuple as well,
+//! walking it to its length, and `rawlen` gives any collection's length (ADR-0063). `dofile` and
+//! `loadfile` come in M3.9 (ADR-0054). `list`, `tuple`, and `set` are libraries of their own, which
+//! a call of builds a collection (ADR-0063).
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md#libraries
 
 use lunaferra_vm::{
-    Arenas, CollectorMode, CollectorParam, Error, Event, Handle, Heap, NativeCall, NativeFunction,
-    Value, Vm,
+    Arenas, CollectorMode, CollectorParam, Error, Event, Heap, NativeCall, NativeFunction, Value,
+    Vm,
 };
 
 use crate::arguments::{
@@ -27,7 +28,7 @@ const IPAIRS: &[u8] = b"_IPAIRS";
 
 /// The base functions, by name, in the order of PUC-Rio Lua 5.5.1's `base_funcs`, then the one
 /// Lunaferra adds.
-const FUNCTIONS: [(&[u8], NativeFunction); 23] = [
+const FUNCTIONS: [(&[u8], NativeFunction); 22] = [
     (b"assert", assert),
     (b"collectgarbage", collectgarbage),
     (b"error", error),
@@ -49,7 +50,6 @@ const FUNCTIONS: [(&[u8], NativeFunction); 23] = [
     (b"tostring", tostring),
     (b"type", type_of),
     (b"xpcall", xpcall),
-    (b"set", set_of),
     (b"format", format_value),
 ];
 
@@ -371,16 +371,34 @@ fn ipairs(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// The iteration function of `ipairs`: returns `i + 1` and `t[i + 1]`, read through `__index`, or
-/// `nil` alone when that is `nil`.
+/// `nil` alone when that is `nil`. For a list or a tuple, it returns `i + 1` and its element, `nil`
+/// included, until `i + 1` is the length, and `nil` alone after (ADR-0063).
 fn ipairs_next(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let position = check_integer(call, 2)?.wrapping_add(1);
-    let object = value(call, 1);
-    let element = call.index(object, Value::Integer(position))?;
-    if element == Value::Nil {
-        call.push(Value::Nil)
-    } else {
-        call.push(Value::Integer(position))
-            .and_then(|()| call.push(element))
+    match value(call, 1) {
+        Value::List(sequence) | Value::Tuple(sequence) => {
+            let element = usize::try_from(position).ok().and_then(|at| {
+                call.heap()
+                    .elements(sequence)
+                    .ok()
+                    .and_then(|values| values.get(at).copied())
+            });
+            match element {
+                Some(element) => call
+                    .push(Value::Integer(position))
+                    .and_then(|()| push_copy(call, element)),
+                None => call.push(Value::Nil),
+            }
+        }
+        object => {
+            let element = call.index(object, Value::Integer(position))?;
+            if element == Value::Nil {
+                call.push(Value::Nil)
+            } else {
+                call.push(Value::Integer(position))
+                    .and_then(|()| call.push(element))
+            }
+        }
     }
 }
 
@@ -506,18 +524,24 @@ fn next(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// `pairs(t)`: returns `next`, `t`, `nil`, and `nil`, or the first four results of `t`'s
-/// `__pairs`, called by a plain call (ADR-0054).
+/// `__pairs`, called by a plain call (ADR-0054). For a list or a tuple without `__pairs`, it
+/// returns what `ipairs` returns, and `nil`, so that it visits each position and its element
+/// (ADR-0063).
 fn pairs(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let object = check_any(call, 1)?;
     call.heap()
         .metamethod(object, Event::Pairs)
         .and_then(|handler| {
             if handler == Value::Nil {
+                let (iterator, control) = match object {
+                    Value::List(_) | Value::Tuple(_) => (IPAIRS, Value::Integer(-1)),
+                    _ => (NEXT, Value::Nil),
+                };
                 call.registry()
-                    .and_then(|registry| get(call.heap(), registry, NEXT))
-                    .and_then(|next| call.push(next))
+                    .and_then(|registry| get(call.heap(), registry, iterator))
+                    .and_then(|iterator| call.push(iterator))
                     .and_then(|()| push_copy(call, object))
-                    .and_then(|()| call.push(Value::Nil))
+                    .and_then(|()| call.push(control))
                     .and_then(|()| call.push(Value::Nil))
             } else {
                 call.call(handler, &[object]).and_then(|results| {
@@ -575,14 +599,21 @@ fn rawequal(call: &mut NativeCall<'_>) -> Result<(), Error> {
         .and_then(|equal| call.push(Value::Boolean(equal)))
 }
 
-/// `rawlen(v)`: returns the border of a table without `__len`, or a string's length in bytes.
+/// `rawlen(v)`: returns the border of a table without `__len`, a string's length in bytes, or the
+/// length of a list, a tuple, or a set.
 fn rawlen(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let size = |len: usize| i64::try_from(len).unwrap_or(i64::MAX);
     let length = match argument(call, 1) {
         Some(Value::Table(table)) => call.heap().table_length(table),
         Some(Value::String(string)) => call
             .heap()
             .string_bytes(string)
-            .map(|bytes| i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+            .map(|bytes| size(bytes.len())),
+        Some(Value::List(sequence) | Value::Tuple(sequence)) => call
+            .heap()
+            .elements(sequence)
+            .map(|values| size(values.len())),
+        Some(Value::Set(set)) => call.heap().set_len(set).map(size),
         _ => Err(type_error(call, 1, "table or string")),
     };
     length.and_then(|length| call.push(Value::Integer(length)))
@@ -628,91 +659,6 @@ fn select(call: &mut NativeCall<'_>) -> Result<(), Error> {
         return Err(argument_error(call, 1, b"index out of range"));
     }
     push_arguments(call, usize::try_from(start).unwrap_or(count) + 2)
-}
-
-/// `set([c])`: returns a new set of the values of `c`: a list's or a tuple's elements, a set's
-/// members, or a table's values at the keys 0 to `#t - 1`, read without metamethods, as `rawlen`
-/// and `rawget` read them; an empty set when `c` is `nil` or absent (ADR-0055).
-fn set_of(call: &mut NativeCall<'_>) -> Result<(), Error> {
-    let source = value(call, 1);
-    values_of(call, source)
-        .and_then(|values| {
-            let heap = call.heap();
-            let built = heap.create_set(values.len()).and_then(|set| {
-                let filled = set_handle(set).map_or(Ok(()), |handle| {
-                    values
-                        .iter()
-                        .try_for_each(|&value| heap.set_add(handle, value))
-                });
-                filled
-                    .map(|()| set)
-                    .or_else(|error| heap.release(set).and(Err(error)))
-            });
-            values
-                .iter()
-                .try_for_each(|&value| heap.release(value))
-                .and(built)
-        })
-        .and_then(|set| call.push(set))
-}
-
-/// Returns the values `set(c)` takes from `source`, each a counted reference that the caller owns,
-/// or raises `list, tuple, set, or table expected` for a value of any other type.
-fn values_of(call: &mut NativeCall<'_>, source: Value) -> Result<Vec<Value>, Error> {
-    match source {
-        Value::Nil => Ok(Vec::new()),
-        Value::List(handle) | Value::Tuple(handle) => {
-            let heap = call.heap();
-            heap.elements(handle)
-                .map(<[Value]>::to_vec)
-                .and_then(|values| {
-                    values
-                        .iter()
-                        .try_for_each(|&value| heap.increment(value))
-                        .map(|()| values)
-                })
-        }
-        Value::Table(handle) => sequence(call.heap(), handle),
-        other => match set_handle(other) {
-            Some(handle) => members(call.heap(), handle),
-            None => Err(type_error(call, 1, "list, tuple, set, or table")),
-        },
-    }
-}
-
-/// Returns the handle of `value` when it is a set.
-const fn set_handle(value: Value) -> Option<Handle> {
-    match value {
-        Value::Set(handle) => Some(handle),
-        _ => None,
-    }
-}
-
-/// Returns the values of the table `table` names at the keys 0 to `#t - 1`, without metamethods,
-/// each a counted reference that the caller owns. The table holds every one of them already, so
-/// the list is no longer than the table.
-fn sequence(heap: &mut Heap, table: Handle) -> Result<Vec<Value>, Error> {
-    heap.table_length(table).and_then(|length| {
-        (0..length)
-            .map(|key| heap.table_get(table, Value::Integer(key)))
-            .collect()
-    })
-}
-
-/// Returns the members of the set `set` names, each a counted reference that the caller owns, in
-/// the order `next` visits them.
-fn members(heap: &mut Heap, set: Handle) -> Result<Vec<Value>, Error> {
-    let mut members = Vec::new();
-    let mut member = Value::Nil;
-    loop {
-        match heap.set_next(set, member) {
-            Ok(Some(next)) => {
-                members.push(next);
-                member = next;
-            }
-            other => return other.map(|_| members),
-        }
-    }
 }
 
 /// `setmetatable(table, metatable)`: gives `table` the metatable `metatable`, or none for `nil`,

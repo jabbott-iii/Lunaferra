@@ -1,7 +1,7 @@
 //! The string library, §6.4 of the Lua 5.5 manual: `string.byte` through `string.upper`, as the
 //! [standard library spec] describes them, apart from `dump`, which M3.12 builds, and `join`,
-//! which M3.15 builds; `format` is in the [`format`](crate::format) module, and `pack`,
-//! `packsize`, and `unpack` in the [`pack`](crate::pack) module. Each returns what
+//! which Lunaferra adds (ADR-0063); `format` is in the [`format`](crate::format) module, and
+//! `pack`, `packsize`, and `unpack` in the [`pack`](crate::pack) module. Each returns what
 //! PUC-Rio Lua 5.5.1's returns and raises the errors it raises, apart from the positions that count
 //! from 0, the ranges that stop before their end, as Python's slices do, and the arguments that
 //! convert nothing between strings and numbers (ADR-0023).
@@ -23,13 +23,14 @@ use crate::arguments::{
     type_error, value,
 };
 use crate::base::{first, loaded, push_copy, set};
+use crate::collection::{release_all, source_values};
 use crate::format;
 use crate::pack;
 use crate::pattern::{Captures, Match, Matcher, Piece, Stop};
 
-/// The string functions, by name, in the order of PUC-Rio Lua 5.5.1's `strlib`, without those
-/// that later tasks build.
-const FUNCTIONS: [(&[u8], NativeFunction); 16] = [
+/// The string functions, by name, in the order of PUC-Rio Lua 5.5.1's `strlib`, without `dump`,
+/// which a later task builds, then the one Lunaferra adds.
+const FUNCTIONS: [(&[u8], NativeFunction); 17] = [
     (b"byte", byte),
     (b"char", char_of),
     (b"find", find),
@@ -46,6 +47,7 @@ const FUNCTIONS: [(&[u8], NativeFunction); 16] = [
     (b"pack", pack::pack),
     (b"packsize", pack::packsize),
     (b"unpack", pack::unpack),
+    (b"join", join),
 ];
 
 /// The largest size of a string: the largest integer, PUC-Rio's `MAX_SIZE` on a 64-bit target.
@@ -131,7 +133,7 @@ pub(crate) fn integer(n: usize) -> Value {
 
 /// Returns position `i` in a string of `len` bytes, as Python's slices place it: a negative `i`
 /// counts back from the end, and a position before the start or past the end is cut to fit.
-fn clamp(i: i64, len: usize) -> usize {
+pub(crate) fn clamp(i: i64, len: usize) -> usize {
     let len = i64::try_from(len).unwrap_or(i64::MAX);
     let at = if i < 0 { (i + len).max(0) } else { i.min(len) };
     usize::try_from(at).unwrap_or_default()
@@ -143,6 +145,56 @@ fn clamp(i: i64, len: usize) -> usize {
 pub(crate) fn search_start(init: i64, len: usize) -> Option<usize> {
     let after = i64::try_from(len).unwrap_or(i64::MAX);
     (init <= after).then(|| clamp(init, len))
+}
+
+/// `string.join(sep, c)`: returns the strings of `c`, a list, a tuple, a set, or a table's sequence
+/// read without metamethods, with `sep` between each two, as Python's `sep.join(c)` does, so that
+/// `(", "):join(xs)` works; or raises `sequence item 1: expected string instance, number found` for
+/// the first value that isn't a string, at its position from 0 (ADR-0063).
+fn join(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let separator = check_string(call, 1)?;
+    let values = source_values(call, 2)?;
+    let joined = joined(call, separator, &values);
+    release_all(call.heap(), values)
+        .and(joined)
+        .and_then(|string| call.push(string))
+}
+
+/// Returns a new string of the strings `values` holds, with the string `separator` between each
+/// two, after counting a work unit for each of its bytes and making room for it, or raises the
+/// error of [`join`] for a value that isn't a string, before any is joined.
+fn joined(call: &mut NativeCall<'_>, separator: Handle, values: &[Value]) -> Result<Value, Error> {
+    let strings = values
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| match value {
+            Value::String(string) => Ok(string),
+            other => {
+                let message = format!(
+                    "sequence item {i}: expected string instance, {} found",
+                    other.type_name()
+                );
+                Err(raise(call, message.as_bytes()))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let gaps = text(call.heap(), separator)
+        .len()
+        .saturating_mul(strings.len().saturating_sub(1));
+    let heap = call.heap();
+    let total = strings
+        .iter()
+        .map(|&string| text(heap, string).len())
+        .fold(gaps, usize::saturating_add);
+    let mut out = Vec::new();
+    format::room(call, &mut out, total)?;
+    for (i, &string) in strings.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(text(call.heap(), separator));
+        }
+        out.extend_from_slice(text(call.heap(), string));
+    }
+    call.heap().create_string(&out)
 }
 
 /// Returns an empty buffer for `len` bytes about to be made, after counting a work unit for each

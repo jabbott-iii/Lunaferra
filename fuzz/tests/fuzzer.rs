@@ -462,7 +462,7 @@ targets:
   lexer          lexes the input both ways and checks that its tokens and trivia give it back
   parser         parses the input and checks its tree's round trip and its compact tree
   compiler       compiles the input, checks its code by the verifier's rules, and loads it
-  interpreter    runs the input with the base, string, and table libraries under memory and instruction limits
+  interpreter    runs the input with the base, string, table, and collection libraries under memory and instruction limits
   fixture-panic  panics on an input that starts with FUZZ, to test the fuzzer
   fixture-hang   loops forever when its input's bytes link back, to test the fuzzer
 "

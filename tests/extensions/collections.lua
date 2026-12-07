@@ -1,10 +1,10 @@
 -- Lists, tuples, and sets beside tables (ADR-0025, ADR-0026, ADR-0050): their literals, lengths,
 -- and indexes, `in`, `==`, the orderings, `+`, `*`, and the set operators, tuples as keys by value,
--- the generic `for` over each, the metamethods of their elements, and the loop collector freeing a
--- list that holds itself. Lua 5.5 has no counterpart to compare with, so collections.out holds the
--- output written from the language spec's "Lists, tuples, and sets", which the conformance runner
--- compares with what this script prints. `set` is the base library's, built ahead of the
--- collection libraries of M3.15 (ADR-0055).
+-- the generic `for` over each, the metamethods of their elements, the `list`, `tuple`, and `set`
+-- libraries with `string.join` and the text of a collection (ADR-0063), and the loop collector
+-- freeing a list that holds itself. Lua 5.5 has no counterpart to compare with, so collections.out
+-- holds the output written from the language spec's "Lists, tuples, and sets" and the standard
+-- library spec's, which the conformance runner compares with what this script prints.
 
 -- A list holds `nil` and has an exact length; a negative index counts from the end.
 local xs = [3, 1, 2, nil]
@@ -116,6 +116,104 @@ print([ [five, 1] ] < [ [other, 2] ], traced(), [ [ [five, 1] ] ] < [ [ [other, 
 local five3, other3 = [ [ [five] ] ], [ [ [other] ] ]
 print(five3 < other3, five3 <= other3, five3 > other3, five3 >= other3, traced())
 print([ [five] ] < [ [other], 0 ], traced(), [ [five], 0 ] <= [ [other] ], traced())
+
+-- Each library is a table of its type's methods, which builds a collection when called, from a
+-- list, a tuple, a set, or a table's sequence, or an empty one from nothing.
+print(type(list), type(tuple), type(set), list.append != nil, getmetatable([]).__index == list)
+print(list(), tuple(), set(), list((1, 2)), tuple([3]), list({4, 5}), list(set([6])), set(nil))
+
+-- A list's methods are Python's, with positions from 0: `insert` puts a value before position
+-- `i`, and `pop`, `index`, `slice`, and `unpack` count a negative position back from the end.
+local ys = [3, 1]
+ys:append(2)
+ys:extend((5, 4))
+ys:insert(0, 9)
+ys:insert(-1, 8)
+list.insert(ys, 100, 7)
+print(ys, #ys)
+print(ys:pop(), ys:pop(0), ys:pop(-2), ys)
+ys:remove(2)
+print(ys, ys:index(4), ys:index(1, 0, 2), ys:count(3), ([nil, nil]):count(nil))
+
+-- `sort` is stable, sorts by the keys a function gives when it has one, and keeps equal elements
+-- in their order when it sorts in reverse.
+local words = ["pear", "fig", "apple", "kiwi"]
+words:sort()
+print(words)
+words:sort(function(w) return #w end)
+print(words)
+words:sort(nil, true)
+print(words)
+words:sort(function(w) return #w end, true)
+print(words)
+
+-- `copy` and `slice` make new lists; `unpack` returns the elements of a range.
+local zs = [1, 2, 3, 4]
+local copied = zs:copy()
+zs:reverse()
+print(zs, copied, zs:slice(1, 3), zs:slice(-2), select("#", zs:unpack()), zs:unpack(1, 3))
+zs:clear()
+print(zs, #zs)
+
+-- A tuple has the methods that don't change it.
+local t = (5, 6, 5, nil)
+print(t:index(5), t:index(5, 1), t:count(5), t:count(nil), t:slice(1, 3), t:unpack(2))
+
+-- A set's methods take another set, or a list, a tuple, or a table's sequence as the set of its
+-- values. A set has no order, so `sorted` lists its members in order to print them.
+local s = set([1, 2])
+s:add(3)
+s:add(2)
+s:remove(1)
+s:discard(9)
+print(#s, 1 in s, s:pop() in set([2, 3]), #s)
+local function sorted(c)
+  local xs = list(c)
+  xs:sort()
+  return xs
+end
+local p = set([1, 2, 3])
+print(sorted(p:union([4], (5,))), sorted(p:intersection({2, 3, 9})), sorted(p:difference([1])))
+print(sorted(p:symmetric_difference([3, 4])), sorted(p:union()), p:union() is p)
+print(p:issubset([1, 2, 3, 4]), p:issuperset((1, 2)), p:isdisjoint([7]), p:copy() == p)
+p:clear()
+print(p, #p)
+
+-- `string.join` joins the strings of a collection, as Python's `str.join` does.
+print((", "):join(["a", "b", "c"]), ("-"):join(("x",)), (""):join([]), string.join("+", {"1", "2"}))
+
+-- The text of a collection writes each element as an f-string's `!r` does, and `...` where a
+-- collection holds itself.
+local named = setmetatable({}, {__tostring = function() return "named" end})
+print(tostring([1, "a", 2.5, nil, true]), (1,), set([1]), [ [1], (2,), set() ], [named])
+local me = []
+me:append(me)
+local pair = ([], [])
+pair[0]:append(pair)
+print(me, pair, f"{me}")
+
+-- `ipairs` and `pairs` walk a list or a tuple to its length, `nil` included, and `rawlen` gives a
+-- collection's length.
+for i, v in ipairs([nil, 2, nil]) do
+  print(i, v)
+end
+for i, v in pairs((7, 8)) do
+  print(i, v)
+end
+print(rawlen([1, 2]), rawlen((1,)), rawlen(set([1, 2, 3])))
+
+-- The errors of the libraries.
+print(pcall(list.remove, [1], 2))
+print(pcall(list.pop, []))
+print(pcall(list.pop, [1], 1))
+print(pcall(tuple.index, (1,), 2))
+print(pcall(set.remove, set(), 1))
+print(pcall(set.pop, set()))
+print(pcall(list, 5))
+print(pcall(set, [[1]]))
+print(pcall(set, [ [1] ]))
+print(pcall(list.append, (1,), 2))
+print(pcall(string.join, ",", ["a", 1]))
 
 -- A list that holds itself, and a list held by a tuple it holds, stay until a collection.
 local cache = setmetatable({}, {__mode = "v"})

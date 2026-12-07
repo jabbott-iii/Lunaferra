@@ -823,15 +823,11 @@ fn a_field_with_a_spec_is_formatted_by_its_spec() {
 }
 
 #[test]
-fn the_work_later_tasks_build_is_not_run_yet() {
-    // The text of a list or a tuple comes in M3.15 (ADR-0054). M2.18 runs the instructions of
+fn an_f_string_writes_a_collection_s_elements() {
+    // M3.15 writes the text of a list, a tuple, or a set (ADR-0063). M2.18 runs the instructions of
     // lists and tuples.
-    for (source, what) in [
-        (r#"local xs = [1] return f"{xs}""#, "tostring of a list"),
-        (r#"local t = (1,) return f"{t!r}""#, "tostring of a tuple"),
-    ] {
-        raises(source, Error::NotRunYet(what));
-    }
+    returns(r#"local xs = [1] return f"{xs}""#, &["\"[1]\""]);
+    returns(r#"local t = (1,) return f"{t!r}""#, &["\"(1,)\""]);
 }
 
 #[test]

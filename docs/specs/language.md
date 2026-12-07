@@ -480,7 +480,8 @@ ADR-0026.
   it is then, so a loop over a list that changes sees the change, as in Python. `ipairs(xs)` gives
   positions too. A set visits its members in an order the hash seed fixes, as a table's keys are.
 - `list(c)`, `tuple(c)`, and `set(c)` build a collection from another one or from a table's
-  sequence, and an empty one with no argument.
+  sequence, and an empty one with no argument. Each calls the library itself, whose metatable's
+  `__call` builds the collection, so `type(list)` is `"table"` (ADR-0063: callable libraries).
 - The last expression in a list or tuple literal expands to all its results, as in a table
   constructor, so `[...]` collects the varargs.
 - Multiple results stay Lua's: `return a, b` returns two values, not a tuple, and `a, b = t`

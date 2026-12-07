@@ -1,32 +1,39 @@
 //! `lunaferra-stdlib` implements Lunaferra's standard libraries: those of Lua 5.5, with positions
 //! that count from 0, and the `list`, `tuple`, and `set` libraries that Lunaferra adds, as the
 //! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
-//! writes, and the `lunaferra` crate, which hosts depend on, puts the base, string, and table
-//! libraries in each state.
+//! writes, and the `lunaferra` crate, which hosts depend on, puts the base, string, table, `list`,
+//! `tuple`, and `set` libraries in each state.
 //!
-//! The base library is built (M2.13), with `set` (M2.14) and `format` (M3.4), the string library's
-//! functions from `byte` to `upper` (M3.3), with `format` (M3.4) and `pack`, `packsize`, and
-//! `unpack` (M3.5), and the table library (M3.6); the other libraries come in M3 of the [roadmap].
+//! The base library is built (M2.13), with `format` (M3.4), the string library's functions from
+//! `byte` to `upper` (M3.3), with `format` (M3.4), `pack`, `packsize`, and `unpack` (M3.5), and
+//! `join` (M3.15), the table library (M3.6), and the `list`, `tuple`, and `set` libraries (M3.15);
+//! the other libraries come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
 //! - [`open_base`] puts the base library in a [`Vm`](lunaferra_vm::Vm): `assert`,
 //!   `collectgarbage`, `error`, `getmetatable`, `ipairs`, `load`, `next`, `pairs`, `pcall`,
 //!   `print`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`,
-//!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`, and `set` and `format`, which
-//!   Lunaferra adds (ADR-0055, ADR-0026). `format(value, spec)` writes a value as an f-string's
-//!   field with that spec writes it, by Python's format specification mini-language (ADR-0061).
-//!   `dofile` and `loadfile` come in M3.9, with the file access policy, and `list` and `tuple` in
-//!   M3.15 (ADR-0054).
+//!   `tostring`, `type`, `warn`, `xpcall`, `_G`, and `_VERSION`, and `format`, which Lunaferra
+//!   adds (ADR-0026). `format(value, spec)` writes a value as an f-string's field with that spec
+//!   writes it, by Python's format specification mini-language (ADR-0061). `ipairs` and `pairs`
+//!   walk a list or a tuple to its length, `nil` included, and `rawlen` gives a collection's length
+//!   (ADR-0063). `dofile` and `loadfile` come in M3.9, with the file access policy (ADR-0054).
 //! - [`open_string`] puts the string library in a [`Vm`](lunaferra_vm::Vm): the table `string`,
 //!   with `byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`,
-//!   `reverse`, `sub`, `upper`, `pack`, `packsize`, and `unpack`, and a metatable for strings whose
-//!   `__index` is that table, so that `s:upper()` calls `string.upper(s)`. `dump` comes in M3.12,
-//!   and `join` in M3.15.
+//!   `reverse`, `sub`, `upper`, `pack`, `packsize`, `unpack`, and `join`, which Lunaferra adds, and
+//!   a metatable for strings whose `__index` is that table, so that `s:upper()` calls
+//!   `string.upper(s)` and `(", "):join(xs)` joins the strings of a collection. `dump` comes in
+//!   M3.12.
 //! - [`open_table`] puts the table library in a [`Vm`](lunaferra_vm::Vm): the table `table`, with
 //!   `concat`, `create`, `insert`, `pack`, `unpack`, `remove`, `move`, and `sort`, whose positions
 //!   are PUC-Rio's minus 1, so that a negative one names a negative key, and whose `sort` is
 //!   PUC-Rio's quicksort, with its random pivots drawn from the state's seed (ADR-0062).
+//! - [`open_list`], [`open_tuple`], and [`open_set`] put the `list`, `tuple`, and `set` libraries
+//!   in a [`Vm`](lunaferra_vm::Vm): each a table of Python's methods for its type, which builds a
+//!   collection when called, as `list((1, 2))` does, and a metatable shared by every value of the
+//!   type, whose `__index` is the table, so that `xs:append(v)` calls `list.append(xs, v)`
+//!   (ADR-0063). `list.sort` is a stable merge sort, as Python's is.
 //! - [`argument_error`] gives the error of a native function's bad argument, worded as the
 //!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
 //!   crate's Rust functions run in.
@@ -71,19 +78,29 @@
 //! - Each table function counts a work unit for each element it reads or writes, `table.concat` one
 //!   for each byte it makes, and `table.create` one for each slot it makes, and a length that
 //!   `__len` gives must be an integer: `2.0` is refused, though PUC-Rio takes it (ADR-0062).
+//! - Each function of the `list`, `tuple`, and `set` libraries counts a work unit for each element
+//!   it reads, writes, or compares, and `string.join` one for each byte it makes, and a missing
+//!   value's error, such as `list.remove(x): x not in list`, doesn't write the value (ADR-0063).
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
 mod arguments;
 mod base;
+mod collection;
 mod format;
+mod list;
 mod pack;
 mod pattern;
+mod sequence;
+mod set;
 mod string;
 mod table;
 
 pub use arguments::argument_error;
 pub use base::open_base;
+pub use list::open_list;
+pub use sequence::open_tuple;
+pub use set::open_set;
 pub use string::open_string;
 pub use table::open_table;

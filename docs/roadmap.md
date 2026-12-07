@@ -2750,7 +2750,60 @@ scripts within limits, and gets every standard library it grants.
     - The script prints its recorded output, including the order of equal elements after `sort`.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.15 — stdlib: the `list`, `tuple`, and `set` libraries**
+- [x] **M3.15 — stdlib: the `list`, `tuple`, and `set` libraries**
+  - Note: built in `crates/stdlib/src/list.rs`, `set.rs`, `sequence.rs`, which holds what lists and
+    tuples share and the tuple library, and `collection.rs`, which holds the opener, the
+    constructors, and the reader of another collection's values; `string.join` is in `string.rs`.
+    `Lua::new` and the `interpreter` fuzz target open the three libraries after the table library.
+    On 2026-12-06 the owner chose four answers, recorded in ADR-0063: `list`, `tuple`, and `set`
+    are library tables whose metatable's `__call` builds a collection, so `type(set)` is now
+    `"table"` and `set` left `open_base`; `list.sort` is Python's stable merge sort, with `key` and
+    `reverse`; a missing value's error doesn't write the value, as in
+    `list.remove(x): x not in list`; and `ipairs` and `pairs` walk a list or a tuple to its length,
+    `nil` included. Each settled signature is in
+    [`specs/stdlib.md`](specs/stdlib.md#lists-tuples-and-sets).
+  - Note: the VM writes the text of a list, a tuple, or a set in `crates/vm/src/vm/text.rs`, with
+    `[...]`, `(...)`, or `set(...)` where a collection holds itself, so `Error::NotRunYet` is gone.
+    The heap gained `list_insert`, `list_pop`, `list_clear`, `list_reverse`, `list_take` and
+    `list_restore`, which empty a list while it sorts, `set_remove`, `set_clear`, `set_is_subset`,
+    and `set_operation` with the public `SetOp`. `crates/vm/tests/library.rs` checks the text and
+    `crates/vm/tests/collections.rs` the heap functions; the three tests that expected
+    `Error::NotRunYet` for a collection's text, in `crates/vm/tests/library.rs`,
+    `crates/vm/tests/interpreter.rs`, and `crates/stdlib/tests/base.rs`, now expect its text.
+  - Note: `crates/stdlib/tests/collections.rs` tests each function's outcomes, errors, and work
+    units, and holds the six tests of `set(c)` that were in `crates/stdlib/tests/base.rs`,
+    unchanged. A state's first `__call` interns the name `__call`, whose probe of the table of short
+    strings can count a work unit, so the units test calls `list()` before it measures a
+    constructor. `collections.lua` gained 37 lines of written output.
+  - Note: 2026-12-06, the owner's choice: adding `join` to the string library put one more short
+    string in the seeded intern table, so interning `c1100` took two probe steps more than `c1000`,
+    and `each_string_function_counts_its_work_as_work_units` in `crates/stdlib/tests/string.rs`
+    measured 102 units for 100 bytes of `string.pack`. The test now pads the `c%d` formats of
+    `pack` and `unpack` past 40 bytes, which the VM doesn't intern; its expected units didn't
+    change, and it passes with `join` and without it.
+  - Note: the three libraries add 7,225 bytes to every state, so each stored collection log under
+    `tests/conformance/logs/` was recorded again, with `LUNAFERRA_RECORD_LOGS=1` set for the
+    conformance runner: each baseline rose by 6,969 to 7,225 bytes, the first collection of each
+    gives back 2,048 bytes where it gave back 1,024, with no object freed, the second of
+    `table.log` 4,096 where it gave back 2,048, and each table slot in `gc.log` rose by nine, three
+    tables for each library. Since a collection runs once the bytes allocated pass those in use,
+    `base.log`, `pack.log`, `patterns.log`, `table.log`, and `tostring.log` have collections at
+    later instructions, and `gc.log`, `string.log`, and `tostring.log` have one fewer, with nothing
+    else changed.
+  - Note: a new state of the `interpreter` fuzz target, with six libraries, takes 17,171 bytes, so
+    every source of up to 5,860 bytes can be read. `fuzz/corpus/interpreter/collections.lua`, of
+    2,808 bytes, calls each function and raises each kind of error, and runs to its end in both
+    calls, with 6,359 and 6,400 instructions and work units of the 10,000 allowed.
+    `fuzz/corpus/interpreter/table.lua` now takes 5,376 in its first call, where it takes 4,422 in
+    a state of the base, string, and table libraries: the same 1,781 instructions, and 954 more
+    work units, which count the probe steps past the first in the state's hash tables, now holding
+    more keys (ADR-0020). `cargo xtask fuzz interpreter --seed 0 --seconds 60`, as CI runs it, ran
+    55,000 inputs with no failed run, in a debug build on an Intel Core i7-11800H. The target's
+    tests, renamed `opens_the_six_libraries_in_17171_bytes` and
+    `passes_programs_whose_table_and_list_functions_stop_at_the_instruction_limit`, also check a
+    call of each library and a `list.sort` whose key loops forever.
+  - Note: left for later: M3.13's allowlist grants `list`, `tuple`, and `set` apart from the base
+    library, as the sandbox spec lists them.
   - Note (from M3.6): `NativeCall::equal` and `NativeCall::less_than` now let a native function
     compare as `==` and `<` do, calling `__eq` and `__lt` by plain calls, so `index`, `count`, and
     `remove` can compare elements with `NativeCall::equal`; `NativeCall::set_index` and `length`
@@ -2987,6 +3040,10 @@ scripts within limits, and gets every standard library it grants.
     `cargo xtask fuzz chunk --seed 0 --runs 1000000`
 
 - [ ] **M3.13 — lunaferra: the library allowlist**
+  - Note (from M3.15): `list`, `tuple`, and `set` are libraries of their own, which `open_list`,
+    `open_tuple`, and `open_set` put in a state, and `open_base` no longer holds `set` (ADR-0063:
+    callable collection libraries). Each library also gives its type a shared metatable, so a state
+    without one has no methods on that type's values.
   - Depends: M3.2, M3.10, M3.11, M3.12
   - Do:
     - Build library selection, `Libraries::SAFE`, and `Libraries::ALL`, and the escape-attempt

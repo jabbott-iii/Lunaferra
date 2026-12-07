@@ -167,7 +167,7 @@ pub(crate) fn type_error(call: &mut NativeCall<'_>, n: usize, expected: &str) ->
 
 /// Returns the name of `value`'s type as an argument error writes it: its metatable's `__name`
 /// when that is a string, and its type otherwise.
-fn type_name(heap: &mut Heap, value: Value) -> Vec<u8> {
+pub(crate) fn type_name(heap: &mut Heap, value: Value) -> Vec<u8> {
     match heap.metamethod(value, Event::Name) {
         Ok(Value::String(name)) => heap
             .string_bytes(name)

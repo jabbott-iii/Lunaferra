@@ -43,10 +43,6 @@ pub enum Error {
     /// A table was asked for an array part of more than 2^31 slots, or a hash part of more than
     /// 2^30 nodes. Its message is PUC-Rio Lua 5.5.1's.
     TableOverflow,
-    /// The interpreter met work that a later task builds, which the error names: the text of a
-    /// list, a tuple, or a set, such as `tostring of a list`, which M3.15 builds (ADR-0054). M3.15
-    /// removes this kind.
-    NotRunYet(&'static str),
     /// The interpreter met code that breaks a rule the bytecode verifier checks, such as a word
     /// that decodes to no instruction, a jump past the code's end, or an index past a prototype's
     /// constants or children. The compiler emits no such code, so this is an internal error.
@@ -590,7 +586,6 @@ impl fmt::Display for Error {
             Self::IndexIsNan => f.write_str("table index is NaN"),
             Self::InvalidKeyToNext => f.write_str("invalid key to 'next'"),
             Self::TableOverflow => f.write_str("table overflow"),
-            Self::NotRunYet(what) => write!(f, "{what} can't be run yet"),
             Self::InvalidCode => {
                 f.write_str("internal error: the code breaks a rule of the bytecode verifier")
             }
@@ -861,14 +856,6 @@ mod tests {
         assert_eq!(
             Error::ReadBeforeAssignment(Box::from("total")).to_string(),
             "local 'total' read before assignment"
-        );
-        assert_eq!(
-            Error::NotRunYet("FORMAT instructions").to_string(),
-            "FORMAT instructions can't be run yet"
-        );
-        assert_eq!(
-            Error::NotRunYet("tostring of a list").to_string(),
-            "tostring of a list can't be run yet"
         );
         assert_eq!(
             Error::InvalidCode.to_string(),

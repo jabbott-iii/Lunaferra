@@ -32,10 +32,11 @@ instead, which the collector sees.
 ## The minimal API
 
 Built in M2.14, with the base library in every state, as the crate's documentation describes
-(ADR-0055: every script runs through the embedding API), the string library too since M3.3, and the
-table library since M3.6:
+(ADR-0055: every script runs through the embedding API), the string library too since M3.3, the
+table library since M3.6, and the `list`, `tuple`, and `set` libraries since M3.15:
 
-- `Lua::new(Options)` makes a state and opens the base, string, and table libraries. `Options` is
+- `Lua::new(Options)` makes a state and opens the base, string, table, `list`, `tuple`, and `set`
+  libraries. `Options` is
   `#[non_exhaustive]`, so a host starts from `Options::default()`; its first field, `hash_seed`, is
   `None` for a random seed, and `Options::hash_seed(seed)` fixes it. M3.1 added `gc`.
 - `Lua::set_output_sink` and `Lua::set_warning_sink` take closures that get what `print` writes,

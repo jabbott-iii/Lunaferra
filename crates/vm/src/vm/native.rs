@@ -240,16 +240,18 @@ impl NativeCall<'_> {
     /// Returns what `tostring` gives for `value`, as PUC-Rio Lua 5.5.1's `luaL_tolstring` does, as
     /// a counted reference that the native function owns: the first result of `value`'s
     /// `__tostring`, called by a plain call, which must be a string or a number; a string itself;
-    /// or a new string of its text: `nil`, `true`, `false`, a number's, or for a table, a function,
+    /// or a new string of its text: `nil`, `true`, `false`, a number's, for a table, a function,
     /// or a thread, its metatable's `__name` or its type, then `: #` and its object ID, such as
-    /// `table: #1` (ADR-0019, ADR-0054).
+    /// `table: #1` (ADR-0019, ADR-0054), and for a list, a tuple, or a set, its elements as an
+    /// f-string's `!r` writes them, as in `[1, "a"]`, `(1,)`, or `set([1, 2])` (ADR-0063).
     ///
     /// # Errors
     ///
     /// Returns the error of `__tostring`'s call, [`Error::TostringNotString`], with the position
     /// of the Lua function that called this native function, as PUC-Rio's `luaL_error` gives it,
-    /// when it returns another value, and [`Error::NotRunYet`] for a list, a tuple, or a set,
-    /// whose text M3.15 builds.
+    /// when it returns another value. A collection's text raises [`Error::CStackOverflow`] past 200
+    /// levels, counting the plain calls around it, and [`Error::InstructionLimit`] or
+    /// [`Error::MemoryLimit`] when its bytes would pass a limit.
     pub fn tostring(&mut self, value: Value) -> Result<Value, Error> {
         let position = self.position(1);
         self.calling(|vm, caller| vm.tostring(caller, value))

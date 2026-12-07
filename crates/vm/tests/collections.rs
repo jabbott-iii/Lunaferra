@@ -10,7 +10,7 @@ use lunaferra_bytecode::Prototype;
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
 use lunaferra_testkit::{Config, Source};
-use lunaferra_vm::{Arenas, Error, Handle, Heap, NativeCall, NativeFunction, Value, Vm};
+use lunaferra_vm::{Arenas, Error, Handle, Heap, NativeCall, NativeFunction, SetOp, Value, Vm};
 
 /// Compiles `source` into its main prototype.
 fn compiled(source: &str) -> Prototype {
@@ -1054,6 +1054,205 @@ fn the_heap_refuses_what_a_collection_can_t_hold() {
     assert_eq!(heap.bytes(), bytes);
     heap.release(set).expect("a release");
     heap.release(list).expect("a release");
+    assert_eq!(heap.bytes(), 0);
+}
+
+/// Returns a new list and its handle.
+fn new_list(heap: &mut Heap) -> (Value, Handle) {
+    let list = heap.create_list(0).expect("a list");
+    let Value::List(handle) = list else {
+        panic!("{list:?} isn't a list");
+    };
+    (list, handle)
+}
+
+/// Returns a new set of `members` and its handle.
+fn new_set(heap: &mut Heap, members: &[Value]) -> (Value, Handle) {
+    let set = heap.create_set(members.len()).expect("a set");
+    let Value::Set(handle) = set else {
+        panic!("{set:?} isn't a set");
+    };
+    for &member in members {
+        heap.set_add(handle, member).expect("an add");
+    }
+    (set, handle)
+}
+
+/// Returns the handle of a set that is freed, which names no live object.
+fn stale_set(heap: &mut Heap) -> Handle {
+    let (set, handle) = new_set(heap, &[]);
+    heap.release(set).expect("a release");
+    handle
+}
+
+#[test]
+fn the_heap_inserts_pops_reverses_and_clears_a_list() {
+    let mut heap = Heap::with_seed(0);
+    let (list, handle) = new_list(&mut heap);
+    for (position, value) in [(0, 3), (0, 1), (9, 5), (1, 2), (3, 4)] {
+        heap.list_insert(handle, position, Value::Integer(value))
+            .expect("an insert");
+    }
+    let values = |heap: &Heap| heap.elements(handle).expect("a list").to_vec();
+    assert_eq!(values(&heap), [1, 2, 3, 4, 5].map(Value::Integer));
+    // A buffer grows to 4 slots, then 8, as an append's does.
+    assert_eq!(heap.bytes(), 56 + 8 * 16);
+    assert_eq!(heap.list_pop(handle, 4), Ok(Value::Integer(5)));
+    assert_eq!(heap.list_pop(handle, 0), Ok(Value::Integer(1)));
+    assert_eq!(
+        heap.list_pop(handle, 3),
+        Err(Error::IndexOutOfRange("list"))
+    );
+    heap.list_reverse(handle).expect("a reverse");
+    assert_eq!(values(&heap), [4, 3, 2].map(Value::Integer));
+    // A list's values are released once it lets go of them, and its buffer is freed.
+    let string = heap.create_string(b"held").expect("a string");
+    heap.list_insert(handle, 1, string).expect("an insert");
+    heap.release(string).expect("a release");
+    heap.list_clear(handle).expect("a clear");
+    assert_eq!(values(&heap), []);
+    assert_eq!(heap.bytes(), 56);
+    heap.list_clear(handle).expect("a clear");
+    heap.release(list).expect("a release");
+    assert_eq!(heap.bytes(), 0);
+}
+
+#[test]
+fn a_list_s_buffer_counts_while_it_is_taken() {
+    let mut heap = Heap::with_seed(0);
+    let (list, handle) = new_list(&mut heap);
+    for value in [2, 1] {
+        heap.list_append(handle, Value::Integer(value))
+            .expect("an append");
+    }
+    let held = 56 + 4 * 16;
+    assert_eq!(heap.bytes(), held);
+    let mut values = heap.list_take(handle).expect("a take");
+    assert_eq!(heap.elements(handle), Ok(&[][..]));
+    assert_eq!(heap.bytes(), held);
+    // A value added while the buffer is out comes back from the restore, its own buffer refunded.
+    heap.list_append(handle, Value::Boolean(true))
+        .expect("an append");
+    assert_eq!(heap.bytes(), held + 4 * 16);
+    values.reverse();
+    assert_eq!(
+        heap.list_restore(handle, values),
+        Ok(vec![Value::Boolean(true)])
+    );
+    assert_eq!(
+        heap.elements(handle),
+        Ok(&[Value::Integer(1), Value::Integer(2)][..])
+    );
+    assert_eq!(heap.bytes(), held);
+    // A buffer that grew while it was out counts its new slots once it is back.
+    let mut values = heap.list_take(handle).expect("a take");
+    values.reserve_exact(16);
+    let capacity = u64::try_from(values.capacity()).expect("a capacity");
+    assert_eq!(heap.list_restore(handle, values), Ok(Vec::new()));
+    assert_eq!(heap.bytes(), 56 + capacity * 16);
+    // A list freed while its buffer is out refunds the buffer too.
+    let values = heap.list_take(handle).expect("a take");
+    heap.release(list).expect("a release");
+    assert_eq!(heap.bytes(), 0);
+    assert_eq!(
+        heap.list_restore(handle, values),
+        Err(Error::StaleHandle(handle))
+    );
+}
+
+#[test]
+fn the_heap_removes_and_clears_a_set_s_members() {
+    let mut heap = Heap::with_seed(0);
+    let string = heap.create_string(b"member").expect("a string");
+    let charge = heap.bytes();
+    let (set, handle) = new_set(&mut heap, &[Value::Integer(7), string]);
+    heap.release(string).expect("a release");
+    assert_eq!(heap.set_remove(handle, Value::Float(7.0)), Ok(true));
+    assert_eq!(heap.set_remove(handle, Value::Integer(7)), Ok(false));
+    assert_eq!(heap.set_remove(handle, Value::Nil), Ok(false));
+    assert_eq!(heap.set_remove(handle, Value::Float(f64::NAN)), Ok(false));
+    let (list, _) = new_list(&mut heap);
+    assert_eq!(
+        heap.set_remove(handle, list),
+        Err(Error::Unhashable("list"))
+    );
+    heap.release(list).expect("a release");
+    // The set lets go of the string it held, which nothing else holds, so it is freed.
+    let bytes = heap.bytes();
+    let member = heap.create_string(b"member").expect("a string");
+    assert_eq!(heap.set_remove(handle, member), Ok(true));
+    heap.release(member).expect("a release");
+    assert_eq!(heap.bytes(), bytes - charge);
+    for member in 0..10 {
+        heap.set_add(handle, Value::Integer(member))
+            .expect("an add");
+    }
+    heap.set_clear(handle).expect("a clear");
+    assert_eq!(heap.set_len(handle), Ok(0));
+    assert_eq!(heap.bytes(), 104);
+    heap.release(set).expect("a release");
+    assert_eq!(heap.bytes(), 0);
+}
+
+#[test]
+fn the_heap_tests_subsets_and_combines_sets() {
+    let mut heap = Heap::with_seed(0);
+    let one_two = [1, 2].map(Value::Integer);
+    let (a, a_handle) = new_set(&mut heap, &one_two);
+    let (b, b_handle) = new_set(&mut heap, &[1, 2, 3].map(Value::Integer));
+    assert_eq!(heap.set_is_subset(a_handle, b_handle), Ok(true));
+    assert_eq!(heap.set_is_subset(b_handle, a_handle), Ok(false));
+    assert_eq!(heap.set_is_subset(a_handle, a_handle), Ok(true));
+    for (op, len) in [
+        (SetOp::Union, 3),
+        (SetOp::Intersection, 2),
+        (SetOp::Difference, 1),
+        (SetOp::SymmetricDifference, 1),
+    ] {
+        let result = heap.set_operation(op, b_handle, a_handle).expect("a set");
+        let Value::Set(result_handle) = result else {
+            panic!("{result:?} isn't a set");
+        };
+        assert_eq!(heap.set_len(result_handle), Ok(len), "{op:?}");
+        heap.release(result).expect("a release");
+    }
+    heap.release(a).expect("a release");
+    heap.release(b).expect("a release");
+    assert_eq!(heap.bytes(), 0);
+}
+
+#[test]
+fn the_list_and_set_edits_refuse_a_stale_handle() {
+    let mut heap = Heap::with_seed(0);
+    let (list, handle) = new_list(&mut heap);
+    heap.release(list).expect("a release");
+    let stale = Err(Error::StaleHandle(handle));
+    assert_eq!(heap.list_insert(handle, 0, Value::Nil), stale);
+    assert_eq!(heap.list_pop(handle, 0), Err(Error::StaleHandle(handle)));
+    assert_eq!(heap.list_clear(handle), stale);
+    assert_eq!(heap.list_reverse(handle), stale);
+    assert_eq!(heap.list_take(handle), Err(Error::StaleHandle(handle)));
+    let gone = stale_set(&mut heap);
+    let (set, live) = new_set(&mut heap, &[Value::Integer(1)]);
+    let stale = Err(Error::StaleHandle(gone));
+    assert_eq!(
+        heap.set_remove(gone, Value::Integer(1)),
+        Err(Error::StaleHandle(gone))
+    );
+    assert_eq!(heap.set_clear(gone), stale);
+    assert_eq!(
+        heap.set_is_subset(gone, live),
+        Err(Error::StaleHandle(gone))
+    );
+    assert_eq!(
+        heap.set_is_subset(live, gone),
+        Err(Error::StaleHandle(gone))
+    );
+    assert_eq!(
+        heap.set_operation(SetOp::Union, live, gone),
+        Err(Error::StaleHandle(gone))
+    );
+    heap.release(set).expect("a release");
     assert_eq!(heap.bytes(), 0);
 }
 

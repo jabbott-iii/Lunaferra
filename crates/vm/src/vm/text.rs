@@ -8,8 +8,11 @@
 //! it, called by a plain call; otherwise `nil`, a boolean, a number, and a string have their own,
 //! and a table, a function, and a thread are named by their type, or their metatable's `__name`,
 //! and their object ID, as in `table: #1` (ADR-0019: objects print as IDs, never addresses). A
-//! list, a tuple, or a set raises [`Error::NotRunYet`] until M3.15 writes its elements (ADR-0054).
+//! list, a tuple, or a set writes its elements as an f-string's `!r` does, as in `[1, "a"]`,
+//! `(1,)`, and `set([1, 2])`, with Python's `[...]` where a collection holds itself (ADR-0026,
+//! ADR-0063).
 
+use super::metamethods::MAX_NESTED;
 use super::{Frame, Vm};
 use crate::format::{self, Formatted, Subject};
 use crate::meta::Event;
@@ -87,6 +90,24 @@ pub fn quoted_len(bytes: &[u8]) -> usize {
         .fold(2, usize::saturating_add)
 }
 
+/// The kind of a collection whose text is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    List,
+    Tuple,
+    Set,
+}
+
+/// Returns the shape and the handle of `value` when it is a collection.
+const fn shape_of(value: Value) -> Option<(Shape, Handle)> {
+    match value {
+        Value::List(handle) => Some((Shape::List, handle)),
+        Value::Tuple(handle) => Some((Shape::Tuple, handle)),
+        Value::Set(handle) => Some((Shape::Set, handle)),
+        _ => None,
+    }
+}
+
 impl Vm {
     /// Returns what `tostring` gives for `value`, as a counted reference that the caller owns, for
     /// the running Lua function `caller` or a native function it called: the result of `value`'s
@@ -99,11 +120,209 @@ impl Vm {
                 (Value::Nil, Value::String(_)) => self.heap.increment(value).map(|()| value),
                 (Value::Nil, other) => {
                     let mut text = Vec::new();
-                    self.default_text(other, &mut text)
+                    self.plain_text(caller, other, &mut text)
                         .and_then(|()| self.heap.create_string(&text))
                 }
                 (handler, _) => self.call_tostring(caller, handler, value),
             })
+    }
+
+    /// Appends the text of `value`, which has no `__tostring`: a collection's elements, as
+    /// [`Vm::collection_text`] writes them, or any other value's own text.
+    fn plain_text(&mut self, caller: &Frame, value: Value, out: &mut Vec<u8>) -> Result<(), Error> {
+        match shape_of(value) {
+            Some(collection) => self.collection_text(caller, collection, out, &mut Vec::new()),
+            None => self.default_text(value, out),
+        }
+    }
+
+    /// Appends the text of a collection, the `shape` of the object `handle` names, to `out`: its
+    /// elements as an f-string's `!r` writes them, between `[` and `]` for a list, `(` and `)` for
+    /// a tuple, with a `,` after a lone element, and `set([` and `])` for a set, or `set()` for an
+    /// empty one, as Python writes them (ADR-0026). `open` holds the collections whose text is
+    /// being written around this one, so one that holds itself writes `[...]`, `(...)`, or
+    /// `set(...)` where it repeats.
+    ///
+    /// Each level of collections counts as a nested call while its text is written, so text more
+    /// than 200 levels deep, counting the plain calls around it, raises [`Error::CStackOverflow`]
+    /// (ADR-0063). A list's elements are read one at a time, each as it is then, since an
+    /// element's `__tostring` may change the list, and a set's members are taken first, as
+    /// CPython's `set_repr` does. Each byte counts a work unit, with room made for it under the
+    /// memory limit, before it is written.
+    fn collection_text(
+        &mut self,
+        caller: &Frame,
+        (shape, handle): (Shape, Handle),
+        out: &mut Vec<u8>,
+        open: &mut Vec<(Shape, Handle)>,
+    ) -> Result<(), Error> {
+        let (start, end): (&[u8], &[u8]) = match shape {
+            Shape::List => (b"[", b"]"),
+            Shape::Tuple => (b"(", b")"),
+            Shape::Set => (b"set(", b")"),
+        };
+        if open.contains(&(shape, handle)) {
+            return self.add_text(out, &[start, b"...", end].concat());
+        }
+        if self.nested >= MAX_NESTED {
+            return Err(Error::CStackOverflow);
+        }
+        let nested = self.nested;
+        self.nested += 1;
+        open.push((shape, handle));
+        let written = if shape == Shape::Set {
+            self.members_text(caller, handle, out, open)
+        } else {
+            self.add_text(out, start)
+                .and_then(|()| self.elements_text(caller, handle, shape == Shape::Tuple, out, open))
+                .and_then(|()| self.add_text(out, end))
+        };
+        open.pop();
+        self.nested = nested;
+        written
+    }
+
+    /// Appends the elements of the list or the tuple `sequence` names, separated by `, `, each read
+    /// as it is when its turn comes and held while its text is written, and a `,` after the lone
+    /// element of a tuple.
+    fn elements_text(
+        &mut self,
+        caller: &Frame,
+        sequence: Handle,
+        tuple: bool,
+        out: &mut Vec<u8>,
+        open: &mut Vec<(Shape, Handle)>,
+    ) -> Result<(), Error> {
+        let mut index = 0;
+        let mut written = Ok(());
+        while let Some(element) = self
+            .heap
+            .elements(sequence)
+            .ok()
+            .and_then(|values| values.get(index).copied())
+            .filter(|_| written.is_ok())
+        {
+            written = self
+                .separate(out, index)
+                .and_then(|()| self.heap.increment(element))
+                .and_then(|()| {
+                    let text = self.element_text(caller, element, out, open);
+                    self.heap.release(element).and(text)
+                });
+            index += 1;
+        }
+        let comma: &[u8] = if tuple && index == 1 { b"," } else { b"" };
+        written.and_then(|()| self.add_text(out, comma))
+    }
+
+    /// Appends `set([`, the members of the set `set` names, separated by `, `, and `])`, or `set()`
+    /// for an empty set. The members are taken, each with a counted reference, before any is
+    /// written.
+    fn members_text(
+        &mut self,
+        caller: &Frame,
+        set: Handle,
+        out: &mut Vec<u8>,
+        open: &mut Vec<(Shape, Handle)>,
+    ) -> Result<(), Error> {
+        let mut members = Vec::new();
+        let written = self.take_members(set, &mut members).and_then(|()| {
+            if members.is_empty() {
+                self.add_text(out, b"set()")
+            } else {
+                self.add_text(out, b"set([")
+                    .and_then(|()| {
+                        members.iter().enumerate().try_for_each(|(index, &member)| {
+                            self.separate(out, index)
+                                .and_then(|()| self.element_text(caller, member, out, open))
+                        })
+                    })
+                    .and_then(|()| self.add_text(out, b"])"))
+            }
+        });
+        members
+            .into_iter()
+            .fold(written, |done, member| done.and(self.heap.release(member)))
+    }
+
+    /// Puts the members of the set `set` names in `members`, in the order `next` visits them, each
+    /// with a counted reference that the caller owns.
+    fn take_members(&mut self, set: Handle, members: &mut Vec<Value>) -> Result<(), Error> {
+        let mut member = Value::Nil;
+        loop {
+            match self.heap.set_next(set, member) {
+                Ok(Some(next)) => {
+                    members.push(next);
+                    member = next;
+                }
+                other => return other.map(drop),
+            }
+        }
+    }
+
+    /// Appends the `, ` before element `index` of a collection, which the first goes without.
+    fn separate(&mut self, out: &mut Vec<u8>, index: usize) -> Result<(), Error> {
+        let separator: &[u8] = if index > 0 { b", " } else { b"" };
+        self.add_text(out, separator)
+    }
+
+    /// Appends the text of `element` of a collection, as an f-string's `!r` writes it: a string in
+    /// quotes, as [`quote`] writes it; a collection's elements, unless its `__tostring` gives its
+    /// text; and any other value's text, as `tostring` gives it.
+    fn element_text(
+        &mut self,
+        caller: &Frame,
+        element: Value,
+        out: &mut Vec<u8>,
+        open: &mut Vec<(Shape, Handle)>,
+    ) -> Result<(), Error> {
+        if let Value::String(handle) = element {
+            let len = self.heap.string_bytes(handle).map_or(0, quoted_len);
+            return self.make_text_room(out, len).and_then(|()| {
+                self.heap
+                    .string_bytes(handle)
+                    .and_then(|bytes| quote(bytes, out))
+            });
+        }
+        self.heap
+            .metamethod(element, Event::Tostring)
+            .and_then(|handler| match (handler, shape_of(element)) {
+                (Value::Nil, Some(collection)) => {
+                    self.collection_text(caller, collection, out, open)
+                }
+                (Value::Nil, None) => self.own_text(element, out),
+                (handler, _) => self
+                    .call_tostring(caller, handler, element)
+                    .and_then(|text| {
+                        let written = self.own_text(text, out);
+                        self.heap.release(text).and(written)
+                    }),
+            })
+    }
+
+    /// Appends the text of `value`, which isn't a collection, without its `__tostring`, as
+    /// [`Vm::default_text`] writes it, to the text of a collection, counting its bytes.
+    fn own_text(&mut self, value: Value, out: &mut Vec<u8>) -> Result<(), Error> {
+        let mut text = Vec::new();
+        self.default_text(value, &mut text)
+            .and_then(|()| self.add_text(out, &text))
+    }
+
+    /// Appends `bytes` to the text of a collection, `out`, after counting a work unit for each and
+    /// making room for the text with them under the memory limit.
+    fn add_text(&mut self, out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+        self.make_text_room(out, bytes.len())
+            .and_then(|()| extend(out, bytes))
+    }
+
+    /// Counts a work unit for each of `more` bytes about to be added to `out`, and makes room
+    /// under the memory limit for `out` with them, so that a collection's text stops at either
+    /// limit before it is written (ADR-0060).
+    fn make_text_room(&mut self, out: &[u8], more: usize) -> Result<(), Error> {
+        let total = u64::try_from(out.len().saturating_add(more)).unwrap_or(u64::MAX);
+        self.heap
+            .spend(more)
+            .and_then(|()| self.heap.make_room(total))
     }
 
     /// Appends the text of `value` to `out`, as `tostring` gives it, for the running Lua function
@@ -118,7 +337,7 @@ impl Vm {
             .metamethod(value, Event::Tostring)
             .and_then(|handler| {
                 if handler == Value::Nil {
-                    self.default_text(value, out)
+                    self.plain_text(caller, value, out)
                 } else {
                     self.call_tostring(caller, handler, value).and_then(|text| {
                         let appended = self.default_text(text, out);
@@ -146,11 +365,9 @@ impl Vm {
 
     /// Appends the text of `value` without its `__tostring`: a string's bytes, `nil`, `true`,
     /// `false`, or a number's text, or for a table, a function, a userdata, or a thread, its
-    /// metatable's `__name` when that is a string, or its type, then `: #` and its object ID.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::NotRunYet`] for a list, a tuple, or a set, whose text M3.15 builds.
+    /// metatable's `__name` when that is a string, or its type, then `: #` and its object ID. No
+    /// caller passes a collection, whose elements [`Vm::collection_text`] writes; one would be
+    /// named as a table is.
     fn default_text(&mut self, value: Value, out: &mut Vec<u8>) -> Result<(), Error> {
         match value {
             Value::String(handle) => self
@@ -162,10 +379,10 @@ impl Vm {
             Value::Integer(_) | Value::Float(_) => {
                 extend(out, number::text(value).unwrap_or_default().as_bytes())
             }
-            Value::List(_) => Err(Error::NotRunYet("tostring of a list")),
-            Value::Tuple(_) => Err(Error::NotRunYet("tostring of a tuple")),
-            Value::Set(_) => Err(Error::NotRunYet("tostring of a set")),
             Value::Table(_)
+            | Value::List(_)
+            | Value::Tuple(_)
+            | Value::Set(_)
             | Value::Function(_)
             | Value::Native(_)
             | Value::Userdata(_)

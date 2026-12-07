@@ -86,9 +86,8 @@ PUC-Rio Lua 5.5.1's message for its first syntax error. The standard library's c
 library: Lua 5.5's base functions but `dofile` and `loadfile`, such as `print`, `pcall`, `error`,
 `assert`, `load`, `tonumber`, and `tostring`, with PUC-Rio Lua 5.5.1's results and argument errors,
 word for word, apart from `select` and `ipairs`, which count positions from 0, arguments that never
-convert between strings and numbers, and object IDs in place of addresses, and `set`, which builds
-a set from a list, a tuple, a set, or a table's sequence, and `format`, which formats a value as an
-f-string's field with that spec does. It also holds the string library's
+convert between strings and numbers, and object IDs in place of addresses, and `format`, which
+formats a value as an f-string's field with that spec does. It also holds the string library's
 functions from `byte` to `upper`, which every string has as methods, with PUC-Rio Lua 5.5.1's
 results and errors apart from positions that count from 0 and ranges that stop before their end,
 as Python's slices do, so `("Lunaferra"):sub(0, 4)` is `Luna`. The pattern functions `find`,
@@ -103,8 +102,14 @@ the length a format packs; `dump` comes in a later task. The table library's `in
 through a table's metamethods, and otherwise give PUC-Rio Lua 5.5.1's results and errors, apart
 from `concat`, which joins no number, and a length from `__len`, which can't be a float. `sort` is
 PUC-Rio's quicksort, so equal elements end in the order PUC-Rio leaves them, but it draws its
-random pivots from the state's seed, not from the clock. The embedding crate, `lunaferra`, makes
-a state with the base, string, and table libraries, runs chunks of source text with the arguments
+random pivots from the state's seed, not from the clock. The `list`, `tuple`, and `set` libraries
+give each collection Python's methods, such as `xs:append(v)`, `xs:sort()`, `t:count(v)`, and
+`s:union(c)`, with positions from 0, and each library builds its collection when called, as
+`list((1, 2))` and `set([1, 1])` do. `list.sort` keeps equal elements in their order, as Python's
+does, `string.join` joins the strings of a collection, `tostring` writes a collection as
+`[1, "a"]` or `set([2])`, with `...` where a collection holds itself, and `ipairs` walks a list to
+its length, `nil` included. The embedding crate, `lunaferra`, makes a state with the base, string,
+table, `list`, `tuple`, and `set` libraries, runs chunks of source text with the arguments
 the host gives them, sends what `print` writes and each warning to closures the host sets, and
 gives the state's log of loop collections. A host holds a script's tables, functions, lists, tuples,
 sets, and threads through handles that keep them alive, with no lifetime, and that return an error
@@ -147,19 +152,18 @@ the compiler, and the interpreter. The compiler's target checks the bytecode of 
 compiles against the rules that the VM's verifier will enforce before it runs code, such as every
 register inside the function's frame and every jump inside its code. It also checks that the VM
 loads exactly the inputs that compile. The interpreter's target runs each input with the base,
-string, and table libraries under a memory limit and an instruction limit, so that a program that
-loops forever stops, and reports each input that makes the VM panic, crash, or hang, or gives an
-internal error. Two more targets test the fuzzer itself. The conformance runner runs each of
-the 15 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`, `length.lua`,
-`arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`,
-`string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, and `table.lua`, and the 11 extension
-scripts
-through the embedding API, twice, compares what each prints with its twin's recorded output or
-its written output, and compares each conformance script's collection log with the one stored for
-it. Its binary pass runs each conformance script through `lunaferra run` too. The continuous
-integration (CI) workflow runs every check on each pull request, and each of its jobs must pass
-before a merge. The next task is M3.15 in the [roadmap](docs/roadmap.md): the `list`, `tuple`, and
-`set` libraries.
+string, table, `list`, `tuple`, and `set` libraries under a memory limit and an instruction limit,
+so that a program that loops forever stops, and reports each input that makes the VM panic, crash,
+or hang, or gives an internal error. Two more targets test the fuzzer itself. The conformance runner
+runs each of the 15 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
+`base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, and `table.lua`, and the
+11 extension scripts through the embedding API, twice, compares what each prints with its twin's
+recorded output or its written output, and compares each conformance script's collection log with
+the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
+continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
+must pass before a merge. The next task is M3.7 in the [roadmap](docs/roadmap.md): the `math` and
+`utf8` libraries.
 
 ## What is planned
 

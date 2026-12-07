@@ -1,14 +1,15 @@
 //! Tests of the base library that its scripts can't make: the cases where Lunaferra differs from
-//! PUC-Rio Lua 5.5.1 on purpose, such as Python's truth in `assert` and arguments that convert
-//! nothing, the values Lua code can't make, such as a coroutine before its library, `set`, which
-//! Lunaferra adds, and the state a host sets up, such as the registry's `_LOADED`. Each runs Lunaferra source in a
-//! state with the base library, through `Vm::load_text`, and checks what it printed or the error
-//! it raised.
+//! PUC-Rio Lua 5.5.1 on purpose, such as Python's truth in `assert`, arguments that convert
+//! nothing, and `ipairs`, `pairs`, and `rawlen` of a list or a tuple (ADR-0063), the values Lua
+//! code can't make, such as a coroutine before its library, and the state a host sets up, such as
+//! the registry's `_LOADED`. Each runs Lunaferra source in a state with the base library and the
+//! set library, whose sets some scripts make, through `Vm::load_text`, and checks what it printed
+//! or the error it raised. `tests/collections.rs` tests `set(c)`, with the rest of the set library.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lunaferra_stdlib::open_base;
+use lunaferra_stdlib::{open_base, open_set};
 use lunaferra_vm::{Arenas, Error, NativeCall, NativeFunction, Value, Vm};
 
 /// Returns a coroutine of its argument.
@@ -21,7 +22,7 @@ fn thread(call: &mut NativeCall<'_>) -> Result<(), Error> {
 /// The native functions of the tests' own, which the libraries of later tasks will give.
 const NATIVES: [(&str, NativeFunction); 1] = [("thread", thread)];
 
-/// A state with the base library, and what it printed and warned.
+/// A state with the base and set libraries, and what it printed and warned.
 struct State {
     vm: Vm,
     output: Rc<RefCell<Vec<u8>>>,
@@ -29,11 +30,12 @@ struct State {
 }
 
 impl State {
-    /// Returns a state with seed 0, the base library, and the test's native functions, whose
-    /// output and warnings it keeps.
+    /// Returns a state with seed 0, the base and set libraries, and the test's native functions,
+    /// whose output and warnings it keeps.
     fn new() -> Self {
         let mut vm = Vm::with_seed(0).expect("a state");
         open_base(&mut vm).expect("the base library opens");
+        open_set(&mut vm).expect("the set library opens");
         for (name, function) in NATIVES {
             set_global(&mut vm, name, |heap| heap.create_native(function));
         }
@@ -143,17 +145,41 @@ fn a_collection_and_a_coroutine_are_named_by_type() {
         "print(thread(print), thread(print))",
         "thread: #1\tthread: #2\n",
     );
-    for (source, what) in [
-        ("print([1])", "list"),
-        ("print(tostring((1,)))", "tuple"),
-        ("print(set([1]))", "set"),
-    ] {
-        assert_eq!(
-            State::new().run(&format!("print(pcall(function() {source} end))")),
-            Ok(format!("false\ttostring of a {what} can't be run yet\n")),
-            "{source}"
-        );
-    }
+    // Since M3.15, a collection's text is its elements, as an f-string's `!r` writes them
+    // (ADR-0063).
+    prints(
+        "print([1, 'a'], tostring((1,)), set([1]), set(), ())",
+        "[1, \"a\"]\t(1,)\tset([1])\tset()\t()\n",
+    );
+}
+
+#[test]
+fn ipairs_and_pairs_walk_a_list_or_a_tuple_to_its_length() {
+    prints(
+        "for i, v in ipairs([10, nil, 30, nil]) do print(i, v) end \
+         for i, v in pairs((7, 8)) do print(i, v) end \
+         for i, v in ipairs(()) do print(i, v) end \
+         print(select('#', pairs([])), rawequal(pairs([]), ipairs([])), select(2, pairs([])))",
+        "0\t10\n1\tnil\n2\t30\n3\tnil\n0\t7\n1\t8\n4\ttrue\t-1\tnil\n",
+    );
+    // Each element is read as it is when its turn comes, and a position outside the list ends the
+    // walk.
+    prints(
+        "local xs = [1, 2, 3] \
+         for i, v in ipairs(xs) do if i == 0 then xs[2] = 'late' end print(i, v) end \
+         local step = ipairs(xs) \
+         print(step(xs, -1)) print(step(xs, -5)) print(step(xs, 2)) print(step((4,), -1))",
+        "0\t1\n1\t2\n2\tlate\n0\t1\nnil\nnil\n0\t4\n",
+    );
+}
+
+#[test]
+fn rawlen_gives_a_collection_s_length() {
+    prints(
+        "print(rawlen([1, nil]), rawlen((1,)), rawlen(()), rawlen(set([1, 2, 2]))) \
+         print(pcall(rawlen, 5))",
+        "2\t1\t0\t2\nfalse\tbad argument #1 to 'rawlen' (table or string expected, got number)\n",
+    );
 }
 
 #[test]
@@ -406,75 +432,6 @@ fn raw_access_refuses_an_unhashable_key() {
         "print(pcall(rawget, {}, [1])) print(pcall(rawset, {}, set([1]), 1))",
         "false\tunhashable type: 'list'\nfalse\tunhashable type: 'set'\n",
     );
-}
-
-#[test]
-fn set_builds_a_set_of_a_collection_s_values() {
-    prints(
-        "local s = set([1, 2, 2.0, 'a']) print(#s, 1 in s, 2 in s, 'a' in s, 3 in s) \
-         local t = set((true, (1, 2))) print(#t, true in t, (1, 2) in t) \
-         local copy = set(s) print(copy == s, copy is s, #copy)",
-        "3\ttrue\ttrue\ttrue\tfalse\n2\ttrue\ttrue\ntrue\tfalse\t3\n",
-    );
-}
-
-#[test]
-fn set_without_a_collection_builds_an_empty_set() {
-    prints(
-        "print(#set(), #set(nil), type(set()), set() == set([]))",
-        "0\t0\tset\ttrue\n",
-    );
-}
-
-#[test]
-fn set_reads_a_table_s_sequence_without_metamethods() {
-    prints(
-        "local t = {10, 20, 20, x = 1} \
-         print(#set(t), 10 in set(t), 20 in set(t), 'x' in set(t), 1 in set(t)) \
-         local proxy = setmetatable({}, \
-             {__index = function() return 1 end, __len = function() return 3 end}) \
-         print(#set(proxy))",
-        "2\ttrue\ttrue\tfalse\tfalse\n0\n",
-    );
-}
-
-#[test]
-fn set_refuses_a_value_that_is_neither_a_collection_nor_a_table() {
-    prints(
-        "print(pcall(set, 42)) print(pcall(set, 'abc')) print(pcall(function() set(print) end))",
-        "false\tbad argument #1 to 'set' (list, tuple, set, or table expected, got number)\n\
-         false\tbad argument #1 to 'set' (list, tuple, set, or table expected, got string)\n\
-         false\ttest:1: bad argument #1 to 'set' \
-         (list, tuple, set, or table expected, got function)\n",
-    );
-}
-
-#[test]
-fn set_refuses_an_element_that_can_t_be_a_member() {
-    prints(
-        "print(pcall(set, [1, [2]])) print(pcall(set, ((1, set()),))) \
-         print(pcall(set, [nil])) print(pcall(set, {1e309 - 1e309}))",
-        "false\tunhashable type: 'list'\nfalse\tunhashable type: 'set'\n\
-         false\ttable index is nil\nfalse\ttable index is NaN\n",
-    );
-}
-
-#[test]
-fn set_releases_every_value_it_counts() {
-    let mut state = State::new();
-    let source = "local list, sequence = [1, (2, 3), 'a'], {4, 5} \
-                  local built, copy = set(list), set(set(sequence)) \
-                  print(pcall(set, [1, [2]])) print(pcall(set, {6, set()}))";
-    let mut bytes = Vec::new();
-    for _ in 0..2 {
-        assert_eq!(
-            state.run(source),
-            Ok("false\tunhashable type: 'list'\nfalse\tunhashable type: 'set'\n".to_owned())
-        );
-        state.vm.collect().expect("a collection");
-        bytes.push(state.vm.heap().bytes());
-    }
-    assert_eq!(bytes[0], bytes[1]);
 }
 
 #[test]

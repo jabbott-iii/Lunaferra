@@ -1,5 +1,5 @@
 //! The `interpreter` target, which runs each input that loads, in a state with the base, string,
-//! and table libraries, under a memory limit and an instruction limit.
+//! table, list, tuple, and set libraries, under a memory limit and an instruction limit.
 //!
 //! The limits end every run: a program that loops forever, as many that `generate_program` writes
 //! do, stops at the instruction limit, and one that keeps what it makes stops at the memory limit,
@@ -9,23 +9,24 @@
 //! libraries. A pattern that makes the matcher backtrack stops at the instruction limit too, since
 //! each step of the matcher counts a work unit (ADR-0060), and so does a table function given a
 //! long range, such as `table.move` over 2^40 absent keys, since it counts a work unit for each
-//! element it reads or writes (ADR-0062).
+//! element it reads or writes (ADR-0062), and so does a collection function, which counts one for
+//! each element it reads, writes, moves, or compares (ADR-0063).
 //!
-//! For each input, the target makes a state with [`Vm::with_seed`], opens the base, string, and
-//! table libraries in it, sets the limits, and loads the input as `load` reads a string, as the
-//! chunk `=fuzz`. It checks that loading gives a function, a syntax error, or the memory limit's
-//! error, since reading a source counts against the memory left (ADR-0042). It calls the function
-//! twice, because the state must be ready for another call however a call ends, and releases what
-//! each call returns, or the value of the error it raises. Then it releases the function and runs a
-//! collection, with the finalizers it queues. It checks that no step gives an internal error, which
-//! only a bug in Lunaferra raises (ADR-0051), and that after each call and after the collection,
-//! the heap counts no more bytes than the memory limit allows.
+//! For each input, the target makes a state with [`Vm::with_seed`], opens the base, string, table,
+//! list, tuple, and set libraries in it, sets the limits, and loads the input as `load` reads a
+//! string, as the chunk `=fuzz`. It checks that loading gives a function, a syntax error, or the
+//! memory limit's error, since reading a source counts against the memory left (ADR-0042). It calls
+//! the function twice, because the state must be ready for another call however a call ends, and
+//! releases what each call returns, or the value of the error it raises. Then it releases the
+//! function and runs a collection, with the finalizers it queues. It checks that no step gives an
+//! internal error, which only a bug in Lunaferra raises (ADR-0051), and that after each call and
+//! after the collection, the heap counts no more bytes than the memory limit allows.
 //!
 //! Like the other targets, it fails an input through [`check`], so it holds no branch that only a
 //! bug could take. No output sink is set, so what `print` and `warn` write goes nowhere, and the
 //! child process's standard output stays the fuzzer's.
 
-use lunaferra_stdlib::{open_base, open_string, open_table};
+use lunaferra_stdlib::{open_base, open_list, open_set, open_string, open_table, open_tuple};
 use lunaferra_vm::{Arenas, Error, Heap, Limits, Value, Vm};
 
 use crate::syntax::check;
@@ -33,12 +34,12 @@ use crate::syntax::check;
 /// The name of the chunk that the target loads each input as.
 const CHUNK: &[u8] = b"=fuzz";
 
-/// The most bytes a state may hold: 1 MiB, 1,048,576 bytes. A new state with the base, string, and
-/// table libraries takes 9,946 of them, and reading a source at most 176 for each byte (ADR-0042),
-/// so every source of up to 5,901 bytes can be read: each input of the corpus, and all but two of
-/// the programs that `generate_program` writes from seeds 0 to 199,999, whose median length is 47
-/// bytes. The limit also bounds the bytes that one instruction can copy, as [`INSTRUCTIONS`]
-/// describes.
+/// The most bytes a state may hold: 1 MiB, 1,048,576 bytes. A new state with the base, string,
+/// table, list, tuple, and set libraries takes 17,171 of them, and reading a source at most 176 for
+/// each byte (ADR-0042), so every source of up to 5,860 bytes can be read: each input of the
+/// corpus, and all but two of the programs that `generate_program` writes from seeds 0 to 199,999,
+/// whose median length is 47 bytes. The limit also bounds the bytes that one instruction can copy,
+/// as [`INSTRUCTIONS`] describes.
 const MEMORY: u64 = 1 << 20;
 
 /// The most instructions and work units each call from the target may run.
@@ -53,8 +54,8 @@ const INSTRUCTIONS: u64 = 10_000;
 /// How many times the target calls the function it loads.
 const CALLS: usize = 2;
 
-/// Runs `input` in a state of its own with the base, string, and table libraries, under the
-/// target's limits, and checks how each step ends, as the module's docs describe.
+/// Runs `input` in a state of its own with the base, string, table, list, tuple, and set libraries,
+/// under the target's limits, and checks how each step ends, as the module's docs describe.
 pub(crate) fn interpreter(input: &[u8]) {
     let ran = state().and_then(|mut vm| {
         vm.heap_mut().set_limits(limits());
@@ -71,8 +72,8 @@ pub(crate) fn interpreter(input: &[u8]) {
     );
 }
 
-/// Returns a new state, made from seed 0, with the base, string, and table libraries, and no
-/// limits yet.
+/// Returns a new state, made from seed 0, with the base, string, table, list, tuple, and set
+/// libraries, and no limits yet.
 ///
 /// # Errors
 ///
@@ -82,6 +83,9 @@ fn state() -> Result<Vm, Error> {
         open_base(&mut vm)
             .and_then(|()| open_string(&mut vm))
             .and_then(|()| open_table(&mut vm))
+            .and_then(|()| open_list(&mut vm))
+            .and_then(|()| open_tuple(&mut vm))
+            .and_then(|()| open_set(&mut vm))
             .map(|()| vm)
     })
 }
@@ -162,11 +166,12 @@ mod tests {
     use super::{interpreter, limits, loads, no_internal_error, release, state, within_limit};
 
     #[test]
-    fn opens_the_base_string_and_table_libraries_in_9946_bytes() {
+    fn opens_the_six_libraries_in_17171_bytes() {
         let mut vm = state().unwrap();
-        assert_eq!(vm.heap().bytes(), 9_946);
+        assert_eq!(vm.heap().bytes(), 17_171);
         let source = b"local t = {3, 1, 2} table.sort(t) \
-                       return t[0], t[2], select('#', table.unpack(t)), string.rep('a', 2) == 'aa'";
+                       return t[0], t[2], select('#', table.unpack(t)), string.rep('a', 2) == 'aa', \
+                         list((5, 6)):pop(), tuple([7, 7]):count(7), #set([1, 1])";
         let chunk = vm.load_text(source, b"=t", None).unwrap();
         assert_eq!(
             vm.call(chunk, &[]).unwrap(),
@@ -174,18 +179,22 @@ mod tests {
                 Value::Integer(1),
                 Value::Integer(3),
                 Value::Integer(3),
-                Value::Boolean(true)
+                Value::Boolean(true),
+                Value::Integer(6),
+                Value::Integer(2),
+                Value::Integer(1)
             ]
         );
     }
 
     #[test]
-    fn passes_programs_whose_table_functions_stop_at_the_instruction_limit() {
+    fn passes_programs_whose_table_and_list_functions_stop_at_the_instruction_limit() {
         for source in [
             &b"table.move({}, 0, 1 << 40, 0)"[..],
             b"table.create(1 << 30)",
             b"table.concat({}, '', 0, 1 << 40)",
             b"table.sort({3, 2, 1}, function() while true do end end)",
+            b"list.sort([3, 2, 1], function() while true do end end)",
         ] {
             let mut vm = state().unwrap();
             vm.heap_mut().set_limits(limits());

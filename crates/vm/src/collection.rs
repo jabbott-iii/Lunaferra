@@ -43,6 +43,11 @@ pub(crate) struct Sequence {
     pub(crate) values: Vec<Value>,
     /// The hash of a tuple's values under the heap's key, once [`Sequence::depth`] isn't 0.
     hash: u64,
+    /// The capacity of the buffers [`Heap::list_take`] took from the list and
+    /// [`Heap::list_restore`] hasn't given back yet, which the list still counts, so that the meter
+    /// stays right whatever happens to them meanwhile. It stops at `u32::MAX`, past the slots of
+    /// any two buffers that fit in memory at once.
+    lent: u32,
     /// The tuple's depth once its hash is worked out: 1, plus the depth of its deepest element
     /// that is a tuple. 0 until a table or a set first needs the hash, and always for a list.
     depth: u8,
@@ -62,9 +67,11 @@ impl Sequence {
         self.tuple
     }
 
-    /// Returns the bytes the sequence's buffer counts: 16 for each slot of its capacity.
+    /// Returns the bytes the sequence's buffer counts: 16 for each slot of its capacity, and of the
+    /// capacity of the buffers taken from it and not given back.
     pub(crate) fn parts_charge(&self) -> u64 {
-        meter::charge(self.values.capacity(), ELEMENT_CHARGE)
+        let lent = usize::try_from(self.lent).unwrap_or(usize::MAX);
+        meter::charge(self.values.capacity().saturating_add(lent), ELEMENT_CHARGE)
     }
 
     /// Returns the tuple's hash and depth, once they are worked out.
@@ -80,9 +87,9 @@ impl Sequence {
 /// Whether a set operator keeps a member of one set, given whether the other set holds it.
 type Keep = fn(bool) -> bool;
 
-/// A set operator: `|`, `&`, `-`, or `^` of two sets.
+/// A set operator: `|`, `&`, `-`, or `^` of two sets, which [`Heap::set_operation`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetOp {
+pub enum SetOp {
     /// `a | b`: the members of either.
     Union,
     /// `a & b`: the members of both.
@@ -424,6 +431,175 @@ impl Heap {
                     .get_mut(list)
                     .map(|sequence| sequence.values.push(value))
             })
+    }
+
+    /// Inserts `value` before the value at `position` in the list `list` names, or at its end when
+    /// `position` is its length or more, as Python's `list.insert` does once its index is cut to
+    /// fit. The list counts its own reference to `value`, and its buffer grows as
+    /// [`Heap::list_append`]'s does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Heap::list_append`]. The list is unchanged after an error.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Arenas, Error, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(4);
+    /// let list = heap.create_list(0)?;
+    /// if let Value::List(handle) = list {
+    ///     heap.list_insert(handle, 0, Value::Integer(3))?;
+    ///     heap.list_insert(handle, 0, Value::Integer(1))?;
+    ///     heap.list_insert(handle, 9, Value::Integer(4))?;
+    ///     heap.list_insert(handle, 1, Value::Integer(2))?;
+    ///     let values = [1, 2, 3, 4].map(Value::Integer);
+    ///     assert_eq!(heap.elements(handle)?, values);
+    /// }
+    /// heap.release(list)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn list_insert(
+        &mut self,
+        list: Handle,
+        position: usize,
+        value: Value,
+    ) -> Result<(), Error> {
+        self.with_room(|heap| heap.insert_at(list, position, value))
+    }
+
+    /// Inserts `value` at `position` in the list `list` names, as [`Heap::list_insert`] does,
+    /// without a loop collection.
+    fn insert_at(&mut self, list: Handle, position: usize, value: Value) -> Result<(), Error> {
+        self.append(list, value).and_then(|()| {
+            self.sequences.get_mut(list).map(|sequence| {
+                let last = sequence.values.len() - 1;
+                sequence.values[position.min(last)..].rotate_right(1);
+            })
+        })
+    }
+
+    /// Removes the value at `position` of the list `list` names, from 0 to its length less 1, and
+    /// returns it, with the list's counted reference, which the caller now owns. The values after
+    /// it move down by one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IndexOutOfRange`] for a `position` past the last value, and
+    /// [`Error::StaleHandle`] when `list` names no live list.
+    pub fn list_pop(&mut self, list: Handle, position: usize) -> Result<Value, Error> {
+        self.sequences.get_mut(list).and_then(|sequence| {
+            if position < sequence.values.len() {
+                Ok(sequence.values.remove(position))
+            } else {
+                Err(Error::IndexOutOfRange("list"))
+            }
+        })
+    }
+
+    /// Removes every value of the list `list` names, and frees its buffer, as Python's `list.clear`
+    /// does. Each value is released after the list no longer holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `list` names no live list, or a value refers to no live
+    /// object; every other value is still released.
+    pub fn list_clear(&mut self, list: Handle) -> Result<(), Error> {
+        self.sequences
+            .get_mut(list)
+            .map(|sequence| mem::take(&mut sequence.values))
+            .and_then(|values| {
+                self.meter
+                    .refund(meter::charge(values.capacity(), ELEMENT_CHARGE));
+                values
+                    .into_iter()
+                    .map(|value| self.release(value))
+                    .fold(Ok(()), Result::and)
+            })
+    }
+
+    /// Reverses the order of the values of the list `list` names, in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `list` names no live list.
+    pub fn list_reverse(&mut self, list: Handle) -> Result<(), Error> {
+        self.sequences
+            .get_mut(list)
+            .map(|sequence| sequence.values.reverse())
+    }
+
+    /// Takes the values of the list `list` names out of it, with the list's counted references,
+    /// and leaves it empty, as CPython empties a list while it sorts it. The list still counts the
+    /// buffer's bytes until [`Heap::list_restore`] gives the values back, so the caller must give
+    /// them back in a buffer of the same capacity, as a sort does: values dropped instead stay
+    /// counted, and their objects are never freed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `list` names no live list.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Arenas, Error, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(4);
+    /// let list = heap.create_list(2)?;
+    /// if let Value::List(handle) = list {
+    ///     heap.list_append(handle, Value::Integer(2))?;
+    ///     heap.list_append(handle, Value::Integer(1))?;
+    ///     let before = heap.bytes();
+    ///     let mut values = heap.list_take(handle)?;
+    ///     assert_eq!(heap.elements(handle)?, []);
+    ///     values.sort_by_key(|value| value.to_number_text());
+    ///     // Nothing was added meanwhile, so nothing comes back.
+    ///     assert_eq!(heap.list_restore(handle, values)?, []);
+    ///     assert_eq!(heap.elements(handle)?, [Value::Integer(1), Value::Integer(2)]);
+    ///     assert_eq!(heap.bytes(), before);
+    /// }
+    /// heap.release(list)?;
+    /// assert_eq!(heap.bytes(), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn list_take(&mut self, list: Handle) -> Result<Vec<Value>, Error> {
+        self.sequences.get_mut(list).map(|sequence| {
+            let values = mem::take(&mut sequence.values);
+            let capacity = u32::try_from(values.capacity()).unwrap_or(u32::MAX);
+            sequence.lent = sequence.lent.saturating_add(capacity);
+            values
+        })
+    }
+
+    /// Gives `values`, which [`Heap::list_take`] took from the list `list` names, back to it, and
+    /// returns the values the list held in their place, with its counted references, which the
+    /// caller now owns and releases: none unless something added to the list meanwhile. The list
+    /// takes over the references `values` holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `list` names no live list; `values` is dropped then, its
+    /// references still counted.
+    pub fn list_restore(&mut self, list: Handle, values: Vec<Value>) -> Result<Vec<Value>, Error> {
+        self.sequences.get_mut(list).map(|sequence| {
+            let capacity = u32::try_from(values.capacity()).unwrap_or(u32::MAX);
+            let held = mem::replace(&mut sequence.values, values);
+            // The list counted the buffer while it was out, up to the capacity it lent.
+            let unpaid = capacity.saturating_sub(sequence.lent);
+            sequence.lent = sequence.lent.saturating_sub(capacity);
+            self.meter
+                .refund(meter::charge(held.capacity(), ELEMENT_CHARGE));
+            self.meter.charge(meter::charge(
+                usize::try_from(unpaid).unwrap_or(usize::MAX),
+                ELEMENT_CHARGE,
+            ));
+            held
+        })
     }
 
     /// Returns a new tuple of `values`, as a counted reference that the caller owns. The tuple
@@ -876,6 +1052,92 @@ impl Heap {
             })
     }
 
+    /// Removes the member equal to `member` from the set `set` names, compared as [`Heap::set_add`]
+    /// compares them, and returns whether the set held one. `nil` and NaN are never members, so
+    /// removing either returns `false`. The set drops its reference to the member it removes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of a key that can't be hashed, as [`Heap::set_add`] does, and
+    /// [`Error::StaleHandle`] when `set` names no live set.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Arenas, Error, Heap, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(4);
+    /// let set = heap.create_set(1)?;
+    /// if let Value::Set(handle) = set {
+    ///     heap.set_add(handle, Value::Integer(7))?;
+    ///     assert!(heap.set_remove(handle, Value::Float(7.0))?);
+    ///     assert!(!heap.set_remove(handle, Value::Integer(7))?);
+    ///     assert!(!heap.set_remove(handle, Value::Nil)?);
+    ///     assert_eq!(heap.set_len(handle)?, 0);
+    /// }
+    /// heap.release(set)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_remove(&mut self, set: Handle, member: Value) -> Result<bool, Error> {
+        self.sets.get(set).map(drop)?;
+        self.hashable(member)?;
+        let Ok(member) = table::key(member) else {
+            return Ok(false);
+        };
+        self.with_set(set, |members, cx, meter| {
+            members.set(member, Value::Nil, cx, meter)
+        })
+        .and_then(|stored| stored)
+        .and_then(|removed| {
+            let held = match removed.key {
+                KeyChange::Dropped(held) => held,
+                KeyChange::Same | KeyChange::Added => Value::Nil,
+            };
+            self.release(held).map(|()| removed.old != Value::Nil)
+        })
+    }
+
+    /// Removes every member of the set `set` names, and frees its parts, as Python's `set.clear`
+    /// does. Each member is released after the set no longer holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `set` names no live set, or a member refers to no live
+    /// object; every other member is still released.
+    pub fn set_clear(&mut self, set: Handle) -> Result<(), Error> {
+        Sizes::new(0, 0)
+            .and_then(Table::new)
+            .and_then(|empty| {
+                self.sets
+                    .get_mut(set)
+                    .map(|members| mem::replace(members, empty))
+            })
+            .and_then(|old| {
+                self.meter.refund(old.parts_charge());
+                old.into_references()
+                    .map(|member| self.release(member))
+                    .fold(Ok(()), Result::and)
+            })
+    }
+
+    /// Returns whether every member of the set `a` is a member of `b`, as Python's `issubset`
+    /// does, and as `a <= b` is. Each member of `a` looked up counts one work unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InstructionLimit`] when its work units would pass the instruction limit,
+    /// [`Error::OutOfMemory`] when an allocation is refused, and [`Error::StaleHandle`] when `a` or
+    /// `b` names no live set.
+    pub fn set_is_subset(&mut self, a: Handle, b: Handle) -> Result<bool, Error> {
+        self.sets
+            .get(a)
+            .and(self.sets.get(b))
+            .map(drop)
+            .and_then(|()| self.subset(a, b, false))
+    }
+
     /// Returns whether every member of the set `a` is a member of `b`, and `b` has more members
     /// when `proper` is set: `a <= b`, or `a < b`. Each member of `a` looked up counts one work
     /// unit.
@@ -914,21 +1176,44 @@ impl Heap {
     }
 
     /// Returns a new set of the members `op` takes from the sets `a` and `b`, as a counted
-    /// reference that the caller owns: the members of `a` that it keeps, in `a`'s order, then those
-    /// of `b`. Each member of either set looked at counts one work unit.
+    /// reference that the caller owns, as `a | b`, `a & b`, `a - b`, and `a ^ b` give it: the
+    /// members of `a` that it keeps, in `a`'s order, then those of `b`. Each member of either set
+    /// looked at counts one work unit.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InstructionLimit`] when its work units would pass the instruction limit,
     /// [`Error::MemoryLimit`] when the new set would pass the memory limit after a loop
-    /// collection, and [`Error::OutOfMemory`] or [`Error::TableOverflow`] when the new set can't
-    /// hold them.
-    pub(crate) fn set_operation(
-        &mut self,
-        op: SetOp,
-        a: Handle,
-        b: Handle,
-    ) -> Result<Value, Error> {
+    /// collection, [`Error::OutOfMemory`] or [`Error::TableOverflow`] when the new set can't hold
+    /// them, and [`Error::StaleHandle`] when `a` or `b` names no live set.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Arenas, Error, Heap, SetOp, Value};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut heap = Heap::with_seed(4);
+    /// let (a, b) = (heap.create_set(2)?, heap.create_set(2)?);
+    /// if let (Value::Set(a), Value::Set(b)) = (a, b) {
+    ///     for (set, member) in [(a, 1), (a, 2), (b, 2), (b, 3)] {
+    ///         heap.set_add(set, Value::Integer(member))?;
+    ///     }
+    ///     let both = heap.set_operation(SetOp::Intersection, a, b)?;
+    ///     if let Value::Set(both) = both {
+    ///         assert_eq!(heap.set_len(both)?, 1);
+    ///         assert!(heap.set_contains(both, Value::Integer(2))?);
+    ///     }
+    ///     heap.release(both)?;
+    /// }
+    /// heap.release(a)?;
+    /// heap.release(b)?;
+    /// assert_eq!(heap.bytes(), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_operation(&mut self, op: SetOp, a: Handle, b: Handle) -> Result<Value, Error> {
+        self.sets.get(a).and(self.sets.get(b)).map(drop)?;
         // Whether to keep a member of `a` and a member of `b`, given whether the other set holds it.
         let (from_a, from_b): (Keep, Keep) = match op {
             SetOp::Union => (|_| true, |found| !found),

@@ -42,7 +42,7 @@ frames, calls, returns, multiple results, varargs, named vararg tables, proper t
 closures that share the cells of the locals they capture, both `for` loops, and native functions
 (M2.8), and the operators, with Python's results on numbers and PUC-Rio's messages for the errors
 Lua 5.5 shares, the tests of truth by Python's rule, `in`, `is`, numbers written as PUC-Rio writes
-them, and f-strings; a field that holds a collection raises an error until M3.15 (M2.9), and
+them, and f-strings (M2.9), and
 metatables, a table's own or its type's, the
 metamethods the VM reads, each Lua one called in a frame of its own, `__contains` and `__bool`
 among them, finalizers at safe points and when a state is dropped, whose errors go as warnings to
@@ -81,25 +81,31 @@ f-string field's spec, `__format`, `NativeCall::format`, each field written when
 and object IDs for strings, lists, tuples, and sets, which `%p` writes (M3.4), and
 `NativeCall::set_index`, `length`, `less_than`, `equal`, and `can_push`, which store, measure, and
 compare as the instructions do, calling metamethods by plain calls, and `Heap::pivot_bits`, random
-bits for `table.sort` from the state's seed (M3.6);
+bits for `table.sort` from the state's seed (M3.6), and the text of a list, a tuple, or a set, with
+`...` where a collection holds itself, and the heap functions that change lists and sets in place
+and combine sets (M3.15);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
-ahead of M3.15 (M2.14), and `argument_error`, public for any native function (M3.1), and `load`,
-which stops a reader at the source length (M3.2), and the string library: `string.byte` through
-`string.upper`, with positions from 0 and ranges that stop before their end, the pattern functions
-of §6.4.1, a metatable that makes them methods of every string, the work each counts against the
-instruction limit, and `gsub`, which refuses numbers (M3.3), and `string.format`, with each
-conversion of PUC-Rio's, every NaN as `nan`, and `%p` as an object ID, and the base function
-`format` (M3.4), and `string.pack`, `string.packsize`, and `string.unpack`, with every format
-option of §6.4.2, `unpack`'s positions from 0, and the sizes, alignment, and byte order PUC-Rio
-has on x86-64 Linux on every target (M3.5), and the table library: `table.concat` through
-`table.sort`, with positions that are PUC-Rio's minus 1, so that a negative one names a negative
-key, reads, writes, and lengths through metamethods, a length that must be an integer, a work unit
-for each element each function touches, and PUC-Rio's quicksort, with its random pivots from the
-state's seed (M3.6);
+ahead of M3.15 (M2.14), which M3.15 moved to the `set` library, and `argument_error`, public for any
+native function (M3.1), and `load`, which stops a reader at the source length (M3.2), and the string
+library: `string.byte` through `string.upper`, with positions from 0 and ranges that stop before
+their end, the pattern functions of §6.4.1, a metatable that makes them methods of every string, the
+work each counts against the instruction limit, and `gsub`, which refuses numbers (M3.3), and
+`string.format`, with each conversion of PUC-Rio's, every NaN as `nan`, and `%p` as an object ID,
+and the base function `format` (M3.4), and `string.pack`, `string.packsize`, and `string.unpack`,
+with every format option of §6.4.2, `unpack`'s positions from 0, and the sizes, alignment, and byte
+order PUC-Rio has on x86-64 Linux on every target (M3.5), and the table library: `table.concat`
+through `table.sort`, with positions that are PUC-Rio's minus 1, so that a negative one names a
+negative key, reads, writes, and lengths through metamethods, a length that must be an integer, a
+work unit for each element each function touches, and PUC-Rio's quicksort, with its random pivots
+from the state's seed (M3.6), and the `list`, `tuple`, and `set` libraries: tables that build a
+collection when called and hold Python's methods, which each type's shared metatable makes methods
+of its values, with positions from 0, a stable merge sort, errors that don't write the missing
+value, and a work unit for each element each function touches, and `string.join`, and `ipairs`,
+`pairs`, and `rawlen` of a list or a tuple (M3.15);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base,
-string, and table libraries, its options, output and warning sinks,
+string, table, `list`, `tuple`, and `set` libraries, its options, output and warning sinks,
 and collection log, chunks of source text that `exec` runs and `eval` converts the result of
 through `FromLua`, and its errors, and the conformance runner in its tests, which runs every
 conformance and extension script through it, and the numeric `for` property test (M2.14), a
@@ -137,8 +143,8 @@ targets (M0.4), the `lexer` and `parser` targets, which also run generated progr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6), and the
 `compiler` target, which checks the code of each input that compiles by the verifier's rules, and
 that the VM loads exactly the inputs that compile (M2.16), and the `interpreter` target, which
-runs each input with the base, string, and table libraries under a memory limit and an
-instruction limit (M3.25, M3.3, M3.6); and
+runs each input with the base, string, table, `list`, `tuple`, and `set` libraries under a memory
+limit and an instruction limit (M3.25, M3.3, M3.6, M3.15); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
 `tests/conformance/` holds 15 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
@@ -153,8 +159,8 @@ in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.15,
-the `list`, `tuple`, and `set` libraries.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.7,
+`math` and `utf8`.
 
 ## Read before working
 

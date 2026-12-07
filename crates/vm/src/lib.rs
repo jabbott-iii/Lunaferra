@@ -41,7 +41,9 @@
 //!   hash part is laid out as PUC-Rio Lua 5.5.1's, so that `#` gives PUC-Rio's border, and it
 //!   counts a work unit for each probe step past the first in a hash table. It holds lists and
 //!   tuples, which index from 0 with an exact length, and sets, which keep their members as a table
-//!   keeps its keys; a tuple used as a key is found by its values. It holds functions: the
+//!   keeps its keys; a tuple used as a key is found by its values. A list grows, shrinks, and
+//!   reverses in place, and lends its values to a sort with [`Heap::list_take`], and
+//!   [`Heap::set_operation`] gives a [`SetOp`] of two sets. It holds functions: the
 //!   prototypes of compiled code, Lua closures of them, and native functions. It holds userdata, a
 //!   host's Rust values that [`Heap::create_userdata`] makes, with their user values. It holds
 //!   threads, the coroutines [`Heap::create_thread`] makes. It gives values metatables with
@@ -192,6 +194,7 @@ mod work;
 
 pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
+pub use collection::SetOp;
 pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::{Error, Hint, Position, RuntimeError, Variable, VariableKind};
 pub use float::{Notation, format_float};

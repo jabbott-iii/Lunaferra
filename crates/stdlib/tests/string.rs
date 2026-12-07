@@ -523,12 +523,15 @@ const WORK: [(&str, u64); 25] = [
     ("local s = ... return ('b'):rep(#s):unpack(s)", 2),
     ("local s = ... return string.pack('z', s)", 1),
     ("local s = ... return string.pack('s', s)", 1),
+    // The format is padded past 40 bytes, so that it isn't interned: the probes that interning
+    // `c1000` and `c1100` take differ with the other short strings in the state, and `pack` and
+    // `unpack` skip spaces.
     (
-        "local s = ... return string.pack(string.format('c%d', #s), '')",
+        "local s = ... return string.pack(string.format('c%-40d', #s), '')",
         1,
     ),
     (
-        "local s = ... return string.unpack(string.format('c%d', #s), s)",
+        "local s = ... return string.unpack(string.format('c%-40d', #s), s)",
         1,
     ),
 ];

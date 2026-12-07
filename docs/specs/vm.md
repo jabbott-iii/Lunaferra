@@ -200,8 +200,14 @@ Built in M2.18 as described here, in `crates/vm/src/collection.rs`, with the com
 tuples that hold `nil` as keys, and Python's messages). `Value::List`, `Value::Tuple`, and
 `Value::Set` hold their handles; `Heap::create_list`, `Heap::list_append`, `Heap::create_tuple`,
 and `Heap::elements` make and read lists and tuples, and `Heap::create_set`, `Heap::set_add`,
-`Heap::set_contains`, `Heap::set_len`, and `Heap::set_next` make and read sets. The code settled
-what the design left open:
+`Heap::set_contains`, `Heap::set_len`, and `Heap::set_next` make and read sets. M3.15 added what
+the collection libraries need: `Heap::list_insert`, `Heap::list_pop`, `Heap::list_clear`, and
+`Heap::list_reverse` change a list in place; `Heap::list_take` takes a list's values out, leaving
+it empty, and `Heap::list_restore` puts them back and returns whatever was added meanwhile, so
+that a sort can't see the values it moves; and `Heap::set_remove`, `Heap::set_clear`,
+`Heap::set_is_subset`, and `Heap::set_operation`, which gives the `SetOp` of two sets as a new
+set, as the set operators do, change and compare sets. The code settled what the design left
+open:
 
 - **One arena for lists and tuples.** A list and a tuple are the same kind of object, a sequence,
   in one arena, as the memory spec's table of arenas has it. A list's buffer grows by the memory
@@ -213,13 +219,12 @@ what the design left open:
   be `nil` or NaN, which raise `table index is nil` and `table index is NaN`, as a key does.
 - **Indexes.** `GETTABLE`, `GETI`, and `GETFIELD` on a list or a tuple with a number read its
   element: an integer, or a float with an integer value, from `-#c` to `#c - 1`, a negative one
-  counting from the end. Any other integer raises `list index out of range` or
-  `tuple index out of range`, and any other float `number has no integer representation`. A key
-  that isn't a number goes to the type's shared metatable's `__index`, as a string's does, which
-  is how `xs:append(v)` reaches the list library (M3.15). `SETTABLE`, `SETI`, and `SETFIELD`
-  replace a list's element by the same rules; a tuple, a set, and a list given a key that isn't a
-  number go to their type's `__newindex`, so without one they raise `attempt to index a tuple
-  value`.
+  counting from the end. Any other integer raises `list index out of range` or `tuple index out of
+  range`, and any other float `number has no integer representation`. A key that isn't a number goes
+  to the type's shared metatable's `__index`, as a string's does, which is how `xs:append(v)`
+  reaches the list library, which M3.15 built. `SETTABLE`, `SETI`, and `SETFIELD` replace a list's
+  element by the same rules; a tuple, a set, and a list given a key that isn't a number go to their
+  type's `__newindex`, so without one they raise `attempt to index a tuple value`.
 - **Tuples as keys.** A tuple used as a table key or a set member hashes by value: SipHash-1-3,
   under the heap's key, of a tag and a word for each element, a number with an integer value as
   that integer, so that `(1,)` and `(1.0,)` hash alike, a string as its hash, a tuple as its own,
@@ -285,9 +290,9 @@ first upvalue is the table of globals, its `_ENV`, and whose other upvalues are 
 built the loop with every instruction but the operators (ADR-0046: every instruction but the
 operators in M2.8, with native functions that can't call back), and M2.9 added the operators, the
 tests, and `JOIN` and `REPR`, and M2.10 the metamethods. The loop now runs every instruction of
-[`bytecode.md`](bytecode.md): M3.4 added `FORMAT`, an f-string field with a format spec. `JOIN`
-and `REPR` of a list, a tuple, or a set raise `Error::NotRunYet` until M3.15 builds their text
-(ADR-0054); M2.13 built the text of tables and functions (ADR-0047:
+[`bytecode.md`](bytecode.md): M3.4 added `FORMAT`, an f-string field with a format spec. M2.13
+built the text of tables and functions (ADR-0054), and M3.15 the text of lists, tuples, and sets
+(ADR-0063); M2.9 had left both to them (ADR-0047:
 what M2.9 left to later tasks, `**` without
 errors, and the operators' messages). M2.18 added the instructions of lists and tuples. The code
 settled what the design left open:
@@ -521,12 +526,18 @@ three digits when a digit follows it. For any other value, `REPR` writes its `to
 Built in M2.13 in `crates/vm/src/vm/text.rs`, as PUC-Rio Lua 5.5.1's `luaL_tolstring` writes a
 value's text (ADR-0054): a value's `__tostring`, called by a plain call, gives it, and must return a
 string or a number, or the call raises `'__tostring' must return a string`; otherwise `nil`, a
-boolean, a number, and a string have their own, and a table, a function, or a thread is named by
-its metatable's `__name` when that is a string, or by its type, then `: #` and its object ID, as in
-`table: #1` ([`memory.md`](memory.md#object-ids)). A list, a tuple, or a set raises
-`Error::NotRunYet` until M3.15 writes its elements. `JOIN` writes a string's own bytes without
-asking its metatable, since the text between an f-string's fields is a string too. `REPR` writes a
-`!r` field when the field is evaluated, and `JOIN` writes the other fields when it joins them.
+boolean, a number, and a string have their own, and a table, a function, or a thread is named by its
+metatable's `__name` when that is a string, or by its type, then `: #` and its object ID, as in
+`table: #1` ([`memory.md`](memory.md#object-ids)). Since M3.15 a list, a tuple, or a set writes its
+elements, each as `REPR` writes it, a string in double quotes, with `", "` between them, as `[1,
+"a"]`, `(1,)`, `set([1, 2])`, and `set()` for an empty set; and where a collection holds itself, as
+an element or deeper, it writes `[...]`, `(...)`, or `set(...)` and stops, so a list that holds
+itself writes `[[...]]` (ADR-0063: the text of a collection). Each level of collections counts as a
+nested call, so more than 200 at once raise `C stack overflow`, and each byte of the text counts a
+work unit, with room made for it under the memory limit first. `JOIN` writes a string's own bytes
+without asking its metatable, since the text between an f-string's fields is a string too. `REPR`
+writes a `!r` field when the field is evaluated, and `JOIN` writes the other fields when it joins
+them.
 
 Built in M3.4 (ADR-0061: format widths count UTF-8 characters, spec errors use Python's words, and
 each f-string field is written when it is evaluated):
@@ -998,13 +1009,16 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 - Invariants 14 and 15, and the rest of [Lists, tuples, and sets](#lists-tuples-and-sets):
   `crates/vm/tests/collections.rs` runs scripts that build, index, compare, join, repeat, and loop
   over each kind of collection, with each error of the index, the hash, and the orderings, element
-  metamethods that are Lua and native functions, ones that compare collections in turn, and one
-  that raises an error, after which two more rounds end with the same bytes. It checks the charges,
-  the collection log's names, the weak tables, and the limits of 2^31 values and 200 levels, and
-  runs the property test of [`language.md`](language.md#tests)'s invariant 10.
-  `tests/extensions/collections.lua`, which the conformance runner runs with the base library's
-  `set`, prints its written output, and `crates/vm/tests/hostile_code.rs` runs `APPEND` and `TUPLE`
-  of values that aren't lists, and `TUPLE` of a list another register holds.
+  metamethods that are Lua and native functions, ones that compare collections in turn, and one that
+  raises an error, after which two more rounds end with the same bytes. It checks the charges, the
+  collection log's names, the weak tables, and the limits of 2^31 values and 200 levels, and runs
+  the property test of [`language.md`](language.md#tests)'s invariant 10. Since M3.15 it also checks
+  `Heap::list_insert`, `list_pop`, `list_clear`, `list_reverse`, `list_take` with `list_restore`,
+  `set_remove`, `set_clear`, `set_is_subset`, and `set_operation`: their results, their errors on a
+  stale handle or a member that can't be one, and the bytes the heap counts after each.
+  `tests/extensions/collections.lua`, which the conformance runner runs with the `list`, `tuple`,
+  and `set` libraries, prints its written output, and `crates/vm/tests/hostile_code.rs` runs
+  `APPEND` and `TUPLE` of values that aren't lists, and `TUPLE` of a list another register holds.
 - Invariants 16 and 17, and the rest of [Errors](#errors): `tests/conformance/errors.lua` prints
   each message `pcall` and `xpcall` catch, `error`'s values and levels, handlers, and `__close` on
   an error, which the conformance runner compares with its twin's recorded output (ADR-0051).
@@ -1026,26 +1040,28 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `<close>` variables of a failed plain call, with two rounds of each kind ending with the same
   bytes.
 - What the standard library gets (ADR-0054): `crates/vm/tests/library.rs` runs sources through
-  `Vm::load_text` with test-written native functions. It checks object IDs, their order and their
-  32 bytes, freed with their objects whether the last reference goes or the loop collector frees
-  them; the text of each kind of value, `__name`, and `__tostring` that returns a string, a number,
-  or another value, in `JOIN`, `REPR`, and `NativeCall::tostring`; `Error::NotRunYet` for the text
-  of collections; `load_text`'s chunk names, `_ENV`, and each kind of error; the registry; the
-  sinks; the names `NativeCall::called_as` gives for a call, a tail call, a method, a field, a
-  generic `for`'s iterator, and a metamethod; `NativeCall::index` through `__index` tables and
-  functions, with its errors; `NativeCall::truth` with `__bool`; and `NativeCall::error_value`.
-  Since M3.6 it also checks `NativeCall::set_index` through `__newindex` tables, functions, and
-  lists, with its errors; `NativeCall::length` of each type, through `__len`, and the room the name
-  `__len` takes the first time; `NativeCall::less_than` and `NativeCall::equal` on numbers, strings,
-  collections, and tables with metamethods, inside comparisons of lists too, and a comparison that
-  an error stops, which leaves no level behind; and `NativeCall::can_push`. A unit test in
-  `crates/vm/src/hash.rs` checks that the pivot bits are SplitMix64's outputs after the third.
-  Unit tests in `crates/vm/src/arena.rs` check the flag of an object ID beside the collector's
-  field, and those in `crates/vm/src/number.rs` check `Value::from_number_text` on each form of
-  numeral. Since M3.3, `crates/vm/tests/natives.rs` checks a native function's values: kept
-  between calls, counted at 16 bytes each, released when the function is freed or a value is
-  set again, followed by the loop collector, refused when stale, and stopped at the memory limit;
-  and `Heap::spend`, `Heap::work_left`, and `Heap::make_room` at their limits (ADR-0060).
+  `Vm::load_text` with test-written native functions. It checks object IDs, their order and their 32
+  bytes, freed with their objects whether the last reference goes or the loop collector frees them;
+  the text of each kind of value, `__name`, and `__tostring` that returns a string, a number, or
+  another value, in `JOIN`, `REPR`, and `NativeCall::tostring`; since M3.15 the text of collections,
+  nested, holding themselves, holding values whose `__tostring` changes them, and nested past 200
+  levels, with the work units and the room it takes; `load_text`'s chunk names, `_ENV`, and each
+  kind of error; the registry; the sinks; the names `NativeCall::called_as` gives for a call, a tail
+  call, a method, a field, a generic `for`'s iterator, and a metamethod; `NativeCall::index` through
+  `__index` tables and functions, with its errors; `NativeCall::truth` with `__bool`; and
+  `NativeCall::error_value`. Since M3.6 it also checks `NativeCall::set_index` through `__newindex`
+  tables, functions, and lists, with its errors; `NativeCall::length` of each type, through `__len`,
+  and the room the name `__len` takes the first time; `NativeCall::less_than` and
+  `NativeCall::equal` on numbers, strings, collections, and tables with metamethods, inside
+  comparisons of lists too, and a comparison that an error stops, which leaves no level behind; and
+  `NativeCall::can_push`. A unit test in `crates/vm/src/hash.rs` checks that the pivot bits are
+  SplitMix64's outputs after the third. Unit tests in `crates/vm/src/arena.rs` check the flag of an
+  object ID beside the collector's field, and those in `crates/vm/src/number.rs` check
+  `Value::from_number_text` on each form of numeral. Since M3.3, `crates/vm/tests/natives.rs` checks
+  a native function's values: kept between calls, counted at 16 bytes each, released when the
+  function is freed or a value is set again, followed by the loop collector, refused when stale, and
+  stopped at the memory limit; and `Heap::spend`, `Heap::work_left`, and `Heap::make_room` at their
+  limits (ADR-0060).
 - Formatting, since M3.4: `crates/vm/tests/library.rs` also checks `FORMAT` and
   `NativeCall::format`: `__format` with its spec, empty for `{t:}`, and `tostring`'s text for a
   field and a `format` with no spec; each error with its position and variable; the order in

@@ -483,17 +483,134 @@ fn tostring_calls_tostring_by_a_plain_call() {
 }
 
 #[test]
-fn the_text_of_a_collection_is_not_run_yet() {
-    for (source, what) in [
-        ("return text([1])", "tostring of a list"),
-        ("return text((1,))", "tostring of a tuple"),
-        ("return text(set(1))", "tostring of a set"),
-        ("return f\"{set(1)}\"", "tostring of a set"),
+fn a_collection_s_text_writes_its_elements_as_an_f_string_s_r_does() {
+    returns(
+        "return text([1, 'a', 2.5, nil, true]), text((1,)), text((1, 2)), text(()), text([]), \
+         text(set()), text(set(1)), text([ [1], (2,), set() ]), text(['a\\n\"', {}, text])",
+        &[
+            "[1, \"a\", 2.5, nil, true]",
+            "(1,)",
+            "(1, 2)",
+            "()",
+            "[]",
+            "set()",
+            "set([1])",
+            "[[1], (2,), set()]",
+            "[\"a\\\n\\\"\", table: #1, function: #2]",
+        ],
+    );
+    returns(
+        "local xs = [1, 'b'] return f\"{xs}|{(xs,)!r}|{set(2)}\", format(xs, '')",
+        &["[1, \"b\"]|([1, \"b\"],)|set([2])", "[1, \"b\"]"],
+    );
+}
+
+#[test]
+fn a_collection_that_holds_itself_writes_dots_where_it_repeats() {
+    returns(
+        "local xs = [nil] xs[0] = xs \
+         local box = [nil] local pair = (box, box) box[0] = pair \
+         return text(xs), text(pair), text(box)",
+        &["[[...]]", "([(...)], [(...)])", "[([...], [...])]"],
+    );
+}
+
+#[test]
+fn an_element_s_tostring_gives_its_text() {
+    returns(
+        "local named = setmetatable({}, {__tostring = function() return 'N' end}) \
+         setmetatable((), {__tostring = function(t) return f'T{#t}' end}) \
+         return text([named, 'x']), text(set(named)), text([(1,), (1, 2)]), text((3,))",
+        &["[N, \"x\"]", "set([N])", "[T1, T2]", "T1"],
+    );
+    // Each element is read when its turn comes, so one that an earlier element's `__tostring`
+    // stores is written as it then is.
+    returns(
+        "local xs = [] \
+         local changer = setmetatable({}, {__tostring = function() xs[2] = 'late' return 'C' end}) \
+         xs = [changer, 1, 2] \
+         return text(xs)",
+        &["[C, 1, \"late\"]"],
+    );
+}
+
+#[test]
+fn an_element_s_tostring_error_stops_the_text() {
+    assert_eq!(
+        run("return text([setmetatable({}, {__tostring = function() return {} end})])")
+            .map_err(|error| error.kind().clone()),
+        Err(Error::TostringNotString)
+    );
+    returns(
+        "local n = 0 \
+         local bad = setmetatable({}, {__tostring = function() \
+           nonlocal n \
+           n = n + 1 \
+           error('stop') \
+         end}) \
+         return catch(function() return text([bad, bad]) end), \
+           catch(function() return text(set(bad)) end), n",
+        &["stop", "stop", "2"],
+    );
+}
+
+#[test]
+fn a_collection_s_text_may_be_200_levels_deep_and_no_more() {
+    let nested = |levels: usize| {
+        format!("local xs = [] for i = 1, {levels} do xs = [xs] end return text(xs)")
+    };
+    let deepest = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    returns(&nested(200), &[&deepest]);
+    assert_eq!(
+        run(&nested(201)).map_err(|error| error.kind().clone()),
+        Err(Error::CStackOverflow)
+    );
+}
+
+#[test]
+fn a_collection_s_text_counts_a_work_unit_for_each_byte() {
+    for (short, long, more) in [
+        ("return text([1, 2])", "return text([10, 20])", 2),
+        ("return text(['ab'])", "return text(['abcd'])", 2),
+        ("return text(set(1))", "return text(set(10))", 1),
+        ("return text((1,))", "return text((100,))", 2),
     ] {
         assert_eq!(
-            run(source).map_err(|error| error.kind().clone()),
-            Err(Error::NotRunYet(what)),
-            "{source}"
+            least_instruction_limit(long) - least_instruction_limit(short),
+            more,
+            "{long}"
+        );
+    }
+}
+
+#[test]
+fn a_collection_s_text_stops_at_a_limit_before_it_is_written() {
+    // Each script runs within its limit until it asks for the text.
+    let built = "local s = 'a' for i = 0, 14 do s = s + s end ";
+    for (limits, text, limit) in [
+        (
+            Limits::default().instructions(10_000),
+            "return text([s])",
+            Error::InstructionLimit { limit: 10_000 },
+        ),
+        (
+            Limits::default().memory(100_000),
+            "return text([s, s, s, s, s, s, s])",
+            Error::MemoryLimit { limit: 100_000 },
+        ),
+    ] {
+        let mut vm = state();
+        vm.heap_mut().set_limits(limits);
+        assert_eq!(
+            run_in(&mut vm, &format!("{built}return #s")),
+            Ok(vec!["16384".to_owned()])
+        );
+        let mut vm = state();
+        vm.heap_mut().set_limits(limits);
+        assert_eq!(
+            run_in(&mut vm, &format!("{built}{text}")),
+            Err(limit),
+            "{text}"
         );
     }
 }

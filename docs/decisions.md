@@ -1085,7 +1085,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0026 — Settle what f-strings, function-wide locals, collections, and truth leave open
 
-- **Status:** Accepted; ADR-0044 settles what its declarations and self-recursion leave open
+- **Status:** Accepted; ADR-0044 settles what its declarations and self-recursion leave open, and
+  ADR-0063 what the collection libraries leave open
 - **Date:** 2026-11-24
 - **Context:** ADR-0025 records the owner's choices. Writing them into the language spec raised
   questions they don't answer. Python's f-strings use `:` for a format spec, where Lunaferra also
@@ -3168,7 +3169,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0055 — Run every script through the embedding API with the real base library, build `set` ahead of M3.15, give hosts the collection log, and write warnings into the runner's output as `lua -W` does
 
-- **Status:** Accepted; ADR-0057 adds `Chunk::args` to the minimal API, for `lunaferra run`
+- **Status:** Accepted; ADR-0057 adds `Chunk::args` to the minimal API, for `lunaferra run`, and
+  ADR-0063 makes `set` the `set` library's table, which builds a set when called
 - **Date:** 2026-12-03
 - **Context:**
   - M2.14 builds a minimal embedding API and the conformance runner,
@@ -3790,3 +3792,100 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** a script ported from Lua needs `table.remove(t, -1)` to remove the last element,
   a host needs equal elements in the same order under every seed, or the instruction limit stops a
   table-heavy script that a host expected to finish.
+
+## ADR-0063 — Make `list`, `tuple`, and `set` callable libraries, sort lists as Python does, word a missing value's error without the value, and walk a list to its length
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+- **Context:**
+  - M3.15 (stdlib: the `list`, `tuple`, and `set` libraries) builds each collection's methods, the
+    base functions `list`, `tuple`, and `set`, `string.join`, and the text of a collection, and
+    settles each signature in the standard library spec, whose section on collections names
+    Python's methods and meanings and leaves the signatures to this task.
+  - The standard library spec says that `xs:append(v)` calls `list.append(xs, v)`, and that the
+    base function `list(c)` builds a list. One global name can't hold both a function and a table
+    of methods. Python's `list` is a type that can be called and that holds the methods. M2.14
+    built `set` as a base function, whose `type` is `"function"` (ADR-0055: `set` built ahead of
+    M3.15), and the sandbox spec lists `list`, `tuple`, and `set` as libraries a host grants apart
+    from the base library.
+  - Python's `list.sort` takes `key` and `reverse` by keyword and is stable: elements that compare
+    equal keep their order. `table.sort` is PUC-Rio Lua 5.5.1's quicksort, which isn't
+    (ADR-0062: `table.sort` follows PUC-Rio's algorithm).
+  - CPython writes the missing value into some messages, through its `repr`: `3 is not in list`
+    for `list.index`, and `KeyError: 3` for `set.remove`. Lunaferra writes a table's text through
+    its `__tostring`, which can run any Lua code and raise an error of its own. Its other messages
+    for collections are Python's (ADR-0050: Python's messages for collections), and its spec errors
+    are CPython 3.12's, lowercased, with Lunaferra's type names (ADR-0061).
+  - `ipairs` reads `t[0]`, `t[1]`, and so on to the first `nil`, through `__index` (ADR-0054:
+    M2.13's choices), and `pairs` gives `next`, which takes tables only. A list can hold `nil`, and
+    `for v in xs` visits each of its elements, `nil` included.
+  - On 2026-12-06 the agent asked the owner four questions, one for each point above, and listed
+    the smaller choices below beside them.
+- **Decision** (the owner chose the agent's recommendation for each of the four questions on
+  2026-12-06, and raised no objection to the smaller choices listed with them):
+  - **`list`, `tuple`, and `set` are callable libraries.** Each global is its library's table,
+    whose metatable's `__call` builds a collection, so `list(c)`, `list.append(xs, v)`, and
+    `xs:append(v)` all work, as they do in Python. `type(set)` is `"table"`, where it was
+    `"function"` since M2.14. Each library comes from its own opener, `open_list`, `open_tuple`,
+    and `open_set`, so `set` leaves `open_base`, and the type's shared metatable, whose `__index`
+    is the library, comes with it.
+  - **`list.sort` is Python's.** `xs:sort([key [, reverse]])` is a stable merge sort that compares
+    with `<`, calling `__lt`; it calls `key` once for each element, before it compares any, and
+    sorts by the keys; and with a true `reverse` it reverses, sorts, and reverses again, so equal
+    elements keep their order. As in CPython, the list is empty while it sorts, and a change to it
+    in that time raises `list modified during sort` after the sorted elements go back.
+  - **A missing value's error doesn't write the value.** Each takes CPython's form without the
+    value's text: `list.remove(x): x not in list`, `list.index(x): x not in list`,
+    `tuple.index(x): x not in tuple`, `set.remove(x): x not in set`, `pop from empty list`,
+    `pop index out of range`, and `pop from an empty set`. Raising one calls no metamethod.
+  - **`ipairs` and `pairs` walk a list or a tuple to its length.** Each gives every position from 0
+    to `#xs - 1` with its element, `nil` included, reading each element as it is then, as
+    `for v in xs` does. Tables keep Lua's rule of stopping at the first `nil`.
+  - **The smaller choices**, each Python's where Python has one:
+    - `insert(i, v)` puts an `i` before the start at the start and one past the end at the end;
+      `pop([i])` takes the last element by default; and `index`, `slice`, and `unpack` take the
+      bounds of a Python slice: a negative one counts back from the end, each is cut to fit, and
+      `nil` stands for the default.
+    - The constructors, `extend`, the set methods that take another collection, and `string.join`
+      read their values from a list, a tuple, a set, or a table's sequence 0 to `#t - 1` read
+      without metamethods, as `set(c)` has since M2.14.
+    - `set.pop()` removes and returns the member that `next` would visit first.
+    - `tostring` of a collection writes each element as an f-string's `!r` does, `set()` for an
+      empty set, and Python's `[...]`, `(...)`, or `set(...)` where a collection holds itself. Each
+      level of collections counts as a nested call, so more than 200 at once raise
+      `C stack overflow`, and each byte of the text counts a work unit, with room made for it under
+      the memory limit first.
+    - Each function counts a work unit for each element it reads, writes, or compares, before the
+      work wherever it knows the work's size first, as the table functions do (ADR-0062).
+    - `string.join`'s error for an element that isn't a string follows ADR-0061's rule for
+      CPython's messages: `sequence item 1: expected string instance, number found`.
+- **Consequences:**
+  - Good: a script calls a method as `xs:append(v)` or `list.append(xs, v)`, as in Python, and a
+    host that grants the `list` library grants its constructor with it.
+  - Good: `list.sort` keeps equal elements in order, as Python programmers expect, and gives the
+    same order on every target and under every seed.
+  - Good: raising a missing value's error never runs Lua code, so it can't fail in turn.
+  - Good: `ipairs(xs)` and `for v in xs` visit the same elements.
+  - Bad: `type(set)` changes from `"function"` to `"table"`, and a state without the `set` library
+    has no `set` function, though `open_base` had one since M2.14.
+  - Bad: a call of `list` goes through `__call`, so its argument errors are written by the library,
+    which names the function as its call names it or by its type, as in
+    `bad argument #1 to 'list'`.
+  - Bad: `list.sort` and `table.sort` follow different rules, and a merge sort holds a second
+    buffer of the list's length while it sorts.
+  - Bad: `list.index(x): x not in list` doesn't say which value, unlike CPython's
+    `3 is not in list`.
+  - Follow-up: M3.15 builds the libraries and records each signature in the standard library spec;
+    M3.13's allowlist grants `list`, `tuple`, and `set` as the sandbox spec lists them.
+- **Alternatives considered:**
+  - For the constructors, base functions with the methods reachable only through each type's
+    metatable: `type(set)` stays `"function"`, but `list.append(xs, v)` raises
+    `attempt to index a function value`.
+  - For `list.sort`, PUC-Rio's quicksort with a comparator, as `table.sort` has: one algorithm for
+    both, but equal elements may change order, unlike Python's.
+  - For the messages, CPython's with the value's text, such as `3 is not in list`: closer to
+    CPython, but raising the error may call `__tostring`, which may raise an error of its own.
+  - For `ipairs`, stopping at the first `nil` for a list too, as for a table: one rule for every
+    value, but `ipairs([1, nil, 3])` gives one element of three.
+- **Revisit when:** a host needs `type(set) == "function"`, a script needs `list.sort` to take a
+  comparator of two arguments, or a user asks for the value in a missing value's error.
