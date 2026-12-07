@@ -87,14 +87,16 @@ const PROTECTION_CHARGE: u64 = 48;
 /// # Coroutines
 ///
 /// [`Heap::create_thread`] makes a coroutine, which a native function resumes with
-/// [`NativeCall::resume`], suspends with [`NativeCall::yield_values`], and closes with
-/// [`NativeCall::close_thread`], as the `coroutine` library will (ADR-0053). A coroutine has its own
+/// [`NativeCall::resume`] or [`NativeCall::resume_wrapped`], suspends with
+/// [`NativeCall::yield_values`], and closes with [`NativeCall::close_thread`], as the `coroutine`
+/// library does (ADR-0053, ADR-0065). [`Vm::main_thread`] gives the main thread's object. A
+/// coroutine has its own
 /// register stack and frames, and the interpreter runs it in the same loop, switching between the
 /// threads' stacks and frames, so a coroutine needs no native stack of its own. It yields across
 /// `pcall`, `xpcall`, and metamethods, but not across a plain call, a finalizer, a message handler,
 /// or the `__close` calls of an error or a `close`, where a yield raises
 /// [`Error::YieldAcrossBoundary`], as PUC-Rio Lua 5.5.1's does. [`Vm::thread_status`] gives a
-/// coroutine's [`ThreadStatus`].
+/// coroutine's [`ThreadStatus`], and [`Vm::is_yieldable`] whether it could yield.
 ///
 /// # Metamethods
 ///
@@ -207,6 +209,9 @@ pub struct Vm {
     registry: Option<Handle>,
     /// The running coroutine, or `None` for the main thread.
     running: Option<Handle>,
+    /// The main thread's object, which the state makes the first time something asks for it
+    /// (ADR-0065).
+    main_thread: Option<Handle>,
     /// The main thread's stack, frames, and the rest while a coroutine runs, which hold their
     /// defaults while the main thread runs.
     main: State,
@@ -474,6 +479,7 @@ impl Vm {
                 output: Sink::default(),
                 registry: None,
                 running: None,
+                main_thread: None,
                 main: State::default(),
             }
         })

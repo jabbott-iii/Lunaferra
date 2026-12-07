@@ -2897,7 +2897,26 @@ scripts within limits, and gets every standard library it grants.
       C library that PUC-Rio uses doesn't show, and `lunaferra-math`'s stored bits check the rest.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.8 — stdlib: the `coroutine` library**
+- [x] **M3.8 — stdlib: the `coroutine` library**
+  - Note: built on 2026-12-07 as `lunaferra_stdlib::open_coroutine`, a port of PUC-Rio Lua 5.5.1's
+    `lcorolib.c`, which every `Lua` state and the `interpreter` fuzz target open. ADR-0065 records
+    the owner's choice of 2026-12-07, a thread object for the main thread, which the state makes
+    the first time a script asks for it, and the rules the agent chose as PUC-Rio has them:
+    `NativeCall::resume_wrapped`, a resume that raises its error as `coroutine.wrap`'s function
+    does, after closing a coroutine that an error ended; memory errors raised without a position;
+    `Vm::is_yieldable`; `close`'s refusals checked by the library, so they carry positions; and no
+    work units of the library's own.
+  - Note: `tests/conformance/coroutine.lua` prints 91 lines, recorded from PUC-Rio Lua 5.5.1 for its
+    twin, whose `kinds` counts from 1 and whose generator's `for` runs to 3, where the script's
+    stops before 4. The library adds 3,677 bytes to a new state, so every stored collection log was
+    recorded again, and each difference was read: bytes moved, a collection a few instructions
+    later, or, in `gc.log`, each table's ID one higher. The fuzz target's state takes 26,436 bytes,
+    so a source of up to 5,807 bytes can be read, which is still every program but three that
+    `generate_program` writes from seeds 0 to 199,999.
+  - Note: a thread's object still fits its charge of 304 bytes: whether a memory error ended a
+    coroutine lives in `Status::Dead`, and whether its close ended with one in the record of its
+    resumer, where padding had room.
+  - Note: `cargo xtask coverage` covered all 34,541 lines and 45,692 regions on 2026-12-07.
   - Note (from M3.3): `Heap::create_native_with_upvalues` makes a native function that holds Lua
     values, which `NativeCall::upvalue` and `NativeCall::set_upvalue` read and set (ADR-0060: native
     functions hold values), so `coroutine.wrap` can keep its coroutine in a value of its function,
@@ -2935,6 +2954,10 @@ scripts within limits, and gets every standard library it grants.
     budget runs out, and `Vm::call` then unwinds every frame and holds the finalizers that wait
     (ADR-0059), so `Poll::OutOfBudget` needs the instruction to stop without unwinding, for a task
     spawned with `pause_on_limit`.
+  - Note (from M3.8): a resume request carries a `Purpose` (`crates/vm/src/vm/thread.rs`) that
+    says what the end of the resume does for the native function that asked for it: `wrap`'s
+    function raises the coroutine's error where `coroutine.resume` returns `false`. The main thread
+    has an object since M3.8, which `Vm::main_thread` gives (ADR-0065).
   - Note: added on 2026-11-24, when the owner asked for four embedding improvements to draft
     (ADR-0037). It is listed where it is to be done, after M3.8.
   - Note: 2026-11-24, the owner accepted ADR-0037 (scripts that wait on the host).

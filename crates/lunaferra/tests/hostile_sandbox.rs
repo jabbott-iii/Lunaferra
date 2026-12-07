@@ -7,14 +7,15 @@
 //! limited per call), and the finalizers a limit stops wait for the next collection, or are
 //! skipped with a warning when the state is dropped (ADR-0059: no Lua code runs after a limit stops
 //! a call). The source length limits `Lua::load` and `load`. Every allocation, in scripts and from
-//! the host, stops at the memory limit. The `coroutine` library comes in M3.8, so the limits inside
-//! a coroutine are tested in `crates/vm/tests/coroutines.rs`.
+//! the host, stops at the memory limit. Inside a coroutine, which `coroutine.resume` or a function
+//! of `coroutine.wrap` runs, each limit stops a script one unit past it too, and its error passes
+//! the resume to the host.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use lunaferra::{
-    Collectable, Error, Function, Gc, Limit, Limits, Lua, Options, Table, UserData,
+    Collectable, Error, Function, Gc, Limit, Limits, Lua, Options, Table, Thread, UserData,
     UserDataMethods, Value,
 };
 use lunaferra_vm::{Arenas, Heap};
@@ -106,23 +107,39 @@ enum Context {
     Xpcall,
     /// `tostring(object)`, whose `__tostring` metamethod calls `work` and returns `done`.
     Metamethod,
+    /// `coroutine.resume(co)`, whose coroutine `co` runs `work`.
+    Resume,
+    /// `wrapped()`, a function that `coroutine.wrap(work)` made.
+    Wrap,
 }
 
 impl Context {
     /// Every context.
-    const ALL: [Self; 4] = [Self::Plain, Self::Pcall, Self::Xpcall, Self::Metamethod];
+    const ALL: [Self; 6] = [
+        Self::Plain,
+        Self::Pcall,
+        Self::Xpcall,
+        Self::Metamethod,
+        Self::Resume,
+        Self::Wrap,
+    ];
 
     /// Calls `work` in this context in a new state under `limits`, and returns the state, what it
     /// printed, and whether the call ran to its end.
     fn run(self, limits: Limits) -> (Lua, Rc<RefCell<Vec<u8>>>, Result<bool, Error>) {
         let mut lua = state();
         let printed = printed(&mut lua);
-        let (work, object): (Function, Table) = lua
+        let (work, object, co, wrapped): (Function, Table, Thread, Function) = lua
             .load(&format!(
                 "local function work() {WORK} return true end\n\
                  return work, setmetatable({{}}, {{__tostring = function()\n\
-                 if work() then return 'done' end end}})"
+                 if work() then return 'done' end end}}), coroutine.create(work), \
+                 coroutine.wrap(work)"
             ))
+            .eval()
+            .expect("the chunk runs");
+        let resume: Function = lua
+            .load("return coroutine.resume")
             .eval()
             .expect("the chunk runs");
         let pcall: Function = global(&mut lua, "pcall");
@@ -137,6 +154,10 @@ impl Context {
             Self::Metamethod => tostring
                 .call(&mut lua, Value::Table(object))
                 .map(|text: String| text == "done"),
+            Self::Resume => resume
+                .call(&mut lua, Value::Thread(co))
+                .map(|(resumed, done): (bool, bool)| resumed && done),
+            Self::Wrap => wrapped.call(&mut lua, ()),
         };
         (lua, printed, ran)
     }
@@ -206,6 +227,10 @@ fn an_endless_loop_stops_at_the_instruction_limit_inside_each_protected_call_and
         "pcall(function() local c <close> = setmetatable({}, {__close = print}) while true do end end)",
         // A recursion that would end in `stack overflow` stops at the limit first.
         "local function f() return 1 + f() end pcall(f)",
+        // The limit's error passes each resume, and no `__close` of the coroutine runs for it.
+        "print(coroutine.resume(coroutine.create(function() while true do end end)))",
+        "print(pcall(coroutine.wrap(function() local c <close> = setmetatable({}, {__close = print}) \
+         while true do end end)))",
     ] {
         assert_eq!(
             stopped(source, limits),
@@ -232,6 +257,7 @@ fn endless_growth_stops_at_the_memory_limit_inside_each_protected_call() {
         "local function f() return 1 + f() end pcall(f) print('caught')",
         "local p = setmetatable({}, {__index = function() local l = [] while true do l = l + [0] * 64 end end}) print(p.x)",
         "do local c <close> = setmetatable({}, {__close = print}) local t, i = {}, 0 while true do t[i] = {} i = i + 1 end end",
+        "print(coroutine.resume(coroutine.create(function() local s = 'x' while true do s = s + s end end)))",
     ] {
         assert_eq!(
             stopped(source, limits),

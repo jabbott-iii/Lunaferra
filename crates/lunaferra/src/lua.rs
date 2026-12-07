@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use lunaferra_stdlib::{
-    open_base, open_list, open_math, open_set, open_string, open_table, open_tuple, open_utf8,
+    open_base, open_coroutine, open_list, open_math, open_set, open_string, open_table, open_tuple,
+    open_utf8,
 };
 use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Limits, Vm};
 
@@ -107,7 +108,8 @@ impl Default for Gc {
 }
 
 /// A Lunaferra state: a heap, its globals, its registry, and the base, string, table, `list`,
-/// `tuple`, `set`, `math`, and `utf8` libraries, which runs the chunks the host loads.
+/// `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, which runs the chunks the host
+/// loads.
 ///
 /// A state isn't `Send`, nor is any handle to its values, so it stays on the thread that made it
 /// (ADR-0058: a state stays on one thread). Every handle keeps a weak link to it: using one after
@@ -126,10 +128,10 @@ pub struct Lua {
 }
 
 impl Lua {
-    /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, and `utf8`
-    /// libraries, whose hash seed, loop collector's schedule, and limits `options` fix. The hash
-    /// seed fixes `math.random`'s first seed too. The limits hold from the end of this call on: the
-    /// libraries are made first, and count toward the memory limit.
+    /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`,
+    /// and `coroutine` libraries, whose hash seed, loop collector's schedule, and limits `options`
+    /// fix. The hash seed fixes `math.random`'s first seed too. The limits hold from the end of
+    /// this call on: the libraries are made first, and count toward the memory limit.
     ///
     /// # Errors
     ///
@@ -147,6 +149,7 @@ impl Lua {
                     .and_then(|()| open_set(&mut vm))
                     .and_then(|()| open_math(&mut vm))
                     .and_then(|()| open_utf8(&mut vm))
+                    .and_then(|()| open_coroutine(&mut vm))
                     .map(|()| vm)
             })
             .map(|mut vm| {
@@ -375,7 +378,7 @@ impl Lua {
     }
 
     /// Returns a new thread, a coroutine whose body is `function`, which a script resumes with
-    /// `coroutine.resume` once the coroutine library is built (M3.4).
+    /// `coroutine.resume`.
     ///
     /// # Errors
     ///

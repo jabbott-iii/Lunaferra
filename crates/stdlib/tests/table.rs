@@ -19,7 +19,7 @@ struct State {
     output: Rc<RefCell<Vec<u8>>>,
 }
 
-/// Makes a coroutine of its argument, as `coroutine.create` does, which comes in M3.8.
+/// Makes a coroutine of its argument, as `coroutine.create` does.
 fn create(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let function = call.arguments().first().copied().unwrap_or(Value::Nil);
     let thread = call.heap().create_thread(function)?;

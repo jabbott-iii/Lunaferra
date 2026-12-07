@@ -383,6 +383,27 @@ fn a_thread_runs_its_function_as_a_coroutine() {
 }
 
 #[test]
+fn a_script_resumes_a_thread_the_host_made() {
+    let mut lua = state();
+    let body: Function = eval(
+        &mut lua,
+        "return function(a) local b = coroutine.yield(a * 2) return b + 1 end",
+    );
+    let thread = lua.create_thread(&body).expect("a thread");
+    let results: (i64, bool, i64, String) = lua
+        .load(
+            "local co = ...\n\
+             local _, doubled = coroutine.resume(co, 21)\n\
+             local ok, added = coroutine.resume(co, doubled)\n\
+             return doubled, ok, added, coroutine.status(co)",
+        )
+        .args([Value::Thread(thread)])
+        .eval()
+        .expect("the script runs");
+    assert_eq!(results, (42, true, 43, "dead".to_owned()));
+}
+
+#[test]
 fn options_fix_the_loop_collector_s_schedule() {
     assert_eq!(
         Gc::default(),

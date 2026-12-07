@@ -2933,7 +2933,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0053 — Run coroutines as states the one loop switches between, and let native functions make plain calls
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0065 gives the main thread its object and adds the resumes of
+  `coroutine.wrap`'s functions
 - **Date:** 2026-12-02
 - **Context:**
   - M2.12 builds threads, `resume`, `yield`, and `close` inside the VM, and the rules for yielding
@@ -3971,3 +3972,83 @@ it is `Proposed`, and no code may depend on it.
     malformed string costs would depend on where decoding stops.
 - **Revisit when:** a host needs `math.random` to differ between runs under a fixed seed, or users
   porting Lua code report `utf8.offset`'s n as a common mistake.
+
+## ADR-0065 — Give the main thread an object, resume `coroutine.wrap`'s coroutines in a mode of their own, and raise memory errors without a position
+
+- **Status:** Accepted
+- **Date:** 2026-12-07
+- **Context:**
+  - M3.8 (stdlib: the `coroutine` library) builds §6.2 of the Lua 5.5 manual on the VM's threads
+    (ADR-0053: coroutines as states the one loop switches between). ADR-0053 gave the main thread
+    no object, and left to M3.8 how `coroutine.running` names it.
+  - In PUC-Rio Lua 5.5.1, read on 2026-12-07 in `lcorolib.c` and `ldo.c`, `coroutine.running()` on
+    the main thread returns the main thread, a thread value, and `true`. `coroutine.status` names
+    it `running` on the main thread and `normal` while a coroutine runs, `coroutine.resume` refuses
+    it with `cannot resume non-suspended coroutine`, and `coroutine.close` raises
+    `cannot close main thread` on the main thread, and `cannot close a normal coroutine` inside a
+    coroutine, with the position of its caller, since `luaL_error` adds one.
+  - `coroutine.wrap`'s function, `auxwrap`, resumes its coroutine and returns the values it gets.
+    When the resume fails, it closes the coroutine with `lua_closethread` if an error ended it,
+    and raises the error, or the last error of the close's `__close` calls. Before a string it
+    adds the position of the function's caller, `luaL_where(L, 1)`, unless the status is
+    `LUA_ERRMEM`, a memory error. A Lunaferra native function ends its call with a request to
+    resume (ADR-0053) and doesn't run again when the coroutine yields, returns, or fails, so it
+    can't close the coroutine or raise its error itself.
+  - `coroutine.isyieldable(co)` gives `lua_isyieldable(co)`: whether the thread counts no calls
+    that can't yield. The main thread always counts one, a suspended, dead, or new coroutine
+    counts none, and a normal one counts those it had when it resumed another.
+  - On 2026-12-07 the agent asked the owner how `coroutine.running` should name the main thread:
+    a thread object, which the state makes the first time a script asks for it and which takes
+    304 bytes, as any thread's object does; or `nil` and `true`, a new difference from PUC-Rio,
+    after which `coroutine.status(coroutine.running())` raises an argument error on the main thread
+    and no script can compare a thread with the main one.
+- **Decision** (the owner chose the first answer on 2026-12-07):
+  - **The main thread's object.** `Vm::main_thread` and `NativeCall::main_thread` return a thread
+    value for the main thread, which the state makes the first time one is asked for, under the
+    memory limit, and holds until it is dropped. Its status is `running` while no coroutine runs
+    and `normal` while one does. A resume refuses it as it refuses a running or normal coroutine,
+    `Vm::is_yieldable` gives `false` for it, and closing it raises `Error::CloseMain`,
+    `cannot close main thread`, on the main thread, and `Error::CloseNormal` inside a coroutine.
+  - The agent chose the rest, as PUC-Rio does it:
+  - **`wrap`'s resumes.** `NativeCall::resume_wrapped` asks the VM to resume a coroutine as
+    `auxwrap` does: the results are the values alone, without `true`. A refused resume raises its
+    message, and a coroutine that an error ended is closed first, in the same protected call that
+    `coroutine.close` uses, after which the close's error is raised. A string gets the position of
+    the Lua function that called the native function before it, or none when the host or another
+    native function, such as `pcall`, called it.
+  - **Memory errors.** A coroutine that a memory error ended, `Error::OutOfMemory`, remembers it,
+    as does a close whose last `__close` error is one. `wrap` raises such an error without a
+    position, as PUC-Rio raises `LUA_ERRMEM`, and an error of another kind that replaces it in a
+    `__close` gets its position.
+  - **`isyieldable`.** `Vm::is_yieldable` and `NativeCall::is_yieldable` give `false` for the main
+    thread; for the running coroutine, whether it counts no calls that can't yield; for a normal
+    one, whether it counted none when it resumed another; and `true` for a new, suspended, or dead
+    one.
+  - **Positions.** The library checks for a normal coroutine and for the main thread before it
+    asks the VM to close one, so that `cannot close a normal coroutine` and
+    `cannot close main thread` carry the caller's position, as `luaL_error` gives them. The VM's
+    own errors for them stay without a position, for a host that closes a thread itself.
+  - **Work units.** No function of the library counts work units of its own: each passes values
+    that the instructions that made them already counted, as `select` and `pcall` do.
+- **Consequences:**
+  - Good: `coroutine.running`, `status`, `resume`, `close`, and `isyieldable` give PUC-Rio's results
+    for the main thread, and a script can compare a thread with it.
+  - Good: `coroutine.wrap`'s errors carry PUC-Rio's positions, and a coroutine that an error ended
+    has its `<close>` variables closed before its error leaves the wrapped function.
+  - Bad: the first `coroutine.running()` on the main thread takes 304 bytes, which the state holds
+    until it is dropped, and can raise the memory limit's error.
+  - Bad: a state holds one more value, and `NativeCall` has one more request for a native function
+    to end its call with.
+  - Follow-up: M3.8 builds the library and records these rules in the VM and standard library specs.
+    M3.22 builds host functions that yield and tasks on the same switch.
+- **Alternatives considered:**
+  - For the main thread, `nil` and `true`, as above.
+  - For `wrap`, a native function that calls `coroutine.resume` by a plain call and raises the
+    error itself: no new request, but each call of a wrapped function would run a loop of the
+    interpreter in Rust, with the stack each loop takes (ADR-0053), where a request runs the
+    coroutine in the one loop. A continuation for every native function, as `lua_callk` takes:
+    rejected by ADR-0053.
+  - For memory errors, a position before every string, as for any other error: simpler, but
+    `wrap` would differ from PUC-Rio for a memory error, whose message is a fixed string.
+- **Revisit when:** M3.22's host functions need a continuation after a resume of their own, or a
+  host needs a state that never makes the main thread's object.

@@ -1,6 +1,6 @@
 //! The `interpreter` target, which runs each input that loads, in a state with the base, string,
-//! table, list, tuple, set, math, and utf8 libraries, under a memory limit and an instruction
-//! limit.
+//! table, list, tuple, set, math, utf8, and coroutine libraries, under a memory limit and an
+//! instruction limit.
 //!
 //! The limits end every run: a program that loops forever, as many that `generate_program` writes
 //! do, stops at the instruction limit, and one that keeps what it makes stops at the memory limit,
@@ -12,24 +12,27 @@
 //! long range, such as `table.move` over 2^40 absent keys, since it counts a work unit for each
 //! element it reads or writes (ADR-0062), and so does a collection function, which counts one for
 //! each element it reads, writes, moves, or compares (ADR-0063), and a utf8 function, which counts
-//! one for each byte it reads or makes (ADR-0064).
+//! one for each byte it reads or makes (ADR-0064). The limits count what every coroutine of a call
+//! runs and holds, so a coroutine that loops forever ends the call that resumed it (ADR-0053).
 //!
 //! For each input, the target makes a state with [`Vm::with_seed`], opens the base, string, table,
-//! list, tuple, set, math, and utf8 libraries in it, sets the limits, and loads the input as `load`
-//! reads a string, as the chunk `=fuzz`. It checks that loading gives a function, a syntax error,
-//! or the memory limit's error, since reading a source counts against the memory left (ADR-0042).
-//! It calls the function twice, because the state must be ready for another call however a call
-//! ends, and releases what each call returns, or the value of the error it raises. Then it releases
-//! the function and runs a collection, with the finalizers it queues. It checks that no step gives
-//! an internal error, which only a bug in Lunaferra raises (ADR-0051), and that after each call and
-//! after the collection, the heap counts no more bytes than the memory limit allows.
+//! list, tuple, set, math, utf8, and coroutine libraries in it, sets the limits, and loads the
+//! input as `load` reads a string, as the chunk `=fuzz`. It checks that loading gives a function, a
+//! syntax error, or the memory limit's error, since reading a source counts against the memory left
+//! (ADR-0042). It calls the function twice, because the state must be ready for another call
+//! however a call ends, and releases what each call returns, or the value of the error it raises.
+//! Then it releases the function and runs a collection, with the finalizers it queues. It checks
+//! that no step gives an internal error, which only a bug in Lunaferra raises (ADR-0051), and that
+//! after each call and after the collection, the heap counts no more bytes than the memory limit
+//! allows.
 //!
 //! Like the other targets, it fails an input through [`check`], so it holds no branch that only a
 //! bug could take. No output sink is set, so what `print` and `warn` write goes nowhere, and the
 //! child process's standard output stays the fuzzer's.
 
 use lunaferra_stdlib::{
-    open_base, open_list, open_math, open_set, open_string, open_table, open_tuple, open_utf8,
+    open_base, open_coroutine, open_list, open_math, open_set, open_string, open_table, open_tuple,
+    open_utf8,
 };
 use lunaferra_vm::{Arenas, Error, Heap, Limits, Value, Vm};
 
@@ -39,11 +42,11 @@ use crate::syntax::check;
 const CHUNK: &[u8] = b"=fuzz";
 
 /// The most bytes a state may hold: 1 MiB, 1,048,576 bytes. A new state with the base, string,
-/// table, list, tuple, set, math, and utf8 libraries takes 22,759 of them, and reading a source at
-/// most 176 for each byte (ADR-0042), so every source of up to 5,828 bytes can be read: each input
-/// of the corpus, and all but three of the programs that `generate_program` writes from seeds 0 to
-/// 199,999, whose median length is 47 bytes. The limit also bounds the bytes that one instruction
-/// can copy, as [`INSTRUCTIONS`] describes.
+/// table, list, tuple, set, math, utf8, and coroutine libraries takes 26,436 of them, and reading a
+/// source at most 176 for each byte (ADR-0042), so every source of up to 5,807 bytes can be read:
+/// each input of the corpus, and all but three of the programs that `generate_program` writes from
+/// seeds 0 to 199,999, whose median length is 47 bytes. The limit also bounds the bytes that one
+/// instruction can copy, as [`INSTRUCTIONS`] describes.
 const MEMORY: u64 = 1 << 20;
 
 /// The most instructions and work units each call from the target may run.
@@ -58,9 +61,9 @@ const INSTRUCTIONS: u64 = 10_000;
 /// How many times the target calls the function it loads.
 const CALLS: usize = 2;
 
-/// Runs `input` in a state of its own with the base, string, table, list, tuple, set, math, and
-/// utf8 libraries, under the target's limits, and checks how each step ends, as the module's docs
-/// describe.
+/// Runs `input` in a state of its own with the base, string, table, list, tuple, set, math, utf8,
+/// and coroutine libraries, under the target's limits, and checks how each step ends, as the
+/// module's docs describe.
 pub(crate) fn interpreter(input: &[u8]) {
     let ran = state().and_then(|mut vm| {
         vm.heap_mut().set_limits(limits());
@@ -78,7 +81,7 @@ pub(crate) fn interpreter(input: &[u8]) {
 }
 
 /// Returns a new state, made from seed 0, with the base, string, table, list, tuple, set, math,
-/// and utf8 libraries, and no limits yet.
+/// utf8, and coroutine libraries, and no limits yet.
 ///
 /// # Errors
 ///
@@ -93,6 +96,7 @@ fn state() -> Result<Vm, Error> {
             .and_then(|()| open_set(&mut vm))
             .and_then(|()| open_math(&mut vm))
             .and_then(|()| open_utf8(&mut vm))
+            .and_then(|()| open_coroutine(&mut vm))
             .map(|()| vm)
     })
 }
@@ -173,14 +177,15 @@ mod tests {
     use super::{interpreter, limits, loads, no_internal_error, release, state, within_limit};
 
     #[test]
-    fn opens_the_eight_libraries_in_22759_bytes() {
+    fn opens_the_nine_libraries_in_26436_bytes() {
         let mut vm = state().unwrap();
-        assert_eq!(vm.heap().bytes(), 22_759);
+        assert_eq!(vm.heap().bytes(), 26_436);
         let source = b"local t = {3, 1, 2} table.sort(t) \
                        return t[0], t[2], select('#', table.unpack(t)), \
                          string.rep('a', 2) == 'aa', \
                          list((5, 6)):pop(), tuple([7, 7]):count(7), #set([1, 1]), \
-                         math.floor(2.5), utf8.len('\\u{F1}')";
+                         math.floor(2.5), utf8.len('\\u{F1}'), \
+                         coroutine.wrap(function() coroutine.yield(4) end)()";
         let chunk = vm.load_text(source, b"=t", None).unwrap();
         assert_eq!(
             vm.call(chunk, &[]).unwrap(),
@@ -193,7 +198,8 @@ mod tests {
                 Value::Integer(2),
                 Value::Integer(1),
                 Value::Integer(2),
-                Value::Integer(1)
+                Value::Integer(1),
+                Value::Integer(4)
             ]
         );
     }
@@ -216,6 +222,32 @@ mod tests {
             );
             interpreter(source);
         }
+    }
+
+    #[test]
+    fn passes_programs_whose_coroutines_stop_at_a_limit_or_stay_suspended() {
+        for (source, error) in [
+            (
+                &b"coroutine.wrap(function() while true do end end)()"[..],
+                Error::InstructionLimit { limit: 10_000 },
+            ),
+            (
+                b"coroutine.resume(coroutine.create(function() \
+                    local s = 's' while true do s = s + s end end))",
+                Error::MemoryLimit { limit: 1 << 20 },
+            ),
+        ] {
+            let mut vm = state().unwrap();
+            vm.heap_mut().set_limits(limits());
+            let chunk = vm.load_text(source, b"=t", None).unwrap();
+            assert_eq!(vm.call(chunk, &[]), Err(error));
+            interpreter(source);
+        }
+        interpreter(
+            b"local co = coroutine.create(function() local a <close> = setmetatable({}, \
+                {__close = function() end}) coroutine.yield(co) end) \
+              coroutine.resume(co)",
+        );
     }
 
     #[test]

@@ -342,7 +342,7 @@ fn check_all(cases: &[Case]) {
 #[test]
 fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
     let cases = conformance_cases(&tests_folder().join("conformance")).expect("every script pairs");
-    assert_eq!(cases.len(), 17);
+    assert_eq!(cases.len(), 18);
     check_all(&cases);
 }
 

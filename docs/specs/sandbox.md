@@ -210,14 +210,16 @@ is.
   changes nothing (M14.5).
 
 Built in M3.2 for invariants 2, 3, and 8, apart from the patterns, which M3.3 built, and a
-coroutine that a script resumes, which waits for M3.8's `coroutine` library. M3.3 stops a pattern
+coroutine that a script resumes, which M3.8 built with the `coroutine` library. M3.3 stops a pattern
 that backtracks 2^25 ways at the instruction limit in `find`, `match`, `gmatch`'s iteration
 function, and `gsub`, each inside `pcall`, and runs the same pattern to its match where the first
 way it tries matches. For each of the
 memory and instruction limits, `hostile_sandbox.rs` finds the least limit that a piece of work runs
 within, by bisection, in a plain call, inside `pcall`, inside `xpcall` with `print` as its message
-handler, and inside a `__tostring` metamethod. The host calls `pcall`, `xpcall`, and `tostring`
-itself, so the only Lua code the call runs is the work's, and one unit less stops it inside them.
+handler, and inside a `__tostring` metamethod, and since M3.8 inside a coroutine that
+`coroutine.resume` runs and one that a function of `coroutine.wrap` runs. The host calls `pcall`,
+`xpcall`, `tostring`, `coroutine.resume`, and the wrapped function itself, so the only Lua code the
+call runs is the work's, and one unit less stops it inside them.
 It stops endless loops, recursion, a doubling string, and growing tables in each context, keys
 crafted to collide under a known seed, and a list repeated past the limit before it is made. Every
 allocation of scripts that make tables, closures, cells, strings, IDs, lists, tuples, sets, and

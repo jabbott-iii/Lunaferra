@@ -32,9 +32,10 @@
 //!   as `pcall` and `xpcall` do, as frames of its one loop, with their message handlers and the
 //!   `__close` calls an error makes (ADR-0051). It runs coroutines in the same loop, switching
 //!   between their stacks and frames when a native function resumes, yields, or closes one, and
-//!   [`Vm::thread_status`] gives a coroutine's [`ThreadStatus`] (ADR-0053). It sends `print`'s
-//!   output to the sink [`Vm::set_output_sink`] sets, and keeps a registry for the standard
-//!   library's own values ([`Vm::registry`]).
+//!   [`Vm::thread_status`] gives a coroutine's [`ThreadStatus`] (ADR-0053). [`Vm::main_thread`]
+//!   gives the main thread a thread value of its own, and [`Vm::is_yieldable`] says whether a
+//!   thread could yield (ADR-0065). It sends `print`'s output to the sink [`Vm::set_output_sink`]
+//!   sets, and keeps a registry for the standard library's own values ([`Vm::registry`]).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
@@ -59,7 +60,8 @@
 //!   metamethod for an [`Event`].
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
 //!   arguments, the heap, the place for its results, plain calls of functions, ways to end its call
-//!   with a protected call or a coroutine's resume, yield, or close, the positions of the Lua
+//!   with a protected call or a coroutine's resume, yield, or close, or with the resume that a
+//!   function of `coroutine.wrap` makes ([`NativeCall::resume_wrapped`]), the positions of the Lua
 //!   functions that called it, and what the standard library needs: a value's text, its text by a
 //!   format spec, an index and a test of truth through metamethods, the name its call gives it, and
 //!   loading text.

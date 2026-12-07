@@ -2,13 +2,14 @@
 //! that count from 0, and the `list`, `tuple`, and `set` libraries that Lunaferra adds, as the
 //! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
 //! writes, and on `lunaferra-math` for the math functions, and the `lunaferra` crate, which hosts
-//! depend on, puts the base, string, table, `list`, `tuple`, `set`, `math`, and `utf8` libraries in
-//! each state.
+//! depend on, puts the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and
+//! `coroutine` libraries in each state.
 //!
 //! The base library is built (M2.13), with `format` (M3.4), the string library's functions from
 //! `byte` to `upper` (M3.3), with `format` (M3.4), `pack`, `packsize`, and `unpack` (M3.5), and
-//! `join` (M3.15), the table library (M3.6), the `math` and `utf8` libraries (M3.7), and the
-//! `list`, `tuple`, and `set` libraries (M3.15); the other libraries come in M3 of the [roadmap].
+//! `join` (M3.15), the table library (M3.6), the `math` and `utf8` libraries (M3.7), the
+//! `coroutine` library (M3.8), and the `list`, `tuple`, and `set` libraries (M3.15); the other
+//! libraries come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
@@ -38,6 +39,11 @@
 //! - [`open_utf8`] puts the `utf8` library in a [`Vm`](lunaferra_vm::Vm): the table `utf8`, with
 //!   `offset`, `codepoint`, `char`, `len`, `codes`, and `charpattern`, whose byte positions count
 //!   from 0, and whose `offset` counts characters from 0 (ADR-0064).
+//! - [`open_coroutine`] puts the `coroutine` library in a [`Vm`](lunaferra_vm::Vm): the table
+//!   `coroutine`, with `create`, `resume`, `running`, `status`, `wrap`, `yield`, `isyieldable`, and
+//!   `close`, on the VM's threads (ADR-0053). `coroutine.running()` gives the main thread as a
+//!   thread value of its own, and a function that `wrap` makes raises its coroutine's error with
+//!   the position of its caller, as PUC-Rio's does (ADR-0065).
 //! - [`open_list`], [`open_tuple`], and [`open_set`] put the `list`, `tuple`, and `set` libraries
 //!   in a [`Vm`](lunaferra_vm::Vm): each a table of Python's methods for its type, which builds a
 //!   collection when called, as `list((1, 2))` does, and a metatable shared by every value of the
@@ -92,6 +98,8 @@
 //!   value's error, such as `list.remove(x): x not in list`, doesn't write the value (ADR-0063).
 //! - Each `utf8` function counts a work unit for each byte it reads or makes, and `math.min` and
 //!   `math.max` one for each argument after the first (ADR-0064).
+//! - The `coroutine` functions count no work units of their own, and a coroutine's instructions
+//!   count against the limits of the host's call that resumed it, as the main thread's do.
 //! - A state with a fixed seed draws the same `math.random` numbers on every run and every target,
 //!   and the math functions that IEEE 754 doesn't define exactly give the same bits on every
 //!   target (ADR-0027).
@@ -102,6 +110,7 @@
 mod arguments;
 mod base;
 mod collection;
+mod coroutine;
 mod format;
 mod list;
 mod math;
@@ -115,6 +124,7 @@ mod utf8;
 
 pub use arguments::argument_error;
 pub use base::open_base;
+pub use coroutine::open_coroutine;
 pub use list::open_list;
 pub use math::open_math;
 pub use sequence::open_tuple;

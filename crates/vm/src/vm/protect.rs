@@ -190,8 +190,15 @@ impl Vm {
                 .copied();
             let flow = match (caught, self.base, self.running) {
                 (Some(protection), _, _) => {
-                    let value = self.error_value(error);
-                    self.handle(frame, protection, value)
+                    let noted = if protection.returns == Kind::Closing {
+                        self.note_close_error(&error)
+                    } else {
+                        Ok(())
+                    };
+                    noted.and_then(|()| {
+                        let value = self.error_value(error);
+                        self.handle(frame, protection, value)
+                    })
                 }
                 (None, None, Some(thread)) => self.kill(frame, thread, error),
                 (None, _, _) => return Err(error),

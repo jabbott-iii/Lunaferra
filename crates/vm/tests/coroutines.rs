@@ -4,8 +4,8 @@
 //! `__close` calls of an error, and from the main thread, a coroutine that an error ends, closing a
 //! suspended, dead, or running coroutine, upvalues shared across threads, the loop collector and
 //! weak tables with threads, the limits on nested resumes and on the values a resume passes, and
-//! plain calls from native functions. The `coroutine` library comes in M3.8, so the tests define
-//! the functions they need.
+//! plain calls from native functions. The `coroutine` library is in `lunaferra-stdlib`, which
+//! depends on this crate, so the tests define the functions they need.
 
 use std::cell::RefCell;
 
@@ -297,8 +297,36 @@ fn position(call: &mut NativeCall<'_>) -> Result<(), Error> {
     }
 }
 
+/// Returns the main thread's value, as `coroutine.running()` does on the main thread.
+fn main_thread(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let main = call.main_thread()?;
+    push_all(call, &[main])
+}
+
+/// Returns the running coroutine, or `nil` on the main thread.
+fn running(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    match call.running_coroutine() {
+        Some(thread) => push_all(call, &[Value::Thread(thread)]),
+        None => call.push(Value::Nil),
+    }
+}
+
+/// Returns whether its argument could yield, as `coroutine.isyieldable(co)` does.
+fn yieldable(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let yieldable = call.is_yieldable(thread_of(argument(call, 0))?)?;
+    call.push(Value::Boolean(yieldable))
+}
+
+/// Resumes its first argument with the others as a function of `coroutine.wrap` does.
+fn wrapped(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let arguments = call.arguments().to_vec();
+    let thread = thread_of(argument(call, 0))?;
+    push_all(call, arguments.get(1..).unwrap_or(&[]))?;
+    call.resume_wrapped(thread)
+}
+
 /// The native functions every test's state has as globals.
-const NATIVES: [(&str, NativeFunction); 23] = [
+const NATIVES: [(&str, NativeFunction); 27] = [
     ("create", create),
     ("resume", resume),
     ("yield", yield_values),
@@ -322,6 +350,10 @@ const NATIVES: [(&str, NativeFunction); 23] = [
     ("breaks", breaks),
     ("position", position),
     ("print", log),
+    ("main", main_thread),
+    ("running", running),
+    ("yieldable", yieldable),
+    ("wrapped", wrapped),
 ];
 
 /// Returns a state whose globals hold [`NATIVES`].
@@ -1316,5 +1348,156 @@ fn every_thread_a_growing_script_makes_stops_at_the_memory_limit() {
             "{extra} bytes more"
         );
         vm.heap_mut().release(chunk).expect("a release");
+    }
+}
+
+#[test]
+fn the_main_thread_is_one_thread_value_running_or_normal() {
+    returns(
+        "local m = main()\n\
+         local co = create(function() log(status(m), m == main(), running() == nil) end)\n\
+         log(status(m), running())\n\
+         resume(co)\n\
+         return m == main(), status(m)",
+        &["true", "running"],
+    );
+    assert_eq!(logged(), ["running nil", "normal true false"]);
+}
+
+#[test]
+fn the_main_thread_takes_one_thread_s_charge_once() {
+    let mut vm = state();
+    let before = vm.heap().bytes();
+    let main = vm.main_thread().expect("the main thread");
+    let after = vm.heap().bytes();
+    assert_eq!(after - before, 304);
+    // The state holds the object, so the value needs no release.
+    let again = vm.main_thread().expect("the main thread");
+    assert_eq!((again, vm.heap().bytes()), (main, after));
+    assert_eq!(
+        vm.thread_status(thread_of(main).expect("a thread")),
+        Ok(ThreadStatus::Running)
+    );
+}
+
+#[test]
+fn the_main_thread_stops_at_the_memory_limit() {
+    let mut vm = state();
+    vm.collect().expect("a collection");
+    let limit = vm.heap().bytes() + 303;
+    vm.heap_mut()
+        .set_limits(lunaferra_vm::Limits::default().memory(limit));
+    assert_eq!(vm.main_thread(), Err(Error::MemoryLimit { limit }));
+    vm.heap_mut()
+        .set_limits(lunaferra_vm::Limits::default().memory(limit + 1));
+    assert!(matches!(vm.main_thread(), Ok(Value::Thread(_))));
+}
+
+#[test]
+fn a_resume_refuses_the_main_thread_and_a_close_raises_close_main_or_close_normal() {
+    returns(
+        "return resume(main())",
+        &["false", "cannot resume non-suspended coroutine"],
+    );
+    assert_eq!(run("close(main())"), Err(bare(Error::CloseMain)));
+    returns(
+        "return pcall(close, main())",
+        &["false", "cannot close main thread"],
+    );
+    returns(
+        "local co = create(function() close(main()) end) return resume(co)",
+        &["false", "cannot close a normal coroutine"],
+    );
+}
+
+#[test]
+fn is_yieldable_names_each_thread_as_lua_isyieldable_does() {
+    returns(
+        "local m = main()\n\
+         local fresh, done = create(function() end), create(function() end)\n\
+         resume(done)\n\
+         local waiting = create(function() yield() end)\n\
+         resume(waiting)\n\
+         local outer\n\
+         outer = create(function()\n\
+         local inner = create(function() return yieldable(outer) end)\n\
+         local _, normal = resume(inner)\n\
+         local plain = call(function() return yieldable(running()) end)\n\
+         return normal, yieldable(running()), plain\n\
+         end)\n\
+         local _, normal, now, plain = resume(outer)\n\
+         local sorting = create(function()\n\
+         local me = running()\n\
+         local inner = create(function() return yieldable(me) end)\n\
+         local seen = {}\n\
+         sort({2, 1}, function(a, b) local _, v = resume(inner) seen.v = v return a < b end)\n\
+         return seen.v\n\
+         end)\n\
+         local _, sorted = resume(sorting)\n\
+         return yieldable(m), yieldable(fresh), yieldable(done), yieldable(waiting), normal, now, \
+         plain, sorted",
+        &[
+            "false", "true", "true", "true", "true", "true", "false", "false",
+        ],
+    );
+}
+
+#[test]
+fn a_wrapped_resume_returns_the_values_alone_and_raises_what_resume_returns() {
+    returns(
+        "local co = create(function(a) local b = yield(a + 1) return b, 'end' end)\n\
+         local first = wrapped(co, 1)\n\
+         return first, wrapped(co, 10)",
+        &["2", "10", "end"],
+    );
+    returns(
+        "local co = create(function() end) wrapped(co) return pcall(function() wrapped(co) end)",
+        &["false", "test.lua:1: cannot resume dead coroutine"],
+    );
+}
+
+#[test]
+fn a_wrapped_resume_closes_a_coroutine_an_error_ended_and_raises_the_close_s_error() {
+    let source = format!(
+        "{MAKE_CLOSABLE}local co = create(function()\n\
+         local a <close> = mk('a', 'replaced')\n\
+         local b <close> = mk('b')\n\
+         error('first')\n\
+         end)\n\
+         local ok, e = pcall(function() return wrapped(co) end)\n\
+         return ok, e, status(co)"
+    );
+    returns(&source, &["false", "test.lua:12: replaced", "dead"]);
+    assert_eq!(logged(), ["b test.lua:10: first", "a test.lua:10: first"]);
+}
+
+#[test]
+fn a_wrapped_resume_from_the_host_or_a_native_function_adds_no_position() {
+    let mut vm = state();
+    let values = values_in(
+        &mut vm,
+        "return create(function() error('oops') end), create(log)",
+    )
+    .expect("the chunk runs");
+    let [failing, done] = values[..] else {
+        panic!("two results: {values:?}");
+    };
+    let (wrapped, pcall) = (global(&mut vm, "wrapped"), global(&mut vm, "pcall"));
+    let raised = vm.call(wrapped, &[failing]).map_err(|error| {
+        let text = vm.heap().error_text(&error);
+        if let Error::Value(value) = error {
+            vm.heap_mut().release(value).expect("a release");
+        }
+        text
+    });
+    assert_eq!(raised, Err(b"test.lua:1: oops".to_vec()));
+    let caught = vm.call(pcall, &[wrapped, done]).expect("a protected call");
+    let caught = described(&mut vm, caught);
+    assert_eq!(caught, ["true"]);
+    let refused = vm.call(pcall, &[wrapped, done]).expect("a protected call");
+    let refused = described(&mut vm, refused);
+    assert_eq!(refused, ["false", "cannot resume dead coroutine"]);
+    for value in [failing, done, wrapped, pcall] {
+        vm.heap_mut().release(value).expect("a release");
     }
 }

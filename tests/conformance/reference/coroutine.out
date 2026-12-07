@@ -1,0 +1,91 @@
+thread	suspended
+3	start	2	3
+3	true	5	6
+suspended
+3	then	x	y
+1	true
+4	true	ret	7	nil
+dead
+2	false	cannot resume dead coroutine
+4	true	2	nil	nil
+thread	true	running	true
+normal	normal	running	false	false
+4	true	true	false	cannot resume non-suspended coroutine
+2	false	cannot resume non-suspended coroutine
+3	true	false	cannot resume non-suspended coroutine
+3	true	false	cannot resume non-suspended coroutine
+2	false	cannot close main thread
+2	false	coroutine.lua:41: cannot close main thread
+2	false	coroutine.lua:42: cannot close main thread
+3	true	false	cannot close a normal coroutine
+4	true	true	false	coroutine.lua:44: cannot close a normal coroutine
+false	false	true
+4	true	true	true	false
+2	true	false
+3	true	true	true
+true
+2	false	attempt to yield from outside a coroutine
+2	false	attempt to yield across a C-call boundary
+2	true	key
+2	true	x
+5	true	true	value	true	again
+1	in close
+1	after
+2	false	coroutine.lua:67: attempt to index a nil value (local 'x')
+dead	true
+2	false	cannot resume dead coroutine
+2	false	plain
+boolean	table
+2	false	<no error object>
+1	2
+2	20	two
+2	false	cannot resume dead coroutine
+2	false	coroutine.lua:81: cannot resume dead coroutine
+2	false	coroutine.lua:82: coroutine.lua:82: oops
+2	false	coroutine.lua:83: bare
+boolean	table
+2	false	coroutine.lua:85: by pcall
+1	1
+close	a	coroutine.lua:86: late
+2	false	coroutine.lua:88: coroutine.lua:86: late
+2	false	coroutine.lua:89: cannot resume dead coroutine
+close	a	coroutine.lua:90: from close
+2	false	coroutine.lua:91: coroutine.lua:90: from close
+gen	1
+gen	2
+gen	3
+thread	false	running
+1	true
+close	b	nil
+close	a	nil
+1	true
+dead
+1	true
+2	false	cannot resume dead coroutine
+1	true
+2	false	coroutine.lua:105: boom
+close	a	coroutine.lua:105: boom
+2	false	coroutine.lua:105: boom
+1	true
+1	true
+close	a	coroutine.lua:109: in close
+2	false	coroutine.lua:109: in close
+1	true
+2	false	attempt to yield across a C-call boundary
+close	a	nil
+1	true
+dead
+2	false	coroutine.lua:121: self
+2	false	coroutine.lua:121: self
+1	true
+close	w	nil
+0
+2	false	coroutine.lua:126: coroutine.lua:126: wself
+C stack overflow
+2	false	bad argument #1 to 'coroutine.create' (function expected, got number)
+2	false	coroutine.lua:132: bad argument #1 to 'create' (function expected, got no value)
+2	false	bad argument #1 to 'coroutine.resume' (thread expected, got table)
+2	false	coroutine.lua:134: bad argument #1 to 'status' (thread expected, got no value)
+2	false	coroutine.lua:135: bad argument #1 to 'wrap' (function expected, got string)
+2	false	coroutine.lua:136: bad argument #1 to 'close' (thread expected, got nil)
+2	false	coroutine.lua:137: bad argument #1 to 'isyieldable' (thread expected, got number)

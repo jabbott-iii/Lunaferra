@@ -71,6 +71,9 @@ pub(super) enum Request {
     Protected { handler: Option<Value> },
     /// A resume of the coroutine with the values it pushed.
     Resume(Handle),
+    /// A resume of the coroutine with the values it pushed, as a function of `coroutine.wrap`
+    /// makes it.
+    Wrap(Handle),
     /// A yield of the running coroutine with the values it pushed.
     Yield,
     /// A close of the coroutine.
@@ -596,6 +599,31 @@ impl NativeCall<'_> {
         self.ask(Request::Resume(thread))
     }
 
+    /// Ends the call with a resume of the coroutine `thread`, as a function that `coroutine.wrap`
+    /// made does, PUC-Rio Lua 5.5.1's `auxwrap` (ADR-0065): once the native function returns `Ok`,
+    /// the coroutine runs with the values the native pushed, and the call's results are then the
+    /// values the coroutine yields or returns, without the `true` that [`NativeCall::resume`] gives
+    /// before them.
+    ///
+    /// Where [`NativeCall::resume`] would give `false` and an error, the call raises the error
+    /// instead. A coroutine that an error ended, now or before, is closed first, as
+    /// [`NativeCall::close_thread`] closes it: its pending `<close>` variables get the error, and
+    /// the close's error, which an error in a `__close` replaces, is the one raised. An error that
+    /// is a string gets the chunk and line of the Lua function that called this native function
+    /// and `: ` before it, as `luaL_where(L, 1)` writes them, unless it is a memory error
+    /// ([`Error::OutOfMemory`]) that no `__close` replaced; an error of any other type is raised as
+    /// it is. So a coroutine that raises `"oops"` at line 2 of `main.lua`, wrapped and called at
+    /// line 5, raises `main.lua:5: main.lua:2: oops`, and one called again once it is dead raises
+    /// `main.lua:5: cannot resume dead coroutine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of releasing an earlier request's handler, which only a stale handle
+    /// gives.
+    pub fn resume_wrapped(&mut self, thread: Handle) -> Result<(), Error> {
+        self.ask(Request::Wrap(thread))
+    }
+
     /// Ends the call with a yield of the running coroutine, as `coroutine.yield` does (ADR-0053):
     /// once the native function returns `Ok`, the coroutine is suspended, the native function that
     /// resumed it returns `true` and the values this one pushed, and this call's results are the
@@ -618,7 +646,9 @@ impl NativeCall<'_> {
     /// and the call's results are `true`, or `false` and the error, which an error in a `__close`
     /// replaces. The coroutine is then dead. Closing the running coroutine ends it, and the native
     /// function that resumed it gets the results. Closing a coroutine that resumed the running one
-    /// raises [`Error::CloseNormal`], as PUC-Rio Lua 5.5.1's does.
+    /// raises [`Error::CloseNormal`], as PUC-Rio Lua 5.5.1's does, and closing the main thread's
+    /// object raises [`Error::CloseMain`] on the main thread, and [`Error::CloseNormal`] inside a
+    /// coroutine (ADR-0065).
     ///
     /// # Errors
     ///
@@ -635,6 +665,31 @@ impl NativeCall<'_> {
     /// Returns [`Error::StaleHandle`] when `thread` names no live thread.
     pub fn thread_status(&self, thread: Handle) -> Result<ThreadStatus, Error> {
         self.vm.thread_status(thread)
+    }
+
+    /// Returns whether the thread `thread` could yield, as [`Vm::is_yieldable`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `thread` names no live thread.
+    pub fn is_yieldable(&self, thread: Handle) -> Result<bool, Error> {
+        self.vm.is_yieldable(thread)
+    }
+
+    /// Returns the coroutine that this call runs in, or `None` when it runs in the main thread, as
+    /// PUC-Rio Lua 5.5.1's `lua_pushthread` tells them apart.
+    #[must_use]
+    pub const fn running_coroutine(&self) -> Option<Handle> {
+        self.vm.running
+    }
+
+    /// Returns the main thread's object, as [`Vm::main_thread`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Vm::main_thread`].
+    pub fn main_thread(&mut self) -> Result<Value, Error> {
+        self.vm.main_thread()
     }
 
     /// Returns the chunk and line that the Lua function `level` levels up is running, as PUC-Rio

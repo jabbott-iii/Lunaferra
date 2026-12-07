@@ -12,8 +12,8 @@ and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), 
 where PUC-Rio prints addresses ([Object IDs in output](#object-ids-in-output)). Every function that
 can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 to
 M3.5 the string library apart from `dump` and `join`, M3.6 the table library, M3.7 the `math` and
-`utf8` libraries, and M3.15 the `list`, `tuple`, and `set` libraries and `string.join`, and the rest
-lands in M3.
+`utf8` libraries, M3.8 the `coroutine` library, and M3.15 the `list`, `tuple`, and `set` libraries
+and `string.join`, and the rest lands in M3.
 
 ## Why port behavior and never code
 
@@ -106,7 +106,7 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 | Library | Notes |
 | :- | :- |
 | Base | `print` writes through the host's output sink, each argument's text as soon as it is made, as PUC-Rio's does, and the sink drops it when the host set none; `warn` joins its arguments into one warning for the host's warning sink, control messages such as `@on` included, which the host decides on; `load` and `loadfile` accept mode `"t"`, and `"b"` only when the host allows precompiled chunks; `collectgarbage` follows [`memory.md`](memory.md#collectgarbage); `_VERSION` is `"Lua 5.5"`; `assert` tests truth as [`language.md`](language.md#truth-adr-0025) defines it; `type` also returns `"list"`, `"tuple"`, and `"set"`; `format` is new; and `list`, `tuple`, and `set` are libraries of their own, below |
-| `coroutine` | Every function in §6.2, including `close` and `isyieldable` |
+| `coroutine` | Every function in §6.2, including `close` and `isyieldable`; `running` gives the main thread as a thread value of its own (ADR-0065: the main thread's object, and `wrap`'s resumes) |
 | `package` | `require`, which exists in every state and finds the host's modules first (ADR-0036: modules a host adds for `require`), and, in a package, resolves each name in that package's namespaces (ADR-0038, proposed: packages and modules; [`package.md`](package.md#names-in-require)), `package.loaded`, `package.preload`, `package.path`, `package.searchpath`, and a Lua searcher that reads files through the host's loader; `package.loadlib` returns `nil` and an error message, and `package.cpath` has no searcher (ADR-0017) |
 | `string` | Patterns per §6.4.1, `format` with every conversion PUC-Rio supports, `pack`, `packsize`, and `unpack` with every format option, `dump` in Lunaferra's chunk format, and `join` (ADR-0026) |
 | `utf8` | Every function, with Lua 5.5's `lax` argument, tested by Python's truth, and the end position from `utf8.offset` |
@@ -314,6 +314,36 @@ function is a port of PUC-Rio Lua 5.5.1's `lutf8lib.c`. The code settled what th
   returns; and `char` one for each byte it makes, before it makes them, with room for them under the
   memory limit. A scan that can't know its length first stops after the units left, so a long run
   of continuation bytes stops at the instruction limit.
+
+Built in M3.8 as `lunaferra_stdlib::open_coroutine`, which puts the `coroutine` library in a state,
+with `create`, `resume`, `running`, `status`, `wrap`, `yield`, `isyieldable`, and `close`, in
+PUC-Rio's order, in the table `coroutine`, which it sets in the table of globals and in the
+registry's `_LOADED`, as PUC-Rio's `luaopen_coroutine` does. Each function is a port of PUC-Rio Lua
+5.5.1's `lcorolib.c`, built on the VM's threads and the requests that end a native function's call
+([`vm.md`](vm.md#coroutines)). The code settled what the design left open (ADR-0065):
+
+- The main thread is a thread value, which the state makes the first time a script asks for it,
+  with `coroutine.running()`, and keeps until it is dropped. `coroutine.running()` returns it and
+  `true` on the main thread, and the running coroutine and `false` inside one. `status` names the
+  main thread `running`, or `normal` while a coroutine runs; `resume` refuses it with
+  `cannot resume non-suspended coroutine`; `isyieldable` gives `false` for it; and `close` raises
+  `cannot close main thread` on the main thread and `cannot close a normal coroutine` inside a
+  coroutine, each with the position of its caller, as PUC-Rio's `luaL_error` gives them.
+- `isyieldable(co)` gives `true` for a new, suspended, or dead coroutine, and for a normal one that
+  could yield when it resumed another; with no argument, whether the running thread can yield now,
+  which a coroutine can't inside a sort's comparator or another plain call.
+- A function that `wrap` makes holds its coroutine as a value of its own, and resumes it with
+  `NativeCall::resume_wrapped`, a request, so the coroutine runs in the interpreter's one loop, as
+  `coroutine.resume`'s does, without a loop in Rust for each call. It returns the values the
+  coroutine yields or returns, without `true`. It raises a refused resume's message, and closes a
+  coroutine that an error ended before it raises the error, or the last error of the coroutine's
+  `__close` calls, as PUC-Rio's `auxwrap` does. A string gets the position of the function's caller
+  before it, none when `pcall` or the host calls the function, and none for a memory error, as
+  PUC-Rio raises `LUA_ERRMEM`.
+- No function counts work units of its own: each passes values that the instructions that made
+  them already counted, as `select` and `pcall` pass theirs. A coroutine's instructions count
+  against the limits of the host's call that resumed it, as the main thread's do
+  ([`sandbox.md`](sandbox.md#limits)).
 
 ## Lists, tuples, and sets
 
@@ -657,7 +687,13 @@ The `#` keeps an ID from reading as a number or as an address.
   `crates/stdlib/tests/utf8.rs`, which check `math.random`'s seeds from the state's seed and from
   `randomseed`, a draw before a failing call's error, `min` and `max` through `__lt`, the count of
   `utf8.codepoint`'s results that fits on the stack, a `lax` whose `__bool` raises an error, and
-  the control value of `codes`'s iteration function.
+  the control value of `codes`'s iteration function. Built in M3.8 for the `coroutine` library as
+  `tests/conformance/coroutine.lua`, which passes values both ways, names the main thread, yields
+  across `pcall`, `xpcall`, metamethods, and `__close`, prints the positions of `wrap`'s errors,
+  closes coroutines with pending `<close>` variables, and prints each error; and
+  `crates/stdlib/tests/coroutine.rs`, which checks memory errors through `wrap`, `resume`, and
+  `close`, the functions called by the host, and the main thread's one object under the memory
+  limit.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
@@ -675,7 +711,9 @@ The `#` keeps an ID from reading as a number or as an address.
   the text of a collection takes. Since M3.7, `crates/stdlib/tests/math.rs` checks that `min` and
   `max` count a unit for each argument after the first and the other math functions none, and
   `crates/stdlib/tests/utf8.rs` the units each `utf8` function counts, a long run of continuation
-  bytes among them, by bisection.
+  bytes among them, by bisection. Since M3.8, `crates/stdlib/tests/coroutine.rs` checks that the
+  `coroutine` functions count no units of their own, and `hostile_sandbox.rs` that a limit stops a
+  coroutine that a script resumes.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal

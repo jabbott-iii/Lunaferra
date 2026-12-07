@@ -78,7 +78,7 @@ the length of a list indexed out of range. A protected call, which a Rust functi
 `pcall` does, catches an error, runs its message handler where the error was raised, and
 closes the `<close>` variables the error leaves, each with the error's value. Coroutines run in
 the same loop of the interpreter: a Rust function resumes, yields, or closes one, as the
-`coroutine` library will in M3.8, and a coroutine yields across protected calls and metamethods,
+`coroutine` library does, and a coroutine yields across protected calls and metamethods,
 with PUC-Rio Lua 5.5.1's error for a yield where Lua 5.5 forbids one. A Rust function can also call
 a Lua function and go on with its results, and keep Lua values between its calls, which the VM
 counts and the loop collector follows. The VM compiles source text, as `load` needs, with
@@ -115,9 +115,11 @@ gives the same bits on every target, and its random numbers from PUC-Rio's gener
 `math.randomseed(42)` followed by `math.random(1, 101)` draws what PUC-Rio's `math.random(1, 100)`
 draws, and the generator's first seed comes from the state's seed. The `utf8` library counts byte
 positions from 0, and `utf8.offset` counts characters from 0, so `utf8.offset(s, 1)` finds the
-second character.
+second character. The `coroutine` library gives PUC-Rio Lua 5.5.1's results and errors, with the
+main thread as a thread value of its own, and a function that `coroutine.wrap` makes closes a
+coroutine that an error ended before it raises the error with its caller's position.
 The embedding crate, `lunaferra`, makes a state with the base, string, table, `list`, `tuple`,
-`set`, `math`, and `utf8` libraries, runs chunks of source text with the arguments
+`set`, `math`, `utf8`, and `coroutine` libraries, runs chunks of source text with the arguments
 the host gives them, sends what `print` writes and each warning to closures the host sets, and
 gives the state's log of loop collections. A host holds a script's tables, functions, lists, tuples,
 sets, and threads through handles that keep them alive, with no lifetime, and that return an error
@@ -160,18 +162,19 @@ the compiler, and the interpreter. The compiler's target checks the bytecode of 
 compiles against the rules that the VM's verifier will enforce before it runs code, such as every
 register inside the function's frame and every jump inside its code. It also checks that the VM
 loads exactly the inputs that compile. The interpreter's target runs each input with the base,
-string, table, `list`, `tuple`, `set`, `math`, and `utf8` libraries under a memory limit and an
-instruction limit, so that a program that loops forever stops, and reports each input that makes
-the VM panic, crash, or hang, or gives an internal error. Two more targets test the fuzzer itself.
-The conformance runner runs each of the 17 conformance scripts, `hello.lua`, `lexer.lua`,
-`syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`,
-`errors.lua`, `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`,
-`table.lua`, `math.lua`, and `utf8.lua`, and the 11 extension scripts through the embedding API,
-twice, compares what each prints with its twin's recorded output or its written output, and compares
-each conformance script's collection log with the one stored for it. Its binary pass runs each
+string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries under a memory
+limit and an instruction limit, so that a program that loops forever stops, and reports each input
+that makes the VM panic, crash, or hang, or gives an internal error. Two more targets test the
+fuzzer itself. The conformance runner runs each of the 18 conformance scripts, `hello.lua`,
+`lexer.lua`, `syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`,
+`metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`, `string.lua`, `patterns.lua`,
+`string_format.lua`, `pack.lua`, `table.lua`, `math.lua`, `utf8.lua`, and `coroutine.lua`, and the
+11 extension scripts through the embedding API, twice, compares what each prints with its twin's
+recorded output or its written output, and compares each conformance script's collection log with
+the one stored for it. Its binary pass runs each
 conformance script through `lunaferra run` too. The continuous integration (CI) workflow runs every
-check on each pull request, and each of its jobs must pass before a merge. The next task is M3.8 in
-the [roadmap](docs/roadmap.md): the `coroutine` library.
+check on each pull request, and each of its jobs must pass before a merge. The next task is M3.22
+in the [roadmap](docs/roadmap.md): host functions that yield, and tasks.
 
 ## What is planned
 

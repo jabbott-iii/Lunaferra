@@ -11,6 +11,7 @@ use lunaferra_bytecode::{Instruction, UpvalueDesc};
 
 use super::metamethods::{Callee, Then, is_number};
 use super::native::Request;
+use super::thread::Purpose;
 use super::{FRAME_CHARGE, Flow, Frame, Kind, Thread, Vm, for_loop, operators};
 use crate::collection;
 use crate::function::{Cell, closure_charge};
@@ -872,7 +873,12 @@ impl Vm {
         let lua = frame.kind != Kind::Base;
         match request {
             Request::Protected { handler } => self.protect(frame, func, pushed, handler, kind),
-            Request::Resume(thread) => self.resume_thread(frame, func, pushed, thread, kind),
+            Request::Resume(thread) => {
+                self.resume_thread(frame, func, pushed, thread, kind, Purpose::Resume)
+            }
+            Request::Wrap(thread) => {
+                self.resume_thread(frame, func, pushed, thread, kind, Purpose::Wrap)
+            }
             Request::Yield => self.yield_values(frame, func, pushed, kind),
             Request::Close(thread) => self.close_thread(frame, func, thread, kind),
         }

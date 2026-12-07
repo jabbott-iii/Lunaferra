@@ -33,11 +33,11 @@ instead, which the collector sees.
 
 Built in M2.14, with the base library in every state, as the crate's documentation describes
 (ADR-0055: every script runs through the embedding API), the string library too since M3.3, the
-table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, and the `math` and
-`utf8` libraries since M3.7:
+table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, the `math` and
+`utf8` libraries since M3.7, and the `coroutine` library since M3.8:
 
 - `Lua::new(Options)` makes a state and opens the base, string, table, `list`, `tuple`, `set`,
-  `math`, and `utf8` libraries. `Options` is `#[non_exhaustive]`, so a host starts from
+  `math`, `utf8`, and `coroutine` libraries. `Options` is `#[non_exhaustive]`, so a host starts from
   `Options::default()`; its first field, `hash_seed`, is `None` for a random seed, and
   `Options::hash_seed(seed)` fixes it, which fixes `math.random`'s sequence too (ADR-0064). M3.1
   added `gc`.
@@ -115,8 +115,7 @@ it.
   with arguments and converts its results. `Chunk::into_function` compiles a chunk without running
   it.
 - `Lua::create_table`, `Lua::create_function`, and `Lua::create_thread` make values; `Context` has
-  the first two. A thread is a coroutine for a script to resume once M3.8 builds the `coroutine`
-  library.
+  the first two. A thread is a coroutine, which a script runs with `coroutine.resume`.
 - `Lua::globals` returns the table of globals. `Lua::registry` returns the registry, a table that
   scripts can't reach, where a host keeps values the state should own, as PUC-Rio's registry holds
   them.

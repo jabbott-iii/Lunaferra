@@ -84,7 +84,8 @@ compare as the instructions do, calling metamethods by plain calls, and `Heap::p
 bits for `table.sort` from the state's seed (M3.6), and the text of a list, a tuple, or a set, with
 `...` where a collection holds itself, and the heap functions that change lists and sets in place
 and combine sets (M3.15), and `Heap::make_seed`, seeds for `math.random` from a keyed hash of the
-state's seed (M3.7);
+state's seed (M3.7), and the main thread's thread value, `NativeCall::resume_wrapped`, which
+resumes a coroutine as a function of `coroutine.wrap` does, and `is_yieldable` (M3.8);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
@@ -108,18 +109,20 @@ value, and a work unit for each element each function touches, and `string.join`
 functions from `lunaferra-math`, PUC-Rio's xoshiro256** with its first seed from the state's seed,
 and `random`'s ranges from 0 that stop before their end, and the `utf8` library, with Lua 5.5's
 `lax`, byte positions from 0, `offset`'s characters counted from 0, and a work unit for each byte
-each function touches (M3.7);
+each function touches (M3.7), and the `coroutine` library: every function of §6.2 on the VM's
+threads, with the main thread as a thread value of its own, and `wrap`'s errors raised with its
+caller's position once the coroutine is closed (M3.8);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base,
-string, table, `list`, `tuple`, `set`, `math`, and `utf8` libraries, its options, output and
-warning sinks, and collection log, chunks of source text that `exec` runs and `eval` converts the
-result of through `FromLua`, and its errors, and the conformance runner in its tests, which runs
-every conformance and extension script through it, and the numeric `for` property test (M2.14), a
-runtime error's location and hint in `RuntimeError` (M2.20), `Chunk::args`, the values a chunk
-gets as `...` (M2.15), and handles to tables, functions, lists, tuples, sets, and threads, checked
-against their state, `IntoLua` and `FromLua`, with `Vec`, `HashSet`, and `HashMap`, Rust functions
-and their `Context`, the globals and the registry, `Lua::collect` and the loop collector's options,
-and errors with their kinds (M3.1), and `UserData`, which makes a Rust type a userdata type with
-methods, fields, and metamethods, and `UserDataRef`, which borrows a userdata's Rust value and
+string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, its options,
+output and warning sinks, and collection log, chunks of source text that `exec` runs and `eval`
+converts the result of through `FromLua`, and its errors, and the conformance runner in its tests,
+which runs every conformance and extension script through it, and the numeric `for` property test
+(M2.14), a runtime error's location and hint in `RuntimeError` (M2.20), `Chunk::args`, the values a
+chunk gets as `...` (M2.15), and handles to tables, functions, lists, tuples, sets, and threads,
+checked against their state, `IntoLua` and `FromLua`, with `Vec`, `HashSet`, and `HashMap`, Rust
+functions and their `Context`, the globals and the registry, `Lua::collect` and the loop collector's
+options, and errors with their kinds (M3.1), and `UserData`, which makes a Rust type a userdata type
+with methods, fields, and metamethods, and `UserDataRef`, which borrows a userdata's Rust value and
 reads and writes its user values (M3.26), and `Api`, which describes the functions, constants,
 modules, and userdata types a host gives scripts, with their docs, parameter names, and types,
 `Lua::install`, which installs one in a state, and `TypeInfo` and `TypeInfoMulti`, supertraits of
@@ -148,25 +151,25 @@ targets (M0.4), the `lexer` and `parser` targets, which also run generated progr
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6), and the
 `compiler` target, which checks the code of each input that compiles by the verifier's rules, and
 that the VM loads exactly the inputs that compile (M2.16), and the `interpreter` target, which
-runs each input with the base, string, table, `list`, `tuple`, `set`, `math`, and `utf8` libraries
-under a memory limit and an instruction limit (M3.25, M3.3, M3.6, M3.15, M3.7); and
+runs each input with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and
+`coroutine` libraries under a memory limit and an instruction limit (M3.25, M3.3, M3.6, M3.15,
+M3.7, M3.8); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds 17 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`tests/conformance/` holds 18 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
 `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, `table.lua`, `math.lua`,
-and `utf8.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files, and the stored
-collection logs of all 17
-in `tests/conformance/logs/`, and `tests/extensions/` holds `operators.lua`,
-`truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`, `positions.lua`, `format.lua`,
-`gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written
-`.out` files.
+`utf8.lua`, and `coroutine.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files, and
+the stored collection logs of all 18 in `tests/conformance/logs/`, and `tests/extensions/` holds
+`operators.lua`, `truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`,
+`positions.lua`, `format.lua`, `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and
+`gc/resurrected.lua` with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.8,
-the `coroutine` library.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.22,
+host functions that yield, and tasks.
 
 ## Read before working
 

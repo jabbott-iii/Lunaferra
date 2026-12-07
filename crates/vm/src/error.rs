@@ -200,8 +200,12 @@ pub enum Error {
     /// A coroutine that yielded or returned more values than its resumer's stack can hold. Its
     /// message is PUC-Rio Lua 5.5.1's.
     ResumeResults,
-    /// A `close` of a coroutine that resumed the one running. Its message is PUC-Rio Lua 5.5.1's.
+    /// A `close` of a coroutine that resumed the one running, or of the main thread from a
+    /// coroutine. Its message is PUC-Rio Lua 5.5.1's.
     CloseNormal,
+    /// A `close` of the main thread, from the main thread (ADR-0065). Its message is PUC-Rio Lua
+    /// 5.5.1's.
+    CloseMain,
     /// A chunk of source text that [`Vm::load_text`](crate::Vm::load_text) couldn't compile. It
     /// holds PUC-Rio Lua 5.5.1's message for the first error, as `load` returns it: the chunk's
     /// name and the line before the message, such as `input:1: unexpected symbol near '='`, or
@@ -651,6 +655,7 @@ impl fmt::Display for Error {
             Self::ResumeArguments => f.write_str("too many arguments to resume"),
             Self::ResumeResults => f.write_str("too many results to resume"),
             Self::CloseNormal => f.write_str("cannot close a normal coroutine"),
+            Self::CloseMain => f.write_str("cannot close main thread"),
             Self::Syntax(message) => f.write_str(&String::from_utf8_lossy(message)),
             Self::MemoryLimit { limit } => write!(f, "memory limit of {limit} bytes reached"),
             Self::InstructionLimit { limit } => {

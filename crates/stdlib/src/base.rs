@@ -243,7 +243,7 @@ pub(crate) fn push_copy(call: &mut NativeCall<'_>, value: Value) -> Result<(), E
 }
 
 /// Pushes copies of the arguments from argument `from` on, counting from 1, as results.
-fn push_arguments(call: &mut NativeCall<'_>, from: usize) -> Result<(), Error> {
+pub(crate) fn push_arguments(call: &mut NativeCall<'_>, from: usize) -> Result<(), Error> {
     let arguments = call
         .arguments()
         .get(from - 1..)

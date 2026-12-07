@@ -822,8 +822,10 @@ memory limit (M3.22).
 
 Built in M2.12, as ADR-0053 decided (coroutines as states the one loop switches between, and plain
 calls from native functions). `crates/vm/src/vm/thread.rs` holds threads, `resume`, `yield`, and
-`close`, and `crates/vm/src/vm/native.rs` holds `NativeCall`, its requests, and plain calls; the
-`coroutine` library comes in M3.8. The code settled what the design left open:
+`close`, and `crates/vm/src/vm/native.rs` holds `NativeCall`, its requests, and plain calls. M3.8
+built the `coroutine` library on them, in `lunaferra-stdlib`, and added the main thread's object,
+the resumes of `coroutine.wrap`'s functions, and `is_yieldable`, as ADR-0065 decided (the main
+thread's object, and `wrap`'s resumes). The code settled what the design left open:
 
 - **Threads.** `Heap::create_thread` makes a coroutine of a function, a `Value::Thread` of type
   `thread`, whose stack holds the function. The state holds the running thread's stack, frames,
@@ -831,8 +833,18 @@ calls from native functions). `crates/vm/src/vm/thread.rs` holds threads, `resum
   own fields, so the interpreter runs a coroutine as it runs the main thread. A coroutine's parts
   wait in its object while it is suspended, dead, or resuming another, and the main thread's wait
   in the state while a coroutine runs. `Vm::thread_status` and `NativeCall::thread_status` give
-  `suspended`, `running`, `normal`, or `dead`, as `coroutine.status` names them. The main thread
-  has no object yet: M3.8 decides how `coroutine.running` names it.
+  `suspended`, `running`, `normal`, or `dead`, as `coroutine.status` names them.
+- **The main thread's object.** `Vm::main_thread` and `NativeCall::main_thread` return a thread
+  value for the main thread, which the state makes the first time one is asked for, under the
+  memory limit, with the charge of any thread's object, and holds until it is dropped. Its status
+  is `running` while no coroutine runs and `normal` while one does; a resume refuses it as it
+  refuses a running or normal coroutine, and closing it raises `cannot close main thread`,
+  `Error::CloseMain`, on the main thread, and `cannot close a normal coroutine` inside a coroutine.
+  `NativeCall::running_coroutine` gives the running coroutine, or `None` on the main thread.
+- **Yieldable threads.** `Vm::is_yieldable` and `NativeCall::is_yieldable` give `false` for the
+  main thread; for the running coroutine, whether it counts no calls that can't yield; for a
+  normal one, whether it counted none when it resumed another; and `true` for a new, suspended, or
+  dead coroutine, as PUC-Rio's `lua_isyieldable` does.
 - **Requests.** As a native function ends its call with a protected call (ADR-0051), it ends it
   with `NativeCall::resume`, `NativeCall::yield_values`, or `NativeCall::close_thread`. A resume
   moves the values the native pushed to the coroutine's stack, lets the resumer's frame wait, and
@@ -874,6 +886,14 @@ calls from native functions). `crates/vm/src/vm/thread.rs` holds threads, `resum
   that a host's call, a finalizer, or a plain call started runs in it raises
   `attempt to yield across a C-call boundary`, where PUC-Rio's `longjmp`, C's jump out of nested
   calls, leaves those C frames; a close can't leave Rust frames (ADR-0053).
+- **Wrapped resumes.** `NativeCall::resume_wrapped` resumes a coroutine as the function that
+  `coroutine.wrap` makes does, PUC-Rio's `auxwrap`: the native function's results are the values
+  the coroutine yields or returns, without `true`. A refused resume raises its message. A
+  coroutine that an error ended is closed first, as a close of a dead coroutine closes it, and then
+  the error, or the last error of its `__close` calls, is raised. A string gets the position of the
+  Lua function that called the native function before it, none when the host or another native
+  function called it, and none when the error is a memory error, `Error::OutOfMemory`, which the
+  coroutine and its close remember, as PUC-Rio raises `LUA_ERRMEM` without one.
 - **Plain calls.** `NativeCall::call` runs a function in a loop of the interpreter of its own,
   inside the native's call, with the Lua function that called the native waiting below it, so
   positions inside reach it. It counts as a nested call, and the 201st raises `C stack overflow`.
@@ -1044,7 +1064,11 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   across threads, a coroutine a collection frees, weak tables of threads, an internal error passing
   through to the host, plain calls nested 200 deep, positions inside a plain call, and the
   `<close>` variables of a failed plain call, with two rounds of each kind ending with the same
-  bytes.
+  bytes. Since M3.8 they check the main thread's object, its status, its charge, and its memory
+  limit, the refusals of a resume and a close of it, `is_yieldable` for each kind of thread, and
+  wrapped resumes, with their values, the close of a coroutine an error ended, and the positions
+  they add or don't (ADR-0065). `crates/stdlib/tests/coroutine.rs` checks the memory errors of
+  wrapped resumes, and `tests/conformance/coroutine.lua` the library against PUC-Rio's output.
 - What the standard library gets (ADR-0054): `crates/vm/tests/library.rs` runs sources through
   `Vm::load_text` with test-written native functions. It checks object IDs, their order and their 32
   bytes, freed with their objects whether the last reference goes or the loop collector frees them;
