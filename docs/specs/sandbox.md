@@ -164,9 +164,12 @@ string hash seed, so one script changing `getmetatable("").__index` affects only
 By default the seed comes from the standard library's `RandomState`, so a script can't predict hash
 collisions to slow its table lookups. A host that fixes the seed with `Options::hash_seed` keeps
 that defense as long as it sets an instruction limit: each probe step past the first counts against
-it (ADR-0020), so no set of keys makes one table operation run long. No output reveals a memory
-address: objects print as IDs (ADR-0019), so a script learns nothing about where the host's memory
-is.
+it (ADR-0020), so no set of keys makes one table operation run long. On `wasm32-unknown-unknown`,
+where the standard library has no source of randomness, a state given no seed takes the fixed seed
+0, so a web host that runs scripts it didn't write passes one from the browser's
+`crypto.getRandomValues`, or relies on its instruction limit (ADR-0028, ADR-0067). No output reveals
+a memory address: objects print as IDs (ADR-0019), so a script learns nothing about where the host's
+memory is.
 
 ## Invariants
 

@@ -2994,7 +2994,28 @@ scripts within limits, and gets every standard library it grants.
     - A `string.rep` that runs out partway stops the task with the limit error.
   - Verify: `cargo test -p lunaferra --locked`
 
-- [ ] **M3.16 — lunaferra: a clock and a hash seed from the host**
+- [x] **M3.16 — lunaferra: a clock and a hash seed from the host**
+  - Note: built on 2026-12-07 as ADR-0067 decided, with the owner's four choices of that day: the
+    host's clock is a `Clock` trait, `lunaferra_vm::Clock`, which `lunaferra` re-exports, with
+    `time()`, the whole seconds since the Unix epoch, and `processor_time()`, a `Duration`.
+    `Options::clock` holds an `Rc<dyn Clock>`, and its default, `None`, gives each state a
+    `SystemClock` made as the state is, whose processor clock counts the wall time since then, from
+    `Instant`. `Options` is still `Clone` and `Debug`, but no longer `Copy` or `Eq`, and its
+    builders are no longer `const fn`. `Vm::set_clock`, `Vm::clock`, `NativeCall::clock`, and
+    `Lua::clock` hand the clock to the VM, to native functions, and to the host. On
+    `wasm32-unknown-unknown`, `SystemClock` doesn't exist, a state given no clock has none, and
+    `Heap::new` takes the fixed seed 0.
+  - Note: 2026-12-07, the owner's choice (ADR-0067): the check that `os.time` is absent on the web
+    without a clock and gives the host's time with one moved to M3.9, which builds `os.time`, so
+    the acceptance below names the state's clock instead.
+  - Note: checked by hand on 2026-12-07, as the owner chose, since Rust's test harness can't run in
+    a browser until M3.17: a WebAssembly module built for the check, kept outside the repository,
+    ran in headless Google Chrome 158.0.8127.107. There, a state made with `Options::default()`
+    drew 6054889791037555630 from `math.random(0)` both times it ran, as a state given
+    `hash_seed(0)` drew in the browser and natively; given seed 1, both targets drew
+    787095673524714960. The default state had no clock, and a state given a clock that reads
+    `Date.now()` read the browser's time.
+  - Note: `cargo xtask coverage` reports 100% of lines (35,015) and regions (46,231) after M3.16.
   - Note: added on 2026-11-24, when the owner chose the web as a platform (ADR-0027). It is listed
     where it is to be done, before M3.9, whose time functions use it.
   - Note (from M3.7): `math.random`'s seeds come from `Heap::make_seed`, which draws from the
@@ -3006,8 +3027,8 @@ scripts within limits, and gets every standard library it grants.
       clock or source of randomness, as [`specs/lunaferra.md`](specs/lunaferra.md) describes
       (ADR-0028).
   - Accept:
-    - On `wasm32-unknown-unknown`, `os.time` is absent without a clock and gives the host's time
-      with one, and a state given no seed uses the fixed seed.
+    - On `wasm32-unknown-unknown`, a state given no clock has none and one given a clock reads the
+      host's, and a state given no seed uses the fixed seed.
   - Verify: `cargo test -p lunaferra --locked`;
     `cargo build -p lunaferra --target wasm32-unknown-unknown --locked`
 
@@ -3017,6 +3038,16 @@ scripts within limits, and gets every standard library it grants.
     granted file access.
   - Note: 2026-12-04, the owner's choice (ADR-0058): userdata moved from M3.1 to M3.26, and file
     handles are userdata, so this task depends on M3.26.
+  - Note (from M3.16): 2026-12-07, the owner's choice (ADR-0067): this task takes M3.16's check
+    that `os.time` is absent on `wasm32-unknown-unknown` without a clock and gives the host's time
+    with one. The time functions read the state's clock with `NativeCall::clock`, which gives `None`
+    on the web without the host's clock: `Clock::time` gives whole seconds since the Unix epoch,
+    and `Clock::processor_time` a `Duration`, which `os.clock` returns in seconds. The standard
+    clock counts the wall time since the state was made as its processor time, an intended
+    difference from PUC-Rio's `os.clock`, which the stdlib spec lists. This task decides how
+    `os.date` and `os.time` with a table find the local time zone, which the standard library
+    doesn't give, for example by a method of `Clock` with a default body. Until M3.17's web runner,
+    the web check runs by hand in a headless browser, as M3.16's did.
   - Note (from M3.26): `lunaferra-stdlib` reaches userdata through the VM, not through `lunaferra`:
     `Heap::create_userdata` takes the Rust value as an `Rc<dyn Any>` and a number of user values,
     `Heap::userdata` gives the `Rc` back to downcast, and `Heap::set_metatable` gives a userdata its
@@ -3030,7 +3061,10 @@ scripts within limits, and gets every standard library it grants.
     - Show file handles by their IDs in `tostring` (ADR-0019).
   - Accept:
     - Every escape path in the sandbox spec's tests is refused under a directory policy.
-  - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
+    - On `wasm32-unknown-unknown`, `os.time` is absent without a clock and gives the host's time
+      with one (moved from M3.16, ADR-0067).
+  - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`;
+    `cargo build -p lunaferra --target wasm32-unknown-unknown --locked`
 
 - [ ] **M3.10 — stdlib: `package` and `require`**
   - Note (from M2.13): the registry's `_LOADED`, which `open_base` makes with `_G` naming the

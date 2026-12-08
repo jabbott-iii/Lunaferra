@@ -10,7 +10,7 @@ use super::{FRAME_CHARGE, Frame, Kind, ThreadStatus, Vm, position_at_level};
 use crate::error::{Position, RuntimeError, Variable};
 use crate::meter;
 use crate::stack::MAX_SLOTS;
-use crate::{Arenas, Error, Handle, Heap, Value};
+use crate::{Arenas, Clock, Error, Handle, Heap, Value};
 
 /// What a native function gets when a script or the host calls it: its arguments, the heap, the
 /// place for its results, the positions of the Lua functions that called it, and the state's loop,
@@ -112,6 +112,13 @@ impl NativeCall<'_> {
     #[must_use]
     pub fn arguments(&self) -> &[Value] {
         self.vm.stack.slice(self.first, self.count)
+    }
+
+    /// Returns the clock the host gave the state, as [`Vm::clock`] does, or `None` when it gave
+    /// none, as on `wasm32-unknown-unknown` without a clock of the host's (ADR-0028).
+    #[must_use]
+    pub fn clock(&self) -> Option<&dyn Clock> {
+        self.vm.clock()
     }
 
     /// Leaves the frames of a plain call that failed, whose error the native function dropped,

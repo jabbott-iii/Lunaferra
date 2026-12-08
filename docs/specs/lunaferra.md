@@ -11,9 +11,10 @@ value can't outlive its state or be used with another state. M2.14 built a minim
 [The API as M3.1 built it](#the-api-as-m31-built-it) describes, M3.26 built userdata, which
 [Userdata as M3.26 built it](#userdata-as-m326-built-it) describes, M3.21 built the host's API
 described once, which [The host's API as M3.21 built it](#the-hosts-api-as-m321-built-it)
-describes, and M3.22 built host functions that yield and tasks, which
-[Tasks as M3.22 built them](#tasks-as-m322-built-them) describes; later tasks build the rest of
-what [The API](#the-api) sketches.
+describes, M3.22 built host functions that yield and tasks, which
+[Tasks as M3.22 built them](#tasks-as-m322-built-them) describes, and M3.16 built the clock and the
+hash seed a host gives a state, which [The API](#the-api) describes; later tasks build the rest of
+what that section sketches.
 
 ## Why handles with no lifetime, checked against their state
 
@@ -42,7 +43,8 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
   `math`, `utf8`, and `coroutine` libraries. `Options` is `#[non_exhaustive]`, so a host starts from
   `Options::default()`; its first field, `hash_seed`, is `None` for a random seed, and
   `Options::hash_seed(seed)` fixes it, which fixes `math.random`'s sequence too (ADR-0064). M3.1
-  added `gc`.
+  added `gc`, M3.2 `limits`, and M3.16 `clock`, after which `Options` is still `Clone` but no longer
+  `Copy` or `Eq` (ADR-0067: the host's clock as a `Clock` trait).
 - `Lua::set_output_sink` and `Lua::set_warning_sink` take closures that get what `print` writes,
   in the pieces it writes, and each whole warning, control messages such as `@on` included, which
   the host decides on. A state without a sink drops what would go to it.
@@ -410,8 +412,7 @@ let options = Options::default()
     .gc(Gc { pause: 100, automatic: true })   // the loop collector's schedule
     .hash_seed(7)                             // a fixed seed makes runs repeat exactly
     .limits(Limits::default().memory(64 << 20).instructions(10_000_000));
-// Planned, each a field of `Options`: the libraries (M3.13), the JIT mode (M5.4), and the host's
-// clock (M3.16).
+// Planned, each a field of `Options`: the libraries (M3.13) and the JIT mode (M5.4).
 let mut lua = Lua::new(options)?;
 
 let greet = lua.create_function(|_cx, name: String| Ok(format!("hello, {name}")))?;
@@ -486,11 +487,21 @@ assert_eq!(result, "hello, world");
   feature on, and the error names the target. Where the operating system refuses executable
   memory, a state in `JitMode::On` runs interpreted, and `Lua::jit_running` tells the host
   (ADR-0028: the targets, host services, math, and tests of the six platforms).
-- `Options::clock` gives a state its wall clock and its processor clock, for `os.time`, `os.clock`,
-  and `os.date`. Where the standard library has a clock, the default uses it. On
-  `wasm32-unknown-unknown`, which has none, those functions are absent without a host clock, and a
-  state given no `hash_seed` uses a fixed seed, so a web host passes one from the browser's
-  `crypto.getRandomValues` (ADR-0028).
+- Built in M3.16 (ADR-0067: the host's clock as a `Clock` trait, whose standard processor clock
+  counts from the state's start): `Options::clock(clock)` gives a state a clock, any type that
+  implements `Clock`, whose `time()` gives the wall clock's whole seconds since the Unix epoch,
+  rounded down, and whose `processor_time()` gives a `Duration` of which only the difference
+  between two readings has a meaning. The state holds it as an `Rc<dyn Clock>`, so states made
+  from clones of one `Options` share it, and `Lua::clock` returns it. M3.9's `os.time`, `os.clock`,
+  and `os.date` will read it, through `NativeCall::clock` ([`vm.md`](vm.md#the-hosts-clock)).
+  Without one, `Options::clock` is `None`, and the state makes a `SystemClock` as it is made: the
+  system's time from `SystemTime`, and the time since the state was made, from `Instant`, as its
+  processor clock, because the standard library has no clock of the processor time a program
+  uses. On `wasm32-unknown-unknown`, which has no clock, `SystemClock` doesn't exist and a state
+  given no clock has none, so M3.9's time functions will be absent there without the host's clock
+  (ADR-0028). A state given no `hash_seed` there takes the fixed seed 0, the same in every run,
+  so a web host that runs scripts it didn't write passes one from the browser's
+  `crypto.getRandomValues`.
 - The crate builds for every target in [`03-platforms.md`](../03-platforms.md#targets) (ADR-0027:
   six platforms).
 - `Options::default()` sets 256 MB of memory, 1,000,000,000 instructions for each call, and 16 MB
@@ -595,6 +606,16 @@ assert_eq!(task.resume(&mut lua, ())?, Poll::Done(Value::String(b"later".to_vec(
   `crates/vm/tests/coroutines.rs` checks `Vm::resume_coroutine` and `Vm::close_coroutine`: each end
   of a resume, each refusal, an internal error, pauses and the statuses scripts see meanwhile, the
   close of a paused coroutine, and a coroutine the host resumed that closes itself.
+- The clock and the hash seed, built in M3.16: `crates/lunaferra/tests/clock.rs` checks that
+  `Options` start with no clock, that a state reads the clock its host gave, that states made from
+  clones of one `Options` share its clock, and that a state given no clock reads the system's time
+  and counts processor time from its own start. Unit tests in `crates/vm/src/clock.rs` check that
+  `SystemClock` counts whole seconds and rounds a time before the epoch down, and
+  `crates/vm/tests/clock.rs` checks that a native function reads the host's clock each time it
+  asks, and none when the host gave none. On `wasm32-unknown-unknown`, where Rust's test harness
+  can't run, M3.17's web runner will check that a state given no seed takes the seed 0 and one
+  given no clock has none; until then a module built for the check runs in a headless browser by
+  hand (ADR-0067).
 - Invariant 1: `using_a_handle_after_its_state_is_dropped_returns_state_dropped` in
   `crates/lunaferra/tests/handles.rs` keeps a value, a table, a function, a list, and a set, drops
   their state, and checks that each use returns `Error::StateDropped` and each drop does nothing.

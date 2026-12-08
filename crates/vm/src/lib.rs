@@ -37,11 +37,12 @@
 //!   [`Vm::resume_coroutine`] resumes a coroutine as a call from the host, which ends with a
 //!   [`Resumed`] and can pause it when the call's instruction budget runs out, as [`OnLimit`] says,
 //!   and [`Vm::close_coroutine`] closes one (ADR-0037). It sends `print`'s output to the sink
-//!   [`Vm::set_output_sink`] sets, and keeps a registry for the standard library's own values
-//!   ([`Vm::registry`]).
+//!   [`Vm::set_output_sink`] sets, holds the clock [`Vm::set_clock`] gives it, and keeps a registry
+//!   for the standard library's own values ([`Vm::registry`]).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
-//!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
+//!   its caller gives one, and 0 on `wasm32-unknown-unknown`, whose standard library has no source
+//!   of randomness. It holds tables, whose array part holds the keys 0 to n − 1 and whose
 //!   hash part is laid out as PUC-Rio Lua 5.5.1's, so that `#` gives PUC-Rio's border, and it
 //!   counts a work unit for each probe step past the first in a hash table. It holds lists and
 //!   tuples, which index from 0 with an exact length, and sets, which keep their members as a table
@@ -68,6 +69,11 @@
 //!   functions that called it, and what the standard library needs: a value's text, its text by a
 //!   format spec, an index and a test of truth through metamethods, the name its call gives it, and
 //!   loading text.
+//! - [`Clock`] is the clock a host gives a state: a wall clock and a processor clock, which native
+//!   functions read with [`NativeCall::clock`], as the `os` library's time functions will once M3.9
+//!   builds them. [`SystemClock`] is the standard library's, which reads the system's time and
+//!   counts the time since it was made as its processor time; it doesn't exist on
+//!   `wasm32-unknown-unknown`, whose standard library has no clock (ADR-0067).
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
 //!   each with a [`Handle`]. It counts the references to each object, and moves an object whose
 //!   count reaches 0 to its dying list.
@@ -179,6 +185,7 @@
 
 mod arena;
 mod arenas;
+mod clock;
 mod collection;
 mod collector;
 mod error;
@@ -201,6 +208,9 @@ mod work;
 
 pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
+pub use clock::Clock;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub use clock::SystemClock;
 pub use collection::SetOp;
 pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::{Error, Hint, Position, RuntimeError, Variable, VariableKind};

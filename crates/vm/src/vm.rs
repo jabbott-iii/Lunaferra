@@ -32,7 +32,7 @@ use crate::error::Position;
 use crate::function::Cell;
 use crate::meter;
 use crate::stack::{MAX_SLOTS, Stack};
-use crate::{Arenas, Error, Handle, Heap, Object, Value};
+use crate::{Arenas, Clock, Error, Handle, Heap, Object, Value};
 
 use metamethods::Finish;
 use native::Request;
@@ -66,10 +66,11 @@ const PROTECTION_CHARGE: u64 = 48;
 ///
 /// # What the standard library gets
 ///
-/// [`Vm::set_output_sink`] sets where `print` writes, and [`Vm::registry`] gives a table the state
-/// keeps for the standard library's own values (ADR-0054). A native function's [`NativeCall`] gives
-/// it a value's text, an index and a test of truth through metamethods, the name its call gives it,
-/// and an error's Lua value, which the base library's functions build on.
+/// [`Vm::set_output_sink`] sets where `print` writes, [`Vm::set_clock`] gives the state the clock
+/// that the time functions read, and [`Vm::registry`] gives a table the state keeps for the
+/// standard library's own values (ADR-0054). A native function's [`NativeCall`] gives it the
+/// state's clock, a value's text, an index and a test of truth through metamethods, the name its
+/// call gives it, and an error's Lua value, which the base library's functions build on.
 ///
 /// # Calls
 ///
@@ -210,6 +211,9 @@ pub struct Vm {
     warnings: Sink,
     /// Where `print` writes (ADR-0054).
     output: Sink,
+    /// The clock the host gave the state, which the time functions read, or `None` when it gave
+    /// none (ADR-0067).
+    clock: Option<Rc<dyn Clock>>,
     /// The registry, a table the state makes the first time something asks for it, which holds
     /// the standard library's own values (ADR-0054).
     registry: Option<Handle>,
@@ -483,6 +487,7 @@ impl Vm {
                 waiting: Vec::new(),
                 warnings: Sink::default(),
                 output: Sink::default(),
+                clock: None,
                 registry: None,
                 running: None,
                 main_thread: None,
@@ -513,6 +518,22 @@ impl Vm {
     /// the sandbox spec's default does (ADR-0054).
     pub fn set_output_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
         self.output = Sink(Some(Box::new(sink)));
+    }
+
+    /// Gives the state `clock`, in place of the clock it had, or takes its clock away with `None`.
+    /// The time functions of the `os` library will read it, once M3.9 builds them, through
+    /// [`NativeCall::clock`]. A state starts with no clock, since the standard library has none on
+    /// `wasm32-unknown-unknown` (ADR-0028); the `lunaferra` crate gives each state a
+    /// [`SystemClock`](crate::SystemClock) where the standard library has one, unless its host
+    /// gives another.
+    pub fn set_clock(&mut self, clock: Option<Rc<dyn Clock>>) {
+        self.clock = clock;
+    }
+
+    /// Returns the clock that [`Vm::set_clock`] gave the state, or `None` for none.
+    #[must_use]
+    pub fn clock(&self) -> Option<&dyn Clock> {
+        self.clock.as_deref()
     }
 
     /// Returns the registry, a table that the state makes the first time it is asked for, and

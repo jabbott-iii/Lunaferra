@@ -41,7 +41,9 @@ to each object, a loop that frees everything an object alone kept alive without 
 count of the heap's bytes by fixed charges, the same on every target. It also has the values that
 registers will hold, and strings: immutable byte strings, with one copy kept of each string of 40
 bytes or fewer. Each state hashes its strings under a seed of its own, random unless the host gives
-one, so a script can't choose strings that collide. Its tables keep the values of the keys 0 to
+one, so a script can't choose strings that collide; on the web, whose standard library has no
+source of randomness, a state given no seed takes the fixed seed 0. Its tables keep the values of
+the keys 0 to
 n − 1 in an array and the other keys in a hash part laid out as PUC-Rio Lua 5.5.1's, so that the
 length operator `#` gives PUC-Rio's answer for a table with holes; each probe of a hash table past
 the first counts as a unit of work, which the instruction limit will count. The VM also runs
@@ -144,7 +146,9 @@ when it chooses. A host also sets a state's limits: the bytes it may hold, the i
 call may run, counting the work inside table and collection operations, and the longest source it
 reads. A script that passes the memory or instruction limit stops with an error that no `pcall`
 catches. The memory limit runs one loop collection first, so garbage in loops alone never stops a
-script. The compiler's crate
+script. A host can give a state a clock, which the `os` library's time functions will read; without
+one, a state reads the system's time and counts the time since it was made as its processor time,
+except on the web, where it has no clock. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
 a global, or the running function, under Lunaferra's rule that an assignment makes a local of the
 whole function unless a `global` or `nonlocal` declaration says otherwise, and which reads of such
@@ -177,8 +181,8 @@ fuzzer itself. The conformance runner runs each of the 18 conformance scripts, `
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each
 conformance script through `lunaferra run` too. The continuous integration (CI) workflow runs every
-check on each pull request, and each of its jobs must pass before a merge. The next task is M3.16
-in the [roadmap](docs/roadmap.md): a clock and a hash seed from the host.
+check on each pull request, and each of its jobs must pass before a merge. The next task is M3.9
+in the [roadmap](docs/roadmap.md): `io` and `os`, under the file access policy.
 
 ## What is planned
 

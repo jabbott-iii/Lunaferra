@@ -8,7 +8,7 @@ use lunaferra_stdlib::{
     open_base, open_coroutine, open_list, open_math, open_set, open_string, open_table, open_tuple,
     open_utf8,
 };
-use lunaferra_vm::{Arenas, Collection, CollectorParam, Heap, Limits, Vm};
+use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, Vm};
 
 use crate::api;
 use crate::error::{Fault, bare};
@@ -31,17 +31,35 @@ const ID_SIZE: usize = 60;
 /// [`Options::default`] and changes what it needs:
 ///
 /// ```
-/// use lunaferra::{Gc, Limits, Options};
+/// use std::time::Duration;
+///
+/// use lunaferra::{Clock, Gc, Limits, Options};
+///
+/// /// A clock stopped at one time, as a test or a replay of a recorded run gives.
+/// #[derive(Debug)]
+/// struct Stopped;
+///
+/// impl Clock for Stopped {
+///     fn time(&self) -> i64 {
+///         1_700_000_000
+///     }
+///
+///     fn processor_time(&self) -> Duration {
+///         Duration::ZERO
+///     }
+/// }
 ///
 /// let options = Options::default()
 ///     .hash_seed(7)
 ///     .gc(Gc { pause: 200, automatic: true })
-///     .limits(Limits::default().memory(1 << 20).instructions(1_000_000));
+///     .limits(Limits::default().memory(1 << 20).instructions(1_000_000))
+///     .clock(Stopped);
 /// assert_eq!(options.hash_seed, Some(7));
 /// assert_eq!(options.gc.pause, 200);
 /// assert_eq!(options.limits.memory, Some(1 << 20));
+/// assert_eq!(options.clock.map(|clock| clock.time()), Some(1_700_000_000));
 /// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Options {
     /// The seed of the state's string hashes, or `None` for a random one, as PUC-Rio Lua 5.5
@@ -49,18 +67,33 @@ pub struct Options {
     /// the same order and collect at the same points, so a host that needs runs to repeat exactly
     /// fixes it, giving up the defense a random seed gives against keys chosen to collide
     /// (ADR-0020: the probe steps of table operations are bounded and counted).
+    ///
+    /// On `wasm32-unknown-unknown`, where the standard library has no source of randomness, `None`
+    /// gives the fixed seed 0, the same in every run, so a web host that runs scripts it didn't
+    /// write passes a seed from the browser's `crypto.getRandomValues` (ADR-0028).
     pub hash_seed: Option<u64>,
     /// The loop collector's schedule.
     pub gc: Gc,
     /// The limits the state's scripts run under: none on memory and instructions by default, and
     /// sources of up to 16 MB, until M3.20 gives every limit a finite default (ADR-0030).
     pub limits: Limits,
+    /// The clock the state's time functions read, which `os.time`, `os.clock`, and `os.date` will
+    /// be once M3.9 builds them, or `None` for the standard library's: a [`SystemClock`] that the
+    /// state makes as it is made, so that its processor clock counts from the state's start
+    /// (ADR-0067: the clock is a trait, and the standard library's processor clock counts from the
+    /// state's start).
+    ///
+    /// On `wasm32-unknown-unknown`, where the standard library has no clock, `None` leaves the
+    /// state without one, so a web host passes a clock that reads the browser's (ADR-0028).
+    ///
+    /// [`SystemClock`]: crate::SystemClock
+    pub clock: Option<Rc<dyn Clock>>,
 }
 
 impl Options {
     /// Returns these options with `seed` as the hash seed.
     #[must_use]
-    pub const fn hash_seed(self, seed: u64) -> Self {
+    pub fn hash_seed(self, seed: u64) -> Self {
         Self {
             hash_seed: Some(seed),
             ..self
@@ -69,15 +102,41 @@ impl Options {
 
     /// Returns these options with `gc` as the loop collector's schedule.
     #[must_use]
-    pub const fn gc(self, gc: Gc) -> Self {
+    pub fn gc(self, gc: Gc) -> Self {
         Self { gc, ..self }
     }
 
     /// Returns these options with `limits` as the state's limits.
     #[must_use]
-    pub const fn limits(self, limits: Limits) -> Self {
+    pub fn limits(self, limits: Limits) -> Self {
         Self { limits, ..self }
     }
+
+    /// Returns these options with `clock` as the clock the state's time functions read, in place
+    /// of the standard library's.
+    #[must_use]
+    pub fn clock(self, clock: impl Clock + 'static) -> Self {
+        Self {
+            clock: Some(Rc::new(clock)),
+            ..self
+        }
+    }
+}
+
+/// Returns the clock a state gets when its host gives none: a [`SystemClock`] that counts its
+/// processor time from now.
+///
+/// [`SystemClock`]: lunaferra_vm::SystemClock
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn standard_clock() -> Option<Rc<dyn Clock>> {
+    Some(Rc::new(lunaferra_vm::SystemClock::new()))
+}
+
+/// Returns `None`, the clock a state gets on `wasm32-unknown-unknown` when its host gives none,
+/// since the standard library has no clock there.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+const fn standard_clock() -> Option<Rc<dyn Clock>> {
+    None
 }
 
 /// The schedule of a state's loop collector, which the memory spec's "Schedule" section
@@ -129,9 +188,9 @@ pub struct Lua {
 
 impl Lua {
     /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`,
-    /// and `coroutine` libraries, whose hash seed, loop collector's schedule, and limits `options`
-    /// fix. The hash seed fixes `math.random`'s first seed too. The limits hold from the end of
-    /// this call on: the libraries are made first, and count toward the memory limit.
+    /// and `coroutine` libraries, whose hash seed, loop collector's schedule, limits, and clock
+    /// `options` fix. The hash seed fixes `math.random`'s first seed too. The limits hold from the
+    /// end of this call on: the libraries are made first, and count toward the memory limit.
     ///
     /// # Errors
     ///
@@ -157,6 +216,7 @@ impl Lua {
                 heap.set_collector_param(CollectorParam::Pause, options.gc.pause);
                 heap.set_automatic(options.gc.automatic);
                 heap.set_limits(options.limits);
+                vm.set_clock(options.clock.or_else(standard_clock));
                 Self {
                     vm,
                     shared: Shared::new(),
@@ -194,6 +254,29 @@ impl Lua {
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.vm.heap().limits()
+    }
+
+    /// Returns the clock the state's time functions read: the one its [`Options`] gave, or else
+    /// the standard library's, made with the state, or `None` on `wasm32-unknown-unknown` when the
+    /// host gave none (ADR-0028).
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let lua = Lua::new(Options::default())?;
+    /// # #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    /// # {
+    /// let clock = lua.clock().expect("the standard library's clock");
+    /// // Past 2023-11-14, when the Unix time passed 1,700,000,000 seconds.
+    /// assert!(clock.time() > 1_700_000_000);
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn clock(&self) -> Option<&dyn Clock> {
+        self.vm.clock()
     }
 
     /// Sends what `print` writes to `sink`, in place of the sink set before, in the pieces `print`

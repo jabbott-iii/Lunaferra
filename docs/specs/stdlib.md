@@ -8,8 +8,10 @@ from 0, ranges stop before their end, and no argument converts between strings a
 (ADR-0023: a language of its own, with Python's operators and 0-based indexes). Apart from those
 changes, each function returns what PUC-Rio Lua 5.5.1 returns and raises the errors it raises,
 word for word, except for the intended differences in [`memory.md`](memory.md) (`collectgarbage`)
-and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), and object IDs
-where PUC-Rio prints addresses ([Object IDs in output](#object-ids-in-output)). Every function that
+and [`sandbox.md`](sandbox.md) (granted libraries, `os.exit`, and file access), `os.clock`'s
+standard clock, which counts the wall time since the state was made ([Libraries](#libraries);
+ADR-0067), and object IDs where PUC-Rio prints addresses
+([Object IDs in output](#object-ids-in-output)). Every function that
 can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 to
 M3.5 the string library apart from `dump` and `join`, M3.6 the table library, M3.7 the `math` and
 `utf8` libraries, M3.8 the `coroutine` library, and M3.15 the `list`, `tuple`, and `set` libraries
@@ -113,7 +115,7 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 | `table` | `create`, `concat`, `insert`, `move`, `pack`, `remove`, `sort`, and `unpack`; `sort` uses PUC-Rio's algorithm, so equal elements end up in the same order and `invalid order function for sorting` is raised in the same cases |
 | `math` | Every function IEEE 754 doesn't define exactly comes from `lunaferra-math`, with the same bits on every target (ADR-0027: six platforms, the same results everywhere); `math.random` uses xoshiro256**, seeded as PUC-Rio seeds it, so `math.randomseed(42)` gives the same sequence; the generator's first seed, and the seed that `math.randomseed()` takes without an argument, come from `Heap::make_seed`, a keyed hash of the state's seed (ADR-0064: seeds from the state's seed, `utf8.offset` from 0, and a work unit for each byte) |
 | `io` | File handles as userdata with `__close` and `__gc`, shown by their IDs; opened only under the file access policy |
-| `os` | Time functions always, from the host's clock where the standard library has none, as on the web ([`lunaferra.md`](lunaferra.md)); the rest only when granted; `os.exit` returns an exit error to the host |
+| `os` | Time functions always, read through `NativeCall::clock` from the state's clock: the host's, or else the standard library's, whose processor clock for `os.clock` counts the wall time since the state was made, not the processor time its process used, and none on the web without the host's ([`lunaferra.md`](lunaferra.md#the-api); ADR-0067: the host's clock as a `Clock` trait); the rest only when granted; `os.exit` returns an exit error to the host |
 | `debug` | Every function in §6.10, working on Lunaferra's frames, locals, and upvalues; `upvalueid` returns an integer ID |
 | `list`, `tuple`, and `set` | The methods of [Lists, tuples, and sets](#lists-tuples-and-sets) |
 

@@ -23,7 +23,9 @@ copy of each, in a table keyed by content, so comparing two short strings compar
 Longer strings are compared by content, and their hash is computed on first use. The hash is
 seeded per state: from the standard library's `RandomState` by default, so a script can't choose
 keys that collide, or from `Options::hash_seed` when a host needs runs to repeat exactly
-([`lunaferra.md`](lunaferra.md)).
+([`lunaferra.md`](lunaferra.md)). On `wasm32-unknown-unknown`, where the standard library has no
+source of randomness, the default is the fixed seed 0, which `Heap::new` takes there since M3.16
+(ADR-0028: the services a browser lacks come from the host; ADR-0067).
 
 The hash is SipHash-1-3, a keyed hash whose output no one can predict without its key, written in
 `lunaferra-vm` (ADR-0043: strings hash with SipHash-1-3 of Lunaferra's own). A state's 64-bit seed
@@ -609,6 +611,30 @@ are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
   finalizers that remain under its limits, and writes a limit's error as the warning
   `error in __gc (` and its message and `)`.
 
+### The host's clock
+
+A state reads the time only through the clock it holds, so that a host can replay a recorded run
+with the times it recorded, and a web host, whose standard library has no clock, can give the
+browser's (ADR-0028). Built in M3.16, as ADR-0067 decided (the host's clock as a `Clock` trait,
+whose standard processor clock counts from the state's start):
+
+- **The trait.** `Clock`, with `time(&self) -> i64`, the wall clock's whole seconds since the Unix
+  epoch, rounded down, as C's `time` gives them, and `processor_time(&self) -> Duration`, of which
+  only the difference between two readings has a meaning, as with C's `clock`. `Debug` is its
+  supertrait, so the VM keeps a derived `Debug`.
+- **The state's clock.** `Vm::set_clock` gives a state an `Rc<dyn Clock>`, or takes its clock away
+  with `None`, and `Vm::clock` returns it. A VM that `Vm::new` or `Vm::with_seed` makes has none;
+  the `lunaferra` crate gives each state its host's clock, or else the standard one where the
+  standard library has a clock ([`lunaferra.md`](lunaferra.md#the-api)). A native
+  function reads it with `NativeCall::clock`, which M3.9's `os.time`, `os.clock`, and `os.date`
+  will call, and which returns `None` when the state has no clock.
+- **The standard clock.** `SystemClock` reads `SystemTime` for its wall clock, and counts the time
+  since it was made, from `Instant`, as its processor clock, because the standard library has no
+  clock of the processor time a program uses. It counts wall time, so it runs on while a script
+  waits or other threads run, where PUC-Rio Lua 5.5.1's `os.clock` counts only the processor time
+  its process uses. It doesn't exist on `wasm32-unknown-unknown`, whose standard library has no
+  clock.
+
 ## Metamethods
 
 Every event in §2.4 of the manual is supported: arithmetic, bitwise, `__len`, `__eq`, `__lt`,
@@ -1123,7 +1149,11 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   a native function's values: kept between calls, counted at 16 bytes each, released when the
   function is freed or a value is set again, followed by the loop collector, refused when stale, and
   stopped at the memory limit; and `Heap::spend`, `Heap::work_left`, and `Heap::make_room` at their
-  limits (ADR-0060).
+  limits (ADR-0060). Since M3.16, `crates/vm/tests/clock.rs` checks that a state starts with no
+  clock, that a native function reads the clock `Vm::set_clock` gave each time it asks, and that
+  `Vm::set_clock` replaces the clock or takes it away; and unit tests in `crates/vm/src/clock.rs`
+  check `SystemClock`'s whole seconds on both sides of the epoch, its time against the system's,
+  and its processor time against the time since it was made.
 - Formatting, since M3.4: `crates/vm/tests/library.rs` also checks `FORMAT` and
   `NativeCall::format`: `__format` with its spec, empty for `{t:}`, and `tostring`'s text for a
   field and a `format` with no spec; each error with its position and variable; the order in

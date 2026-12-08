@@ -1275,7 +1275,8 @@ it is `Proposed`, and no code may depend on it.
 ## ADR-0028 — Settle the targets, host services, math, and tests of the six platforms
 
 - **Status:** Accepted; ADR-0053 limits the rule that tests at a nesting limit also run on a 256 KB
-  stack to the parser and the compiler, since a native function's plain calls nest in Rust
+  stack to the parser and the compiler, since a native function's plain calls nest in Rust; ADR-0067
+  gives the clock's shape, as a `Clock` trait, and the fixed seed's value, 0
 - **Date:** 2026-11-24
 - **Context:** ADR-0027 records the owner's choices. Writing them into
   [`03-platforms.md`](03-platforms.md) raised questions they don't answer: which processors each
@@ -4140,3 +4141,79 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** a host needs to resume a task inside a Rust function, needs the error of a
   dropped task's close, or reports that a paused generator's lost `<close>` variables leaked a
   resource.
+
+## ADR-0067 — Give a state the host's clock as a `Clock` trait, count the standard clock's processor time from the state's start, and leave the `os` time functions to M3.9
+
+- **Status:** Accepted
+- **Date:** 2026-12-07
+- **Context:**
+  - M3.16 (lunaferra: a clock and a hash seed from the host) builds what ADR-0028 (the targets,
+    host services, math, and tests of the six platforms) asks of a browser's host:
+    `Options::clock`, which gives a state its wall clock and its processor clock, and a fixed seed
+    for a state given no `hash_seed` on `wasm32-unknown-unknown`, where the standard library has
+    neither a clock nor a source of randomness. ADR-0028 doesn't give the clock's shape.
+  - M3.16's acceptance checked that `os.time` is absent on the web without a clock and gives the
+    host's time with one. The `os` library is M3.9's, which depends on M3.16, and M3.16's own note
+    says M3.9's time functions are the ones that use the clock.
+  - Rust's standard library has a wall clock, `SystemTime`, and a clock that only moves forward,
+    `Instant`, which counts wall time. It has no clock of the processor time a program uses, which
+    C's `clock` reads and PUC-Rio Lua 5.5.1's `os.clock` returns.
+  - Rust's test harness can't run in a browser until M3.17 builds the web runner.
+  - On 2026-12-07 the agent asked the owner four questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for each of the four questions on
+  2026-12-07):
+  - **Scope.** M3.16 builds the clock and the seed, and M3.9 builds `os.time`, `os.clock`,
+    `os.date`, and `os.difftime` on the clock. The check that `os.time` is absent on the web without
+    a clock and gives the host's time with one moves to M3.9, which also decides how `os.date` and
+    `os.time` with a table find the local time zone.
+  - **A trait.** `lunaferra_vm::Clock`, which `lunaferra` re-exports, has two methods:
+    `time(&self) -> i64`, the whole seconds since the Unix epoch, rounded down, as C's `time` gives
+    them, and `processor_time(&self) -> Duration`, of which only the difference between two readings
+    has a meaning, as with C's `clock`. A state holds its clock as an `Rc<dyn Clock>`, so
+    `Options::clock` takes any `impl Clock + 'static`, and a clock that replays recorded times
+    keeps its state in a `Cell`. `Options` stays `Clone` and `Debug`, but is no longer `Copy`,
+    `PartialEq`, or `Eq`, and its builders are no longer `const fn`.
+  - **The standard clock.** `SystemClock` reads `SystemTime` for its wall clock and counts the time
+    since it was made, from `Instant`, as its processor clock. `Options::clock` is `None` by
+    default, which gives a state a `SystemClock` made as the state is made, so its processor clock
+    counts from the state's start. On `wasm32-unknown-unknown`, `SystemClock` doesn't exist, and
+    `None` leaves the state without a clock.
+  - **A check by hand.** Until M3.17's runner, the web behavior is checked in a headless browser on
+    the development machine, with a WebAssembly module written for the check and kept out of the
+    repository.
+  - The agent chose the rest the same day, as the conventional options: the trait has `Debug` as a
+    supertrait, so `Options` and the VM keep their derived `Debug`; `Vm::set_clock`, `Vm::clock`,
+    and `NativeCall::clock` give native functions the clock, a VM made by `Vm::new` or
+    `Vm::with_seed` has none, and `Lua::clock` gives a host its state's clock; and the fixed seed
+    is 0, which `Heap::new` takes on `wasm32-unknown-unknown`, so `Vm::new` and `Lua::new` agree.
+- **Consequences:**
+  - Good: a host that replays a recorded run gives a clock that returns the recorded times, a web
+    host gives one that reads the browser's, and a native host needs no code.
+  - Good: M3.9's time functions read the clock in one place, `NativeCall::clock`, on every target.
+  - Bad: the standard clock's processor time counts wall time, so `os.clock` will keep counting
+    while a script waits on the host or other threads run, where PUC-Rio's counts only the
+    processor time its process uses. The stdlib spec lists it as an intended difference from
+    PUC-Rio.
+  - Bad: a host that copied an `Options` clones it now.
+  - Bad: on the web, a state given no seed hashes every string alike in every run, so a script
+    there can choose keys that collide; the instruction limit still bounds the work they cost
+    (ADR-0020: the probe steps of table operations are bounded and counted).
+  - Bad: the web check is by hand until M3.17 builds the web runner, which M3.18 runs in CI.
+  - Follow-up: M3.9 builds the time functions on `NativeCall::clock` and decides the local time
+    zone, by a method of `Clock` with a default body or another way; M3.17's web runner checks the
+    fixed seed and the missing clock, on every change once M3.18 runs it in CI.
+- **Alternatives considered:**
+  - The four `os` time functions in M3.16: the acceptance as first written could be checked here,
+    but local time would have to be decided now, and the standard library has no time zones.
+  - A struct of two closures, `Clock::new(time, processor_time)`: shorter for a web host that wraps
+    two JavaScript functions, but a stateful clock would share its state between two closures, and
+    a local-time hook would need a new constructor.
+  - The processor time from `/proc/self/stat` where it can be read, on Linux and Android: closer to
+    PUC-Rio there, but in ticks of 10 ms, for the whole process, and different from one target to
+    another.
+  - A `SystemClock` in `Options::default()`: its processor clock would count from when the options
+    were made, and states made from clones of the options would share it.
+  - Leaving the web check to M3.17: no work by hand, but M3.16 would stay unticked until then.
+- **Revisit when:** a host asks `os.clock` for the processor time its process used, the standard
+  library gains a clock of processor time, or M3.9's local time needs a method of `Clock` that a
+  default body can't give.

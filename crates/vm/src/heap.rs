@@ -125,11 +125,11 @@ impl From<Collectable> for Named {
 /// # The hash seed
 ///
 /// Every string hash depends on the heap's seed, which [`Heap::new`] takes at random, so that a
-/// script can't predict which strings collide in a hash table. [`Heap::with_seed`] fixes it, for
-/// a host that needs runs to repeat exactly: two heaps with the same seed hash every string alike,
-/// on every target, and two that do the same things in the same order visit each table's keys in
-/// the same order. A table used as a key hashes by its handle, mixed with the seed, never by an
-/// address.
+/// script can't predict which strings collide in a hash table, except on `wasm32-unknown-unknown`,
+/// where it takes the fixed seed 0. [`Heap::with_seed`] fixes it, for a host that needs runs to
+/// repeat exactly: two heaps with the same seed hash every string alike, on every target, and two
+/// that do the same things in the same order visit each table's keys in the same order. A table
+/// used as a key hashes by its handle, mixed with the seed, never by an address.
 ///
 /// # Example
 ///
@@ -261,10 +261,12 @@ impl Heap {
     /// Two heaps get different seeds.
     ///
     /// On `wasm32-unknown-unknown`, where the standard library has no source of randomness, the
-    /// seed is predictable, so a host there passes one to [`Heap::with_seed`].
+    /// seed is the fixed seed 0 instead, the same in every run, so a host there that runs scripts
+    /// it didn't write passes a seed from the browser's `crypto.getRandomValues` to
+    /// [`Heap::with_seed`] (ADR-0028).
     #[must_use]
     pub fn new() -> Self {
-        Self::with_seed(hash::random_seed())
+        Self::with_seed(hash::default_seed())
     }
 
     /// Returns an empty heap whose hashes use `seed`.

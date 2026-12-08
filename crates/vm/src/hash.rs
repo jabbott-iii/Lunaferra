@@ -1,7 +1,7 @@
-//! The string hash, SipHash-1-3 keyed by a state's seed, and the random seed a state takes when its
-//! caller gives none (ADR-0043: strings hash with SipHash-1-3 of Lunaferra's own). It is a module
-//! of its own because the hash must give the same bits on every target and with every Rust
-//! release, so that a fixed seed gives the same order of table keys everywhere (ADR-0020).
+//! The string hash, SipHash-1-3 keyed by a state's seed, and the seed a state takes when its caller
+//! gives none (ADR-0043: strings hash with SipHash-1-3 of Lunaferra's own). It is a module of its
+//! own because the hash must give the same bits on every target and with every Rust release, so
+//! that a fixed seed gives the same order of table keys everywhere (ADR-0020).
 //!
 //! SipHash is a keyed hash by Jean-Philippe Aumasson and Daniel J. Bernstein, described in
 //! "SipHash: a fast short-input PRF" (2012). No one without its key can tell which inputs collide,
@@ -11,6 +11,7 @@
 //! tests run the same code as SipHash-2-4, the paper's version, to check it against the standard
 //! library's own SipHash-2-4.
 
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::hash::{BuildHasher, RandomState};
 
 use crate::Handle;
@@ -108,12 +109,19 @@ pub(crate) const fn pivot_bits(state: &mut u64) -> u32 {
 /// Returns a seed from the standard library's `RandomState`, which takes random keys from the
 /// operating system for each thread, and changes them for each new `RandomState`. Two calls
 /// therefore give different seeds, and a script can't predict either.
-///
-/// On `wasm32-unknown-unknown` the standard library has no source of randomness, and the seeds
-/// are predictable there, so a web host passes a seed of its own (ADR-0028: the targets and host
-/// services of the six platforms).
-pub(crate) fn random_seed() -> u64 {
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) fn default_seed() -> u64 {
     RandomState::new().hash_one(())
+}
+
+/// Returns the fixed seed 0. On `wasm32-unknown-unknown` the standard library has no source of
+/// randomness, so no seed it gave would be secret. A state given no seed there takes this one,
+/// which hashes alike in every run, and a web host that runs scripts it didn't write passes a seed
+/// from the browser's `crypto.getRandomValues` instead (ADR-0028: the services a browser lacks
+/// come from the host).
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) const fn default_seed() -> u64 {
+    0
 }
 
 /// Advances a SplitMix64 state, and returns its next output.
@@ -338,8 +346,9 @@ mod tests {
         assert_ne!(key.hash_handle(next), key.hash_handle(handle));
     }
 
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     #[test]
     fn random_seeds_differ() {
-        assert_ne!(random_seed(), random_seed());
+        assert_ne!(default_seed(), default_seed());
     }
 }
