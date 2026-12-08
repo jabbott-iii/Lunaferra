@@ -94,14 +94,23 @@ impl Vm {
     /// Runs `frame`, and the frames it calls, in the threads it resumes too, until the call that
     /// started the loop returns, and returns the number of results it left at its function's slot.
     /// An error goes to the innermost protected call that [`Vm::catch`] finds, and stops the loop
-    /// when none catches it. After each instruction, a safe point, a loop collection runs when the
-    /// schedule by allocation count calls for one, and then the finalizers that wait run; a limit
-    /// that stops one of them stops the loop.
+    /// when none catches it. When the instruction budget runs out before an instruction of a task
+    /// that may pause, the task pauses and the loop stops, as [`Vm::pause`] says. After each
+    /// instruction, a safe point, a loop collection runs when the schedule by allocation count
+    /// calls for one, and then the finalizers that wait run; a limit that stops one of them stops
+    /// the loop.
     pub(super) fn execute(&mut self, mut frame: Frame) -> Result<usize, Error> {
         loop {
-            let stepped = self
-                .step(&mut frame)
-                .and_then(|done| self.collect_if_due().map(|()| done));
+            let stepped = match self.heap.count_instruction() {
+                // The budget ran out between two instructions, where a task resumed with
+                // `OnLimit::Pause` may pause instead of stopping.
+                Err(limit) => self
+                    .pausing()
+                    .map_or(Err(limit), |task| self.pause(&mut frame, task)),
+                Ok(()) => self
+                    .step(&mut frame)
+                    .and_then(|done| self.collect_if_due().map(|()| done)),
+            };
             let done = match stepped {
                 Ok(done) => done,
                 Err(error) => self.catch(&mut frame, error)?,
@@ -124,10 +133,9 @@ impl Vm {
         }
     }
 
-    /// Runs the running frame's next instruction. Returns the number of results when it returned
-    /// from the frame the host called.
+    /// Runs the running frame's next instruction, which the instruction budget has counted. Returns
+    /// the number of results when it returned from the frame the host called.
     fn step(&mut self, frame: &mut Frame) -> Result<Option<usize>, Error> {
-        self.heap.count_instruction()?;
         let instruction = self.fetch(frame)?;
         match instruction {
             Instruction::Move { dst, src } => self

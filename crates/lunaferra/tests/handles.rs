@@ -172,8 +172,17 @@ fn using_a_handle_after_its_state_is_dropped_returns_state_dropped() {
     let list: Value = eval(&mut lua, "return [1, 2]");
     let set: Value = eval(&mut lua, "return set([1])");
     let value = Value::Table(table.clone());
+    let mut task = lua.spawn(&function, ()).expect("a task");
     drop(lua);
     let mut other = state();
+    assert_eq!(
+        task.resume::<_, i64>(&mut other, ()),
+        Err(Error::StateDropped)
+    );
+    assert_eq!(
+        other.spawn(&function, ()).map(drop),
+        Err(Error::StateDropped)
+    );
     assert_eq!(
         table.raw_get::<_, _, Value>(&mut other, 1),
         Err(Error::StateDropped)
@@ -203,8 +212,8 @@ fn using_a_handle_after_its_state_is_dropped_returns_state_dropped() {
         other.load("return ...").args([value]).eval::<Value>(),
         Err(Error::StateDropped)
     );
-    // Dropping the handles does nothing, and the other state goes on.
-    drop((table, function));
+    // Dropping the handles and the task does nothing, and the other state goes on.
+    drop((table, function, task));
     assert_eq!(eval::<i64>(&mut other, "return 1"), 1);
 }
 

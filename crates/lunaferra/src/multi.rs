@@ -103,6 +103,11 @@ pub trait FromLuaMulti: TypeInfoMulti + Sized {
 /// none, and [`Variadic`] one for each of its items. Every `IntoLuaMulti` type has the Lunaferra
 /// types of the values it gives, as [`TypeInfoMulti`] gives them.
 pub trait IntoLuaMulti: TypeInfoMulti {
+    /// Whether a Rust function that returns the type yields its values, suspending the coroutine
+    /// that called it, in place of returning them: `true` for [`Yield`](crate::Yield), and `false`
+    /// for every other type of this crate. A call's arguments ignore it.
+    const YIELDS: bool = false;
+
     /// Converts the Rust value into values in `lua`.
     ///
     /// # Errors

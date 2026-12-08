@@ -83,12 +83,14 @@ impl State {
 }
 
 /// A native function's call that waits for a thread: its slot, where its results go, how its call
-/// returns, and whether a Lua function called it, whose frame waits in the thread's list.
+/// returns, and whether a Lua function called it, whose frame waits in the thread's list. The
+/// host's resume or close of a coroutine is a call of kind [`Kind::Host`] that no Lua function
+/// made.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Call {
-    func: usize,
-    returns: Kind,
-    caller: bool,
+    pub(super) func: usize,
+    pub(super) returns: Kind,
+    pub(super) caller: bool,
 }
 
 /// The thread that resumed or closed a coroutine, and its native function's call, which the
@@ -96,10 +98,10 @@ pub(super) struct Call {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Resumer {
     /// The resumer, or `None` for the main thread.
-    thread: Option<Handle>,
-    call: Call,
+    pub(super) thread: Option<Handle>,
+    pub(super) call: Call,
     /// What the call does with the coroutine.
-    purpose: Purpose,
+    pub(super) purpose: Purpose,
     /// Whether the last error of the coroutine's close, which the call makes, or the error that
     /// ended the coroutine when no `__close` has replaced it, is a memory error. It stays `false`
     /// while the coroutine runs, since only a close's errors change it.
@@ -120,6 +122,11 @@ pub(super) enum Purpose {
     /// Closes it for a function that `coroutine.wrap` made, after an error ended it: the close's
     /// error is raised.
     WrapClose,
+    /// Resumes it for the host, as [`Vm::resume_coroutine`] does: the results are the values alone,
+    /// and an error that ends it passes to the host whole, with its position and hint, as an error
+    /// that ends a host's call does. What the end of the call's instruction budget does inside it
+    /// is the host's choice.
+    Task(OnLimit),
 }
 
 impl Purpose {
@@ -133,11 +140,57 @@ impl Purpose {
     const fn raises(self) -> bool {
         matches!(self, Self::Wrap | Self::WrapClose)
     }
+
+    /// Returns whether `true` leads the results of a coroutine that yields, returns, or closes
+    /// without an error, as it leads `coroutine.resume`'s and `coroutine.close`'s.
+    const fn leads(self) -> bool {
+        matches!(self, Self::Resume | Self::Close)
+    }
+}
+
+/// What the host's resume of a coroutine, [`Vm::resume_coroutine`], does when the call's
+/// instruction budget runs out inside it (ADR-0037: scripts that wait on the host).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OnLimit {
+    /// Stops the coroutine with [`Error::InstructionLimit`], as the end of the budget stops any
+    /// call from the host. The coroutine is then dead.
+    #[default]
+    Stop,
+    /// Pauses the coroutine between two instructions, so that the next resume goes on from the
+    /// instruction it stopped before, with that call's budget. The budget can run out only where a
+    /// pause can't fall: inside a native function's own work, such as a long `string.rep`, or in
+    /// a loop of the interpreter that a native function's plain call, a finalizer, a message
+    /// handler, or the `__close` calls of an error or a close started. That stops the coroutine
+    /// with the error, as [`OnLimit::Stop`] does, and so does the memory limit.
+    Pause,
+}
+
+/// What the host's resume of a coroutine, [`Vm::resume_coroutine`], ended with: one of the four
+/// ends ADR-0037 gives a task, so a host matches each.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Resumed {
+    /// The coroutine yielded these values, counted references that the caller owns, and is
+    /// suspended.
+    Yielded(Vec<Value>),
+    /// The coroutine's function returned these values, counted references that the caller owns,
+    /// and the coroutine is dead.
+    Returned(Vec<Value>),
+    /// An error that no protected call in the coroutine caught ended it, as it ends a host's call:
+    /// an [`Error::Runtime`] with its position and hint, an [`Error::Value`] whose value the
+    /// caller owns, or a limit's error. The coroutine is dead, and keeps its frames, its pending
+    /// `<close>` variables, and a copy of the error's value for a close, as a coroutine that
+    /// `coroutine.resume` resumed does. A limit's error leaves no copy, since no `__close` runs
+    /// for it (ADR-0059).
+    Failed(Error),
+    /// The call's instruction budget ran out between two instructions, as [`OnLimit::Pause`]
+    /// allows: the coroutine waits to go on from the instruction it stopped before, as does every
+    /// coroutine it resumed that hasn't yielded back yet.
+    Paused,
 }
 
 /// Where a thread is in its life.
 #[derive(Clone, Copy, Debug)]
-enum Status {
+pub(super) enum Status {
     /// Not started: its stack holds its function, which the first resume calls.
     Fresh,
     /// Suspended by a yield, which the native function's call `Call` asked for.
@@ -150,18 +203,23 @@ enum Status {
     Dead { memory: bool },
     /// The main thread's object, whose parts are the state's own or wait in its `main` field.
     Main,
+    /// A task's coroutine that a pause stopped (ADR-0037): the thread that ran when the call's
+    /// budget ran out, this one or one that it resumed, has its running frame on top of its list
+    /// of frames, which waits in its object, as the parts of each thread between them do. Its
+    /// next resume by the host goes on from that frame's next instruction.
+    Paused(Handle),
 }
 
 /// A coroutine: its parts while they wait, where it is in its life, the thread that resumed it,
 /// and the error that ended it.
 #[derive(Debug)]
 pub(crate) struct Thread {
-    state: State,
-    status: Status,
+    pub(super) state: State,
+    pub(super) status: Status,
     /// The thread that resumed or closed it, while it is active.
-    resumer: Option<Resumer>,
+    pub(super) resumer: Option<Resumer>,
     /// The value of the error that ended it, a counted reference, which `close` returns.
-    error: Option<Value>,
+    pub(super) error: Option<Value>,
 }
 
 impl Object for Thread {
@@ -306,7 +364,7 @@ impl Vm {
                 Status::Fresh | Status::Suspended(_) => ThreadStatus::Suspended,
                 Status::Active if self.running == Some(thread) => ThreadStatus::Running,
                 Status::Main if self.running.is_none() => ThreadStatus::Running,
-                Status::Active | Status::Main => ThreadStatus::Normal,
+                Status::Active | Status::Main | Status::Paused(_) => ThreadStatus::Normal,
                 Status::Dead { .. } => ThreadStatus::Dead,
             })
     }
@@ -326,7 +384,7 @@ impl Vm {
             .map(|object| match object.status {
                 Status::Main => false,
                 Status::Active if self.running == Some(thread) => self.nny == 0,
-                Status::Active => object.state.nny == 0,
+                Status::Active | Status::Paused(_) => object.state.nny == 0,
                 Status::Fresh | Status::Suspended(_) | Status::Dead { .. } => true,
             })
     }
@@ -490,7 +548,7 @@ impl Vm {
             .map(|object| (object.status, object.state.stack.len()));
         found.and_then(|(status, len)| {
             let start = match status {
-                Status::Active | Status::Main => Err(Error::ResumeNonSuspended),
+                Status::Active | Status::Main | Status::Paused(_) => Err(Error::ResumeNonSuspended),
                 Status::Dead { .. } => Err(Error::ResumeDead),
                 Status::Fresh => Ok(None),
                 Status::Suspended(waiting) => Ok(Some(waiting)),
@@ -633,8 +691,7 @@ impl Vm {
             Given::Slots { count, .. } => (lead, given, head + count),
             Given::One(_) => (lead, given, head + 1),
         };
-        let raises = resumer.purpose.raises();
-        let (lead, total) = if raises && lead == Some(true) {
+        let (lead, total) = if !resumer.purpose.leads() && lead == Some(true) {
             (None, total - 1)
         } else {
             (lead, total)
@@ -663,22 +720,29 @@ impl Vm {
                     .and(self.store_state(Some(thread), state))
             })
             .and_then(|()| self.resume_caller(frame, resumer.call))
-            .and_then(|()| {
-                if raises && lead == Some(false) {
-                    // The reference the switch held passes to the call that goes on, since the
-                    // results overwrote the slot of the function, which may have held the last
-                    // other one.
-                    self.wrap_failed(frame, resumer.call, thread, resumer.purpose)
-                } else {
+            .and_then(|()| match (resumer.purpose, lead) {
+                (Purpose::Task(_), Some(false)) => {
+                    // A task's coroutine closed itself, and its close failed: the host gets the
+                    // close's error, as it gets an error that ends the coroutine.
+                    let value = self.stack.take(func + 1);
                     self.heap
                         .release(Value::Thread(thread))
-                        .map(|()| Flow::Returned {
-                            func,
-                            first: func,
-                            count: total,
-                            kind: resumer.call.returns,
-                        })
+                        .and(Err(Error::Value(value)))
                 }
+                // The reference the switch held passes to the call that goes on, since the results
+                // overwrote the slot of the function, which may have held the last other one.
+                (purpose, Some(false)) if purpose.raises() => {
+                    self.wrap_failed(frame, resumer.call, thread, resumer.purpose)
+                }
+                _ => self
+                    .heap
+                    .release(Value::Thread(thread))
+                    .map(|()| Flow::Returned {
+                        func,
+                        first: func,
+                        count: total,
+                        kind: resumer.call.returns,
+                    }),
             })
     }
 
@@ -846,7 +910,8 @@ impl Vm {
     /// dead, it keeps its frames, its open cells, its `<close>` variables, and a copy of the
     /// error's value for `close`, and its resumer's native function returns `false` and the
     /// error's value, with `nil` replaced by `<no error object>`, as PUC-Rio's `luaG_errormsg`
-    /// replaces it.
+    /// replaces it. A task's coroutine passes the error to the host instead, as
+    /// [`Vm::fail_task`] does.
     pub(super) fn kill(
         &mut self,
         frame: &mut Frame,
@@ -854,13 +919,11 @@ impl Vm {
         error: Error,
     ) -> Result<Flow, Error> {
         let memory = matches!(error, Error::OutOfMemory);
-        let value = match self.error_value(error) {
-            Value::Nil => self
-                .heap
-                .create_string(b"<no error object>")
-                .unwrap_or(Value::Nil),
-            value => value,
-        };
+        if self.is_task(thread) {
+            return self.fail_task(frame, thread, memory, error);
+        }
+        let value = self.error_value(error);
+        let value = self.no_object(value);
         self.heap
             .increment(value)
             .and_then(|()| {
@@ -881,6 +944,66 @@ impl Vm {
                     usize::MAX,
                 )
             })
+    }
+
+    /// Ends the running coroutine `thread`, a task's, with `error`, which no protected call in it
+    /// caught, as [`Vm::kill`] ends any other: it is dead, and keeps what a coroutine that an error
+    /// ended keeps, its copy of the error's value with a counted reference of its own. The host's
+    /// call that resumed it then ends with `error` itself, which keeps its position and hint, as
+    /// an error that ends a host's call does. `memory` says whether it is a memory error.
+    fn fail_task(
+        &mut self,
+        frame: &mut Frame,
+        thread: Handle,
+        memory: bool,
+        error: Error,
+    ) -> Result<Flow, Error> {
+        let copy = match &error {
+            Error::Value(value) => self.heap.increment(*value).map(|()| *value),
+            other => Ok(self.error_value(other.clone())),
+        };
+        copy.and_then(|copy| {
+            let copy = self.no_object(copy);
+            self.heap.threads.get_mut(thread).map(|object| {
+                object.status = Status::Dead { memory };
+                object.error = Some(copy);
+                object.resumer.take()
+            })
+        })
+        .and_then(|resumer| resumer.ok_or(Error::InvalidCode))
+        .and_then(|resumer| {
+            self.hand_back(
+                frame,
+                thread,
+                resumer,
+                None,
+                Given::Slots { first: 0, count: 0 },
+                usize::MAX,
+            )
+        })
+        .and(Err(error))
+    }
+
+    /// Returns `value`, an error's value, or the string `<no error object>` in place of `nil`, as
+    /// PUC-Rio's `luaG_errormsg` replaces it: `nil` again when the system refuses the string.
+    fn no_object(&mut self, value: Value) -> Value {
+        match value {
+            Value::Nil => self
+                .heap
+                .create_string(b"<no error object>")
+                .unwrap_or(Value::Nil),
+            value => value,
+        }
+    }
+
+    /// Returns whether `thread` is a task's coroutine that the host resumed and that hasn't yielded
+    /// or ended since: one whose resumer's purpose is [`Purpose::Task`].
+    pub(super) fn is_task(&self, thread: Handle) -> bool {
+        self.heap.threads.get(thread).is_ok_and(|object| {
+            object
+                .resumer
+                .is_some_and(|resumer| matches!(resumer.purpose, Purpose::Task(_)))
+        })
     }
 
     /// Closes the coroutine `thread` for the request that the native function in slot `func` made
@@ -917,6 +1040,8 @@ impl Vm {
             Status::Main if self.running.is_some() => Err(Error::CloseNormal),
             Status::Main => Err(Error::CloseMain),
             Status::Active if self.running != Some(thread) => Err(Error::CloseNormal),
+            // A paused task's coroutine is in the middle of its run, as a normal one is.
+            Status::Paused(_) => Err(Error::CloseNormal),
             Status::Active if self.base.is_some() => Err(Error::YieldAcrossBoundary),
             Status::Active => self.begin_close(frame, None),
             Status::Fresh | Status::Suspended(_) | Status::Dead { .. } => {
@@ -1066,5 +1191,184 @@ impl Vm {
                     .and(self.heap.release(Value::Thread(thread)))
             });
         }
+    }
+
+    /// Returns the task's coroutine that a pause would stop now, when the call's instruction budget
+    /// ran out before the running thread's next instruction, or `None` when no pause can fall here.
+    ///
+    /// A pause can fall only in a coroutine that the host resumed with [`OnLimit::Pause`], or in a
+    /// coroutine that it resumed in turn, through any number of coroutines between them, when no
+    /// call that can't yield runs in any of them: the interpreter's loop that runs the instruction
+    /// is then the host's call's own, and nothing that runs Rust code waits in the middle of it.
+    pub(super) fn pausing(&self) -> Option<Handle> {
+        let mut thread = self.running;
+        let mut nny = self.nny;
+        while let Some(current) = thread.filter(|_| nny == 0) {
+            let resumer = self
+                .heap
+                .threads
+                .get(current)
+                .ok()
+                .and_then(|object| object.resumer);
+            if let Some(Purpose::Task(on_limit)) = resumer.map(|resumer| resumer.purpose) {
+                return (on_limit == OnLimit::Pause).then_some(current);
+            }
+            thread = resumer.and_then(|resumer| resumer.thread);
+            nny = thread
+                .and_then(|next| self.heap.threads.get(next).ok())
+                .map_or(0, |object| object.state.nny);
+        }
+        None
+    }
+
+    /// Pauses the task whose coroutine is `task`, which [`Vm::pausing`] found, before the running
+    /// frame `frame`'s next instruction: the frame waits on top of the running thread's list of
+    /// frames, the running thread's parts wait in its object, as those of each coroutine between it
+    /// and `task` do, and `task` notes which thread ran. Then the host's call that resumed `task`
+    /// ends with no results, and its loop stops.
+    pub(super) fn pause(
+        &mut self,
+        frame: &mut Frame,
+        task: Handle,
+    ) -> Result<Option<usize>, Error> {
+        let top = self.running.unwrap_or(task);
+        self.suspend(frame)
+            .and_then(|()| {
+                self.heap.threads.get_mut(task).map(|object| {
+                    object.status = Status::Paused(top);
+                    object.resumer.take()
+                })
+            })
+            .and_then(|resumer| resumer.ok_or(Error::InvalidCode))
+            .and_then(|resumer| {
+                self.take_state(resumer.thread)
+                    .and_then(|mut state| {
+                        self.exchange(&mut state);
+                        self.running = resumer.thread;
+                        self.store_state(Some(top), state)
+                    })
+                    .and_then(|()| self.resume_caller(frame, resumer.call))
+                    .map(|()| resumer.call)
+            })
+            .and_then(|call| {
+                self.proceed(
+                    frame,
+                    Flow::Returned {
+                        func: call.func,
+                        first: call.func,
+                        count: 0,
+                        kind: call.returns,
+                    },
+                )
+            })
+    }
+
+    /// Starts the host's resume of the coroutine `thread`, whose function is in slot `func` with
+    /// the `pushed` values after it, for `on_limit`: goes on with a task that a pause stopped, as
+    /// [`Vm::go_on`] does, and otherwise resumes it as [`Vm::resume_thread`] does.
+    pub(super) fn start_task(
+        &mut self,
+        frame: &mut Frame,
+        func: usize,
+        pushed: usize,
+        thread: Handle,
+        on_limit: OnLimit,
+    ) -> Result<Flow, Error> {
+        let purpose = Purpose::Task(on_limit);
+        match self.heap.threads.get(thread).map(|object| object.status) {
+            Ok(Status::Paused(top)) => self.go_on(frame, func, pushed, thread, top, purpose),
+            _ => self.resume_thread(frame, func, pushed, thread, Kind::Host, purpose),
+        }
+    }
+
+    /// Goes on with the task whose coroutine `task` a pause stopped, for the host's resume in slot
+    /// `func`, which pushed `pushed` values: no instruction waits for them, so they are dropped.
+    /// The task's resumer becomes the host's call, its count of nested calls starts from the host's
+    /// plus one, as a resume's does, and the thread that ran when it paused, `top`, runs again from
+    /// the frame on top of its list. The coroutines between them wait as they did.
+    fn go_on(
+        &mut self,
+        frame: &mut Frame,
+        func: usize,
+        pushed: usize,
+        task: Handle,
+        top: Handle,
+        purpose: Purpose,
+    ) -> Result<Flow, Error> {
+        let resumer = Resumer {
+            thread: self.running,
+            call: Call {
+                func,
+                returns: Kind::Host,
+                caller: false,
+            },
+            purpose,
+            memory: false,
+        };
+        let base = self.nested + 1;
+        let first = self.stack.len().saturating_sub(pushed);
+        self.stack
+            .truncate(first, &mut self.heap)
+            .and_then(|()| {
+                self.heap.threads.get_mut(task).map(|object| {
+                    object.status = Status::Active;
+                    object.resumer = Some(resumer);
+                    object.state.nested_base = base;
+                })
+            })
+            .and_then(|()| self.take_state(Some(top)))
+            .and_then(|mut state| {
+                self.exchange(&mut state);
+                let from = self.running.replace(top);
+                self.store_state(from, state)
+            })
+            .and_then(|()| self.frames.pop().ok_or(Error::InvalidCode))
+            .map(|running| {
+                *frame = running;
+                Flow::Run
+            })
+    }
+
+    /// Starts the host's close of the coroutine `thread`, whose slot is `func`, as
+    /// `coroutine.close` closes one, for [`Vm::close_coroutine`]. A task that a pause stopped is
+    /// closed as a suspended coroutine is, once each coroutine it resumed and that hasn't yielded
+    /// back is left dead, as an internal error leaves one: each keeps its frames and its pending
+    /// `<close>` variables, and none of them runs.
+    pub(super) fn start_close(
+        &mut self,
+        frame: &mut Frame,
+        func: usize,
+        thread: Handle,
+    ) -> Result<Flow, Error> {
+        match self.heap.threads.get(thread).map(|object| object.status) {
+            Ok(Status::Paused(top)) => {
+                let call = Call {
+                    func,
+                    returns: Kind::Host,
+                    caller: false,
+                };
+                self.abandon_paused(top)
+                    .and_then(|()| self.close_waiting(frame, call, thread, Purpose::Close))
+            }
+            _ => self.close_thread(frame, func, thread, Kind::Host),
+        }
+    }
+
+    /// Leaves the task whose coroutine a pause stopped dead, with `top` the thread that ran then,
+    /// and each coroutine between them: each drops the counted reference its switch held, and none
+    /// keeps an error.
+    fn abandon_paused(&mut self, top: Handle) -> Result<(), Error> {
+        let mut next = Some(top);
+        let mut left = Ok(());
+        // The pause took `task`'s resumer, so the walk up the resumers ends there.
+        while let Some(thread) = next {
+            let resumer = self.heap.threads.get_mut(thread).ok().and_then(|object| {
+                object.status = Status::Dead { memory: false };
+                object.resumer.take()
+            });
+            next = resumer.and_then(|resumer| resumer.thread);
+            left = left.and(self.heap.release(Value::Thread(thread)));
+        }
+        left
     }
 }

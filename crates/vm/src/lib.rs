@@ -25,17 +25,20 @@
 //!   (ADR-0061); [`quote`] writes a string as `!r` and `string.format("%q")` do, and
 //!   [`format_float`] writes a float's digits in a [`Notation`], as `string.format` does. Its
 //!   operators give Python's results on numbers, `+` joins strings, and nothing converts between
-//!   strings and numbers (ADR-0023). Lists and tuples compare element by
-//!   element, calling their elements' metamethods (ADR-0050). It calls the metamethods the VM
-//!   reads, runs finalizers at its safe points and when it is dropped, and sends their errors as
-//!   warnings to the host's sink (ADR-0048). It runs the protected calls native functions ask for,
-//!   as `pcall` and `xpcall` do, as frames of its one loop, with their message handlers and the
-//!   `__close` calls an error makes (ADR-0051). It runs coroutines in the same loop, switching
-//!   between their stacks and frames when a native function resumes, yields, or closes one, and
-//!   [`Vm::thread_status`] gives a coroutine's [`ThreadStatus`] (ADR-0053). [`Vm::main_thread`]
-//!   gives the main thread a thread value of its own, and [`Vm::is_yieldable`] says whether a
-//!   thread could yield (ADR-0065). It sends `print`'s output to the sink [`Vm::set_output_sink`]
-//!   sets, and keeps a registry for the standard library's own values ([`Vm::registry`]).
+//!   strings and numbers (ADR-0023). Lists and tuples compare element by element, calling their
+//!   elements' metamethods (ADR-0050). It calls the metamethods the VM reads, runs finalizers at
+//!   its safe points and when it is dropped, and sends their errors as warnings to the host's sink
+//!   (ADR-0048). It runs the protected calls native functions ask for, as `pcall` and `xpcall` do,
+//!   as frames of its one loop, with their message handlers and the `__close` calls an error makes
+//!   (ADR-0051). It runs coroutines in the same loop, switching between their stacks and frames
+//!   when a native function resumes, yields, or closes one, and [`Vm::thread_status`] gives a
+//!   coroutine's [`ThreadStatus`] (ADR-0053). [`Vm::main_thread`] gives the main thread a thread
+//!   value of its own, and [`Vm::is_yieldable`] says whether a thread could yield (ADR-0065).
+//!   [`Vm::resume_coroutine`] resumes a coroutine as a call from the host, which ends with a
+//!   [`Resumed`] and can pause it when the call's instruction budget runs out, as [`OnLimit`] says,
+//!   and [`Vm::close_coroutine`] closes one (ADR-0037). It sends `print`'s output to the sink
+//!   [`Vm::set_output_sink`] sets, and keeps a registry for the standard library's own values
+//!   ([`Vm::registry`]).
 //! - [`Heap`] is the heap of one state. It holds strings, interning the short ones so that two
 //!   with the same bytes share one handle, and hashes them under a seed of its own, random unless
 //!   its caller gives one. It holds tables, whose array part holds the keys 0 to n − 1 and whose
@@ -161,9 +164,11 @@
 //!   schedule's pause, when a script or the host asks for one, or inside an allocation that the
 //!   memory limit or the system refuses, which it then tries once more; never inside a finalizer.
 //! - The bytes the heap counts never pass its memory limit: an allocation that would pass it after
-//!   that collection returns [`Error::MemoryLimit`]. A call from the host, [`Vm::call`] or
-//!   [`Vm::collect`], stops at the first instruction past its instruction limit with
-//!   [`Error::InstructionLimit`], counting from 0 at its start, finalizers included (ADR-0021).
+//!   that collection returns [`Error::MemoryLimit`]. A call from the host, [`Vm::call`],
+//!   [`Vm::collect`], [`Vm::resume_coroutine`], or [`Vm::close_coroutine`], stops at the first
+//!   instruction past its instruction limit with [`Error::InstructionLimit`], counting from 0 at
+//!   its start, finalizers included (ADR-0021), unless a coroutine that the host resumed with
+//!   [`OnLimit::Pause`] pauses there.
 //!   Neither error is caught by a protected call or a `resume`, and no Lua code runs after one
 //!   stops a call: no `__close`, no message handler, and no finalizer, which wait for the next
 //!   collection (ADR-0059).
@@ -207,4 +212,4 @@ pub use lunaferra_bytecode::ByteRange;
 pub use meta::Event;
 pub use meter::Meter;
 pub use value::Value;
-pub use vm::{NativeCall, ThreadStatus, Vm, quote, quoted_len};
+pub use vm::{NativeCall, OnLimit, Resumed, ThreadStatus, Vm, quote, quoted_len};

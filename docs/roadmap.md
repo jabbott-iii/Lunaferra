@@ -2949,7 +2949,22 @@ scripts within limits, and gets every standard library it grants.
     - The script prints its recorded output, including `close` with pending `<close>` variables.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.22 — lunaferra: host functions that yield, and tasks**
+- [x] **M3.22 — lunaferra: host functions that yield, and tasks**
+  - Note: 2026-12-07, built as ADR-0037 (scripts that wait on the host) describes, with the
+    choices of ADR-0066: tasks run only from the host, each resume converts yielded and returned
+    values into one type, a dropped task closes at the state's next operation from the host, and a
+    pause holds the task's whole chain of coroutines. The agent drafted ADR-0066 as proposed, and
+    the owner accepted it on 2026-12-07.
+  - Note: a Rust function yields when its result type is `Yield`, through the associated constant
+    `IntoLuaMulti::YIELDS`, which only `Yield` sets. The VM's side is `Vm::resume_coroutine` and
+    `Vm::close_coroutine` in `crates/vm/src/vm/task.rs`, which run a coroutine as a call from the
+    host with a budget of its own, and `OnLimit`, which the resume request's `Purpose::Task`
+    carries.
+  - Note: measured: the pause test in `crates/lunaferra/tests/tasks.rs` runs in 21 resumes of at
+    most 25 instructions each, and prints what a run with no limit prints. A pause is checked only
+    when `Heap::count_instruction` refuses an instruction, so a native function's work units, such
+    as `string.rep`'s, still stop the task with the limit's error.
+  - Note: `cargo xtask coverage` reports 100% of lines (34,931) and regions (46,121) after M3.22.
   - Note (from M3.2): `Heap::count_instruction` returns `Error::InstructionLimit` when a call's
     budget runs out, and `Vm::call` then unwinds every frame and holds the finalizers that wait
     (ADR-0059), so `Poll::OutOfBudget` needs the instruction to stop without unwinding, for a task
@@ -3666,6 +3681,12 @@ output with the JIT on or forced, and the agreed budgets are checked.
   - Note: 2026-11-24, the owner accepted ADR-0037 (scripts that wait on the host): compiled code
     hands the last instructions before the limit to the interpreter, so a task pauses at the same
     instruction.
+  - Note (from M3.22): the interpreter pauses a task in `Vm::execute`
+    (`crates/vm/src/vm/interpreter.rs`): when `Heap::count_instruction` refuses the next
+    instruction, `Vm::pausing` walks from the running coroutine up through the ones that resumed
+    it, and `Vm::pause` stops the chain before that instruction if the walk reaches a task resumed
+    with `OnLimit::Pause` before a call that can't yield. Compiled code that hands the instruction
+    to the interpreter gets the same pause.
   - Depends: M5.6
   - Do:
     - Count instructions and check memory in compiled code, and run functions with breakpoints or

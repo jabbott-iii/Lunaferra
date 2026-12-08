@@ -17,8 +17,8 @@ use crate::multi::{counted_all, owned_all, release_all};
 use crate::state::{Access, Shared, create_table, enter, sealed};
 use crate::userdata::{self, UserData};
 use crate::{
-    Api, Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Thread, UserDataRef, Value,
-    Values,
+    Api, Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Task, Thread, UserDataRef,
+    Value, Values,
 };
 
 /// The most bytes of a chunk's name that a message shows: PUC-Rio Lua 5.5.1's `LUA_IDSIZE`, which
@@ -386,14 +386,40 @@ impl Lua {
     /// state, [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
     /// would pass the memory limit.
     pub fn create_thread(&mut self, function: &Function) -> Result<Thread, Error> {
-        enter(&self.shared, &mut self.vm, |shared, vm| {
-            let heap = vm.heap_mut();
-            function.0.value_in(shared).and_then(|function| {
-                heap.create_thread(function)
-                    .and_then(|thread| Value::from_owned(shared, heap, thread))
-                    .map_err(Fault::Vm)
-                    .and_then(|thread| Thread::of(thread).map_err(Fault::Api))
+        self.enter(|shared, vm| thread_of(shared, vm.heap_mut(), function))
+    }
+
+    /// Returns a new [`Task`]: `function` in a coroutine of its own, which the host runs with
+    /// [`Task::resume`], and whose first resume calls the function with `args`, then the resume's
+    /// own values (ADR-0037: scripts that wait on the host). Nothing runs until then.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StateDropped`] or [`Error::WrongState`] when `function` or an argument
+    /// isn't of this state, [`Error::Memory`] when the system refuses an allocation, and
+    /// [`Error::Limit`] when one would pass the memory limit.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options, Poll};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let add = lua.load("local a, b = ... return a + b").into_function()?;
+    /// let mut task = lua.spawn(&add, 40)?;
+    /// assert_eq!(task.resume(&mut lua, 2)?, Poll::Done(42_i64));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn spawn<A: IntoLuaMulti>(&mut self, function: &Function, args: A) -> Result<Task, Error> {
+        args.into_lua_multi(self).and_then(|args| {
+            self.enter(|shared, vm| {
+                let heap = vm.heap_mut();
+                // Each argument is checked to be of this state now, not at the first resume.
+                counted_all(shared, heap, &args)
+                    .and_then(|counted| release_all(heap, counted).map_err(Fault::Vm))
+                    .and_then(|()| thread_of(shared, heap, function))
             })
+            .map(|thread| Task::new(thread, args))
         })
     }
 
@@ -433,10 +459,31 @@ impl Lua {
     }
 }
 
+impl Lua {
+    /// Runs `operation` with the state's VM, as [`enter`] does.
+    pub(crate) fn enter<R>(
+        &mut self,
+        operation: impl FnOnce(&Rc<Shared>, &mut Vm) -> Result<R, Fault>,
+    ) -> Result<R, Error> {
+        enter(&self.shared, &mut self.vm, operation)
+    }
+}
+
 impl sealed::Sealed for Lua {
     fn parts(&mut self) -> (&Rc<Shared>, &mut dyn Access) {
         (&self.shared, &mut self.vm)
     }
+}
+
+/// Returns a handle to a new thread in `heap`, the heap of the state that `shared` links to, whose
+/// body is `function`.
+fn thread_of(shared: &Rc<Shared>, heap: &mut Heap, function: &Function) -> Result<Thread, Fault> {
+    function.0.value_in(shared).and_then(|function| {
+        heap.create_thread(function)
+            .and_then(|thread| Value::from_owned(shared, heap, thread))
+            .map_err(Fault::Vm)
+            .and_then(|thread| Thread::of(thread).map_err(Fault::Api))
+    })
 }
 
 /// Returns a handle to the table `table`, a value that the state holds a counted reference to.

@@ -85,7 +85,10 @@ bits for `table.sort` from the state's seed (M3.6), and the text of a list, a tu
 `...` where a collection holds itself, and the heap functions that change lists and sets in place
 and combine sets (M3.15), and `Heap::make_seed`, seeds for `math.random` from a keyed hash of the
 state's seed (M3.7), and the main thread's thread value, `NativeCall::resume_wrapped`, which
-resumes a coroutine as a function of `coroutine.wrap` does, and `is_yieldable` (M3.8);
+resumes a coroutine as a function of `coroutine.wrap` does, and `is_yieldable` (M3.8), and
+`Vm::resume_coroutine` and `Vm::close_coroutine`, which resume and close a coroutine as calls from
+the host, the first able to pause it between two instructions when the call's instruction budget
+runs out (M3.22);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
 counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
@@ -127,7 +130,11 @@ reads and writes its user values (M3.26), and `Api`, which describes the functio
 modules, and userdata types a host gives scripts, with their docs, parameter names, and types,
 `Lua::install`, which installs one in a state, and `TypeInfo` and `TypeInfoMulti`, supertraits of
 the conversion traits, which give each Rust type its Lunaferra type (M3.21), and `Limits`,
-`Options::limits`, `Lua::set_limits`, and `Error::Limit`, with the hostile sandbox tests (M3.2);
+`Options::limits`, `Lua::set_limits`, and `Error::Limit`, with the hostile sandbox tests (M3.2),
+and `Yield`, which a Rust function returns to suspend the coroutine that called it, and
+`Lua::spawn`, which makes a `Task` that the host runs with `Task::resume` until it yields, returns,
+or fails, each resume ending with a `Poll`, and that `Task::pause_on_limit` makes pause at its
+instruction budget and go on in the next resume, and closes when it is dropped (M3.22);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -168,8 +175,8 @@ the stored collection logs of all 18 in `tests/conformance/logs/`, and `tests/ex
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.22,
-host functions that yield, and tasks.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.16, a
+clock and a hash seed from the host.
 
 ## Read before working
 

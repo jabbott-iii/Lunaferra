@@ -69,6 +69,11 @@ impl Ref {
         }
     }
 
+    /// Returns the link to the object's state, unless the state was dropped.
+    pub(crate) fn state(&self) -> Option<Rc<Shared>> {
+        self.0.state.upgrade()
+    }
+
     /// Returns the object's value, uncounted, once its state is checked as [`Ref::handle_in`]
     /// checks it.
     pub(crate) fn value_in(&self, shared: &Rc<Shared>) -> Result<lunaferra_vm::Value, Fault> {

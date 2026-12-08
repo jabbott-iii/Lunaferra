@@ -574,19 +574,21 @@ The interpreter enforces the memory and instruction limits of
 `Heap::set_limits` sets. Built in M3.2 (ADR-0014: the VM is the sandbox; ADR-0021: instructions
 are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
 
-- **The instruction budget.** The heap counts every instruction the interpreter runs and every
-  work unit. `Vm::call`, `Vm::collect`, and dropping the state each start a budget at what the
-  heap has counted, and the interpreter refuses an instruction with `Error::InstructionLimit` once
-  the instructions and units since the start reach the limit, so a script that needs `n` runs
-  under a limit of `n` and stops under `n - 1`. A table operation counts its probe steps as it
-  goes, so the instruction after it stops the script. An operator that knows its work before it
+- **The instruction budget.** The heap counts every instruction the interpreter runs and every work
+  unit. `Vm::call`, `Vm::collect`, `Vm::resume_coroutine`, `Vm::close_coroutine`, and dropping the
+  state each start a budget at what the heap has counted, and the interpreter refuses an instruction
+  with `Error::InstructionLimit` once the instructions and units since the start reach the limit, so
+  a script that needs `n` runs under a limit of `n` and stops under `n - 1`. Since M3.22, a
+  coroutine that the host resumed with `OnLimit::Pause` pauses before that instruction instead,
+  where [Coroutines](#coroutines) says a pause can fall. A table operation counts its probe steps as
+  it goes, so the instruction after it stops the script. An operator that knows its work before it
   starts, such as joining or repeating a list, takes all its units at once, and stops before it
   allocates when they would pass the limit. A native function calls Lua through `NativeCall::call`
   or a protected call, never through `Vm::call`, so the budget restarts only when the host calls.
-  Since M3.3, a native function counts its own work with `Heap::spend`, which takes the units
-  before the work and refuses them all when they would pass the limit, and reads the units left
-  with `Heap::work_left`, so work it measures as it goes, such as the pattern matcher's steps,
-  stops before it passes the limit (ADR-0060).
+  Since M3.3, a native function counts its own work with `Heap::spend`, which takes the units before
+  the work and refuses them all when they would pass the limit, and reads the units left with
+  `Heap::work_left`, so work it measures as it goes, such as the pattern matcher's steps, stops
+  before it passes the limit (ADR-0060).
 - **The memory limit.** Every allocation admits its charge before it allocates
   ([`memory.md`](memory.md#charges-and-growth)). One that can be tried again whole runs inside
   `Heap::with_room`, which runs one loop collection when the allocation fails for want of memory,
@@ -601,10 +603,11 @@ are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
   hint. On their way out, no message handler and no `__close` runs. The frames they leave are
   unwound and release what they held, and a coroutine they leave is dead.
 - **Finalizers after a limit.** `Vm::call` holds every finalizer still waiting for the next
-  collection ([`memory.md`](memory.md#finalizers)). A finalizer that a limit stops after the
-  call's work ended stops the call too: its results, or its error's value, are released, and the
-  limit's error is returned. Dropping the state runs the finalizers that remain under its limits,
-  and writes a limit's error as the warning `error in __gc (` and its message and `)`.
+  collection ([`memory.md`](memory.md#finalizers)), and so does a host's resume that pauses. A
+  finalizer that a limit stops after the call's work ended stops the call too: its results, or its
+  error's value, are released, and the limit's error is returned. Dropping the state runs the
+  finalizers that remain under its limits, and writes a limit's error as the warning
+  `error in __gc (` and its message and `)`.
 
 ## Metamethods
 
@@ -708,10 +711,11 @@ and `crates/vm/src/vm/hints.rs` holds the hints:
   upvalue the instruction reads in place, `1 < {}`, or a loop's header. The spans are those of
   [`compiler.md`](compiler.md#spans).
 - **When a hint is gathered.** `describe` asks for a hint only when the error leaves the script: no
-  protected call is in progress, no coroutine runs, and no finalizer runs. It reads the failing
-  frame, which still holds every value, before any frame is left, and changes nothing in the
-  state: no count, no counted byte, and no work unit. An error that `pcall`, a coroutine's
-  `resume`, or a finalizer's warning catches costs only that test.
+  protected call is in progress, the running coroutine, if any, is one the host resumed, whose
+  error the host gets (M3.22), and no finalizer runs. It reads the failing frame, which still holds
+  every value, before any frame is left, and changes nothing in the state: no count, no counted
+  byte, and no work unit. An error that `pcall`, a coroutine's `resume`, or a finalizer's warning
+  catches costs only that test.
 - **The hints**, as `Hint`'s `Display` writes them:
   - `DidYouMean`, "did you mean `print`?", for a message that names a global, a field, or a
     method whose value is `nil`. The candidates are the string keys of the table the name was read
@@ -818,7 +822,7 @@ A Rust function can suspend the coroutine that called it, as `coroutine.yield` d
 coroutine that the host started with `pause_on_limit` pauses between two instructions when a
 call's instruction budget runs out, to go on in the next call (ADR-0037: scripts that wait on the
 host). A library call that runs out partway still stops with the limit error, and so does the
-memory limit (M3.22).
+memory limit. M3.22 built both, as the last bullets below describe.
 
 Built in M2.12, as ADR-0053 decided (coroutines as states the one loop switches between, and plain
 calls from native functions). `crates/vm/src/vm/thread.rs` holds threads, `resume`, `yield`, and
@@ -903,6 +907,28 @@ thread's object, and `wrap`'s resumes). The code settled what the design left op
   catches the error once the native returns it, which closes their `<close>` variables with the
   error; a native function that drops the error has those frames left without their `__close`
   calls before it pushes, calls, or asks again, or when it returns.
+- **The host's resumes.** Built in M3.22, with the choices of ADR-0066 (tasks run only from the
+  host, and a pause holds a task's whole chain of coroutines), in `crates/vm/src/vm/task.rs`.
+  `Vm::resume_coroutine(thread, arguments, on_limit)` resumes a coroutine as a call from the host,
+  with an instruction budget of its own, as `Vm::call` runs a function, and ends with
+  `Resumed::Yielded`, `Returned`, or `Failed` and the error that ended the coroutine, or `Paused`.
+  It refuses the main thread's object, a running or normal coroutine, a dead one, and arguments the
+  coroutine's stack can't take, as `coroutine.resume` does, with the error as `Err`.
+  `Vm::close_coroutine` closes one as `coroutine.close` does, and returns the error of the close as
+  `Error::Value`, which the caller owns. A native function that yields after a host's resume
+  suspends the coroutine as one that yields after `coroutine.resume` does, and the host gets its
+  values. An error that ends a coroutine the host resumed gets its hint, as one that ends the host's
+  call does, since the host gets it.
+- **Pauses.** With `OnLimit::Pause`, the interpreter checks the budget before each instruction, and
+  when it is spent, walks from the running coroutine up through the coroutines that resumed it.
+  If no call that can't yield runs in any of them until the walk reaches the coroutine the host
+  resumed, that coroutine pauses: the running one keeps its frames, the state switches back to the
+  main thread, and the host's call returns `Resumed::Paused`. Otherwise, as with `OnLimit::Stop`,
+  the limit's error stops the call. A paused coroutine and those it resumed show as `normal`, and
+  a script's resume or close of one refuses it. The host's next resume switches straight back to
+  the coroutine that ran, drops the values it passes, and goes on from the instruction that
+  stopped, under that call's budget. Closing a paused coroutine closes it as a suspended one, and
+  leaves each coroutine it resumed that hadn't yielded back dead, without its `__close` calls.
 
 ## Debug hooks
 
@@ -1067,8 +1093,12 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   bytes. Since M3.8 they check the main thread's object, its status, its charge, and its memory
   limit, the refusals of a resume and a close of it, `is_yieldable` for each kind of thread, and
   wrapped resumes, with their values, the close of a coroutine an error ended, and the positions
-  they add or don't (ADR-0065). `crates/stdlib/tests/coroutine.rs` checks the memory errors of
-  wrapped resumes, and `tests/conformance/coroutine.lua` the library against PUC-Rio's output.
+  they add or don't (ADR-0065). Since M3.22 they check the host's resumes and closes: each end of
+  a resume, each refusal, an internal error, a pause and the statuses scripts see while a
+  coroutine waits in one, the close of a paused coroutine and of the coroutines it resumed, and a
+  coroutine the host resumed that closes itself. `crates/lunaferra/tests/tasks.rs` checks them
+  through tasks. `crates/stdlib/tests/coroutine.rs` checks the memory errors of wrapped resumes,
+  and `tests/conformance/coroutine.lua` the library against PUC-Rio's output.
 - What the standard library gets (ADR-0054): `crates/vm/tests/library.rs` runs sources through
   `Vm::load_text` with test-written native functions. It checks object IDs, their order and their 32
   bytes, freed with their objects whether the last reference goes or the loop collector frees them;

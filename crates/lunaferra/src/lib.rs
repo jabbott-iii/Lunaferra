@@ -5,9 +5,9 @@
 //! string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries each state
 //! gets, and hosts reach the rest of Lunaferra only through it. M2.14 in the [roadmap] built a
 //! minimal API, M3.1 the handles, the conversions, Rust functions, and the errors with their kinds,
-//! M3.26 userdata, M3.21 the host's API described once, and M3.2 the limits a host sets. Later
-//! tasks add the libraries a host grants (M3.13), finite limits by default (M3.20), host functions
-//! that yield (M3.22), and the declaration file an [`Api`] writes (M6.12).
+//! M3.26 userdata, M3.21 the host's API described once, M3.2 the limits a host sets, and M3.22 host
+//! functions that yield and tasks. Later tasks add the libraries a host grants (M3.13), finite
+//! limits by default (M3.20), and the declaration file an [`Api`] writes (M6.12).
 //!
 //! # The parts
 //!
@@ -29,6 +29,11 @@
 //! - [`Lua::create_function`] makes a function of a Rust closure, which gets its call's
 //!   [`Context`] to use handles with and make values in. Every operation of a handle takes the
 //!   [`State`] it runs in: the `Lua`, or the `Context`.
+//! - A Rust function that returns [`Yield`] suspends the coroutine that called it. [`Lua::spawn`]
+//!   makes a [`Task`], a function in a coroutine of its own, which [`Task::resume`] runs until it
+//!   yields, returns, or fails, each resume ending with a [`Poll`]; a task made with
+//!   [`Task::pause_on_limit`] pauses when a call's instruction budget runs out, and goes on in the
+//!   next resume (ADR-0037: scripts that wait on the host).
 //! - [`UserData`] makes a Rust type a userdata type, whose methods, fields, and metamethods, each
 //!   for a [`MetaMethod`], scripts use, as [`UserDataMethods`] adds them. [`Lua::create_userdata`]
 //!   moves a value of the type into a state, and its [`UserDataRef`] borrows the Rust value and
@@ -100,6 +105,8 @@
 //! - A handle that a Rust function's closure or a userdata's Rust value holds is a reference that
 //!   the loop collector can't see, so a loop through it lives until the state is dropped. A
 //!   userdata keeps the Lua values it needs in its user values instead, which the collector sees.
+//! - Dropping a [`Task`] closes its coroutine at the state's next operation from the host, which
+//!   runs its pending `<close>` variables' `__close` metamethods then, and drops their errors.
 //! - A state's [`Limits`] bound the memory it holds and the instructions each call from the host
 //!   runs, and stop a script that passes one with [`Error::Limit`], which no `pcall` in the script
 //!   catches (ADR-0014: the VM is the sandbox). [`Options::default`] sets neither limit until
@@ -120,6 +127,7 @@ mod handle;
 mod lua;
 mod multi;
 mod state;
+mod task;
 mod type_info;
 mod userdata;
 mod value;
@@ -132,6 +140,7 @@ pub use lunaferra_vm::Error as ErrorKind;
 pub use lunaferra_vm::{Collectable, Collection, Limits};
 pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
 pub use state::{Context, State};
+pub use task::{Poll, Task, Yield};
 pub use type_info::{Type, TypeInfo, TypeInfoMulti, Types};
 pub use userdata::{MetaMethod, UserData, UserDataMethods, UserDataRef};
 pub use value::{FromLua, IntoLua, Value};

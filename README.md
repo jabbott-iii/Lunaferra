@@ -127,7 +127,11 @@ when used after their state is gone or with another state. Values convert betwee
 types, a `Vec` to and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a
 table among them.
 Scripts call the host's Rust functions, which get their arguments converted, raise PUC-Rio's
-argument errors, and can call back into the script. A host gives scripts values of its own Rust
+argument errors, and can call back into the script. A Rust function can also make the script that
+called it wait: the host runs a script as a task, which waits each time such a function asks and
+goes on when the host resumes it, and a task can pause where its instruction budget runs out and
+go on in the host's next call, printing what it would print in one run.
+A host gives scripts values of its own Rust
 types as userdata, with the methods, fields, and metamethods each type describes, and keeps the
 Lua values such a value needs in its user values, which the loop collector sees, so a loop through
 them is freed and finalized once. A host describes the functions, constants, modules, and
@@ -173,8 +177,8 @@ fuzzer itself. The conformance runner runs each of the 18 conformance scripts, `
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each
 conformance script through `lunaferra run` too. The continuous integration (CI) workflow runs every
-check on each pull request, and each of its jobs must pass before a merge. The next task is M3.22
-in the [roadmap](docs/roadmap.md): host functions that yield, and tasks.
+check on each pull request, and each of its jobs must pass before a merge. The next task is M3.16
+in the [roadmap](docs/roadmap.md): a clock and a hash seed from the host.
 
 ## What is planned
 

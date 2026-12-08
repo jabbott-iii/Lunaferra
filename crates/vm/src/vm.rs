@@ -17,9 +17,11 @@ mod names;
 mod native;
 mod operators;
 mod protect;
+mod task;
 mod text;
 mod thread;
 
+use std::convert::identity;
 use std::fmt;
 use std::iter;
 use std::rc::Rc;
@@ -40,7 +42,7 @@ use thread::State;
 pub use native::NativeCall;
 pub use text::{quote, quoted_len};
 pub(crate) use thread::Thread;
-pub use thread::ThreadStatus;
+pub use thread::{OnLimit, Resumed, ThreadStatus};
 
 /// The bytes each frame of the list of suspended frames counts.
 const FRAME_CHARGE: u64 = 64;
@@ -97,6 +99,10 @@ const PROTECTION_CHARGE: u64 = 48;
 /// or the `__close` calls of an error or a `close`, where a yield raises
 /// [`Error::YieldAcrossBoundary`], as PUC-Rio Lua 5.5.1's does. [`Vm::thread_status`] gives a
 /// coroutine's [`ThreadStatus`], and [`Vm::is_yieldable`] whether it could yield.
+///
+/// The host resumes a coroutine itself with [`Vm::resume_coroutine`], a call of its own, which can
+/// pause the coroutine between two instructions when the call's instruction budget runs out, and
+/// closes one with [`Vm::close_coroutine`] (ADR-0037: scripts that wait on the host).
 ///
 /// # Metamethods
 ///
@@ -581,32 +587,63 @@ impl Vm {
     /// protected call and coroutine on its way out, with no message handler or `__close` run for
     /// it.
     pub fn call(&mut self, function: Value, arguments: &[Value]) -> Result<Vec<Value>, Error> {
+        let count = arguments.len();
+        let results = self.host_run(function, arguments, |vm, frame, func| {
+            vm.invoke(frame, func, count, Kind::Host)
+        });
+        let stopped = matches!(&results, Err(error) if error.is_limit());
+        self.end_call(results, stopped).and_then(identity)
+    }
+
+    /// Runs a call from the host: starts the instruction budget, pushes `first` and `arguments`
+    /// after it, and runs a loop of the interpreter from what `start` makes of the slot of `first`,
+    /// the call's function, or the coroutine the host resumes or closes. Returns the results the
+    /// loop leaves at that slot, as counted references that the caller owns, or the error that
+    /// stopped the call, after abandoning every frame above the slot, so that the stack is as it
+    /// was before.
+    fn host_run(
+        &mut self,
+        first: Value,
+        arguments: &[Value],
+        start: impl FnOnce(&mut Self, &mut Frame, usize) -> Result<Flow, Error>,
+    ) -> Result<Vec<Value>, Error> {
         self.heap.start_budget();
         let func = self.stack.len();
         // An error leaves the metamethods it stopped uncounted as they return, so the count goes
         // back to what it was when the call ends either way.
         let nested = self.nested;
-        let results = iter::once(&function)
+        let results = iter::once(&first)
             .chain(arguments)
             .try_for_each(|&value| {
                 self.heap
                     .increment(value)
                     .and_then(|()| self.stack.push(value, &mut self.heap))
             })
-            .and_then(|()| self.run(func, arguments.len(), Kind::Host))
+            .and_then(|()| self.run_from(func, |vm, frame| start(vm, frame, func)))
             .or_else(|error| self.unwind(func, 0).and(Err(error)));
         self.nested = nested;
         self.stack.recover();
-        match results {
-            Err(error) if error.is_limit() => {
-                self.heap.hold_finalizers();
-                Err(error)
-            }
-            results => match self.run_finalizers() {
-                Ok(()) => results,
+        results
+    }
+
+    /// Ends a call from the host that `ran` ended: holds every finalizer that waits for the next
+    /// collection when the call's instruction budget ran out, as `stopped` says (ADR-0059), and
+    /// otherwise runs them. A limit that stops a finalizer then replaces the call's outcome, which
+    /// is dropped, and is returned as the error; any other outcome is returned as it was.
+    fn end_call(
+        &mut self,
+        ran: Result<Vec<Value>, Error>,
+        stopped: bool,
+    ) -> Result<Result<Vec<Value>, Error>, Error> {
+        if stopped {
+            self.heap.hold_finalizers();
+            Ok(ran)
+        } else {
+            match self.run_finalizers() {
+                Ok(()) => Ok(ran),
                 // A limit stopped a finalizer, so the call's outcome is dropped for its error.
-                Err(limit) => self.drop_outcome(results).and(Err(limit)),
-            },
+                Err(limit) => self.drop_outcome(ran).and(Err(limit)),
+            }
         }
     }
 
@@ -665,13 +702,23 @@ impl Vm {
     /// that none catches leaves its frames for the caller to abandon, and leaves each coroutine
     /// that it resumed and that still runs dead.
     fn run(&mut self, func: usize, count: usize, kind: Kind) -> Result<Vec<Value>, Error> {
+        self.run_from(func, |vm, frame| vm.invoke(frame, func, count, kind))
+    }
+
+    /// Runs a loop of the interpreter as [`Vm::run`] does, from what `begin` starts with the
+    /// frame of no function in the host's place: a call of the function in slot `func`, or the
+    /// host's resume or close of the coroutine in that slot, whose results the loop leaves there.
+    fn run_from(
+        &mut self,
+        func: usize,
+        begin: impl FnOnce(&mut Self, &mut Frame) -> Result<Flow, Error>,
+    ) -> Result<Vec<Value>, Error> {
         let (start, outer, nny) = (self.running, self.base, self.nny);
         let base = self.protections.len();
         self.base = Some(base);
         self.nny += 1;
         let mut frame = Frame::base();
-        let ran = self
-            .invoke(&mut frame, func, count, kind)
+        let ran = begin(self, &mut frame)
             .and_then(|flow| self.proceed(&mut frame, flow))
             .or_else(|error| self.catch(&mut frame, error))
             .and_then(|done| match done {

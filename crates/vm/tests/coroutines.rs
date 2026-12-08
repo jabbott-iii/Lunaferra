@@ -3,8 +3,9 @@
 //! Lua 5.5.1's errors for a yield across a plain call, a finalizer, a message handler, or the
 //! `__close` calls of an error, and from the main thread, a coroutine that an error ends, closing a
 //! suspended, dead, or running coroutine, upvalues shared across threads, the loop collector and
-//! weak tables with threads, the limits on nested resumes and on the values a resume passes, and
-//! plain calls from native functions. The `coroutine` library is in `lunaferra-stdlib`, which
+//! weak tables with threads, the limits on nested resumes and on the values a resume passes,
+//! plain calls from native functions, and the host's resumes and closes of coroutines, with their
+//! pauses (ADR-0037). The `coroutine` library is in `lunaferra-stdlib`, which
 //! depends on this crate, so the tests define the functions they need.
 
 use std::cell::RefCell;
@@ -12,8 +13,8 @@ use std::cell::RefCell;
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
 use lunaferra_vm::{
-    Arenas, Collectable, Error, Handle, Heap, NativeCall, NativeFunction, RuntimeError,
-    ThreadStatus, Value, Vm,
+    Arenas, Collectable, Error, Handle, Heap, NativeCall, NativeFunction, OnLimit, Resumed,
+    RuntimeError, ThreadStatus, Value, Vm,
 };
 
 thread_local! {
@@ -1500,4 +1501,264 @@ fn a_wrapped_resume_from_the_host_or_a_native_function_adds_no_position() {
     for value in [failing, done, wrapped, pcall] {
         vm.heap_mut().release(value).expect("a release");
     }
+}
+
+/// Returns a new coroutine in `vm` whose body is the chunk `source`, and its handle.
+fn coroutine_of(vm: &mut Vm, source: &str) -> (Value, Handle) {
+    let function = load(vm, source);
+    let coroutine = vm.heap_mut().create_thread(function).expect("a thread");
+    vm.heap_mut().release(function).expect("a release");
+    let thread = thread_of(coroutine).expect("a thread");
+    (coroutine, thread)
+}
+
+/// Resumes the coroutine `thread` from the host with `arguments`, describes what the resume ended
+/// with, and releases its values.
+fn host_resume(vm: &mut Vm, thread: Handle, arguments: &[Value], on_limit: OnLimit) -> String {
+    match vm.resume_coroutine(thread, arguments, on_limit) {
+        Ok(Resumed::Yielded(values)) => format!("yielded {}", described(vm, values).join(" ")),
+        Ok(Resumed::Returned(values)) => format!("returned {}", described(vm, values).join(" ")),
+        Ok(Resumed::Failed(Error::Value(value))) => {
+            let text = describe(vm.heap(), value);
+            vm.heap_mut().release(value).expect("a release");
+            format!("failed with {text}")
+        }
+        Ok(Resumed::Failed(error)) => format!("failed: {error}"),
+        Ok(Resumed::Paused) => "paused".to_owned(),
+        Err(error) => format!("refused: {error}"),
+    }
+}
+
+/// Closes the coroutine `thread` from the host, and describes the error value its close returns,
+/// which it releases.
+fn host_close(vm: &mut Vm, thread: Handle) -> Result<(), String> {
+    vm.close_coroutine(thread).map_err(|error| match error {
+        Error::Value(value) => {
+            let text = describe(vm.heap(), value);
+            vm.heap_mut().release(value).expect("a release");
+            text
+        }
+        other => format!("refused: {other}"),
+    })
+}
+
+#[test]
+fn the_host_resumes_a_coroutine_until_it_yields_returns_or_fails() {
+    let mut vm = state();
+    let (coroutine, thread) = coroutine_of(
+        &mut vm,
+        "local a, b = ... local c = yield(a + b, 'first') log('got', c) return c * 2",
+    );
+    let resume =
+        |vm: &mut Vm, arguments: &[Value]| host_resume(vm, thread, arguments, OnLimit::Stop);
+    assert_eq!(
+        resume(&mut vm, &[Value::Integer(1), Value::Integer(2)]),
+        "yielded 3 first"
+    );
+    assert_eq!(vm.thread_status(thread), Ok(ThreadStatus::Suspended));
+    assert_eq!(resume(&mut vm, &[Value::Integer(21)]), "returned 42");
+    assert_eq!(logged(), ["got 21"]);
+    assert_eq!(vm.thread_status(thread), Ok(ThreadStatus::Dead));
+    assert_eq!(
+        resume(&mut vm, &[]),
+        "refused: cannot resume dead coroutine"
+    );
+    vm.heap_mut().release(coroutine).expect("a release");
+    // An error value and a runtime error end the coroutine, which keeps a copy for its close.
+    let (coroutine, thread) = coroutine_of(&mut vm, "error('boom', 0)");
+    assert_eq!(
+        host_resume(&mut vm, thread, &[], OnLimit::Stop),
+        "failed with boom"
+    );
+    assert_eq!(host_close(&mut vm, thread), Err("boom".to_owned()));
+    vm.heap_mut().release(coroutine).expect("a release");
+    let (coroutine, thread) = coroutine_of(&mut vm, "local t = nil\nreturn t.x");
+    assert_eq!(
+        host_resume(&mut vm, thread, &[], OnLimit::Stop),
+        "failed: test.lua:2: attempt to index a nil value (local 't')"
+    );
+    vm.heap_mut().release(coroutine).expect("a release");
+    // `error(nil)` reaches the host as `nil`, and the copy the coroutine keeps for its close is
+    // `<no error object>`.
+    let (coroutine, thread) = coroutine_of(&mut vm, "error(nil)");
+    assert_eq!(
+        host_resume(&mut vm, thread, &[], OnLimit::Stop),
+        "failed with nil"
+    );
+    assert_eq!(
+        host_close(&mut vm, thread),
+        Err("<no error object>".to_owned())
+    );
+    vm.heap_mut().release(coroutine).expect("a release");
+}
+
+#[test]
+fn the_host_s_resume_refuses_what_coroutine_resume_refuses() {
+    let mut vm = state();
+    let main = global(&mut vm, "main");
+    let main_thread = vm.call(main, &[]).expect("the main thread");
+    vm.heap_mut().release(main).expect("a release");
+    let main_handle = thread_of(main_thread[0]).expect("a thread");
+    assert_eq!(
+        host_resume(&mut vm, main_handle, &[], OnLimit::Stop),
+        "refused: cannot resume non-suspended coroutine"
+    );
+    assert_eq!(vm.close_coroutine(main_handle), Err(Error::CloseMain));
+    let (coroutine, thread) = coroutine_of(&mut vm, "return ...");
+    // A fresh coroutine's stack holds its function, so a million values are one too many.
+    let many = vec![Value::Nil; 1_000_000];
+    assert_eq!(
+        host_resume(&mut vm, thread, &many, OnLimit::Stop),
+        "refused: too many arguments to resume"
+    );
+    // An argument that names no live object is refused, and leaves the coroutine to run.
+    let table = vm.heap_mut().create_table(0, 0).expect("a table");
+    vm.heap_mut().release(table).expect("a release");
+    let Value::Table(stale) = table else {
+        panic!("expected a table, got {table:?}")
+    };
+    assert_eq!(
+        vm.resume_coroutine(thread, &[table], OnLimit::Stop),
+        Err(Error::StaleHandle(stale))
+    );
+    assert_eq!(
+        host_resume(&mut vm, thread, &[Value::Integer(1)], OnLimit::Stop),
+        "returned 1"
+    );
+    vm.heap_mut().release(coroutine).expect("a release");
+    // An internal error passes to the host, and leaves the coroutine dead.
+    let (coroutine, thread) = coroutine_of(&mut vm, "breaks()");
+    assert_eq!(
+        vm.resume_coroutine(thread, &[], OnLimit::Stop),
+        Err(Error::InvalidCode)
+    );
+    assert_eq!(vm.thread_status(thread), Ok(ThreadStatus::Dead));
+    vm.heap_mut().release(coroutine).expect("a release");
+    // A handle that names no thread.
+    assert_eq!(vm.close_coroutine(thread), Err(Error::StaleHandle(thread)));
+    vm.heap_mut().release(main_thread[0]).expect("a release");
+}
+
+#[test]
+fn a_coroutine_the_host_resumes_with_pause_pauses_and_goes_on_from_where_it_stopped() {
+    let mut vm = state();
+    let (coroutine, thread) = coroutine_of(
+        &mut vm,
+        "global paused = running() local n = 0 for i = 0, 100 do n = n + 1 end return n",
+    );
+    vm.heap_mut()
+        .set_limits(lunaferra_vm::Limits::default().instructions(40));
+    assert_eq!(host_resume(&mut vm, thread, &[], OnLimit::Pause), "paused");
+    // Scripts see the paused coroutine as normal, and can't resume or close it.
+    assert_eq!(vm.thread_status(thread), Ok(ThreadStatus::Normal));
+    assert_eq!(
+        run_in(
+            &mut vm,
+            "return status(paused), yieldable(paused), resume(paused)"
+        ),
+        Ok(vec![
+            "normal".to_owned(),
+            "true".to_owned(),
+            "false".to_owned(),
+            "cannot resume non-suspended coroutine".to_owned()
+        ])
+    );
+    assert_eq!(
+        run_in(&mut vm, "close(paused)"),
+        Err(bare(Error::CloseNormal))
+    );
+    // The values a resume passes to a paused coroutine are dropped.
+    let mut pauses = 1;
+    let ended = loop {
+        match host_resume(&mut vm, thread, &[Value::Integer(7)], OnLimit::Pause) {
+            paused if paused == "paused" => pauses += 1,
+            other => break other,
+        }
+    };
+    assert_eq!(ended, "returned 100");
+    // The loop's 100 iterations run in six calls of at most 40 instructions each.
+    assert_eq!(pauses, 5);
+    vm.heap_mut().release(coroutine).expect("a release");
+}
+
+#[test]
+fn a_pause_holds_the_coroutines_a_task_resumed_and_a_close_leaves_them_dead() {
+    let mut vm = state();
+    let (coroutine, thread) = coroutine_of(
+        &mut vm,
+        &format!(
+            "{MAKE_CLOSABLE}local outer <close> = mk('outer')\n\
+             global inner = create(function()\n\
+             local x <close> = mk('inner')\n\
+             while true do end\n\
+             end)\n\
+             resume(inner)"
+        ),
+    );
+    vm.heap_mut()
+        .set_limits(lunaferra_vm::Limits::default().instructions(60));
+    while host_resume(&mut vm, thread, &[], OnLimit::Pause) == "paused" {
+        if run_in(&mut vm, "return inner != nil and status(inner) == 'normal'")
+            == Ok(vec!["true".to_owned()])
+        {
+            break;
+        }
+    }
+    assert_eq!(vm.close_coroutine(thread), Ok(()));
+    assert_eq!(logged(), ["outer nil"]);
+    assert_eq!(
+        run_in(&mut vm, "return status(inner)"),
+        Ok(vec!["dead".to_owned()])
+    );
+    assert_eq!(
+        host_resume(&mut vm, thread, &[], OnLimit::Pause),
+        "refused: cannot resume dead coroutine"
+    );
+    vm.heap_mut().release(coroutine).expect("a release");
+}
+
+#[test]
+fn the_host_closes_a_coroutine_as_coroutine_close_does() {
+    let mut vm = state();
+    let (coroutine, thread) = coroutine_of(
+        &mut vm,
+        &format!(
+            "{MAKE_CLOSABLE}local a <close> = mk('a') local b <close> = mk('b', 'bad') yield()"
+        ),
+    );
+    assert_eq!(host_resume(&mut vm, thread, &[], OnLimit::Stop), "yielded ");
+    assert_eq!(host_close(&mut vm, thread), Err("bad".to_owned()));
+    assert_eq!(logged(), ["b nil", "a bad"]);
+    assert_eq!(vm.thread_status(thread), Ok(ThreadStatus::Dead));
+    vm.heap_mut().release(coroutine).expect("a release");
+    // A fresh coroutine closes with nothing to close.
+    let (coroutine, thread) = coroutine_of(&mut vm, "log('never')");
+    assert_eq!(vm.close_coroutine(thread), Ok(()));
+    assert_eq!(logged(), Vec::<String>::new());
+    vm.heap_mut().release(coroutine).expect("a release");
+}
+
+#[test]
+fn a_coroutine_the_host_resumed_that_closes_itself_ends_its_resume() {
+    let mut vm = state();
+    let (coroutine, thread) = coroutine_of(
+        &mut vm,
+        &format!("{MAKE_CLOSABLE}local a <close> = mk('a') close(running()) log('never')"),
+    );
+    assert_eq!(
+        host_resume(&mut vm, thread, &[], OnLimit::Stop),
+        "returned "
+    );
+    assert_eq!(logged(), ["a nil"]);
+    vm.heap_mut().release(coroutine).expect("a release");
+    let (coroutine, thread) = coroutine_of(
+        &mut vm,
+        &format!("{MAKE_CLOSABLE}local a <close> = mk('a', 'bad') close(running())"),
+    );
+    assert_eq!(
+        host_resume(&mut vm, thread, &[], OnLimit::Stop),
+        "failed with bad"
+    );
+    assert_eq!(logged(), ["a nil"]);
+    vm.heap_mut().release(coroutine).expect("a release");
 }

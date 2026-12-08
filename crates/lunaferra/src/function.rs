@@ -89,7 +89,8 @@ impl Failure {
 
 /// Runs `function` for `call`, a call of the native function that wraps it, in the state that
 /// `shared` links to: converts the call's arguments into `A`, runs the function, and pushes its
-/// results, or returns its error for the VM to raise.
+/// results, which the call yields when `R` is a [`Yield`](crate::Yield), or returns its error for
+/// the VM to raise.
 fn run<A, R, F>(
     shared: &Rc<Shared>,
     call: &mut NativeCall<'_>,
@@ -130,7 +131,14 @@ where
         Ok(results) => results
             .into_iter()
             .map(|value| call.push(value))
-            .fold(settled, Result::and),
+            .fold(settled, Result::and)
+            .and_then(|()| {
+                if R::YIELDS {
+                    call.yield_values()
+                } else {
+                    Ok(())
+                }
+            }),
         Err(Failure::Argument { n, extra }) => settled.and(Err(argument_error(call, n, &extra))),
         Err(Failure::Raise(error)) => settled.and(Err(raise(shared, call.heap(), error))),
     }

@@ -19,7 +19,7 @@ use crate::error::Fault;
 use crate::function::create;
 use crate::userdata::{self, UserData};
 use crate::{
-    Error, ErrorKind, FromLuaMulti, Function, IntoLuaMulti, Lua, Table, UserDataRef, Value,
+    Error, ErrorKind, FromLuaMulti, Function, IntoLuaMulti, Lua, Table, Thread, UserDataRef, Value,
 };
 
 /// A state that handles are used with and values are made in: a [`Lua`] from the host, or the
@@ -65,6 +65,11 @@ pub trait Access: fmt::Debug {
         function: lunaferra_vm::Value,
         arguments: &[lunaferra_vm::Value],
     ) -> Result<Vec<lunaferra_vm::Value>, ErrorKind>;
+
+    /// Settles what dropped handles and tasks left for the state that `shared` links to: releases
+    /// their values, and, from the host, closes the coroutines of the dropped tasks, which a call
+    /// of a native function leaves for the host's next operation.
+    fn settle(&mut self, shared: &Rc<Shared>) -> Result<(), ErrorKind>;
 }
 
 impl Access for Vm {
@@ -78,6 +83,10 @@ impl Access for Vm {
         arguments: &[lunaferra_vm::Value],
     ) -> Result<Vec<lunaferra_vm::Value>, ErrorKind> {
         Self::call(self, function, arguments)
+    }
+
+    fn settle(&mut self, shared: &Rc<Shared>) -> Result<(), ErrorKind> {
+        shared.close_tasks(self)
     }
 }
 
@@ -93,19 +102,27 @@ impl Access for NativeCall<'_> {
     ) -> Result<Vec<lunaferra_vm::Value>, ErrorKind> {
         Self::call(self, function, arguments)
     }
+
+    fn settle(&mut self, shared: &Rc<Shared>) -> Result<(), ErrorKind> {
+        shared.settle(Self::heap(self))
+    }
 }
 
 /// What a state shares with its handles, which keep a weak link to it: the values of the handles
-/// dropped since the state last ran an operation, and the metatables of the userdata types it made
-/// values of.
+/// dropped since the state last ran an operation, the coroutines of the tasks dropped since it
+/// last ran one from the host, and the metatables of the userdata types it made values of.
 ///
 /// A handle can't release its value when it is dropped, because that needs the state's heap, which
 /// a running script has borrowed. It queues the value instead, and the state releases the queue at
 /// the start of its next operation, so a host that drops the same handles before the same calls
-/// frees the same objects at the same points.
+/// frees the same objects at the same points. A dropped task queues its coroutine alike, which the
+/// state closes at the start of its next operation from the host, the only one that can run the
+/// coroutine's `__close` metamethods with a budget of their own.
 pub struct Shared {
     /// The values of dropped handles, each a counted reference.
     released: Cell<Vec<lunaferra_vm::Value>>,
+    /// The coroutines of dropped tasks, to close.
+    closing: Cell<Vec<Thread>>,
     /// The metatable of each userdata type, by the type's ID, which the state keeps until it is
     /// dropped.
     metatables: Cell<BTreeMap<TypeId, Table>>,
@@ -116,6 +133,7 @@ impl Shared {
     pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
             released: Cell::new(Vec::new()),
+            closing: Cell::new(Vec::new()),
             metatables: Cell::new(BTreeMap::new()),
         })
     }
@@ -140,6 +158,41 @@ impl Shared {
         let mut released = self.released.take();
         released.push(value);
         self.released.set(released);
+    }
+
+    /// Queues `thread`, a dropped task's coroutine, for the state to close.
+    pub(crate) fn close(&self, thread: Thread) {
+        let mut closing = self.closing.take();
+        closing.push(thread);
+        self.closing.set(closing);
+    }
+
+    /// Closes the coroutines queued since the state last did, each as a call from the host in
+    /// `vm`, and releases the values queued, as [`Shared::settle`] does, until neither queue holds
+    /// any: a close may drop handles and tasks in turn, such as the ones a freed Rust function
+    /// held.
+    ///
+    /// A close's error is dropped, since the task that would get it is gone, and its value
+    /// released. Every value is released, even after one fails, and the first failure is
+    /// returned.
+    fn close_tasks(self: &Rc<Self>, vm: &mut Vm) -> Result<(), ErrorKind> {
+        let mut settled = Ok(());
+        loop {
+            settled = settled.and(self.settle(vm.heap_mut()));
+            let closing = self.closing.take();
+            if closing.is_empty() {
+                return settled;
+            }
+            for thread in closing {
+                let closed = thread
+                    .0
+                    .handle_in(self)
+                    .map_or(Ok(()), |thread| vm.close_coroutine(thread));
+                if let Err(ErrorKind::Value(value)) = closed {
+                    settled = settled.and(vm.heap_mut().release(value));
+                }
+            }
+        }
     }
 
     /// Releases the values queued since the state last did, and the values of the handles that
@@ -167,8 +220,9 @@ impl fmt::Debug for Shared {
     }
 }
 
-/// Runs `operation` with `access`, a state's part that runs code, once the values that dropped
-/// handles held are released, and returns its result, with a failure as the API's error.
+/// Runs `operation` with `access`, a state's part that runs code, once what dropped handles and
+/// tasks left is settled, as [`Access::settle`] settles it, and returns its result, with a failure
+/// as the API's error.
 pub(crate) fn enter<A, R>(
     shared: &Rc<Shared>,
     access: &mut A,
@@ -177,8 +231,8 @@ pub(crate) fn enter<A, R>(
 where
     A: Access + ?Sized,
 {
-    shared
-        .settle(access.heap())
+    access
+        .settle(shared)
         .map_err(Fault::Vm)
         .and_then(|()| operation(shared, access))
         .map_err(|fault| fault.into_error(shared, access.heap()))

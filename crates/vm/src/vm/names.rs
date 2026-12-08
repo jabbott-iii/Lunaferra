@@ -452,7 +452,11 @@ impl Vm {
         }
         // The running instruction is the one before the next.
         let pc = frame.pc.saturating_sub(1);
-        let leaves = self.running.is_none() && self.protections.is_empty() && !self.heap.finalizing;
+        // The error leaves the script when no protected call, finalizer, or coroutine of the script
+        // catches it: on the main thread, or in a task's coroutine, whose error the host gets.
+        let leaves = self.running.is_none_or(|thread| self.is_task(thread))
+            && self.protections.is_empty()
+            && !self.heap.finalizing;
         let (position, variable, hint) =
             self.heap
                 .prototypes

@@ -1720,7 +1720,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0037 — Let scripts wait on the host, and let a budget pause a script instead of stopping it
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0066 settles what it left open: tasks run only from the host, a dropped
+  task closes at the state's next operation, and a pause holds a task's whole chain of coroutines
 - **Date:** 2026-11-24
 - **Context:**
   - Game and server scripts often wait: `wait(1.0)` until a later frame, or `await_input()` until
@@ -4052,3 +4053,90 @@ it is `Proposed`, and no code may depend on it.
     `wrap` would differ from PUC-Rio for a memory error, whose message is a fixed string.
 - **Revisit when:** M3.22's host functions need a continuation after a resume of their own, or a
   host needs a state that never makes the main thread's object.
+
+## ADR-0066 — Run tasks only from the host, give each resume one result type, close a dropped task at the next operation, and let a pause hold a task's whole chain of coroutines
+
+- **Status:** Accepted
+- **Date:** 2026-12-07
+- **Context:**
+  - M3.22 (lunaferra: host functions that yield, and tasks) builds ADR-0037 (scripts that wait on
+    the host, and a budget that pauses a script instead of stopping it). ADR-0037 names `Yield`,
+    `Lua::spawn`, `Task::resume`, `Poll`, and `pause_on_limit`, and leaves open their signatures,
+    which errors a resume returns and which it gives as `Poll::Failed`, when a dropped task's
+    coroutine closes, and how a pause treats a coroutine that the task resumed.
+  - Every operation of the embedding API takes the state it runs in (ADR-0034: handles with no
+    lifetime, checked against their state). A resume from the host starts an instruction budget of
+    its own (ADR-0021: instructions are limited per call), which a Rust function's call, inside
+    the host's call, can't start.
+  - A handle can't release its value when it is dropped, since a running script may have the
+    state's heap borrowed, so the state releases it at its next operation. Closing a coroutine
+    runs its `__close` metamethods, which are Lua code.
+  - The VM switches coroutines in one loop of the interpreter (ADR-0053: coroutines as states the
+    one loop switches between). A coroutine that a task resumed with `coroutine.resume`, such as a
+    generator, runs inside the task, and a budget can run out in it.
+  - The agent made these choices on 2026-12-07 while working M3.22, in a session that couldn't stop
+    to ask the owner, and drafted this record as proposed. The owner accepted it the same day, once
+    the code was built.
+- **Decision** (the owner accepted it on 2026-12-07):
+  - **Yield.** `Yield<T>(pub T)` holds any `IntoLuaMulti` type: one value, a tuple, `()`, or
+    `Variadic`. A Rust function's result type decides whether it yields, through the associated
+    constant `IntoLuaMulti::YIELDS`, which is `true` only for `Yield`, so the choice costs nothing
+    at run time and no new trait. The type info of `Yield`'s values is any number of values of
+    type `any`, since a yielding function's call returns the next resume's values.
+  - **Spawn.** `Lua::spawn(&Function, args)` makes a coroutine of the function and returns a `Task`,
+    whose first resume passes `args` before its own. It checks that the function and each argument
+    are of the state then, not at the first resume. `Task::pause_on_limit(self)` returns the task
+    made to pause.
+  - **Resume.** `Task::resume(&mut self, &mut Lua, args)` converts the values a task yields or
+    returns into one type `R: FromLuaMulti`, as `Function::call` does: a host whose task yields one
+    type and returns another asks for `Value` or `Variadic<Value>`. It takes a `Lua`, not any
+    `State`, so a Rust function can't resume a task: its call can't start a budget of its own.
+  - **Results.** An error that ends the task, a limit's error included, is `Poll::Failed`, with its
+    location and hint, which the VM now works out for an error that leaves a task's coroutine as it
+    does for one that leaves the host's call (ADR-0056). The resume returns `Err` without running
+    the task for a dead task, a task whose coroutine a paused task resumed, and a task or an
+    argument of another state or of a dropped one, and returns `Err` for a value that `R` can't
+    hold, for an internal error, and for a limit that stops a finalizer after the task yields or
+    returns, as `Function::call` does. `Poll` and the VM's `Resumed` are exhaustive enums, since
+    their four ends are ADR-0037's.
+  - **Drop.** Dropping a task queues its coroutine, and the state closes it at its next operation
+    from the host, as a call from the host with a budget of its own, before the operation runs. A
+    task dropped inside a Rust function waits for the host's next operation. The close's error is
+    dropped and its value released, since no one is left to get it. A state that is dropped first
+    closes none, as PUC-Rio Lua 5.5.1's `lua_close` closes no coroutine.
+  - **Pause.** A pause falls before an instruction when the walk from the running coroutine up
+    through the coroutines that resumed it meets no call that can't yield before it reaches a task
+    made to pause. The chain waits as it stands: the task's coroutine and those it resumed show as
+    `normal` to scripts, a script's resume or close of one refuses it, and the next resume of the
+    task goes on in the coroutine that ran. The values a resume passes to a paused task are dropped.
+    A pause holds the call's waiting finalizers for the next collection, as a limit's error does
+    (ADR-0059), so no Lua code runs in a call after its budget runs out.
+  - **Closing a paused task.** The task's coroutine closes as a suspended one does, and each
+    coroutine it resumed that hadn't yielded back is left dead without its `__close` calls, as an
+    internal error leaves one, since their frames wait inside a resume that no longer returns.
+- **Consequences:**
+  - Good: a host writes `wait()` as a Rust function that returns `Yield`, keeps tasks in its own
+    types, and runs a long script a slice per frame with no change to the script.
+  - Good: a task's failure carries the location and hint of a host's call, and every error that
+    stops a task is a value the host matches on.
+  - Bad: only the host resumes a task; a Rust function that wants to run one hands it back to the
+    host.
+  - Bad: a dropped task's `__close` metamethods run at the start of whatever operation comes next,
+    such as `Table::raw_get`, and their errors are lost.
+  - Bad: a generator that a paused task resumed loses its `<close>` variables when the task is
+    dropped before it goes on.
+  - Follow-up: M5.7 and M13.3 pause compiled code at the same instruction, as ADR-0037 says.
+- **Alternatives considered:**
+  - `Task::resume` taking any `State`: a Rust function could run a task, but its resume would run
+    inside the call's budget, so a pause would stop the host's whole call; refused.
+  - Separate result types for yielded and returned values, `Poll<Y, D>`: more exact, but every
+    resume would name two types.
+  - Limits as `Err` instead of `Poll::Failed`: a host would handle the same end of a task in two
+    places; ADR-0037 makes a failure a `Poll`.
+  - Closing a dropped task at once: impossible while a script has the state's VM borrowed, which is
+    when a Rust function drops one.
+  - A pause only when the task's own coroutine runs: a task that iterates a generator would never
+    pause in it, and a long generator would stop the task at the limit.
+- **Revisit when:** a host needs to resume a task inside a Rust function, needs the error of a
+  dropped task's close, or reports that a paused generator's lost `<close>` variables leaked a
+  resource.

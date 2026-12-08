@@ -96,14 +96,17 @@ byte of each string it returns ([`stdlib.md`](stdlib.md#packing-binary-data)). A
 make the matcher backtrack is stopped like a loop. Table operations count too (ADR-0020): each probe
 step past the first is one unit, so keys crafted to collide are stopped the same way.
 
-The instruction limit counts each call from the host on its own (ADR-0021: instructions
-are limited per call, a collection's finalizers included, and bytes are counted alike on every
-target). Its count starts at zero when the host calls into a state that is running nothing:
-`exec`, `eval`, a call of a Lua function or a resume from Rust, or `Lua::collect`. Everything that
-call runs counts against it, including the finalizers that run during it and the Lua code that the
-host's Rust functions call in turn. The host can change the limits between calls, so a collection
-can have a budget other than its scripts'. The memory limit counts the bytes the state holds,
-across calls.
+The instruction limit counts each call from the host on its own (ADR-0021: instructions are limited
+per call, a collection's finalizers included, and bytes are counted alike on every target). Its
+count starts at zero when the host calls into a state that is running nothing: `exec`, `eval`, a
+call of a Lua function or a resume from Rust, or `Lua::collect`. Everything that call runs counts
+against it, including the finalizers that run during it and the Lua code that the host's Rust
+functions call in turn. Since M3.22, a task that the host made with `pause_on_limit` pauses where
+the budget runs out between two instructions, instead of stopping, and goes on in the host's next
+resume with that call's budget; a budget that runs out inside a library call still stops it
+(ADR-0037: scripts that wait on the host; [`lunaferra.md`](lunaferra.md#tasks-as-m322-built-them)).
+The host can change the limits between calls, so a collection can have a budget other than its
+scripts'. The memory limit counts the bytes the state holds, across calls.
 
 The call depth has no setting (ADR-0059: no Lua code runs after a limit stops a call, a stopped
 call's finalizers wait for the next collection, a dropped state's finalizers run under its limits,

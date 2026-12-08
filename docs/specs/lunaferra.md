@@ -9,9 +9,11 @@ default). It adds no third-party crate to the host's build. Its API holds Rust's
 value can't outlive its state or be used with another state. M2.14 built a minimal API, which
 [The minimal API](#the-minimal-api) describes, and M3.1 built the core of the full one, which
 [The API as M3.1 built it](#the-api-as-m31-built-it) describes, M3.26 built userdata, which
-[Userdata as M3.26 built it](#userdata-as-m326-built-it) describes, and M3.21 built the host's API
+[Userdata as M3.26 built it](#userdata-as-m326-built-it) describes, M3.21 built the host's API
 described once, which [The host's API as M3.21 built it](#the-hosts-api-as-m321-built-it)
-describes; later tasks build the rest of what [The API](#the-api) sketches.
+describes, and M3.22 built host functions that yield and tasks, which
+[Tasks as M3.22 built them](#tasks-as-m322-built-them) describes; later tasks build the rest of
+what [The API](#the-api) sketches.
 
 ## Why handles with no lifetime, checked against their state
 
@@ -349,6 +351,53 @@ userdata type's methods and fields wait for M6.12.
 - An installed function raises the argument errors of a Rust function: a function in a module is
   named by its field, as in `bad argument #2 to 'spawn' (f64 expected, got no value)`.
 
+## Tasks as M3.22 built them
+
+Built in M3.22, as ADR-0037 (scripts that wait on the host, and a budget that pauses a script
+instead of stopping it) decided, with the choices of ADR-0066 (tasks run only from the host, each
+resume has one result type, a dropped task closes at the next operation, and a pause holds a
+task's whole chain of coroutines). [`vm.md`](vm.md#coroutines) describes the VM's side:
+the host's resumes of coroutines, and their pauses.
+
+- **`Yield`.** A Rust function that returns `Yield(values)`, where `values` is any `IntoLuaMulti`
+  type, suspends the coroutine that called it with those values, and its call returns the values
+  of the next resume, as `coroutine.yield`'s does. The associated constant `IntoLuaMulti::YIELDS`,
+  `true` only for `Yield`, tells `create_function` and `Api::function` to end the call with a
+  yield. Called on the main thread, as from `exec` or `Function::call`, the function raises
+  `attempt to yield from outside a coroutine`, and inside a plain call, the call a native function
+  makes, such as a `table.sort` comparator's, `attempt to yield across a C-call boundary`. It
+  yields across `pcall`. The type info of its results is any number of `any`, since they are the
+  next resume's values.
+- **`Lua::spawn(&function, args)`** checks that the function and each argument are of the state,
+  makes a coroutine of the function, and returns a `Task`, which holds the coroutine, the
+  arguments, and what it does at the instruction limit. Nothing runs until the first resume.
+- **`Task::resume(&mut lua, args)`** resumes the task as a call from the host, with an instruction
+  budget of its own, and returns `Result<Poll<R>, Error>`, converting the values it yields or
+  returns into `R: FromLuaMulti`. The first resume passes the spawn's arguments, then its own; a
+  later one returns its own from the yield the task waits in. `Poll` is `Yielded(R)`, `Done(R)`,
+  `Failed(Error)`, for an error that ended the task, a limit's included, with the location and hint
+  of an error that leaves a host's call, or `OutOfBudget`. `Err` is for a resume that can't run,
+  as `coroutine.resume` refuses it (`cannot resume dead coroutine`, or
+  `cannot resume non-suspended coroutine` for a coroutine that a paused task resumed), a task or
+  an argument of another state or a dropped one, a value `R` can't hold, an internal error, and a
+  limit that stops a finalizer after the task yields or returns. A task is resumed only from the
+  host, with the `Lua`, since a Rust function's call can't start a budget.
+- **`Task::pause_on_limit(self)`** makes the task pause where its budget runs out between two
+  instructions, as [`vm.md`](vm.md#coroutines) says a pause can fall: inside the task or inside a
+  coroutine the task resumed, when no call that can't yield runs. The resume gives
+  `Poll::OutOfBudget`, and the next goes on from the instruction that stopped, dropping the values
+  it passes. A budget that runs out inside a library function's own work, such as a long
+  `string.rep`, or inside a plain call, a finalizer, a message handler, or the `__close` calls of
+  an error or a close, stops the task with `Error::Limit` as `Poll::Failed`, as the memory limit
+  does. A pause holds the call's waiting finalizers for the next collection, as a limit does.
+- **Dropping a task** queues its coroutine in the state's link, beside the values of dropped
+  handles. The state closes it at its next operation from the host, before the operation, as
+  `coroutine.close` closes one, with a budget of its own: its pending `<close>` variables close,
+  the last opened first. The close's error is dropped and its value released. A task dropped
+  inside a Rust function waits for the host's next operation, since a native function's call
+  can't start a budget, and a task dropped after its state closes nothing. A script reaches the
+  task's coroutine with `coroutine.running`, and resumes or closes it as any other.
+
 ## The API
 
 The sketch below shows the shape of the full API, with the names M3.1 settled; the crate's
@@ -404,11 +453,12 @@ assert_eq!(result, "hello, world");
   `require` resolves each name in the namespaces of the package that holds the calling function,
   after the host's modules (ADR-0038, proposed: packages and modules, as Cargo has; M14.5), as
   [`package.md`](package.md#how-a-state-uses-the-graph) describes.
-- A Rust function returns `Yield(values)` to suspend the coroutine that called it, and
-  `Lua::spawn(function, args)` starts a `Task` that the host runs with `Task::resume`, which gives
-  `Poll::Yielded`, `Poll::Done`, `Poll::Failed`, or, for a task spawned with `pause_on_limit`,
-  `Poll::OutOfBudget` when a call's instruction budget runs out (ADR-0037: scripts that wait on the
-  host; M3.22). Dropping a task closes its coroutine.
+- Built in M3.22: a Rust function returns `Yield(values)` to suspend the coroutine that called
+  it, and `Lua::spawn(&function, args)` starts a `Task` that the host runs with
+  `Task::resume(&mut lua, args)`, which gives `Poll::Yielded`, `Poll::Done`, `Poll::Failed`, or,
+  for a task made with `pause_on_limit`, `Poll::OutOfBudget` when a call's instruction budget runs
+  out (ADR-0037: scripts that wait on the host). Dropping a task closes its coroutine, as
+  [Tasks as M3.22 built them](#tasks-as-m322-built-them) describes.
 - `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
   the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: since M3.2,
   its finalizers count against the instruction limit, and if the limit stops them, it returns the
@@ -458,18 +508,20 @@ assert_eq!(result, "hello, world");
 A host function that makes a script wait, and the task that runs it, look like this:
 
 ```rust
-use lunaferra::{Api, Lua, Options, Poll, Yield};
+use lunaferra::{Api, Lua, Options, Poll, Value, Yield};
 
 let api = Api::new()
-    .function("wait", |_, seconds: f64| Ok(Yield((seconds,))))
+    .function("wait", |_, seconds: f64| Ok(Yield(seconds)))
     .doc("Pauses the script until the host resumes it.")
     .params(["seconds"]);
 let mut lua = Lua::new(Options::default())?;
 lua.install(&api)?;
-let script = lua.load("wait(1.0) print('later')").into_function()?;
-let task = lua.spawn(script, ())?;
-assert!(matches!(task.resume(())?, Poll::Yielded(_)));   // the script waits
-assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
+let script = lua.load("wait(1.0) return 'later'").into_function()?;
+let mut task = lua.spawn(&script, ())?;
+// The script waits, and the host gets the seconds.
+assert_eq!(task.resume(&mut lua, ())?, Poll::Yielded(Value::Float(1.0)));
+// The host resumed it, and it ran to its end.
+assert_eq!(task.resume(&mut lua, ())?, Poll::Done(Value::String(b"later".to_vec())));
 ```
 
 ## Open questions
@@ -528,10 +580,26 @@ assert!(matches!(task.resume(())?, Poll::Done(_)));      // the host resumed it
   `Types` of a call's values for tuples of every size, `()`, and `Variadic`, and that each type
   admits the value its conversion makes, which converts back unchanged. A unit test in
   `crates/lunaferra/src/userdata.rs` checks that a method's types start with its userdata type.
+- Tasks, built in M3.22: `crates/lunaferra/tests/tasks.rs` checks a script that calls a host
+  `wait()` three times, which yields three times and runs to its end; a task made with
+  `pause_on_limit` that runs a slice of 25 instructions at a time, through loops, a generator, and
+  a protected call, prints what one run prints, and pauses at the same points every time; a task
+  that runs out inside `string.rep`, inside a `table.sort` comparator, and at the memory limit,
+  which fail with the limit; yields of any number of values, across `pcall`, outside a coroutine,
+  and inside a plain call, and from a function that `Api` installs, with its type info; a failure's
+  location, hint, and value; a resume's conversions and refusals, and a limit that stops a
+  finalizer after a task returns, which is the resume's error; the close of a dropped task at the
+  next operation, from the host and from inside a Rust function, with its errors dropped and their
+  values released; a paused task's close, which leaves the coroutine it resumed dead; and the
+  states a task is checked against.
+  `crates/vm/tests/coroutines.rs` checks `Vm::resume_coroutine` and `Vm::close_coroutine`: each end
+  of a resume, each refusal, an internal error, pauses and the statuses scripts see meanwhile, the
+  close of a paused coroutine, and a coroutine the host resumed that closes itself.
 - Invariant 1: `using_a_handle_after_its_state_is_dropped_returns_state_dropped` in
   `crates/lunaferra/tests/handles.rs` keeps a value, a table, a function, a list, and a set, drops
   their state, and checks that each use returns `Error::StateDropped` and each drop does nothing.
-  M3.22 adds a task. `a_userdata_handle_is_checked_against_its_state` in
+  Since M3.22 it keeps a task too, which it resumes and spawns with the other state, and drops.
+  `a_userdata_handle_is_checked_against_its_state` in
   `crates/lunaferra/tests/userdata.rs` does the same for a userdata's user values.
 - Invariant 2: `using_a_handle_with_another_state_returns_wrong_state` in
   `crates/lunaferra/tests/handles.rs` uses handles, keys, values, and arguments with a second
