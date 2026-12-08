@@ -379,7 +379,11 @@ settled what the design left open:
 - **The registry and the sinks.** `Vm::registry` makes a table the first time it is asked for and
   holds it until the state is dropped, as PUC-Rio's registry holds the standard library's own
   values. `Vm::set_output_sink` sets where `print` writes, in the pieces it writes, and a state
-  without one drops its output, as the sandbox spec's default does.
+  without one drops its output, as the sandbox spec's default does. Since M3.9,
+  `Vm::set_error_sink` sets where `io.stderr` writes, and `Vm::set_input_source` gives `io.stdin`
+  a `Read` to read; a native function reaches them with `NativeCall::write_error` and
+  `NativeCall::read_input`, and a state without a source reads the end of the file at once
+  (ADR-0068: the standard streams through the host).
 - **The loops.** `FORPREP` and `FORLOOP` keep PUC-Rio Lua 5.5.1's state in the loop's registers,
   as [`bytecode.md`](bytecode.md#loops) lays it out, with Lunaferra's half-open range: an integer
   loop counts its passes before the first from the last integer before the stop, so a stop of
@@ -603,7 +607,9 @@ are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
   `resume`, and finalizer to the host, as `StaleHandle` does; `Error::is_limit` names them, and
   `NativeCall::error_value` returns them as errors instead of values. They get no position and no
   hint. On their way out, no message handler and no `__close` runs. The frames they leave are
-  unwound and release what they held, and a coroutine they leave is dead.
+  unwound and release what they held, and a coroutine they leave is dead. Since M3.9,
+  `Error::Exit`, which `os.exit` raises with its status and whether to close the state, does the
+  same, and `Error::is_stop` names it and the limits' errors (ADR-0068).
 - **Finalizers after a limit.** `Vm::call` holds every finalizer still waiting for the next
   collection ([`memory.md`](memory.md#finalizers)), and so does a host's resume that pauses. A
   finalizer that a limit stops after the call's work ended stops the call too: its results, or its
@@ -626,8 +632,13 @@ whose standard processor clock counts from the state's start):
   with `None`, and `Vm::clock` returns it. A VM that `Vm::new` or `Vm::with_seed` makes has none;
   the `lunaferra` crate gives each state its host's clock, or else the standard one where the
   standard library has a clock ([`lunaferra.md`](lunaferra.md#the-api)). A native
-  function reads it with `NativeCall::clock`, which M3.9's `os.time`, `os.clock`, and `os.date`
-  will call, and which returns `None` when the state has no clock.
+  function reads it with `NativeCall::clock`, which `os.time`, `os.clock`, and `os.date` call, and
+  which returns `None` when the state has no clock.
+- **The local time zone.** Since M3.9, `Clock::zone(time)` gives a `Zone`: the seconds local time
+  is ahead of UTC, whether daylight saving time is on, and the name `%Z` writes, as C's
+  `localtime` finds them at `time`. Its default body gives `Zone::UTC`, because Rust's standard
+  library has no time zones, so local time is UTC unless the host's clock gives another zone
+  (ADR-0068: local time from the clock).
 - **The standard clock.** `SystemClock` reads `SystemTime` for its wall clock, and counts the time
   since it was made, from `Instant`, as its processor clock, because the standard library has no
   clock of the processor time a program uses. It counts wall time, so it runs on while a script

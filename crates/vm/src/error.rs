@@ -227,6 +227,17 @@ pub enum Error {
         /// The limit, in instructions and work units.
         limit: u64,
     },
+    /// The script called `os.exit`, which ends no process: it stops the script and asks the host
+    /// to end with `status`. No protected call catches it, and no Lua code runs after it in the
+    /// call it stopped, as after a limit (ADR-0068: `os.exit` stops the script for the host).
+    Exit {
+        /// The status to end with, as C's `exit` takes it: 0 for `os.exit(true)` and 1 for
+        /// `os.exit(false)`.
+        status: i32,
+        /// Whether the script asked to close the state first, as `os.exit`'s second argument does,
+        /// which runs the finalizers of the objects still marked for one.
+        close: bool,
+    },
 }
 
 impl Error {
@@ -266,13 +277,21 @@ impl Error {
         )
     }
 
+    /// Returns whether the error stops the script for the host: a limit's (ADR-0014), or
+    /// [`Error::Exit`], which `os.exit` raises (ADR-0068). No Lua code runs after one in the call
+    /// it stopped, and the finalizers that wait are held for the next collection (ADR-0059).
+    #[must_use]
+    pub fn is_stop(&self) -> bool {
+        self.is_limit() || matches!(self.kind(), Self::Exit { .. })
+    }
+
     /// Returns whether no protected call catches the error: an internal error, which only a bug or
-    /// code that breaks the bytecode's rules raises (ADR-0051), or a limit's, which stops the
-    /// script for the host (ADR-0014). `pcall`, `xpcall`, `coroutine.resume`, and a finalizer pass
+    /// code that breaks the bytecode's rules raises (ADR-0051), or one that stops the script for
+    /// the host ([`Error::is_stop`]). `pcall`, `xpcall`, `coroutine.resume`, and a finalizer pass
     /// it on, and no message handler or `__close` runs for it.
     #[must_use]
     pub fn is_uncatchable(&self) -> bool {
-        self.is_internal() || self.is_limit()
+        self.is_internal() || self.is_stop()
     }
 
     /// Returns whether the error is a want of memory, which a loop collection may cure:
@@ -297,6 +316,7 @@ impl Error {
                 | Self::Syntax(_)
                 | Self::MemoryLimit { .. }
                 | Self::InstructionLimit { .. }
+                | Self::Exit { .. }
         )
     }
 
@@ -661,6 +681,7 @@ impl fmt::Display for Error {
             Self::InstructionLimit { limit } => {
                 write!(f, "instruction limit of {limit} reached in one call")
             }
+            Self::Exit { status, .. } => write!(f, "the script exited with status {status}"),
         }
     }
 }
@@ -1080,9 +1101,23 @@ mod tests {
             assert_eq!(limit.clone().raised_by_native(), *limit);
         }
         assert!(Error::InvalidCode.is_uncatchable() && !Error::InvalidCode.is_limit());
+        assert!(!Error::InvalidCode.is_stop() && memory.is_stop() && instructions.is_stop());
         assert!(!Error::OutOfMemory.is_uncatchable());
         assert!(memory.wants_memory() && Error::OutOfMemory.wants_memory());
         assert!(!instructions.wants_memory());
+    }
+
+    #[test]
+    fn an_exit_stops_the_script_and_passes_every_protected_call() {
+        let exit = Error::Exit {
+            status: 3,
+            close: true,
+        };
+        assert_eq!(exit.to_string(), "the script exited with status 3");
+        assert!(exit.is_stop() && exit.is_uncatchable());
+        assert!(!exit.is_limit() && !exit.is_internal() && !exit.wants_memory());
+        // An exit gets no position from the native function that raised it.
+        assert_eq!(exit.clone().raised_by_native(), exit);
     }
 
     #[test]

@@ -185,6 +185,23 @@ impl NativeCall<'_> {
         self.vm.output.send(bytes);
     }
 
+    /// Writes `bytes` to the state's error sink, which `io.stderr` writes to, or drops them when the
+    /// host set none ([`Vm::set_error_sink`]).
+    pub fn write_error(&mut self, bytes: &[u8]) {
+        self.vm.errors.send(bytes);
+    }
+
+    /// Reads into `buffer` from the state's input source, which `io.stdin` reads, as
+    /// [`Read::read`](std::io::Read::read) does, and returns how many bytes it read: none at the end
+    /// of the input, and none at once when the host set no source ([`Vm::set_input_source`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the source's error.
+    pub fn read_input(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.vm.input.read(buffer)
+    }
+
     /// Sends `message`, one whole warning, to the state's warning sink, or drops it when the host
     /// set none ([`Vm::set_warning_sink`]), as `warn` does. A control message such as `@on` goes
     /// to the sink too, which decides what it means, as PUC-Rio's warning function does.

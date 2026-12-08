@@ -2,11 +2,13 @@
 //! scripts, give them Rust functions, and hold their values, as the [embedding spec] describes.
 //!
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base,
-//! string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries each state
-//! gets, and hosts reach the rest of Lunaferra only through it. M2.14 in the [roadmap] built a
+//! string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
+//! functions of `os` each state gets, with `io` and the rest of `os` where its host grants them,
+//! and hosts reach the rest of Lunaferra only through it. M2.14 in the [roadmap] built a
 //! minimal API, M3.1 the handles, the conversions, Rust functions, and the errors with their kinds,
 //! M3.26 userdata, M3.21 the host's API described once, M3.2 the limits a host sets, M3.22 host
-//! functions that yield and tasks, and M3.16 the clock and the hash seed a host gives a state.
+//! functions that yield and tasks, M3.16 the clock and the hash seed a host gives a state, and M3.9
+//! the `io` and `os` libraries a host grants and the exit of `os.exit`.
 //! Later tasks add the libraries a host grants (M3.13), finite limits by default (M3.20), and the
 //! declaration file an [`Api`] writes (M6.12).
 //!
@@ -15,7 +17,10 @@
 //! - [`Lua`] is a state, made with [`Options`], which fix its hash seed, its loop collector's
 //!   [`Gc`] schedule, its [`Limits`], which [`Lua::set_limits`] changes between calls, and its
 //!   [`Clock`], the host's or else a [`SystemClock`] made with the state, which [`Lua::clock`]
-//!   returns. Its output sink takes what `print` writes, and its warning sink each warning.
+//!   returns, and grant `io`, `dofile`, and `loadfile` under a [`FileAccess`] policy and the rest
+//!   of `os` with [`Os::All`]. Its output sink takes what `print` and `io.write` write, its error
+//!   sink what `io.stderr` writes, its input source what `io.stdin` reads, and its warning sink
+//!   each warning.
 //!   [`Lua::collect`] runs the loop collector at a point the host chooses.
 //! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names,
 //!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or
@@ -115,6 +120,10 @@
 //!   M3.20 gives them finite defaults (ADR-0030), so a host that runs scripts it didn't write sets
 //!   them. A source is read with at most 16 MB of text, which the limits change, and 197 levels
 //!   of nesting.
+//! - A state reaches no file until [`Options::file_access`] grants a policy, and then only the
+//!   files it allows: under a directory's policy, a path that leaves the directory raises an
+//!   error. `os.exit` ends no process: it stops the script with [`Error::Exit`], which no `pcall`
+//!   catches, and the host decides what to do (ADR-0068).
 //! - On `wasm32-unknown-unknown`, whose standard library has neither a clock nor a source of
 //!   randomness, a state given no hash seed takes the fixed seed 0, and one given no clock has
 //!   none, so a web host passes a seed from the browser's `crypto.getRandomValues` and a [`Clock`]
@@ -142,10 +151,11 @@ pub use api::{Api, Item, ItemKind, Signature};
 pub use error::{Error, Limit, Location, RuntimeError};
 pub use handle::{Function, List, Set, Table, Thread, Tuple};
 pub use lua::{Chunk, Gc, Lua, Options};
+pub use lunaferra_stdlib::{FileAccess, Os};
 pub use lunaferra_vm::Error as ErrorKind;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use lunaferra_vm::SystemClock;
-pub use lunaferra_vm::{Clock, Collectable, Collection, Limits};
+pub use lunaferra_vm::{Clock, Collectable, Collection, Limits, Zone};
 pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
 pub use state::{Context, State};
 pub use task::{Poll, Task, Yield};

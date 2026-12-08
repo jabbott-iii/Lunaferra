@@ -40,14 +40,18 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
 `utf8` libraries since M3.7, and the `coroutine` library since M3.8:
 
 - `Lua::new(Options)` makes a state and opens the base, string, table, `list`, `tuple`, `set`,
-  `math`, `utf8`, and `coroutine` libraries. `Options` is `#[non_exhaustive]`, so a host starts from
-  `Options::default()`; its first field, `hash_seed`, is `None` for a random seed, and
-  `Options::hash_seed(seed)` fixes it, which fixes `math.random`'s sequence too (ADR-0064). M3.1
-  added `gc`, M3.2 `limits`, and M3.16 `clock`, after which `Options` is still `Clone` but no longer
-  `Copy` or `Eq` (ADR-0067: the host's clock as a `Clock` trait).
+  `math`, `utf8`, and `coroutine` libraries, and since M3.9 the time functions of `os`, and `io`,
+  `dofile`, `loadfile`, and the rest of `os` when the options grant them. `Options` is
+  `#[non_exhaustive]`, so a host starts from `Options::default()`; its first field, `hash_seed`, is
+  `None` for a random seed, and `Options::hash_seed(seed)` fixes it, which fixes `math.random`'s
+  sequence too (ADR-0064). M3.1 added `gc`, M3.2 `limits`, and M3.16 `clock`, after which
+  `Options` is still `Clone` but no longer `Copy` or `Eq` (ADR-0067: the host's clock as a `Clock`
+  trait).
 - `Lua::set_output_sink` and `Lua::set_warning_sink` take closures that get what `print` writes,
   in the pieces it writes, and each whole warning, control messages such as `@on` included, which
-  the host decides on. A state without a sink drops what would go to it.
+  the host decides on. A state without a sink drops what would go to it. Since M3.9, `io.stdout`
+  and `io.write` write to the output sink too, and `Lua::set_error_sink` and
+  `Lua::set_input_source` give `io.stderr` a closure and `io.stdin` a `Read` (ADR-0068).
 - `Lua::load(source)` gives a `Chunk`, which borrows the state and the source. `Chunk::name` sets
   the chunk's name as `lua_load` takes one, such as `=input` or `@main.lua`; without one, a chunk is
   named by its source, as `luaL_loadstring` names one, cut to the 60 bytes a message can show,
@@ -460,6 +464,17 @@ assert_eq!(result, "hello, world");
   for a task made with `pause_on_limit`, `Poll::OutOfBudget` when a call's instruction budget runs
   out (ADR-0037: scripts that wait on the host). Dropping a task closes its coroutine, as
   [Tasks as M3.22 built them](#tasks-as-m322-built-them) describes.
+- Built in M3.9 (ADR-0068: interim options that grant `io` and the rest of `os`, the standard
+  streams through the host, and `os.exit` as an error): `Options::file_access(FileAccess)` grants
+  `io`, `dofile`, and `loadfile` under one of the file access policies of
+  [`sandbox.md`](sandbox.md#file-access), `FileAccess::NoFiles`, `ReadOnly(dir)`, `ReadWrite(dir)`,
+  or `Unrestricted`, and `Options::os(Os::All)` grants the rest of `os`, whose file functions follow
+  the same policy and reach no file without one. `FileAccess` and `Os` are re-exported from
+  `lunaferra-stdlib`, and `Zone` from `lunaferra-vm`. M3.13 moves both options into `Libraries`.
+  `os.exit` stops the script with `Error::Exit { status, close }`, which no protected call catches
+  and after which the state takes another call; the host decides whether to end its process and
+  whether to drop the state first, which runs its finalizers, as `lunaferra run` does when `close`
+  is true.
 - `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
   the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: since M3.2,
   its finalizers count against the instruction limit, and if the limit stops them, it returns the
@@ -492,16 +507,18 @@ assert_eq!(result, "hello, world");
   implements `Clock`, whose `time()` gives the wall clock's whole seconds since the Unix epoch,
   rounded down, and whose `processor_time()` gives a `Duration` of which only the difference
   between two readings has a meaning. The state holds it as an `Rc<dyn Clock>`, so states made
-  from clones of one `Options` share it, and `Lua::clock` returns it. M3.9's `os.time`, `os.clock`,
-  and `os.date` will read it, through `NativeCall::clock` ([`vm.md`](vm.md#the-hosts-clock)).
+  from clones of one `Options` share it, and `Lua::clock` returns it. `os.time`, `os.clock`, and
+  `os.date`, which M3.9 built, read it, through `NativeCall::clock`, and since M3.9 its `zone(time)`
+  gives local time, UTC unless the clock gives another zone ([`vm.md`](vm.md#the-hosts-clock);
+  ADR-0068).
   Without one, `Options::clock` is `None`, and the state makes a `SystemClock` as it is made: the
   system's time from `SystemTime`, and the time since the state was made, from `Instant`, as its
   processor clock, because the standard library has no clock of the processor time a program
   uses. On `wasm32-unknown-unknown`, which has no clock, `SystemClock` doesn't exist and a state
-  given no clock has none, so M3.9's time functions will be absent there without the host's clock
-  (ADR-0028). A state given no `hash_seed` there takes the fixed seed 0, the same in every run,
-  so a web host that runs scripts it didn't write passes one from the browser's
-  `crypto.getRandomValues`.
+  given no clock has none, so `os.time` and `os.clock` are absent there without the host's clock,
+  and `os.date` needs its time (ADR-0028). A state given no `hash_seed` there takes the fixed seed
+  0, the same in every run, so a web host that runs scripts it didn't write passes one from the
+  browser's `crypto.getRandomValues`.
 - The crate builds for every target in [`03-platforms.md`](../03-platforms.md#targets) (ADR-0027:
   six platforms).
 - `Options::default()` sets 256 MB of memory, 1,000,000,000 instructions for each call, and 16 MB
@@ -513,8 +530,9 @@ assert_eq!(result, "hello, world");
   a hint), as [The minimal API](#the-minimal-api) describes.
 - `Error` covers syntax errors, runtime errors with their Lua value, a refused allocation,
   internal errors, conversions, and handles of another state, as built in M3.1, and limit errors,
-  as built in M3.2; then exit requests from `os.exit` (M3.9), and a JIT mode asked for without the
-  `jit` feature or on a target without a JIT (M5.4).
+  as built in M3.2, and `Error::Exit`, with the status of `os.exit` and whether to close the
+  state, as built in M3.9; then a JIT mode asked for without the `jit` feature or on a target
+  without a JIT (M5.4).
 
 A host function that makes a script wait, and the task that runs it, look like this:
 

@@ -4,9 +4,11 @@
 
 use std::rc::Rc;
 
+use std::io::Read;
+
 use lunaferra_stdlib::{
-    open_base, open_coroutine, open_list, open_math, open_set, open_string, open_table, open_tuple,
-    open_utf8,
+    FileAccess, Os, open_base, open_coroutine, open_io, open_list, open_math, open_os, open_set,
+    open_string, open_table, open_tuple, open_utf8,
 };
 use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, Vm};
 
@@ -27,13 +29,13 @@ const ID_SIZE: usize = 60;
 
 /// The options a state is made with.
 ///
-/// More will come, such as the libraries a host grants (M3.13), so a host starts from
+/// More will come, such as the allowlist of libraries a host grants (M3.13), so a host starts from
 /// [`Options::default`] and changes what it needs:
 ///
 /// ```
 /// use std::time::Duration;
 ///
-/// use lunaferra::{Clock, Gc, Limits, Options};
+/// use lunaferra::{Clock, FileAccess, Gc, Limits, Options, Os};
 ///
 /// /// A clock stopped at one time, as a test or a replay of a recorded run gives.
 /// #[derive(Debug)]
@@ -53,11 +55,15 @@ const ID_SIZE: usize = 60;
 ///     .hash_seed(7)
 ///     .gc(Gc { pause: 200, automatic: true })
 ///     .limits(Limits::default().memory(1 << 20).instructions(1_000_000))
-///     .clock(Stopped);
+///     .clock(Stopped)
+///     .file_access(FileAccess::NoFiles)
+///     .os(Os::All);
 /// assert_eq!(options.hash_seed, Some(7));
 /// assert_eq!(options.gc.pause, 200);
 /// assert_eq!(options.limits.memory, Some(1 << 20));
 /// assert_eq!(options.clock.map(|clock| clock.time()), Some(1_700_000_000));
+/// assert_eq!(options.file_access, Some(FileAccess::NoFiles));
+/// assert_eq!(options.os, Os::All);
 /// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -77,17 +83,29 @@ pub struct Options {
     /// The limits the state's scripts run under: none on memory and instructions by default, and
     /// sources of up to 16 MB, until M3.20 gives every limit a finite default (ADR-0030).
     pub limits: Limits,
-    /// The clock the state's time functions read, which `os.time`, `os.clock`, and `os.date` will
-    /// be once M3.9 builds them, or `None` for the standard library's: a [`SystemClock`] that the
-    /// state makes as it is made, so that its processor clock counts from the state's start
-    /// (ADR-0067: the clock is a trait, and the standard library's processor clock counts from the
-    /// state's start).
+    /// The clock the state's time functions read, `os.time`, `os.clock`, and `os.date`, with its
+    /// time zone, or `None` for the standard library's: a [`SystemClock`] that the state makes as
+    /// it is made, so that its processor clock counts from the state's start, and whose zone is
+    /// UTC (ADR-0067: the clock is a trait, and the standard library's processor clock counts from
+    /// the state's start; ADR-0068: local time comes from the clock).
     ///
     /// On `wasm32-unknown-unknown`, where the standard library has no clock, `None` leaves the
-    /// state without one, so a web host passes a clock that reads the browser's (ADR-0028).
+    /// state without one, so a web host passes a clock that reads the browser's (ADR-0028). A state
+    /// without a clock has no `os.time` or `os.clock`, and its `os.date` needs a time.
     ///
     /// [`SystemClock`]: crate::SystemClock
     pub clock: Option<Rc<dyn Clock>>,
+    /// The file access policy that grants the `io` library, `dofile`, and `loadfile`, or `None`,
+    /// the default, for none of them: [`FileAccess::NoFiles`] grants only the standard streams,
+    /// [`FileAccess::ReadOnly`] and [`FileAccess::ReadWrite`] the files under one directory, and
+    /// [`FileAccess::Unrestricted`] every file, `io.popen`, and `io.tmpfile` (ADR-0068). The
+    /// policy holds for `os.remove`, `os.rename`, `os.tmpname`, and `os.execute` too. M3.13 moves
+    /// this switch into the allowlist of libraries.
+    pub file_access: Option<FileAccess>,
+    /// Which part of the `os` library the state gets: [`Os::Time`], the default, gives the time
+    /// functions, and [`Os::All`] the rest too, `os.exit` and `os.getenv` among them (ADR-0068).
+    /// M3.13 moves this switch into the allowlist of libraries.
+    pub os: Os,
 }
 
 impl Options {
@@ -120,6 +138,21 @@ impl Options {
             clock: Some(Rc::new(clock)),
             ..self
         }
+    }
+
+    /// Returns these options with `io`, `dofile`, and `loadfile` granted under `files`.
+    #[must_use]
+    pub fn file_access(self, files: FileAccess) -> Self {
+        Self {
+            file_access: Some(files),
+            ..self
+        }
+    }
+
+    /// Returns these options with `os` as the part of the `os` library the state gets.
+    #[must_use]
+    pub fn os(self, os: Os) -> Self {
+        Self { os, ..self }
     }
 }
 
@@ -167,8 +200,8 @@ impl Default for Gc {
 }
 
 /// A Lunaferra state: a heap, its globals, its registry, and the base, string, table, `list`,
-/// `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, which runs the chunks the host
-/// loads.
+/// `tuple`, `set`, `math`, `utf8`, `coroutine`, and `os` libraries, with `io` when the host grants
+/// it, which runs the chunks the host loads.
 ///
 /// A state isn't `Send`, nor is any handle to its values, so it stays on the thread that made it
 /// (ADR-0058: a state stays on one thread). Every handle keeps a weak link to it: using one after
@@ -188,18 +221,48 @@ pub struct Lua {
 
 impl Lua {
     /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`,
-    /// and `coroutine` libraries, whose hash seed, loop collector's schedule, limits, and clock
-    /// `options` fix. The hash seed fixes `math.random`'s first seed too. The limits hold from the
-    /// end of this call on: the libraries are made first, and count toward the memory limit.
+    /// `coroutine`, and `os` libraries, and `io`, `dofile`, and `loadfile` when `options` grant a
+    /// file access policy, whose hash seed, loop collector's schedule, limits, clock, and part of
+    /// `os` `options` fix. The hash seed fixes `math.random`'s first seed too. The limits hold from
+    /// the end of this call on: the libraries are made first, and count toward the memory limit.
+    ///
+    /// ```
+    /// use lunaferra::{Error, FileAccess, Lua, Options, Os};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let granted: (bool, bool, bool) =
+    ///     lua.load("return io != nil, os.date != nil, os.exit != nil").eval()?;
+    /// assert_eq!(granted, (false, true, false));
+    ///
+    /// let options = Options::default().file_access(FileAccess::NoFiles).os(Os::All);
+    /// let mut lua = Lua::new(options)?;
+    /// let opened = lua.load("return io.open('notes.txt')").exec();
+    /// assert_eq!(
+    ///     opened.unwrap_err().to_string(),
+    ///     "[string \"return io.open('notes.txt')\"]:1: bad argument #1 to 'open' (no file access)"
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
     /// Returns [`Error::Memory`] when the system refuses an allocation.
     pub fn new(options: Options) -> Result<Self, Error> {
-        options
-            .hash_seed
+        let Options {
+            hash_seed,
+            gc,
+            limits,
+            clock,
+            file_access,
+            os,
+        } = options;
+        hash_seed
             .map_or_else(Vm::new, Vm::with_seed)
             .and_then(|mut vm| {
+                // The clock comes first, since `os` has `os.time` and `os.clock` only with one.
+                vm.set_clock(clock.or_else(standard_clock));
                 open_base(&mut vm)
                     .and_then(|()| open_string(&mut vm))
                     .and_then(|()| open_table(&mut vm))
@@ -209,14 +272,15 @@ impl Lua {
                     .and_then(|()| open_math(&mut vm))
                     .and_then(|()| open_utf8(&mut vm))
                     .and_then(|()| open_coroutine(&mut vm))
+                    .and_then(|()| open_os(&mut vm, os, file_access.clone().unwrap_or_default()))
+                    .and_then(|()| file_access.map_or(Ok(()), |files| open_io(&mut vm, files)))
                     .map(|()| vm)
             })
             .map(|mut vm| {
                 let heap = vm.heap_mut();
-                heap.set_collector_param(CollectorParam::Pause, options.gc.pause);
-                heap.set_automatic(options.gc.automatic);
-                heap.set_limits(options.limits);
-                vm.set_clock(options.clock.or_else(standard_clock));
+                heap.set_collector_param(CollectorParam::Pause, gc.pause);
+                heap.set_automatic(gc.automatic);
+                heap.set_limits(limits);
                 Self {
                     vm,
                     shared: Shared::new(),
@@ -280,10 +344,39 @@ impl Lua {
     }
 
     /// Sends what `print` writes to `sink`, in place of the sink set before, in the pieces `print`
-    /// writes: each argument's text, the tab before it, and the line feed at the end. A state
-    /// without a sink drops its output, as the sandbox spec's default does.
+    /// writes: each argument's text, the tab before it, and the line feed at the end; and what
+    /// scripts write to `io.stdout`, in the pieces each write gives it (ADR-0068). A state without
+    /// a sink drops its output, as the sandbox spec's default does.
     pub fn set_output_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
         self.vm.set_output_sink(sink);
+    }
+
+    /// Sends what scripts write to `io.stderr` to `sink`, in place of the sink set before, in the
+    /// pieces each write gives it. A state without a sink drops it (ADR-0068).
+    pub fn set_error_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
+        self.vm.set_error_sink(sink);
+    }
+
+    /// Gives scripts `source` to read as `io.stdin`, and as the chunk of `dofile()` and
+    /// `loadfile()` without a name, in place of the source set before. A state without a source
+    /// finds the end of its input at once (ADR-0068). A read waits as long as `source` does, which
+    /// the instruction limit doesn't count.
+    ///
+    /// ```
+    /// use lunaferra::{Error, FileAccess, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default().file_access(FileAccess::NoFiles))?;
+    /// lua.set_input_source(&b"3 4\nrest of the line\n"[..]);
+    /// let read: (i64, i64, String) = lua.load("return io.read('n', 'n', 'l')").eval()?;
+    /// assert_eq!(read, (3, 4, String::new()));
+    /// let line: String = lua.load("return io.read()").eval()?;
+    /// assert_eq!(line, "rest of the line");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_input_source(&mut self, source: impl Read + 'static) {
+        self.vm.set_input_source(source);
     }
 
     /// Sends each warning to `sink`, in place of the sink set before: what `warn` joins, control

@@ -1,12 +1,13 @@
 //! The clock a host gives a state with `Vm::set_clock`, which native functions read through
-//! `NativeCall::clock`, as the `os` library's time functions will (ADR-0028: the services a browser
-//! lacks come from the host; ADR-0067: the clock is a trait).
+//! `NativeCall::clock`, as the `os` library's time functions do (ADR-0028: the services a browser
+//! lacks come from the host; ADR-0067: the clock is a trait), and the time zone it gives, UTC
+//! unless the clock says otherwise (ADR-0068).
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use lunaferra_vm::{Clock, Error, NativeCall, Value, Vm};
+use lunaferra_vm::{Clock, Error, NativeCall, Value, Vm, Zone};
 
 /// A clock that moves only when a test steps it: a second of wall time and a quarter of a second
 /// of processor time a step.
@@ -90,4 +91,17 @@ fn set_clock_replaces_the_clock_and_none_takes_it_away() {
     vm.set_clock(None);
     assert!(vm.clock().is_none());
     assert_eq!(vm.call(reader, &[]), Ok(vec![Value::Nil]));
+}
+
+#[test]
+fn a_clock_gives_utc_as_its_zone_unless_it_says_otherwise() {
+    let clock = Stepped::default();
+    assert_eq!(clock.zone(0), Zone::UTC);
+    assert_eq!(clock.zone(-1), Zone::default());
+    assert_eq!(Zone::default(), Zone::new(0, false, String::from("UTC")));
+    let summer = Zone::new(-6 * 3600, true, "MDT");
+    assert_eq!(
+        (summer.offset, summer.dst, &*summer.name),
+        (-21_600, true, "MDT")
+    );
 }

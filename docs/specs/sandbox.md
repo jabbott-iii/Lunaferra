@@ -47,10 +47,33 @@ process could replace a directory with a symbolic link; Lunaferra documents this
 claim to close it. On the web the standard library has no file system, so a host that grants `io`
 there supplies its own loader.
 
+Built in M3.9 as `lunaferra_stdlib::FileAccess`, which `Options::file_access` takes until M3.13
+moves it into `Libraries` (ADR-0068: the paths a directory policy allows):
+
+- `NoFiles` raises `no file access` for every path, though `io.stdin`, `io.stdout`, and
+  `io.stderr`, which go through the host, still work. `ReadOnly(dir)` raises `path is read-only`
+  for a write, and `ReadWrite(dir)` allows reading, writing, making, renaming, and removing files
+  in the directory. `Unrestricted` reaches what the process may, as PUC-Rio's `io` and `os` do.
+- Under a directory policy, the longest part of a path that exists is resolved with its symbolic
+  links followed, and must lie inside the directory, and at most one name after it may be new, so a
+  script can make a file but follows no symbolic link that points nowhere. A path that leaves the
+  directory raises `path outside the allowed directory`, an argument error of the function that
+  named it. A path ends at its first zero byte, as C reads it, and an empty path meets the system's
+  error, as `fopen("")` does.
+- `io.popen`, `io.tmpfile`, `os.tmpname`, and `os.execute` with a command reach outside any
+  directory, so only `Unrestricted` allows them; under a directory policy they raise
+  `no unrestricted file access`, and `os.execute()` gives `false`, as on a system without a shell.
+
 ### Exiting
 
 `os.exit` never ends the host process. It stops the script and returns an exit error with the
 status to the host, which the command-line tool turns into the process's exit status.
+
+Built in M3.9 as `lunaferra::Error::Exit { status, close }` (ADR-0068): like a limit's error, it
+passes every protected call, coroutine, metamethod, and finalizer, with no message handler or
+`__close` run for it, and the state takes another call afterward. `close` is the truth of
+`os.exit`'s second argument, which asks the host to drop the state, running its finalizers, before
+it ends.
 
 ## Limits
 
@@ -199,8 +222,16 @@ memory is.
   metamethod, and inside a coroutine.
 - Invariant 4: `..`, absolute paths, symbolic links that leave the directory, empty paths, and paths
   with NUL bytes, and on Windows also drive letters, backslashes, `..\`, and `\\?\` prefixes
-  (ADR-0028: the targets, host services, math, and tests of the six platforms).
-- Invariant 5: `os.exit` with and without a status, inside `pcall` and a coroutine.
+  (ADR-0028: the targets, host services, math, and tests of the six platforms). Built in M3.9 for
+  every function that names a file, under `ReadWrite`, `ReadOnly`, and `NoFiles`, with the
+  symbolic links on Unix; the Windows paths wait for M3.18, which runs the tests on Windows.
+  `tests/extensions/files.lua` prints the refusals of a folder's policy in a script, against
+  output written from this spec.
+- Invariant 5: `os.exit` with and without a status, inside `pcall` and a coroutine. Built in M3.9,
+  with the status of `true`, `false`, and integers past 32 bits, and `os.exit` inside `xpcall`, a
+  `<close>` block, `coroutine.resume`, a function of `coroutine.wrap`, `__index`, `__tostring`, a
+  finalizer, a chunk from `load`, `string.gsub`'s replacement function, and a Rust function that
+  returns the error of the Lua function it called.
 - Invariant 6: two states in one test, one changing shared names, the other checking them.
 - Invariant 7: scripts pass every kind of object to `tostring`, `print`, `string.format` with
   `%p` and `%s`, `debug.upvalueid`, and error messages, and check that no result contains an

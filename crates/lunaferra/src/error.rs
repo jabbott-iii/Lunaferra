@@ -61,6 +61,19 @@ pub enum Error {
     /// [`NAME`](crate::UserData::NAME), borrowed while it was borrowed already: mutably, or at
     /// all for a mutable borrow, as a method that is running borrows it.
     Borrowed(&'static str),
+    /// A script called `os.exit`, which ends no process: the host decides what to do (ADR-0068).
+    /// As a limit's error, no protected call catches it, and no message handler or `__close` runs
+    /// for it, and a Rust function that gets one from a call returns it. `Display` writes
+    /// `the script exited with status 3`.
+    Exit {
+        /// The status: 0 for `os.exit(true)` or no argument, 1 for `os.exit(false)`, or the low
+        /// 32 bits of the integer given, as C's `exit` takes it.
+        status: i32,
+        /// Whether the script asked for the state to be closed first, which `os.exit`'s second
+        /// argument says: a host that ends its process then drops the [`Lua`](crate::Lua) first,
+        /// so that its finalizers run, as `lua_close` runs them.
+        close: bool,
+    },
 }
 
 impl Error {
@@ -180,6 +193,7 @@ impl fmt::Display for Error {
             Self::StateDropped => f.write_str("the value's state was dropped"),
             Self::WrongState => f.write_str("the value belongs to another state"),
             Self::Borrowed(name) => write!(f, "the {name} value is already borrowed"),
+            Self::Exit { status, .. } => write!(f, "the script exited with status {status}"),
         }
     }
 }
@@ -272,6 +286,7 @@ pub(crate) fn bare(error: ErrorKind) -> Error {
         ErrorKind::OutOfMemory => Error::Memory,
         &ErrorKind::MemoryLimit { limit } => Error::Limit(Limit::Memory(limit)),
         &ErrorKind::InstructionLimit { limit } => Error::Limit(Limit::Instructions(limit)),
+        &ErrorKind::Exit { status, close } => Error::Exit { status, close },
         kind if kind.is_internal() => Error::Internal(error),
         _ => runtime(error),
     }
@@ -308,8 +323,9 @@ fn runtime(error: ErrorKind) -> Error {
 }
 
 /// Returns `error`, which a Rust function returned, as the error its caller gets: a runtime error
-/// as it was raised, with its kind, or its value again; not enough memory, a limit's error, and an
-/// internal error as the VM's own; and any other error as the string of its message.
+/// as it was raised, with its kind, or its value again; not enough memory, a limit's error,
+/// `os.exit`'s, and an internal error as the VM's own; and any other error as the string of its
+/// message.
 pub(crate) fn raise(shared: &Rc<Shared>, heap: &mut Heap, error: Error) -> ErrorKind {
     match error {
         Error::Runtime(error) => match *error {
@@ -327,6 +343,7 @@ pub(crate) fn raise(shared: &Rc<Shared>, heap: &mut Heap, error: Error) -> Error
         },
         Error::Memory => ErrorKind::OutOfMemory,
         Error::Limit(limit) => limit.kind(),
+        Error::Exit { status, close } => ErrorKind::Exit { status, close },
         Error::Internal(kind) => kind,
         other => heap
             .create_string(other.to_string().as_bytes())

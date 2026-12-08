@@ -3,13 +3,15 @@
 //! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
 //! writes, and on `lunaferra-math` for the math functions, and the `lunaferra` crate, which hosts
 //! depend on, puts the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and
-//! `coroutine` libraries in each state.
+//! `coroutine` libraries and the time functions of `os` in each state, and `io` and the rest of
+//! `os` in each state its host grants them.
 //!
 //! The base library is built (M2.13), with `format` (M3.4), the string library's functions from
 //! `byte` to `upper` (M3.3), with `format` (M3.4), `pack`, `packsize`, and `unpack` (M3.5), and
 //! `join` (M3.15), the table library (M3.6), the `math` and `utf8` libraries (M3.7), the
-//! `coroutine` library (M3.8), and the `list`, `tuple`, and `set` libraries (M3.15); the other
-//! libraries come in M3 of the [roadmap].
+//! `coroutine` library (M3.8), the `list`, `tuple`, and `set` libraries (M3.15), and the `io` and
+//! `os` libraries, with `dofile` and `loadfile` (M3.9); the other libraries come in M3 of the
+//! [roadmap].
 //!
 //! # The parts
 //!
@@ -20,7 +22,8 @@
 //!   adds (ADR-0026). `format(value, spec)` writes a value as an f-string's field with that spec
 //!   writes it, by Python's format specification mini-language (ADR-0061). `ipairs` and `pairs`
 //!   walk a list or a tuple to its length, `nil` included, and `rawlen` gives a collection's length
-//!   (ADR-0063). `dofile` and `loadfile` come in M3.9, with the file access policy (ADR-0054).
+//!   (ADR-0063). [`open_io`] adds `dofile` and `loadfile`, under the file access policy
+//!   (ADR-0054).
 //! - [`open_string`] puts the string library in a [`Vm`](lunaferra_vm::Vm): the table `string`,
 //!   with `byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`,
 //!   `reverse`, `sub`, `upper`, `pack`, `packsize`, `unpack`, and `join`, which Lunaferra adds, and
@@ -49,6 +52,17 @@
 //!   collection when called, as `list((1, 2))` does, and a metatable shared by every value of the
 //!   type, whose `__index` is the table, so that `xs:append(v)` calls `list.append(xs, v)`
 //!   (ADR-0063). `list.sort` is a stable merge sort, as Python's is.
+//! - [`open_io`] puts the `io` library in a [`Vm`](lunaferra_vm::Vm) under a [`FileAccess`]
+//!   policy: the table `io`, with `close`, `flush`, `input`, `lines`, `open`, `output`, `popen`,
+//!   `read`, `tmpfile`, `type`, `write`, and the standard files, which go through the host's output
+//!   sink, error sink, and input source; file handles, userdata shown by their IDs, as `file (#4)`;
+//!   and the base functions `dofile` and `loadfile` (ADR-0068). Under a directory's policy, a path
+//!   that leaves the directory raises `path outside the allowed directory`.
+//! - [`open_os`] puts the `os` library in a [`Vm`](lunaferra_vm::Vm): its time functions, `clock`,
+//!   `date`, `difftime`, and `time`, which read the state's clock and its local time zone, for
+//!   [`Os::Time`], and also `execute`, `exit`, `getenv`, `remove`, `rename`, `setlocale`, and
+//!   `tmpname` for [`Os::All`], whose files follow the [`FileAccess`] it gets. `os.exit` raises
+//!   [`Error::Exit`](lunaferra_vm::Error::Exit), which ends no process (ADR-0068).
 //! - [`argument_error`] gives the error of a native function's bad argument, worded as the
 //!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
 //!   crate's Rust functions run in.
@@ -111,13 +125,18 @@ mod arguments;
 mod base;
 mod collection;
 mod coroutine;
+mod date;
+mod files;
 mod format;
+mod io;
 mod list;
 mod math;
+mod os;
 mod pack;
 mod pattern;
 mod sequence;
 mod set;
+mod stream;
 mod string;
 mod table;
 mod utf8;
@@ -125,8 +144,11 @@ mod utf8;
 pub use arguments::argument_error;
 pub use base::open_base;
 pub use coroutine::open_coroutine;
+pub use files::FileAccess;
+pub use io::open_io;
 pub use list::open_list;
 pub use math::open_math;
+pub use os::{Os, open_os};
 pub use sequence::open_tuple;
 pub use set::open_set;
 pub use string::open_string;

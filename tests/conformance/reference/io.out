@@ -1,0 +1,157 @@
+one 2 3.5 -0.0 1e+100 4611686018427387904 inf
+1	true
+abc
+2	true	true
+6	file	file	file	nil	nil	nil
+2	nil	cannot close standard file
+2	nil	cannot close standard file
+3	true	true	true
+2	true	true
+3	nil	Illegal seek	29
+2	false	bad argument #1 to 'io.type' (value expected)
+2	false	bad argument #1 to 'io.write' (string expected, got table)
+partial 2	false	bad argument #2 to 'io.write' (string expected, got boolean)
+2	false	io.lua:36: bad argument #1 to 'seek' (invalid option 'bad')
+2	false	io.lua:37: bad argument #2 to 'seek' (number has no integer representation)
+2	false	io.lua:38: bad argument #1 to 'setvbuf' (invalid option 'bad')
+2	false	io.lua:39: bad argument #1 to 'setvbuf' (string expected, got no value)
+2	false	io.lua:40: bad argument #1 to 'write' (FILE* expected, got table)
+5	file	true	true	closed file	file (closed)
+2	false	attempt to use a closed file
+2	false	attempt to use a closed file
+2	false	attempt to use a closed file
+2	false	attempt to use a closed file
+2	false	attempt to use a closed file
+2	false	attempt to use a closed file
+2	false	attempt to use a closed file
+2	false	attempt to use a closed file
+1	first line
+4	42	31	-350.0	0.5
+2		
+
+1	last
+6		nil	nil	nil	nil	nil
+2		nil
+9	0	first		5	3	st 	34	30	last
+5	11	42	31	 -3.5e2 .5	
+
+4	30	la	st	nil
+3	nil	Invalid argument	22
+2	false	io.lua:71: resulting string too large
+2	false	io.lua:72: bad argument #1 to 'read' (invalid format)
+2	false	io.lua:73: bad argument #1 to 'read' (string expected, got table)
+2	false	io.lua:74: bad argument #1 to 'read' (number has no integer representation)
+2	false	io.lua:75: bad argument #1 to 'read' (string expected, got nil)
+1	true
+2	true	true
+5	64.0	100.0	-0.5	7	10.5
+1	nil
+1	nil
+2	9.5	0.3
+1	nil
+2	-1	5.0
+1	nil
+3	1.1111111111111111e+49	3	nil
+1	true
+[first line][42 0x1F -3.5e2 .5][][last]
+2	f	irst line
+2	4	2 0x1F -3.5e2 .5
+2	
+	last
+4	function	nil	nil	file
+4	first line
+	42 0x1F -3.5e2 .5
+	
+	last
+0
+3	closed file	false	file is already closed
+6	file		6	nil	line	
+
+1	true
+2	false	cannot open file 'io_missing.txt' (No such file or directory)
+2	false	io.lua:109: bad argument #2 to 'for iterator' (invalid format)
+2	false	io.lua:110: Is a directory
+2	false	bad argument #252 to 'io.lines' (too many arguments)
+4	true	true	true	closed file
+2	false	default output file is closed
+2	false	attempt to use a closed file
+2	true	true
+3	true	default	1
+1	
+
+2	nil	true
+2	false	default input file is closed
+2	false	attempt to use a closed file
+5	true	nil		nil	nil
+2	false	cannot open file 'io_missing.txt' (No such file or directory)
+2	false	attempt to use a closed file
+2	false	bad argument #1 to 'io.input' (FILE* expected, got table)
+2	false	bad argument #2 to 'io.open' (invalid mode)
+2	false	bad argument #2 to 'io.open' (invalid mode)
+2	false	bad argument #2 to 'io.open' (invalid mode)
+2	false	bad argument #1 to 'io.open' (string expected, got no value)
+3	nil	io_missing.txt: No such file or directory	2
+3	nil	io_missing.txt: No such file or directory	2
+3	nil	io_missing.txt: No such file or directory	2
+4	true	0	abc	true
+4	true	nil	Bad file descriptor	9
+1	true
+5	abcdef	true	0	abcdefghi	true
+8	ab	2	true	3	defghi	0	abXdefghi	true
+4	nil	Bad file descriptor	9	0
+1	true
+1	true
+6	true	true	true	true	true	true
+1	123.0
+4
+1	file
+3	nil	Is a directory	21
+3	nil	Is a directory	21
+3	nil	Is a directory	21
+3	nil	Is a directory	21
+3	nil	Is a directory	21
+1	true
+1	first
+1	closed file
+2	true	true
+3	1	2	nil
+3	3	nil	env
+2	false	io_chunk.lua:3: attempt to index a nil value (upvalue '_ENV')
+2	nil	attempt to load a text chunk (mode is 'b')
+3	nil	nil	nil
+2	false	bad argument #2 to 'loadfile' (invalid mode)
+2	false	bad argument #1 to 'loadfile' (string expected, got table)
+2	true	true
+3	7	7	8
+3	true	true	9
+2	true	true
+2	nil	io_chunk.lua:1: unexpected symbol near '<\239>'
+2	true	true
+2	nil	io_chunk.lua:1: unexpected symbol near '='
+2	false	io_chunk.lua:1: unexpected symbol near '='
+2	true	true
+2	false	io_chunk.lua:3: boom
+2	nil	cannot open io_missing.txt: No such file or directory
+2	false	cannot open io_missing.txt: No such file or directory
+2	nil	cannot read .
+0
+0
+2	true	true
+5	12	0	31	0	7
+2	false	io.lua:217: bad argument #2 to 'read' (invalid format)
+2	line
+	true
+2	false	io.lua:219: bad argument #1 to 'close' (FILE* expected, got number)
+2	false	io.lua:220: bad argument #1 to '__gc' (FILE* expected, got number)
+2	false	io.lua:221: bad argument #1 to '__tostring' (FILE* expected, got number)
+2	false	io.lua:222: bad argument #2 to 'popen' (invalid mode)
+1	true
+2	false	io.lua:225: default output file is closed
+1	true
+2	nil	cannot open io_missing.txt/x: No such file or directory
+2	false	io.lua:228: cannot open file 'io_missing.txt/x' (No such file or directory)
+2	true	true
+3	nil	No such file or directory	2
+3	true	true	true
+3	nil	io_a.txt: No such file or directory	2
+3	nil	io_a.txt: No such file or directory	2

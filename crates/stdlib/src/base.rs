@@ -264,7 +264,7 @@ pub(crate) fn first(call: &mut NativeCall<'_>, results: Vec<Value>) -> Result<Va
 }
 
 /// Returns the bytes of the string `value`, a copy, or nothing for any other value.
-fn bytes_of(heap: &Heap, value: Value) -> Vec<u8> {
+pub(crate) fn bytes_of(heap: &Heap, value: Value) -> Vec<u8> {
     match value {
         Value::String(handle) => heap
             .string_bytes(handle)
@@ -466,6 +466,15 @@ fn load(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let loaded = source.and_then(|source| {
         check_mode(&source, mode.as_deref()).and_then(|()| call.load_text(&source, &name, env))
     });
+    push_loaded(call, loaded)
+}
+
+/// Pushes what `load` and `loadfile` return for `loaded`: the function, or `nil` and the message
+/// of the error that kept the chunk from loading, a limit's apart, which is returned.
+pub(crate) fn push_loaded(
+    call: &mut NativeCall<'_>,
+    loaded: Result<Value, Error>,
+) -> Result<(), Error> {
     match loaded {
         Ok(function) => call.push(function),
         Err(Error::Syntax(message)) => call
@@ -480,7 +489,7 @@ fn load(call: &mut NativeCall<'_>) -> Result<(), Error> {
 
 /// Pushes `nil` and `message`, a counted reference the call takes over, as `load` returns an
 /// error.
-fn failed(call: &mut NativeCall<'_>, message: Value) -> Result<(), Error> {
+pub(crate) fn failed(call: &mut NativeCall<'_>, message: Value) -> Result<(), Error> {
     call.push(Value::Nil).and_then(|()| call.push(message))
 }
 
@@ -488,7 +497,7 @@ fn failed(call: &mut NativeCall<'_>, message: Value) -> Result<(), Error> {
 /// kind of chunk, as PUC-Rio's `checkmode` writes it. A chunk that starts with the byte 27 is a
 /// precompiled one, which no state reads until M3.12, so its check uses the mode without `b`
 /// (ADR-0054); a text chunk's uses the mode as given, and no mode allows text.
-fn check_mode(source: &[u8], mode: Option<&[u8]>) -> Result<(), Error> {
+pub(crate) fn check_mode(source: &[u8], mode: Option<&[u8]>) -> Result<(), Error> {
     let (kind, mode): (&[u8], Option<Vec<u8>>) = if source.first() == Some(&27) {
         let without_b = mode
             .unwrap_or(b"bt")

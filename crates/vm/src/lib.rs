@@ -69,9 +69,10 @@
 //!   functions that called it, and what the standard library needs: a value's text, its text by a
 //!   format spec, an index and a test of truth through metamethods, the name its call gives it, and
 //!   loading text.
-//! - [`Clock`] is the clock a host gives a state: a wall clock and a processor clock, which native
-//!   functions read with [`NativeCall::clock`], as the `os` library's time functions will once M3.9
-//!   builds them. [`SystemClock`] is the standard library's, which reads the system's time and
+//! - [`Clock`] is the clock a host gives a state: a wall clock, a processor clock, and the local
+//!   time [`Zone`], UTC unless the clock gives another, which native functions read with
+//!   [`NativeCall::clock`], as the `os` library's time functions do (ADR-0068). [`SystemClock`] is
+//!   the standard library's, which reads the system's time and
 //!   counts the time since it was made as its processor time; it doesn't exist on
 //!   `wasm32-unknown-unknown`, whose standard library has no clock (ADR-0067).
 //! - [`Arena`] holds the objects of one kind, each an [`Object`], in slots it reuses, and names
@@ -87,7 +88,11 @@
 //!   allocation, a runtime error, with PUC-Rio Lua 5.5.1's message where Lua 5.5 has the same
 //!   error, or a Lua value raised as an error. A runtime error an instruction raises is an
 //!   [`Error::Runtime`], a [`RuntimeError`] with its kind, its [`Position`], and the [`Variable`]
-//!   its message names, of a [`VariableKind`], such as `(global 'x')`.
+//!   its message names, of a [`VariableKind`], such as `(global 'x')`. [`Error::Exit`] is the
+//!   error of `os.exit`, which stops a script for its host with a status (ADR-0068).
+//! - [`Vm::set_output_sink`], [`Vm::set_error_sink`], and [`Vm::set_warning_sink`] take what
+//!   `print` and `io.stdout`, `io.stderr`, and `warn` write, and [`Vm::set_input_source`] gives
+//!   `io.stdin` a reader; a native function reaches them through [`NativeCall`].
 //!
 //! # Example
 //!
@@ -177,7 +182,7 @@
 //!   [`OnLimit::Pause`] pauses there.
 //!   Neither error is caught by a protected call or a `resume`, and no Lua code runs after one
 //!   stops a call: no `__close`, no message handler, and no finalizer, which wait for the next
-//!   collection (ADR-0059).
+//!   collection (ADR-0059). [`Error::Exit`], from `os.exit`, stops a call the same way.
 //!
 //! [VM spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/vm.md
 //! [memory spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/memory.md
@@ -208,9 +213,9 @@ mod work;
 
 pub use arena::{Arena, Handle, Object};
 pub use arenas::Arenas;
-pub use clock::Clock;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use clock::SystemClock;
+pub use clock::{Clock, Zone};
 pub use collection::SetOp;
 pub use collector::{Collectable, Collection, CollectorMode, CollectorParam};
 pub use error::{Error, Hint, Position, RuntimeError, Variable, VariableKind};

@@ -3032,7 +3032,40 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --locked`;
     `cargo build -p lunaferra --target wasm32-unknown-unknown --locked`
 
-- [ ] **M3.9 — stdlib: `io` and `os`, under the file access policy**
+- [x] **M3.9 — stdlib: `io` and `os`, under the file access policy**
+  - Note: built on 2026-12-08 as ADR-0068 decided, with the owner's four choices of that day:
+    `Options::file_access(FileAccess)` and `Options::os(Os)` grant `io`, `dofile`, `loadfile`, and
+    the rest of `os` until M3.13 moves both into `Libraries`; the standard files go through the
+    host's output sink, error sink (`Lua::set_error_sink`), and input source
+    (`Lua::set_input_source`); `Clock::zone` gives the local time zone, UTC by default; and
+    `lunaferra run` grants every file, the whole `os` library, and the process's standard streams,
+    and exits with the status of `os.exit`. `os.exit` writes what each open file's buffer holds and
+    raises `Error::Exit`, which no protected call catches and which ends no process.
+  - Note: `tests/conformance/io.lua` prints 157 lines and `tests/conformance/os.lua` 80, recorded
+    from PUC-Rio Lua 5.5.1 for their twins under `TZ=UTC`, and `tests/extensions/files.lua` prints
+    52 lines written from the specs. The conformance runner gives each script
+    `FileAccess::ReadWrite` of a folder of its own, and its binary pass copies each script to a
+    folder of its own. The libraries add 7,984 bytes to the runner's states, so every stored
+    collection log was recorded again, and each difference was read: bytes moved, collections a few
+    instructions later, one collection fewer in `tostring.log`, and in `gc.log` each table's ID four
+    higher. The fuzz target's state takes 33,516 bytes, so a source of up to 5,767 bytes can be
+    read, which is still every program but four that `generate_program` writes from seeds 0 to
+    199,999.
+  - Note: PUC-Rio's `pcall` calls a function with its arguments where they lie on the stack, but
+    Lunaferra's copies them, so `pcall(f.read, f, ...)` with 333,330 formats overflows the stack
+    where PUC-Rio reads, and with 499,999 the copy's own overflow passes every `pcall`. The
+    difference comes from the protected calls that M2.11 built in the VM, not from `io`, and is
+    left for a task of its own; `crates/stdlib/tests/io.rs` calls `read` from a Lua function
+    instead.
+  - Note: checked by hand on 2026-12-08, as M3.16's check was, since Rust's test harness can't run
+    in a browser until M3.17: a WebAssembly module built for the check with Rust 1.100.0, kept
+    outside the repository, ran in headless Google Chrome 158.0.8127.107. There, a state made with
+    `Options::default()` had neither `os.time` nor `os.clock`, `os.date('!%Y', 0)` gave `1970`, and
+    `os.date()`, with no time to write, raised an error; a state given a clock that reads
+    `Date.now()` gave the browser's time, 1796721176, from `os.time()`, and the year 2026 from
+    `os.date('*t')`.
+  - Note: `cargo xtask coverage` covered all 37,281 lines and 49,634 regions on 2026-12-08, and
+    `cargo xtask fuzz interpreter --seed 0 --seconds 60` made 45,000 runs with none failing.
   - Note: 2026-12-03, the owner's choice (ADR-0054): `dofile` and `loadfile` moved here from M2.13,
     to be built under the file access policy, as the sandbox spec gives them only to a state
     granted file access.
@@ -3072,6 +3105,11 @@ scripts within limits, and gets every standard library it grants.
     function's name, as PUC-Rio's `pushglobalfuncname` does, so `string.rep` will be named
     `string.rep` once `_LOADED.string` holds it (ADR-0054). The searchers can compile a module's
     text with `NativeCall::load_text`.
+  - Note (from M3.9): `read_chunk` in `crates/stdlib/src/io.rs` reads a chunk as `luaL_loadfilex`
+    does, past a byte order mark and a first line that starts with `#`, at most the state's source
+    length, and `FileAccess::resolve` in `crates/stdlib/src/files.rs` keeps a path inside a
+    directory policy's directory, should a searcher read files. `_LOADED.io` and `_LOADED.os` hold
+    those libraries, so an argument error raised through `pcall` names `io.open` or `os.date`.
   - Depends: M3.9
   - Do:
     - Build `require` with the preload and Lua searchers through the host's loader, and
@@ -3156,6 +3194,11 @@ scripts within limits, and gets every standard library it grants.
     `open_tuple`, and `open_set` put in a state, and `open_base` no longer holds `set` (ADR-0063:
     callable collection libraries). Each library also gives its type a shared metatable, so a state
     without one has no methods on that type's values.
+  - Note (from M3.9): until this task, `Options::file_access(FileAccess)` grants `io`, `dofile`,
+    and `loadfile`, and `Options::os(Os::All)` the rest of `os`, whose time functions every state
+    gets with the default `Os::Time` (ADR-0068). This task moves both switches into `Libraries` and
+    keeps `FileAccess`. `hostile_sandbox.rs` already holds the tests of the sandbox spec's
+    invariants 4 and 5: the paths that leave a directory, and `os.exit`.
   - Depends: M3.2, M3.10, M3.11, M3.12
   - Do:
     - Build library selection, `Libraries::SAFE`, and `Libraries::ALL`, and the escape-attempt
@@ -3198,6 +3241,10 @@ scripts within limits, and gets every standard library it grants.
     global `arg`, so the script's `...` should then come from `arg` as `lua`'s `pushargs` reads it,
     not from `Script::args` (ADR-0057). The chunk that sets `arg` is `ARG` in
     `crates/cli/src/run.rs`.
+  - Note (from M3.9): `execute` in `crates/cli/src/run.rs` gives the state
+    `FileAccess::Unrestricted` and `Os::All`, connects `io.stderr` and `io.stdin` to the process's
+    streams, and ends the binary with the status of `os.exit`, dropping the state first only for
+    `os.exit(n, true)` (ADR-0068). `--sandbox` gives neither option, so `io` is absent.
   - Depends: M3.13
   - Do:
     - Add `-e`, `-l`, and `--sandbox`, as PUC-Rio's `lua` handles them, and `LUNAFERRA_INIT` where
@@ -3274,6 +3321,12 @@ scripts within limits, and gets every standard library it grants.
   - Note (from M2.19): `crates/math/tests/stored.rs` compiles `stored.txt` into the test with
     `include_str!`, so it needs no file on a device or in a simulator. The math tests have run only
     on x86-64 Linux so far.
+  - Note (from M3.9): `crates/lunaferra/tests/hostile_sandbox.rs` checks the sandbox spec's
+    invariant 4 with Unix paths, and its symbolic links only on Unix; the paths of Windows, drive
+    letters, backslashes, `..\`, and `\\?\` prefixes, wait for the tests on Windows. On targets
+    other than Unix, `crates/stdlib/src/files.rs` gives the system's errors glibc's numbers and
+    messages, so the conformance scripts `io.lua` and `os.lua` read the same there; that, and
+    `os.execute` and `io.popen` through `cmd /C`, have run only on x86-64 Linux.
   - Depends: M3.17, M0.6
   - Do:
     - Add a CI job for each target in [`03-platforms.md`](03-platforms.md#targets) that runs

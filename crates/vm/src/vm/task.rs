@@ -79,7 +79,7 @@ impl Vm {
         });
         let status = self.heap.threads.get(thread).map(|object| object.status);
         let paused = matches!(status, Ok(Status::Paused(_)));
-        let stopped = paused || matches!(&ran, Err(error) if error.is_limit());
+        let stopped = paused || matches!(&ran, Err(error) if error.is_stop());
         self.end_call(ran, stopped)
             .and_then(|ran| match (ran, status) {
                 (Ok(_), Ok(Status::Paused(_))) => Ok(Resumed::Paused),
@@ -154,7 +154,7 @@ impl Vm {
         let ran = self.host_run(Value::Thread(thread), &[], |vm, frame, func| {
             vm.start_close(frame, func, thread)
         });
-        let stopped = matches!(&ran, Err(error) if error.is_limit());
+        let stopped = matches!(&ran, Err(error) if error.is_stop());
         self.end_call(ran, stopped).and_then(|ran| {
             ran.and_then(|results| {
                 let mut results = results.into_iter();

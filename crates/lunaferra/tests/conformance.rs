@@ -9,9 +9,12 @@
 //! `<name>.out` beside it, written from the specs. A script without its expected output, a twin
 //! without a script, and an output without a script each fail the runner.
 //!
-//! Each script runs twice, each time in a fresh state with hash seed 0 and the base library, under
-//! the chunk name `@` and its file name alone, as `lua` names a script it runs from the script's
-//! folder. After the script ends, the state is dropped, so the finalizers that run then print too.
+//! Each script runs twice, each time in a fresh state with hash seed 0, the libraries every state
+//! gets, the whole `os` library, and `io` under `FileAccess::ReadWrite` of an empty folder of its
+//! own, under the chunk name `@` and its file name alone, as `lua` names a script it runs from the
+//! script's folder. A script names the files it makes by names alone, which reach that folder here
+//! and the twin's own folder under `lua`, and removes them before it ends. After the script ends,
+//! the state is dropped, so the finalizers that run then print too.
 //! A warning goes into the output as `lua -W` writes one to standard error: `Lua warning: `, the
 //! warning, and a line feed. Warnings start on, a warning of `@off` or `@on` turns them off or on,
 //! and any other that starts with `@` is ignored.
@@ -22,8 +25,11 @@
 //! `LUNAFERRA_RECORD_LOGS=1` writes the stored logs again instead; read the difference before
 //! committing them.
 //!
-//! Lunaferra has no `io` library until M3.9, so no script reads standard input; `cargo xtask
-//! record` gives each twin an empty one. The pass with the JIT forced on comes with the JIT (M5).
+//! A run has no input source, so `io.stdin` is at its end at once, as `cargo xtask record` gives
+//! each twin an empty standard input. What a script writes to `io.stderr` goes nowhere here, and
+//! to the terminal under `lua`, so a script writes nothing there. The clock is the standard
+//! library's, whose zone is UTC, as `cargo xtask record` runs each twin with `TZ=UTC` (ADR-0068).
+//! The pass with the JIT forced on comes with the JIT (M5).
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -33,7 +39,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use lunaferra::{Collection, Lua, Options};
+use lunaferra::{Collection, FileAccess, Lua, Options, Os};
 
 /// A script and the files the runner compares its run with.
 #[derive(Debug, PartialEq, Eq)]
@@ -214,7 +220,11 @@ fn run(script: &Path) -> Result<Run, String> {
         output: Vec::new(),
         warnings_on: true,
     }));
-    let mut lua = Lua::new(Options::default().hash_seed(0)).map_err(|error| error.to_string())?;
+    let options = Options::default()
+        .hash_seed(0)
+        .file_access(FileAccess::ReadWrite(files_folder(script)))
+        .os(Os::All);
+    let mut lua = Lua::new(options).map_err(|error| error.to_string())?;
     lua.record_collections();
     let sink = Rc::clone(&printed);
     lua.set_output_sink(move |text| sink.borrow_mut().output.extend_from_slice(text));
@@ -342,14 +352,14 @@ fn check_all(cases: &[Case]) {
 #[test]
 fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
     let cases = conformance_cases(&tests_folder().join("conformance")).expect("every script pairs");
-    assert_eq!(cases.len(), 18);
+    assert_eq!(cases.len(), 20);
     check_all(&cases);
 }
 
 #[test]
 fn every_extension_script_prints_its_written_output() {
     let cases = extension_cases(&tests_folder().join("extensions")).expect("every script pairs");
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 12);
     check_all(&cases);
 }
 
@@ -361,6 +371,24 @@ fn scratch(name: &str) -> PathBuf {
     }
     fs::create_dir_all(&folder).expect("the folder is made");
     folder
+}
+
+/// Returns an empty folder for the files a run of `script` makes, named after the script's path
+/// under `tests/`, so that the runs of two scripts never share one.
+fn files_folder(script: &Path) -> PathBuf {
+    let relative = script.strip_prefix(tests_folder()).unwrap_or(script);
+    let name: String = relative
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    scratch(&format!("files-{name}"))
 }
 
 /// Writes an empty file at each of `paths`, inside `folder`.

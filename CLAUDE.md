@@ -90,35 +90,42 @@ resumes a coroutine as a function of `coroutine.wrap` does, and `is_yieldable` (
 the host, the first able to pause it between two instructions when the call's instruction budget
 runs out (M3.22), and `Clock`, the clock a host gives a state with `Vm::set_clock`, which native
 functions read with `NativeCall::clock`, `SystemClock`, the standard library's, and the fixed seed
-0 that `Heap::new` takes on `wasm32-unknown-unknown` (M3.16);
+0 that `Heap::new` takes on `wasm32-unknown-unknown` (M3.16), and the error sink and the input
+source, which `io.stderr` and `io.stdin` reach, `Clock::zone`, the local time `Zone`, UTC by
+default, and `Error::Exit`, which `os.exit` raises and no protected call catches (M3.9);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
-`loadfile`, which M3.9 builds, with PUC-Rio's results and argument errors, `select` and `ipairs`
-counting from 0, and no argument converted between strings and numbers (M2.13), and `set`, built
-ahead of M3.15 (M2.14), which M3.15 moved to the `set` library, and `argument_error`, public for any
-native function (M3.1), and `load`, which stops a reader at the source length (M3.2), and the string
-library: `string.byte` through `string.upper`, with positions from 0 and ranges that stop before
-their end, the pattern functions of §6.4.1, a metatable that makes them methods of every string, the
-work each counts against the instruction limit, and `gsub`, which refuses numbers (M3.3), and
-`string.format`, with each conversion of PUC-Rio's, every NaN as `nan`, and `%p` as an object ID,
-and the base function `format` (M3.4), and `string.pack`, `string.packsize`, and `string.unpack`,
-with every format option of §6.4.2, `unpack`'s positions from 0, and the sizes, alignment, and byte
-order PUC-Rio has on x86-64 Linux on every target (M3.5), and the table library: `table.concat`
-through `table.sort`, with positions that are PUC-Rio's minus 1, so that a negative one names a
-negative key, reads, writes, and lengths through metamethods, a length that must be an integer, a
-work unit for each element each function touches, and PUC-Rio's quicksort, with its random pivots
-from the state's seed (M3.6), and the `list`, `tuple`, and `set` libraries: tables that build a
-collection when called and hold Python's methods, which each type's shared metatable makes methods
-of its values, with positions from 0, a stable merge sort, errors that don't write the missing
-value, and a work unit for each element each function touches, and `string.join`, and `ipairs`,
-`pairs`, and `rawlen` of a list or a tuple (M3.15), and the `math` library, with its float
+`loadfile`, which M3.9 built with `io`, with PUC-Rio's results and argument errors, `select` and
+`ipairs` counting from 0, and no argument converted between strings and numbers (M2.13), and `set`,
+built ahead of M3.15 (M2.14), which M3.15 moved to the `set` library, and `argument_error`, public
+for any native function (M3.1), and `load`, which stops a reader at the source length (M3.2), and
+the string library: `string.byte` through `string.upper`, with positions from 0 and ranges that stop
+before their end, the pattern functions of §6.4.1, a metatable that makes them methods of every
+string, the work each counts against the instruction limit, and `gsub`, which refuses numbers
+(M3.3), and `string.format`, with each conversion of PUC-Rio's, every NaN as `nan`, and `%p` as an
+object ID, and the base function `format` (M3.4), and `string.pack`, `string.packsize`, and
+`string.unpack`, with every format option of §6.4.2, `unpack`'s positions from 0, and the sizes,
+alignment, and byte order PUC-Rio has on x86-64 Linux on every target (M3.5), and the table library:
+`table.concat` through `table.sort`, with positions that are PUC-Rio's minus 1, so that a negative
+one names a negative key, reads, writes, and lengths through metamethods, a length that must be an
+integer, a work unit for each element each function touches, and PUC-Rio's quicksort, with its
+random pivots from the state's seed (M3.6), and the `list`, `tuple`, and `set` libraries: tables
+that build a collection when called and hold Python's methods, which each type's shared metatable
+makes methods of its values, with positions from 0, a stable merge sort, errors that don't write the
+missing value, and a work unit for each element each function touches, and `string.join`, and
+`ipairs`, `pairs`, and `rawlen` of a list or a tuple (M3.15), and the `math` library, with its float
 functions from `lunaferra-math`, PUC-Rio's xoshiro256** with its first seed from the state's seed,
 and `random`'s ranges from 0 that stop before their end, and the `utf8` library, with Lua 5.5's
 `lax`, byte positions from 0, `offset`'s characters counted from 0, and a work unit for each byte
 each function touches (M3.7), and the `coroutine` library: every function of §6.2 on the VM's
 threads, with the main thread as a thread value of its own, and `wrap`'s errors raised with its
-caller's position once the coroutine is closed (M3.8);
+caller's position once the coroutine is closed (M3.8), and the `io` library under the file access
+policies of `FileAccess`, with the standard files through the host's sinks and input source, file
+handles shown by their IDs, and `dofile` and `loadfile`, and the `os` library, with its time
+functions for `Os::Time`, local time from the clock's zone, and the rest of §6.9 for `Os::All`,
+whose files follow the same policy and whose `os.exit` raises the VM's exit error (M3.9);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base,
-string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, its options,
+string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
+functions of `os`, its options,
 output and warning sinks, and collection log, chunks of source text that `exec` runs and `eval`
 converts the result of through `FromLua`, and its errors, and the conformance runner in its tests,
 which runs every conformance and extension script through it, and the numeric `for` property test
@@ -138,7 +145,10 @@ and `Yield`, which a Rust function returns to suspend the coroutine that called 
 or fails, each resume ending with a `Poll`, and that `Task::pause_on_limit` makes pause at its
 instruction budget and go on in the next resume, and closes when it is dropped (M3.22), and
 `Options::clock` and `Lua::clock`, with a `SystemClock`, made as the state is, for a state whose
-host gives no clock, except on `wasm32-unknown-unknown`, where it has none (M3.16);
+host gives no clock, except on `wasm32-unknown-unknown`, where it has none (M3.16), and
+`Options::file_access` and `Options::os`, which grant `io`, `dofile`, `loadfile`, and the rest of
+`os`, `Lua::set_error_sink` and `Lua::set_input_source`, `Error::Exit`, and the hostile tests of
+paths that leave a directory and of `os.exit` (M3.9);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -155,7 +165,8 @@ syntax errors with the source line and carets and prints its lossless tree with 
 and its `run` command, which runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
 the same way and warnings on with `-W`, with the conformance runner's binary pass in its tests
 (M2.15), and prints a runtime error with its source line, carets under the expression at fault,
-and its hint (M2.21);
+and its hint (M2.21), and gives a script every file, the whole `os` library, and the process's
+standard streams, and exits with the status of `os.exit` (M3.9);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4), the `lexer` and `parser` targets, which also run generated programs (M1.9), of
@@ -163,24 +174,24 @@ which `parser` also resolves the names of each valid input (M2.5) and compiles i
 `compiler` target, which checks the code of each input that compiles by the verifier's rules, and
 that the VM loads exactly the inputs that compile (M2.16), and the `interpreter` target, which
 runs each input with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and
-`coroutine` libraries under a memory limit and an instruction limit (M3.25, M3.3, M3.6, M3.15,
-M3.7, M3.8); and
+`coroutine` libraries, the time functions of `os`, and `io` with no file access, under a memory
+limit and an instruction limit (M3.25, M3.3, M3.6, M3.15, M3.7, M3.8, M3.9); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds 18 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`tests/conformance/` holds 20 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
 `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, `table.lua`, `math.lua`,
-`utf8.lua`, and `coroutine.lua`, and their Lua 5.5 twins with the twins' recorded `.out` files, and
-the stored collection logs of all 18 in `tests/conformance/logs/`, and `tests/extensions/` holds
-`operators.lua`, `truth.lua`, `metamethods.lua`, `collections.lua`, `object_ids.lua`,
-`positions.lua`, `format.lua`, `gc/finalizers.lua`, `gc/weak.lua`, `gc/order.lua`, and
-`gc/resurrected.lua` with their written `.out` files.
+`utf8.lua`, `coroutine.lua`, `io.lua`, and `os.lua`, and their Lua 5.5 twins with the twins'
+recorded `.out` files, and the stored collection logs of all 20 in `tests/conformance/logs/`,
+and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `collections.lua`,
+`object_ids.lua`, `positions.lua`, `format.lua`, `files.lua`, `gc/finalizers.lua`, `gc/weak.lua`,
+`gc/order.lua`, and `gc/resurrected.lua` with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.9, `io`
-and `os`, under the file access policy.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.10,
+`package` and `require`.
 
 ## Read before working
 

@@ -132,7 +132,7 @@ command with `lunaferra: cannot write the output:` and the reason, and status 2.
 
 Built in M2.15 as described here, in `crates/cli/src/run.rs` (ADR-0057: a chunk's arguments, and a
 script run as `lua` runs one). `lunaferra run [-W] <script> [args...]` runs a script as PUC-Rio's
-`lua` runs one, in a state with the base library, the only library built so far, made with the
+`lua` runs one, in a state with the base library, the only library built then, made with the
 embedding API's `Options::default()`, which sets no memory or instruction limit until M3.20 gives
 every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
 
@@ -174,6 +174,15 @@ every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
 - A script that doesn't compile, or raises an error that nothing catches, writes `lunaferra:` and
   the message to standard error, after its output, and exits with 1. `lua` adds a stack traceback,
   which `run` doesn't print.
+- Built in M3.9 (ADR-0068: `lunaferra run` grants every file and the rest of `os`, and exits
+  with the status of `os.exit`): the state gets `FileAccess::Unrestricted` and `Os::All`, so the
+  script reaches every file, command, and temporary file the process may, as under `lua`. What it
+  writes to `io.stdout` or with `io.write` goes to standard output in order with what it prints,
+  what it writes to `io.stderr` goes to standard error, and `io.stdin`, `io.read`, and `dofile` or
+  `loadfile` without a name read standard input. `os.exit(n)` ends the binary with the status n,
+  of which Unix keeps the low 8 bits. With `os.exit(n, true)` the state is dropped first, which runs
+  the finalizers still waiting, as `lua_close` runs them; without it, none runs, as C's `exit` ends
+  `lua`. Either way, `os.exit` writes what the open files' buffers hold first.
 - Built in M2.21, in `failure` in `crates/cli/src/run.rs`: after a runtime error's message come
   where it points in the script and its hint, in the text format of
   [`diagnostics.md`](diagnostics.md#the-text-format) (ADR-0029: runtime errors with their source
@@ -253,7 +262,15 @@ They start `git` from the `PATH`. `lunaferra` reads no other environment variabl
   an operand's line after the message's, in a chunk the script loaded, under a path the message
   cuts, and on a line that is 20,000 bytes long and holds an escape sequence; on a missing file, a
   folder, and a file of exactly 16 MB and one a byte longer; and with a standard output that is a
-  closed pipe. It also checks that a line shows as soon as the script prints it. `tests/cli.rs`
+  closed pipe. It also checks that a line shows as soon as the script prints it. Since M3.9, it
+  checks the status of `os.exit` with and without a code, its low 8 bits on Unix, the finalizers
+  that run only when the script asks to close the state, and a file's buffer written before the
+  binary ends; standard input read by `io.read`, `io.lines`, `dofile`, and `loadfile`, standard
+  error written by `io.stderr`, and `io.write` in order with `print`; a file outside the script's
+  folder, `os.execute` and `io.popen` with exit codes and a signal, `os.tmpname`, and
+  `io.tmpfile`; and a missing folder for temporary files and a command too long to start. The
+  binary pass runs each conformance script from a copy in a folder of its own, where the files it
+  makes go. `tests/cli.rs`
   checks the help, each usage error, and a standard output that is a closed pipe, both when the
   buffer is flushed and while the tree is written. Unit tests beside the code check the argument
   parser, the text format, the tree printer, the bounded read, and the parts of `run`: where a

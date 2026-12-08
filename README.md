@@ -26,25 +26,24 @@ by a fixed charge for each element of each list they fill, refusing a source tha
 and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
 binary. Its `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set the
-same way and warnings on with `-W`, and shows a runtime error that stops the script with its source
-line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each syntax
-error of a file with its source line and a caret under the mistake, and prints the file's lossless
-syntax tree with `--tree`. The bytecode crate
-defines the instructions that the compiler will emit and the VM will run, each packed in a 32-bit
-word, and the prototypes that hold a compiled function's code. The math crate computes sine,
-cosine, tangent, their inverses, the exponential, the logarithms in every base, and float powers
-with only the operations that IEEE 754, the floating-point standard, defines exactly, so each
-result is within one unit in the last place of the exact value and has the same bits on every
-target. The VM's crate has its heap: arenas
-that keep objects in slots they reuse, handles that detect a freed slot, a count of the references
-to each object, a loop that frees everything an object alone kept alive without recursion, and a
-count of the heap's bytes by fixed charges, the same on every target. It also has the values that
-registers will hold, and strings: immutable byte strings, with one copy kept of each string of 40
-bytes or fewer. Each state hashes its strings under a seed of its own, random unless the host gives
-one, so a script can't choose strings that collide; on the web, whose standard library has no
-source of randomness, a state given no seed takes the fixed seed 0. Its tables keep the values of
-the keys 0 to
-n − 1 in an array and the other keys in a hash part laid out as PUC-Rio Lua 5.5.1's, so that the
+same way and warnings on with `-W`, with every file and the process's standard streams, and exits
+with the status the script gives `os.exit`. It shows a runtime error that stops the script with its
+source line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each
+syntax error of a file with its source line and a caret under the mistake, and prints the file's
+lossless syntax tree with `--tree`. The bytecode crate defines the instructions that the compiler
+will emit and the VM will run, each packed in a 32-bit word, and the prototypes that hold a compiled
+function's code. The math crate computes sine, cosine, tangent, their inverses, the exponential, the
+logarithms in every base, and float powers with only the operations that IEEE 754, the
+floating-point standard, defines exactly, so each result is within one unit in the last place of the
+exact value and has the same bits on every target. The VM's crate has its heap: arenas that keep
+objects in slots they reuse, handles that detect a freed slot, a count of the references to each
+object, a loop that frees everything an object alone kept alive without recursion, and a count of
+the heap's bytes by fixed charges, the same on every target. It also has the values that registers
+will hold, and strings: immutable byte strings, with one copy kept of each string of 40 bytes or
+fewer. Each state hashes its strings under a seed of its own, random unless the host gives one, so a
+script can't choose strings that collide; on the web, whose standard library has no source of
+randomness, a state given no seed takes the fixed seed 0. Its tables keep the values of the keys 0
+to n − 1 in an array and the other keys in a hash part laid out as PUC-Rio Lua 5.5.1's, so that the
 length operator `#` gives PUC-Rio's answer for a table with holes; each probe of a hash table past
 the first counts as a unit of work, which the instruction limit will count. The VM also runs
 compiled code: calls, returns, functions that take any number of arguments and return any number
@@ -120,10 +119,19 @@ positions from 0, and `utf8.offset` counts characters from 0, so `utf8.offset(s,
 second character. The `coroutine` library gives PUC-Rio Lua 5.5.1's results and errors, with the
 main thread as a thread value of its own, and a function that `coroutine.wrap` makes closes a
 coroutine that an error ended before it raises the error with its caller's position.
+The `io` library reads and writes files only under the file access policy its host grants: none,
+reading or reading and writing inside one directory, or every file. Under a directory's policy, a
+path that leaves the directory, through `..`, an absolute path, or a symbolic link, raises an
+error. The standard files go through the host: `io.write` writes where `print` does, `io.stderr`
+to an error sink, and `io.stdin` reads from a source the host gives. The `os` library gives the
+time functions to every state, with local time from the host's clock, UTC by default, and the
+rest of `os` to a state its host grants it. `os.exit` ends no process: it stops the script with an
+error that no `pcall` catches, and the host decides what to do.
 The embedding crate, `lunaferra`, makes a state with the base, string, table, `list`, `tuple`,
-`set`, `math`, `utf8`, and `coroutine` libraries, runs chunks of source text with the arguments
-the host gives them, sends what `print` writes and each warning to closures the host sets, and
-gives the state's log of loop collections. A host holds a script's tables, functions, lists, tuples,
+`set`, `math`, `utf8`, and `coroutine` libraries and the time functions of `os`, and `io` and the
+rest of `os` when the host grants them, runs chunks of source text with the arguments the host
+gives them, sends what `print` writes and each warning to closures the host sets, and gives the
+state's log of loop collections. A host holds a script's tables, functions, lists, tuples,
 sets, and threads through handles that keep them alive, with no lifetime, and that return an error
 when used after their state is gone or with another state. Values convert between Rust and Lua
 types, a `Vec` to and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a
@@ -146,7 +154,7 @@ when it chooses. A host also sets a state's limits: the bytes it may hold, the i
 call may run, counting the work inside table and collection operations, and the longest source it
 reads. A script that passes the memory or instruction limit stops with an error that no `pcall`
 catches. The memory limit runs one loop collection first, so garbage in loops alone never stops a
-script. A host can give a state a clock, which the `os` library's time functions will read; without
+script. A host can give a state a clock, which the `os` library's time functions read; without
 one, a state reads the system's time and counts the time since it was made as its processor time,
 except on the web, where it has no clock. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
@@ -170,19 +178,19 @@ the compiler, and the interpreter. The compiler's target checks the bytecode of 
 compiles against the rules that the VM's verifier will enforce before it runs code, such as every
 register inside the function's frame and every jump inside its code. It also checks that the VM
 loads exactly the inputs that compile. The interpreter's target runs each input with the base,
-string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries under a memory
-limit and an instruction limit, so that a program that loops forever stops, and reports each input
-that makes the VM panic, crash, or hang, or gives an internal error. Two more targets test the
-fuzzer itself. The conformance runner runs each of the 18 conformance scripts, `hello.lua`,
-`lexer.lua`, `syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`,
-`metamethods.lua`, `gc.lua`, `errors.lua`, `base.lua`, `string.lua`, `patterns.lua`,
-`string_format.lua`, `pack.lua`, `table.lua`, `math.lua`, `utf8.lua`, and `coroutine.lua`, and the
-11 extension scripts through the embedding API, twice, compares what each prints with its twin's
-recorded output or its written output, and compares each conformance script's collection log with
-the one stored for it. Its binary pass runs each
-conformance script through `lunaferra run` too. The continuous integration (CI) workflow runs every
-check on each pull request, and each of its jobs must pass before a merge. The next task is M3.9
-in the [roadmap](docs/roadmap.md): `io` and `os`, under the file access policy.
+string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, the time
+functions of `os`, and `io` with no file access, under a memory limit and an instruction limit,
+so that a program that loops forever stops, and reports each input that makes the VM panic, crash,
+or hang, or gives an internal error. Two more targets test the fuzzer itself. The conformance runner
+runs each of the 20 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
+`base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, `table.lua`, `math.lua`,
+`utf8.lua`, `coroutine.lua`, `io.lua`, and `os.lua`, and the 12 extension scripts through the
+embedding API, twice, compares what each prints with its twin's recorded output or its written
+output, and compares each conformance script's collection log with the one stored for it. Its binary
+pass runs each conformance script through `lunaferra run` too. The continuous integration (CI)
+workflow runs every check on each pull request, and each of its jobs must pass before a merge. The
+next task is M3.10 in the [roadmap](docs/roadmap.md): `package` and `require`.
 
 ## What is planned
 

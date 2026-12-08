@@ -1,19 +1,21 @@
 //! The clock a state's time functions read: [`Clock`], which a host implements to give a state a
-//! wall clock and a processor clock, and [`SystemClock`], the standard library's, which a state
-//! gets where the standard library has a clock (ADR-0028: the services a browser lacks come from
-//! the host; ADR-0067: the clock is a trait, and the standard library's processor clock counts from
-//! the state's start). It is a module of its own because the clock is a service of the host, as
-//! the output sink is: on `wasm32-unknown-unknown`, where the standard library has no clock, only
-//! the host can give one.
+//! wall clock, a processor clock, and its local time zone, the [`Zone`] it gives, and
+//! [`SystemClock`], the standard library's, which a state gets where the standard library has a
+//! clock (ADR-0028: the services a browser lacks come from the host; ADR-0067: the clock is a
+//! trait, and the standard library's processor clock counts from the state's start; ADR-0068: local
+//! time comes from the clock, and is UTC by default). It is a module of its own because the clock
+//! is a service of the host, as the output sink is: on `wasm32-unknown-unknown`, where the standard
+//! library has no clock, only the host can give one.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// A clock that a host gives a state, with [`Vm::set_clock`](crate::Vm::set_clock): a wall clock,
-/// which `os.time` and `os.date` will read, and a processor clock, which `os.clock` will read, once
-/// M3.9 builds them. Native functions read it with
+/// which `os.time` and `os.date` read, a processor clock, which `os.clock` reads, and the local
+/// time zone, which `os.date` and `os.time` with a table read. Native functions read it with
 /// [`NativeCall::clock`](crate::NativeCall::clock).
 ///
 /// A state holds its clock as an `Rc<dyn Clock>`, and reads it only when a native function asks.
@@ -26,9 +28,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// use std::cell::Cell;
 /// use std::time::Duration;
 ///
-/// use lunaferra_vm::Clock;
+/// use lunaferra_vm::{Clock, Zone};
 ///
-/// /// A clock that moves only when its owner steps it, as a replay or a test needs.
+/// /// A clock that moves only when its owner steps it, as a replay or a test needs, in Mountain
+/// /// Standard Time, seven hours behind UTC.
 /// #[derive(Debug)]
 /// struct Stepped {
 ///     seconds: Cell<i64>,
@@ -42,12 +45,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 ///     fn processor_time(&self) -> Duration {
 ///         Duration::from_secs(self.seconds.get().unsigned_abs())
 ///     }
+///
+///     fn zone(&self, _time: i64) -> Zone {
+///         Zone::new(-7 * 3600, false, "MST")
+///     }
 /// }
 ///
 /// let clock = Stepped { seconds: Cell::new(0) };
 /// clock.seconds.set(5);
 /// assert_eq!(clock.time(), 1_700_000_005);
 /// assert_eq!(clock.processor_time(), Duration::from_secs(5));
+/// assert_eq!(clock.zone(clock.time()).offset, -25_200);
 /// ```
 pub trait Clock: fmt::Debug {
     /// Returns the wall clock's time: the whole seconds since the Unix epoch, 1970-01-01 00:00:00
@@ -58,6 +66,71 @@ pub trait Clock: fmt::Debug {
     /// difference between two readings has a meaning, as with C's `clock`, so the clock picks its
     /// own start.
     fn processor_time(&self) -> Duration;
+
+    /// Returns the local time zone at `time`, in seconds since the Unix epoch, as C's `localtime`
+    /// finds it: `os.date` without `!` writes the local time that it gives, and `os.time` with a
+    /// table reads its fields as that local time. A zone whose offset changes, as one with daylight
+    /// saving time does, gives the offset that holds at `time`.
+    ///
+    /// The default gives [`Zone::UTC`], since Rust's standard library has no time zones, so a
+    /// state's local time is UTC unless its host's clock gives another zone (ADR-0068).
+    fn zone(&self, time: i64) -> Zone {
+        let _ = time;
+        Zone::UTC
+    }
+}
+
+/// A time zone at one moment, which [`Clock::zone`] gives: how far its local time is from UTC,
+/// whether daylight saving time is on, and its name.
+///
+/// # Example
+///
+/// ```
+/// use lunaferra_vm::Zone;
+///
+/// let summer = Zone::new(-6 * 3600, true, "MDT");
+/// assert_eq!((summer.offset, summer.dst, &*summer.name), (-21_600, true, "MDT"));
+/// assert_eq!(Zone::default(), Zone::UTC);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Zone {
+    /// The seconds that local time is ahead of UTC, as C's `tm_gmtoff` gives them: -25,200 in a
+    /// zone seven hours behind it. `%z` writes it in hours and minutes, such as `-0700`.
+    pub offset: i32,
+    /// Whether daylight saving time is on, as C's `tm_isdst` says, which the field `isdst` of a
+    /// date table holds.
+    pub dst: bool,
+    /// The zone's name, which `%Z` writes, such as `MST`.
+    pub name: Cow<'static, str>,
+}
+
+impl Zone {
+    /// Coordinated Universal Time: no offset, no daylight saving time, and the name `UTC`, as
+    /// glibc names it under `TZ=UTC`.
+    pub const UTC: Self = Self {
+        offset: 0,
+        dst: false,
+        name: Cow::Borrowed("UTC"),
+    };
+
+    /// Returns a zone `offset` seconds ahead of UTC, in daylight saving time when `dst` is true,
+    /// named `name`.
+    #[must_use]
+    pub fn new(offset: i32, dst: bool, name: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            offset,
+            dst,
+            name: name.into(),
+        }
+    }
+}
+
+impl Default for Zone {
+    /// Returns [`Zone::UTC`].
+    fn default() -> Self {
+        Self::UTC
+    }
 }
 
 /// The standard library's clock: the system's wall clock, from `SystemTime`, and, as its processor
@@ -69,6 +142,9 @@ pub trait Clock: fmt::Debug {
 /// Its processor clock counts wall time, so it runs on while a script waits on the host or other
 /// threads run, where PUC-Rio Lua 5.5.1's `os.clock`, which reads C's `clock`, counts only the
 /// processor time the whole process uses.
+///
+/// Its local time zone is UTC, [`Clock::zone`]'s default, since the standard library has no time
+/// zones (ADR-0068).
 ///
 /// Not on `wasm32-unknown-unknown`, whose standard library has no clock.
 ///

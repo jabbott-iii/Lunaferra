@@ -10,13 +10,24 @@
 //! the host, stops at the memory limit. Inside a coroutine, which `coroutine.resume` or a function
 //! of `coroutine.wrap` runs, each limit stops a script one unit past it too, and its error passes
 //! the resume to the host.
+//!
+//! Under a directory's file access policy, every path that leaves the directory is refused with
+//! its exact error, in each function that names a file: `..`, absolute paths, symbolic links that
+//! lead out or point nowhere, and a zero byte, which ends a path as it ends a C string; an empty
+//! path meets the system's error. A read-only policy refuses every write, no file access refuses
+//! every file but keeps the standard streams, and what reaches outside any directory, a command or
+//! a temporary file, needs an unrestricted policy (ADR-0068). `os.exit` stops a script with its
+//! status inside every protected call, coroutine, metamethod, and finalizer, with no message
+//! handler or `__close` run, and leaves the state ready for another call.
 
 use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use lunaferra::{
-    Collectable, Error, Function, Gc, Limit, Limits, Lua, Options, Table, Thread, UserData,
-    UserDataMethods, Value,
+    Collectable, Error, FileAccess, Function, Gc, Limit, Limits, Lua, Options, Os, Table, Thread,
+    UserData, UserDataMethods, Value,
 };
 use lunaferra_vm::{Arenas, Heap};
 
@@ -719,4 +730,518 @@ fn the_limits_a_state_is_made_with_hold_from_its_first_call() {
             .eval(),
         Ok(2000)
     );
+}
+
+/// Returns a new state with [`SEED`], the file access policy `files`, and every function of `os`,
+/// whose output sink fills the list it returns too.
+fn granted(files: FileAccess) -> (Lua, Rc<RefCell<Vec<u8>>>) {
+    let options = Options::default()
+        .hash_seed(SEED)
+        .file_access(files)
+        .os(Os::All);
+    let mut lua = Lua::new(options).expect("a state");
+    let output = printed(&mut lua);
+    (lua, output)
+}
+
+/// Returns `text` as a Lua string literal, quoted, with its quotes and backslashes escaped.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Runs `expression` in `lua` inside a `pcall`, in a chunk named `escape`, and returns what
+/// `print` writes of the results, which `output` holds.
+fn attempt(lua: &mut Lua, output: &Rc<RefCell<Vec<u8>>>, expression: &str) -> String {
+    output.borrow_mut().clear();
+    lua.load(&format!("print(pcall(function() return {expression} end))"))
+        .name("=escape")
+        .exec()
+        .expect("the attempt runs");
+    String::from_utf8(output.borrow().clone()).expect("the output is UTF-8")
+}
+
+/// Makes an empty folder for the test `name`, in the folder Cargo keeps for tests' files, with
+/// `secret.txt` and a directory `allowed` in it, which holds `inside.txt` and `sub/deeper.txt`,
+/// and on Unix the symbolic links `link_in` to `inside.txt`, `link_out` to `../secret.txt`,
+/// `dir_out` to `..`, and `dangling` to `../nowhere.txt`. Returns the folder and the directory.
+fn escape_folders(name: &str) -> (PathBuf, PathBuf) {
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if folder.exists() {
+        fs::remove_dir_all(&folder).expect("the old folder is removed");
+    }
+    let allowed = folder.join("allowed");
+    fs::create_dir_all(allowed.join("sub")).expect("the folders are made");
+    fs::write(folder.join("secret.txt"), "secret").expect("the secret is written");
+    fs::write(allowed.join("inside.txt"), "inside").expect("the file is written");
+    fs::write(allowed.join("sub/deeper.txt"), "deeper").expect("the file is written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("inside.txt", allowed.join("link_in")).expect("a link");
+        symlink("../secret.txt", allowed.join("link_out")).expect("a link");
+        symlink("..", allowed.join("dir_out")).expect("a link");
+        symlink("../nowhere.txt", allowed.join("dangling")).expect("a link");
+    }
+    (folder, allowed)
+}
+
+/// Returns the names in `folder`, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .expect("the folder is read")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Checks that each of `attempts`, an expression and what `print` writes of `pcall`'s results for
+/// it, prints exactly that in `lua`.
+#[track_caller]
+fn check_attempts(lua: &mut Lua, output: &Rc<RefCell<Vec<u8>>>, attempts: &[(String, String)]) {
+    for (expression, expected) in attempts {
+        assert_eq!(
+            attempt(lua, output, expression),
+            format!("{expected}\n"),
+            "{expression}"
+        );
+    }
+}
+
+/// Pairs each of `expressions`, which call a function with no arguments, with the error `problem`
+/// at line 1 of the chunk `escape`.
+fn refused(problem: &str, expressions: &[&str]) -> Vec<(String, String)> {
+    expressions
+        .iter()
+        .map(|&expression| (expression.to_owned(), format!("false\tescape:1: {problem}")))
+        .collect()
+}
+
+/// Pairs each of `expressions` with the argument error that `function` raises for argument `n`
+/// with `problem`, at line 1 of the chunk `escape`.
+fn refused_by(
+    function: &str,
+    n: usize,
+    problem: &str,
+    expressions: &[&str],
+) -> Vec<(String, String)> {
+    expressions
+        .iter()
+        .map(|&expression| {
+            (
+                expression.to_owned(),
+                format!("false\tescape:1: bad argument #{n} to '{function}' ({problem})"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_directory_policy_refuses_every_path_that_leaves_its_directory() {
+    let (folder, allowed) = escape_folders("escape-read-write");
+    let (mut lua, output) = granted(FileAccess::ReadWrite(allowed.clone()));
+    let secret = quoted(&folder.join("secret.txt").to_string_lossy());
+    let outside = "path outside the allowed directory";
+    let mut attempts = refused_by(
+        "open",
+        1,
+        outside,
+        &[
+            "io.open('../secret.txt')",
+            "io.open('../secret.txt', 'w')",
+            "io.open('../secret.txt', 'a+')",
+            "io.open('..')",
+            "io.open('sub/../../secret.txt')",
+            "io.open('sub/../../allowed/../secret.txt')",
+            "io.open('../nowhere.txt', 'w')",
+            "io.open('/')",
+            "io.open('/etc/passwd')",
+            &format!("io.open({secret})"),
+            &format!("io.open({secret}, 'w')"),
+            "io.open('../secret.txt\\0inside.txt')",
+        ],
+    );
+    attempts.extend(refused_by(
+        "lines",
+        1,
+        outside,
+        &["io.lines('../secret.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "input",
+        1,
+        outside,
+        &["io.input('../secret.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "output",
+        1,
+        outside,
+        &["io.output('../secret.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "loadfile",
+        1,
+        outside,
+        &["loadfile('../secret.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "dofile",
+        1,
+        outside,
+        &["dofile('../secret.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "remove",
+        1,
+        outside,
+        &["os.remove('../secret.txt')", "os.remove('..')"],
+    ));
+    attempts.extend(refused_by(
+        "rename",
+        1,
+        outside,
+        &["os.rename('../secret.txt', 'stolen.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "rename",
+        2,
+        outside,
+        &["os.rename('inside.txt', '../moved.txt')"],
+    ));
+    let restricted = "no unrestricted file access";
+    attempts.extend(refused_by("popen", 1, restricted, &["io.popen('true')"]));
+    attempts.extend(refused(restricted, &["io.tmpfile()", "os.tmpname()"]));
+    attempts.extend(refused_by(
+        "execute",
+        1,
+        restricted,
+        &["os.execute('true')"],
+    ));
+    // What stays inside the directory works, and an empty path meets the system's error.
+    let inside = quoted(&allowed.join("inside.txt").to_string_lossy());
+    for (expression, expected) in [
+        ("io.open('inside.txt'):read('a')", "true\tinside"),
+        ("io.open('sub/../inside.txt'):read('a')", "true\tinside"),
+        ("io.open('./sub/deeper.txt'):read('a')", "true\tdeeper"),
+        (&format!("io.open({inside}):read('a')"), "true\tinside"),
+        (
+            "io.open('inside.txt\\0../../secret.txt'):read('a')",
+            "true\tinside",
+        ),
+        ("io.open('')", "true\tnil\t: No such file or directory\t2"),
+        (
+            "io.open('', 'w')",
+            "true\tnil\t: No such file or directory\t2",
+        ),
+        (
+            "io.open('sub/new/file.txt', 'w')",
+            "true\tnil\tsub/new/file.txt: No such file or directory\t2",
+        ),
+        ("os.execute()", "true\tfalse"),
+    ] {
+        attempts.push((expression.to_owned(), expected.to_owned()));
+    }
+    check_attempts(&mut lua, &output, &attempts);
+    assert_eq!(
+        fs::read_to_string(folder.join("secret.txt")).expect("the secret"),
+        "secret"
+    );
+    assert_eq!(names_in(&folder), ["allowed", "secret.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_policy_follows_symbolic_links_and_refuses_those_that_leave_it() {
+    let (folder, allowed) = escape_folders("escape-links");
+    let (mut lua, output) = granted(FileAccess::ReadWrite(allowed));
+    let outside = "path outside the allowed directory";
+    let mut attempts = refused_by(
+        "open",
+        1,
+        outside,
+        &[
+            "io.open('link_out')",
+            "io.open('link_out', 'w')",
+            "io.open('dir_out/secret.txt')",
+            "io.open('dir_out/allowed/../secret.txt')",
+            "io.open('dir_out/new.txt', 'w')",
+            "io.open('dangling')",
+            "io.open('dangling', 'w')",
+        ],
+    );
+    attempts.extend(refused_by("remove", 1, outside, &["os.remove('link_out')"]));
+    attempts.extend(refused_by(
+        "rename",
+        2,
+        outside,
+        &["os.rename('inside.txt', 'dir_out/moved.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "loadfile",
+        1,
+        outside,
+        &["loadfile('link_out')"],
+    ));
+    attempts.push((
+        "io.open('link_in'):read('a')".to_owned(),
+        "true\tinside".to_owned(),
+    ));
+    attempts.push((
+        "io.open('dir_out/allowed/inside.txt'):read('a')".to_owned(),
+        "true\tinside".to_owned(),
+    ));
+    check_attempts(&mut lua, &output, &attempts);
+    assert_eq!(
+        fs::read_to_string(folder.join("secret.txt")).expect("the secret"),
+        "secret"
+    );
+    assert_eq!(names_in(&folder), ["allowed", "secret.txt"]);
+}
+
+#[test]
+fn a_read_only_policy_refuses_every_write() {
+    let (folder, allowed) = escape_folders("escape-read-only");
+    let (mut lua, output) = granted(FileAccess::ReadOnly(allowed.clone()));
+    let read_only = "path is read-only";
+    let mut attempts = refused_by(
+        "open",
+        1,
+        read_only,
+        &[
+            "io.open('inside.txt', 'w')",
+            "io.open('inside.txt', 'a')",
+            "io.open('inside.txt', 'r+')",
+            "io.open('inside.txt', 'w+b')",
+            "io.open('inside.txt', 'a+')",
+            "io.open('new.txt', 'w')",
+            "io.open('../secret.txt', 'w')",
+        ],
+    );
+    attempts.extend(refused_by(
+        "output",
+        1,
+        read_only,
+        &["io.output('new.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "remove",
+        1,
+        read_only,
+        &["os.remove('inside.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "rename",
+        1,
+        read_only,
+        &["os.rename('inside.txt', 'moved.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "open",
+        1,
+        "path outside the allowed directory",
+        &["io.open('../secret.txt')"],
+    ));
+    attempts.extend(refused("no unrestricted file access", &["os.tmpname()"]));
+    for (expression, expected) in [
+        ("io.open('inside.txt'):read('a')", "true\tinside"),
+        ("io.lines('sub/deeper.txt')()", "true\tdeeper"),
+        (
+            "loadfile('inside.txt')",
+            "true\tnil\tinside.txt:1: syntax error near <eof>",
+        ),
+    ] {
+        attempts.push((expression.to_owned(), expected.to_owned()));
+    }
+    check_attempts(&mut lua, &output, &attempts);
+    assert_eq!(
+        fs::read_to_string(allowed.join("inside.txt")).expect("the file"),
+        "inside"
+    );
+    assert_eq!(
+        names_in(&allowed),
+        names_in(&escape_folders("escape-read-only-fresh").1)
+    );
+    assert_eq!(names_in(&folder), ["allowed", "secret.txt"]);
+}
+
+#[test]
+fn no_file_access_refuses_every_file_but_keeps_the_standard_streams() {
+    let (_, allowed) = escape_folders("escape-no-files");
+    let (mut lua, output) = granted(FileAccess::NoFiles);
+    let none = "no file access";
+    let mut attempts = refused_by(
+        "open",
+        1,
+        none,
+        &[
+            "io.open('inside.txt')",
+            "io.open('new.txt', 'w')",
+            "io.open('')",
+        ],
+    );
+    for (function, expression) in [
+        ("lines", "io.lines('inside.txt')"),
+        ("input", "io.input('inside.txt')"),
+        ("output", "io.output('inside.txt')"),
+        ("loadfile", "loadfile('inside.txt')"),
+        ("dofile", "dofile('inside.txt')"),
+        ("remove", "os.remove('inside.txt')"),
+        ("rename", "os.rename('inside.txt', 'moved.txt')"),
+        ("popen", "io.popen('true')"),
+        ("execute", "os.execute('true')"),
+    ] {
+        attempts.extend(refused_by(function, 1, none, &[expression]));
+    }
+    attempts.extend(refused(none, &["io.tmpfile()", "os.tmpname()"]));
+    attempts.push(("os.execute()".to_owned(), "true\tfalse".to_owned()));
+    attempts.push((
+        "io.write('streamed ') == io.stdout".to_owned(),
+        "streamed true\ttrue".to_owned(),
+    ));
+    attempts.push(("io.read('a')".to_owned(), "true\t".to_owned()));
+    check_attempts(&mut lua, &output, &attempts);
+    assert_eq!(
+        fs::read_to_string(allowed.join("inside.txt")).expect("the file"),
+        "inside"
+    );
+}
+
+/// Runs `source` in a state with every function of `os`, and returns how it ended, what it
+/// printed, and whether the state then runs another chunk.
+fn exited(source: &str) -> (Result<(), Error>, String, bool) {
+    let (mut lua, output) = granted(FileAccess::NoFiles);
+    let ended = lua.load(source).exec();
+    let printed = String::from_utf8(output.borrow().clone()).expect("the output is UTF-8");
+    let again = lua.load("return 1 + 1").eval::<i64>() == Ok(2);
+    (ended, printed, again)
+}
+
+#[test]
+fn os_exit_stops_the_script_with_its_status_and_whether_to_close_the_state() {
+    for (source, status, close) in [
+        ("os.exit()", 0, false),
+        ("os.exit(3)", 3, false),
+        ("os.exit(true)", 0, false),
+        ("os.exit(false)", 1, false),
+        ("os.exit(-1)", -1, false),
+        ("os.exit(256 + 7)", 263, false),
+        ("os.exit((1 << 32) + 5)", 5, false),
+        ("os.exit(nil, true)", 0, true),
+        ("os.exit(4, 'yes')", 4, true),
+        ("os.exit(4, 0)", 4, false),
+    ] {
+        let source = format!("print('before') {source} print('after')");
+        assert_eq!(
+            exited(&source),
+            (
+                Err(Error::Exit { status, close }),
+                "before\n".to_owned(),
+                true
+            ),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        Error::Exit {
+            status: 3,
+            close: false
+        }
+        .to_string(),
+        "the script exited with status 3"
+    );
+}
+
+#[test]
+fn os_exit_passes_a_rust_function_that_returns_its_error() {
+    let (mut lua, output) = granted(FileAccess::NoFiles);
+    let call = lua
+        .create_function(|cx, f: Function| f.call::<_, _, ()>(cx, ()))
+        .expect("a function");
+    let globals = lua.globals().expect("the globals");
+    globals
+        .raw_set(&mut lua, "call", Value::Function(call))
+        .expect("a store");
+    assert_eq!(
+        lua.load("print(pcall(call, function() os.exit(16, true) end)) print('after')")
+            .exec(),
+        Err(Error::Exit {
+            status: 16,
+            close: true
+        })
+    );
+    assert_eq!(*output.borrow(), b"");
+    assert_eq!(lua.load("return 1 + 1").eval::<i64>(), Ok(2));
+}
+
+#[test]
+fn os_exit_passes_every_protected_call_coroutine_metamethod_and_finalizer() {
+    for (source, status, close) in [
+        ("print(pcall(os.exit, 4))", 4, false),
+        ("print(pcall(function() os.exit(5, true) end))", 5, true),
+        (
+            "print(xpcall(os.exit, function(m) print('handler', m) end, 6))",
+            6,
+            false,
+        ),
+        (
+            "do local c <close> = setmetatable({}, {__close = function() print('closed') end}) os.exit(7) end",
+            7,
+            false,
+        ),
+        (
+            "print(coroutine.resume(coroutine.create(function() os.exit(8) end)))",
+            8,
+            false,
+        ),
+        (
+            "print(coroutine.wrap(function() os.exit(9, true) end)())",
+            9,
+            true,
+        ),
+        (
+            "print(pcall(coroutine.wrap(function() coroutine.yield() end))) print(coroutine.resume(coroutine.create(function() pcall(os.exit, 10) end)))",
+            10,
+            false,
+        ),
+        (
+            "print(setmetatable({}, {__index = function() os.exit(11) end}).x)",
+            11,
+            false,
+        ),
+        (
+            "print(tostring(setmetatable({}, {__tostring = function() os.exit(12) end})))",
+            12,
+            false,
+        ),
+        (
+            "setmetatable({}, {__gc = function() os.exit(13) end}) collectgarbage()",
+            13,
+            false,
+        ),
+        ("print(pcall(load('os.exit(14)')))", 14, false),
+        (
+            "print(pcall(string.gsub, 'a', 'a', function() os.exit(15) end))",
+            15,
+            false,
+        ),
+    ] {
+        let source = format!("{source} print('after')");
+        let printed = if source.starts_with("print(pcall(coroutine.wrap") {
+            "true\n".to_owned()
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            exited(&source),
+            (Err(Error::Exit { status, close }), printed, true),
+            "{source}"
+        );
+    }
 }

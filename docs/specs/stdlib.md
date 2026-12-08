@@ -15,7 +15,8 @@ ADR-0067), and object IDs where PUC-Rio prints addresses
 can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 to
 M3.5 the string library apart from `dump` and `join`, M3.6 the table library, M3.7 the `math` and
 `utf8` libraries, M3.8 the `coroutine` library, and M3.15 the `list`, `tuple`, and `set` libraries
-and `string.join`, and the rest lands in M3.
+and `string.join`, M3.9 the `io` and `os` libraries, `dofile`, and `loadfile`, and the rest lands
+in M3.
 
 ## Why port behavior and never code
 
@@ -114,14 +115,14 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 | `utf8` | Every function, with Lua 5.5's `lax` argument, tested by Python's truth, and the end position from `utf8.offset` |
 | `table` | `create`, `concat`, `insert`, `move`, `pack`, `remove`, `sort`, and `unpack`; `sort` uses PUC-Rio's algorithm, so equal elements end up in the same order and `invalid order function for sorting` is raised in the same cases |
 | `math` | Every function IEEE 754 doesn't define exactly comes from `lunaferra-math`, with the same bits on every target (ADR-0027: six platforms, the same results everywhere); `math.random` uses xoshiro256**, seeded as PUC-Rio seeds it, so `math.randomseed(42)` gives the same sequence; the generator's first seed, and the seed that `math.randomseed()` takes without an argument, come from `Heap::make_seed`, a keyed hash of the state's seed (ADR-0064: seeds from the state's seed, `utf8.offset` from 0, and a work unit for each byte) |
-| `io` | File handles as userdata with `__close` and `__gc`, shown by their IDs; opened only under the file access policy |
+| `io` | File handles as userdata with `__close` and `__gc`, shown by their IDs; opened only under the file access policy; the standard files go through the host's sinks and input source (ADR-0068) |
 | `os` | Time functions always, read through `NativeCall::clock` from the state's clock: the host's, or else the standard library's, whose processor clock for `os.clock` counts the wall time since the state was made, not the processor time its process used, and none on the web without the host's ([`lunaferra.md`](lunaferra.md#the-api); ADR-0067: the host's clock as a `Clock` trait); the rest only when granted; `os.exit` returns an exit error to the host |
 | `debug` | Every function in §6.10, working on Lunaferra's frames, locals, and upvalues; `upvalueid` returns an integer ID |
 | `list`, `tuple`, and `set` | The methods of [Lists, tuples, and sets](#lists-tuples-and-sets) |
 
 Built in M2.13 as `lunaferra_stdlib::open_base`, which puts the base library in a state, with every
-base function but `dofile` and `loadfile`, which M3.9 builds under the file access policy
-(ADR-0054); M3.4 built `format`, as [Formatted strings](#formatted-strings) says. M2.14 built `set`
+base function but `dofile` and `loadfile`, which M3.9 built into `open_io`, under the file access
+policy, as the paragraph on `io` and `os` below says (ADR-0054); M3.4 built `format`, as [Formatted strings](#formatted-strings) says. M2.14 built `set`
 in it ahead of M3.15 (ADR-0055: `set` built for the scripts that need it), and M3.15 moved it to
 the `set` library, as [Lists, tuples, and sets](#lists-tuples-and-sets) says (ADR-0063: callable
 collection libraries). The code settled what the design left open:
@@ -346,6 +347,98 @@ registry's `_LOADED`, as PUC-Rio's `luaopen_coroutine` does. Each function is a 
   them already counted, as `select` and `pcall` pass theirs. A coroutine's instructions count
   against the limits of the host's call that resumed it, as the main thread's do
   ([`sandbox.md`](sandbox.md#limits)).
+
+Built in M3.9 as `lunaferra_stdlib::open_io` and `open_os` (ADR-0068: interim options that grant
+`io` and the rest of `os`, the standard streams through the host, local time from the clock, and
+`os.exit` as an error). `open_io` takes a file access policy, a `FileAccess`, and puts the `io`
+library in a state: `close`, `flush`, `input`, `lines`, `open`, `output`, `popen`, `read`,
+`tmpfile`, `type`, and `write`, and the files `stdin`, `stdout`, and `stderr`, in the table `io`,
+which it sets in the table of globals and in the registry's `_LOADED`, as PUC-Rio's `luaopen_io`
+does. A file handle is a userdata whose metatable, `FILE*` in the registry, gives the methods
+`read`, `write`, `lines`, `flush`, `seek`, `close`, and `setvbuf`, and `__gc`, `__close`, and
+`__tostring`. `open_io` also sets the base functions `dofile` and `loadfile`, under the same
+policy. `open_os` takes an `Os`, `Os::Time` for `clock`, `date`, `difftime`, and `time` or
+`Os::All` for every function of §6.9, and the policy that `remove`, `rename`, `tmpname`, and
+`execute` follow. Each function is a port of PUC-Rio Lua 5.5.1's `liolib.c`, `loslib.c`, or
+`luaL_loadfilex`, and returns what PUC-Rio's returns, on x86-64 Linux with glibc, apart from the
+differences below. The code settled what the design left open:
+
+- Every path goes through the policy before it reaches the system, as
+  [`sandbox.md`](sandbox.md#file-access) says: a refusal raises argument 1's error, or argument
+  2's for the new name of `os.rename`, with `no file access`, `path outside the allowed directory`,
+  or `path is read-only`. `io.popen`, `io.tmpfile`, `os.tmpname`, and `os.execute` with a command
+  reach outside any directory, so under any other policy than `Unrestricted` they raise
+  `no unrestricted file access`, or `no file access` under `NoFiles`, and `os.execute()` gives
+  `false`, as it would on a system without a shell. A path ends at its first zero byte, as C reads
+  it.
+- `io.stdout` and `io.write` write to the host's output sink, which `print` writes to, so what a
+  script writes reaches the host in order; `io.stderr` writes to the error sink, and `io.stdin`
+  reads from the input source ([`lunaferra.md`](lunaferra.md#the-api)). Each is a file that can't
+  be closed, `cannot close standard file`, nor moved in, `Illegal seek`. Without a sink, what is
+  written is dropped, and without an input source, a read finds the end of the file.
+- The system's errors are what PUC-Rio's `luaL_fileresult` returns: `nil`, the message, after the
+  file's name and `: ` where PUC-Rio names it, and the error's number. On Unix, the number and
+  message are the system's; on other targets, they are those glibc gives the error's kind, so that a
+  twin recorded on Linux reads the same.
+- A file or a pipe is buffered as C buffers one: fully, in a 4,096-byte buffer, unless `setvbuf`
+  changes it. What goes to the host's sinks goes at once. A read after a write writes the buffer
+  first, and a write after a read lands where the read stopped, where C needs a `seek` or a
+  `flush` between them. The buffers of a file, one for reading ahead and one for writing, are
+  memory outside the state's count. `__gc` closes a file the script dropped, and `os.exit` writes
+  every open file's buffer first, as C's `exit` flushes every stream.
+- `read` and `lines` read each format as PUC-Rio's `g_read` does: `n` by `read_number`'s rules, at
+  most 200 bytes of a numeral; `l`, `L`, and `a`, with or without a `*`; and a count, where 0 tests
+  for the end. A count is an integer, never a float (ADR-0024). A negative count raises
+  `resulting string too large`, as PUC-Rio's buffer does for its size, and a count past what is
+  left reads what is left: PUC-Rio makes room for the whole count first and raises
+  `not enough memory` when it can't, an intended difference, so a script can't make a state reserve
+  memory it never fills. `lines` takes at most 250 formats, and raises
+  `too many arguments` for argument 252, as PUC-Rio does.
+- `write` writes a number as `tostring` writes it, as PUC-Rio's does (ADR-0068). `io.input` and
+  `io.output` take a file or a name, and a number is neither (ADR-0024).
+- `tostring` of an open file gives its object ID, `file (#42)`, and of a closed one
+  `file (closed)` ([Object IDs in output](#object-ids-in-output)).
+- `io.popen` and `os.execute` run their command with `/bin/sh -c`, or `cmd /C` on Windows, and
+  the command reads and writes the process's own streams, not the host's sinks. PUC-Rio's
+  `io.popen` writes every file's buffer first, with `fflush(NULL)`, and Lunaferra's doesn't. A
+  command that can't start, such as one longer than the system takes, gives `nil`, the system's
+  message, and its number, where glibc's `system` gives `nil`, `exit`, and 127.
+- `io.tmpfile` and `os.tmpname` make a file named `lua_` and six letters and digits, as `mkstemp`
+  names one, in the system's directory for temporary files, drawn from `Heap::make_seed`.
+  `io.tmpfile` removes its name at once, and `os.tmpname` raises
+  `unable to generate a unique filename` after 100 names that files already have.
+- `loadfile` and `dofile` read a chunk as `luaL_loadfilex` does: past a byte order mark and a first
+  line that starts with `#`, which keeps the lines' numbers, at most the state's source length,
+  and named after the file, or `stdin` from the input source without a name. `loadfile` returns
+  `nil` and `cannot open` or `cannot read` and the name and message, or the chunk's syntax error,
+  and `dofile` raises them. `dofile` runs the chunk with a plain call, so a yield inside it raises
+  `attempt to yield across a C-call boundary`, an intended difference (ADR-0068).
+- `os.date` writes each conversion of C99's `strftime`, and its `E` and `O` forms, as glibc writes
+  them in the C locale, years before 1 and past 9999 included, and a year past 2,147,483,647, which
+  glibc computes in an `int`, wrapped as glibc wraps it. Local time is the zone of the state's
+  clock, `Clock::zone`, which is UTC unless the host's clock gives another zone, an intended
+  difference from PUC-Rio's system zone; `!` gives UTC, which `%Z` names `GMT`. A time whose year
+  less 1900 doesn't fit in a C `int` raises
+  `date result cannot be represented in this installation`.
+- `os.time` with a table reads `year`, `month`, `day`, `hour`, `min`, `sec`, and `isdst` in that
+  order, through `__index`, and normalizes the date as glibc's `mktime` does, moving it by an hour
+  when `isdst` asks for daylight saving time that the zone doesn't have then. It writes the
+  fields back through `__newindex`, and raises
+  `time result cannot be represented in this installation` for the time -1, as PUC-Rio does. A
+  date it can't represent raises the same error without writing the fields back, where PUC-Rio
+  writes what `mktime` left. A field takes integers only (ADR-0068), and `isdst` is tested by
+  Python's truth (ADR-0025).
+- `os.setlocale` knows only the locale `C`: it gives `C` for no locale, `C`, `POSIX`, and the empty
+  string, which names the native locale in PUC-Rio, and `nil` for any other (ADR-0068).
+- `os.exit` raises the VM's `Error::Exit` with its status, 0 for `true`, 1 for `false`, or the low
+  32 bits of an integer, and whether to close the state, by its second argument's truth. No
+  protected call catches it, as [`sandbox.md`](sandbox.md#exiting) says.
+- Without a clock, `os.time` and `os.clock` are absent, and `os.date` needs its time; if a host
+  removes the clock later, they raise `no clock` ([`lunaferra.md`](lunaferra.md#the-api)).
+- Each function counts a work unit for each byte it reads, skips, or writes, and makes room under
+  the memory limit for a result before it grows, as ADR-0060 (every string function counts the work
+  it does) has the string functions do. A read that waits on a pipe or on the host's input source
+  isn't counted while it waits, so the instruction limit can't stop it (ADR-0068).
 
 ## Lists, tuples, and sets
 
@@ -695,7 +788,21 @@ The `#` keeps an ID from reading as a number or as an address.
   closes coroutines with pending `<close>` variables, and prints each error; and
   `crates/stdlib/tests/coroutine.rs`, which checks memory errors through `wrap`, `resume`, and
   `close`, the functions called by the host, and the main thread's one object under the memory
-  limit.
+  limit. Built in M3.9 for the `io` and `os` libraries as `tests/conformance/io.lua`, which opens
+  files in each mode, writes them, reads them by every format, seeks, closes them, reads lines
+  with formats, sets the default files, loads chunks past a byte order mark and a first line that
+  starts with `#`, and prints the system's errors and each argument error, and
+  `tests/conformance/os.lua`, which writes dates by every conversion before, near, and after 1970
+  and at the ends of what a date holds, normalizes date tables through `__index` and
+  `__newindex`, and prints each error; `tests/extensions/files.lua`, which prints where `io` and
+  `os` differ on purpose, against output written from this spec and the sandbox spec: file
+  handles' IDs, a count past what is left, date fields that take only integers, `isdst` tested by
+  Python's truth, `setlocale`'s C, and the paths and commands a directory's policy refuses;
+  `crates/stdlib/tests/io.rs`, which checks the room a read's formats need on the stack, a write
+  after a read, and what `os.exit` writes before it stops a script, with and without `io`; and
+  `crates/stdlib/tests/os.rs`, which checks the local time of a clock whose zone has daylight
+  saving time, a clock the host takes away or that gives the time -1, and `os.remove` on an empty
+  folder and a full one.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
@@ -715,7 +822,11 @@ The `#` keeps an ID from reading as a number or as an address.
   `crates/stdlib/tests/utf8.rs` the units each `utf8` function counts, a long run of continuation
   bytes among them, by bisection. Since M3.8, `crates/stdlib/tests/coroutine.rs` checks that the
   `coroutine` functions count no units of their own, and `hostile_sandbox.rs` that a limit stops a
-  coroutine that a script resumes.
+  coroutine that a script resumes. Since M3.9, `crates/stdlib/tests/io.rs` checks that each read
+  counts a unit for each byte it reads and stops at the instruction limit, that a read makes room
+  for what it reads before it reads, and that `dofile` and `loadfile` stop at the memory limit
+  both in reading a chunk and in compiling it, and `crates/stdlib/tests/os.rs` checks the unit
+  `os.date` counts for each byte it writes and the room it makes for them.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal
@@ -734,7 +845,10 @@ The `#` keeps an ID from reading as a number or as an address.
   `no_table_function_converts_a_number_or_a_numeric_string` in `crates/stdlib/tests/table.rs` for
   the table library, and `no_math_function_converts_a_numeric_string` in
   `crates/stdlib/tests/math.rs` and `no_utf8_function_converts_a_number_or_a_numeric_string` in
-  `crates/stdlib/tests/utf8.rs` for the `math` and `utf8` libraries.
+  `crates/stdlib/tests/utf8.rs` for the `math` and `utf8` libraries. Since M3.9,
+  `tests/extensions/files.lua` passes a number to each `io` and `os` function that takes a name, a
+  mode, a format, a command, a locale, or an option, and a numeral or a float to each that takes
+  an integer, `os.time`'s fields among them.
 - Invariant 7: `tests/extensions/format.lua` formats numbers and strings with each part of the
   mini-language, against output written from Python's documentation of it. Built in M3.4: Python
   3.12 printed the same lines for the script's first part, its f-strings down to NaN, on

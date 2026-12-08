@@ -24,8 +24,8 @@
 //! standard output. The diagnostics, a usage error with the help text after it, and every other
 //! error go to standard error, after the command's output; a script's warnings go there as it
 //! warns. The binary exits with a [`Status`]: 0 for success, 1 when a diagnostic is an error or a
-//! script raised one, and 2 for a usage error, a file that couldn't be read, or output that
-//! couldn't be written.
+//! script raised one, 2 for a usage error, a file that couldn't be read, or output that couldn't
+//! be written, and the status a script gave `os.exit`.
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
@@ -39,17 +39,18 @@ mod tree;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Write};
-use std::process::ExitCode;
+use std::process;
 
 use crate::args::{Command, USAGE};
 
-fn main() -> ExitCode {
+fn main() {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
     let args: Vec<OsString> = args.collect();
     let mut out = BufWriter::new(io::stdout().lock());
     let status = run(&program, &args, &mut out, &mut io::stderr().lock());
-    ExitCode::from(status.code())
+    // `run` has flushed `out`, and `exit` flushes standard output's own buffer.
+    process::exit(status.code());
 }
 
 /// The status the binary exits with, as the [command-line spec's table] gives them.
@@ -63,15 +64,19 @@ enum Status {
     Failure,
     /// 2: a usage error, a file that couldn't be read, or output that couldn't be written.
     Trouble,
+    /// The status a script gave `os.exit`, which the system cuts to its low 8 bits on Unix, as it
+    /// cuts C's `exit`'s.
+    Exit(i32),
 }
 
 impl Status {
     /// Returns the number the binary exits with.
-    fn code(self) -> u8 {
+    const fn code(self) -> i32 {
         match self {
             Self::Success => 0,
             Self::Failure => 1,
             Self::Trouble => 2,
+            Self::Exit(status) => status,
         }
     }
 }

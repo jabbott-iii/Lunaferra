@@ -23,6 +23,7 @@ mod thread;
 
 use std::convert::identity;
 use std::fmt;
+use std::io::{self, Read};
 use std::iter;
 use std::rc::Rc;
 
@@ -209,8 +210,12 @@ pub struct Vm {
     waiting: Vec<compare::Waiting>,
     /// Where warnings go.
     warnings: Sink,
-    /// Where `print` writes (ADR-0054).
+    /// Where `print` writes (ADR-0054), and `io.stdout` (ADR-0068).
     output: Sink,
+    /// Where `io.stderr` writes (ADR-0068).
+    errors: Sink,
+    /// What `io.stdin` reads (ADR-0068).
+    input: Source,
     /// The clock the host gave the state, which the time functions read, or `None` when it gave
     /// none (ADR-0067).
     clock: Option<Rc<dyn Clock>>,
@@ -250,6 +255,29 @@ impl fmt::Debug for Sink {
             "Sink(set)"
         } else {
             "Sink(none)"
+        })
+    }
+}
+
+/// The source of a state's standard input that the host sets, or none, when a read finds the end
+/// of the input at once.
+#[derive(Default)]
+struct Source(Option<Box<dyn Read>>);
+
+impl Source {
+    /// Reads into `buffer` from the source, as [`Read::read`] does, or reads nothing when the host
+    /// set none.
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.as_mut().map_or(Ok(0), |source| source.read(buffer))
+    }
+}
+
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Source(set)"
+        } else {
+            "Source(none)"
         })
     }
 }
@@ -487,6 +515,8 @@ impl Vm {
                 waiting: Vec::new(),
                 warnings: Sink::default(),
                 output: Sink::default(),
+                errors: Sink::default(),
+                input: Source::default(),
                 clock: None,
                 registry: None,
                 running: None,
@@ -520,9 +550,22 @@ impl Vm {
         self.output = Sink(Some(Box::new(sink)));
     }
 
+    /// Sends what scripts write to `io.stderr` to `sink`, in place of the sink set before, if any,
+    /// in the pieces each write gives it. A state without a sink drops it (ADR-0068: the standard
+    /// streams go through the host).
+    pub fn set_error_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
+        self.errors = Sink(Some(Box::new(sink)));
+    }
+
+    /// Gives scripts `source` to read as `io.stdin`, in place of the source set before, if any. A
+    /// state without a source finds the end of its input at once (ADR-0068). A read waits as long
+    /// as `source` does, which the instruction limit doesn't count.
+    pub fn set_input_source(&mut self, source: impl Read + 'static) {
+        self.input = Source(Some(Box::new(source)));
+    }
+
     /// Gives the state `clock`, in place of the clock it had, or takes its clock away with `None`.
-    /// The time functions of the `os` library will read it, once M3.9 builds them, through
-    /// [`NativeCall::clock`]. A state starts with no clock, since the standard library has none on
+    /// The time functions of the `os` library read it through [`NativeCall::clock`]. A state starts with no clock, since the standard library has none on
     /// `wasm32-unknown-unknown` (ADR-0028); the `lunaferra` crate gives each state a
     /// [`SystemClock`](crate::SystemClock) where the standard library has one, unless its host
     /// gives another.
@@ -600,19 +643,20 @@ impl Vm {
     /// function returned. The state is ready for another call afterward.
     ///
     /// The finalizers that wait run before the call returns, whether it returns its results or an
-    /// error, unless a limit stopped the call: they wait for the next collection then (ADR-0059).
+    /// error, unless a limit or `os.exit` stopped the call: they wait for the next collection then
+    /// (ADR-0059).
     ///
     /// The call runs under the state's [`Limits`](crate::Limits): its instruction limit counts the
     /// instructions and work units from the start of the call, finalizers included (ADR-0021), and
     /// a limit's error, [`Error::MemoryLimit`] or [`Error::InstructionLimit`], passes every
     /// protected call and coroutine on its way out, with no message handler or `__close` run for
-    /// it.
+    /// it, as [`Error::Exit`] from `os.exit` does (ADR-0068).
     pub fn call(&mut self, function: Value, arguments: &[Value]) -> Result<Vec<Value>, Error> {
         let count = arguments.len();
         let results = self.host_run(function, arguments, |vm, frame, func| {
             vm.invoke(frame, func, count, Kind::Host)
         });
-        let stopped = matches!(&results, Err(error) if error.is_limit());
+        let stopped = matches!(&results, Err(error) if error.is_stop());
         self.end_call(results, stopped).and_then(identity)
     }
 

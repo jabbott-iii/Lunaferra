@@ -1,0 +1,52 @@
+5	file (#1)	file (#2)	file (#3)	file (#1)	#3
+3	file (closed)	true	file (closed)
+2	false	files.lua:27: bad argument #1 to 'read' (integer expected, got float)
+2	false	files.lua:28: bad argument #2 to 'seek' (integer expected, got float)
+2	false	files.lua:29: bad argument #2 to 'setvbuf' (integer expected, got float)
+2	false	files.lua:30: bad argument #2 to 'seek' (number expected, got string)
+2	false	files.lua:31: bad argument #1 to 'seek' (string expected, got number)
+2	false	files.lua:32: bad argument #2 to 'setvbuf' (number expected, got string)
+2	false	files.lua:33: bad argument #1 to 'setvbuf' (string expected, got number)
+2	false	files.lua:34: bad argument #2 to 'for iterator' (integer expected, got float)
+2	false	files.lua:35: bad argument #1 to 'lines' (string expected, got number)
+2	false	files.lua:36: bad argument #1 to 'open' (string expected, got number)
+2	false	files.lua:37: bad argument #2 to 'open' (string expected, got number)
+2	false	files.lua:38: bad argument #1 to 'input' (FILE* expected, got number)
+2	false	files.lua:39: bad argument #1 to 'output' (FILE* expected, got number)
+2	false	files.lua:40: bad argument #1 to 'popen' (string expected, got number)
+2	false	files.lua:41: bad argument #2 to 'popen' (string expected, got number)
+2	false	files.lua:42: bad argument #1 to 'loadfile' (string expected, got number)
+2	false	files.lua:43: bad argument #2 to 'loadfile' (string expected, got number)
+2	false	files.lua:44: bad argument #1 to 'dofile' (string expected, got number)
+2	false	files.lua:45: bad argument #1 to 'date' (string expected, got number)
+2	false	files.lua:46: bad argument #2 to 'date' (integer expected, got float)
+2	false	files.lua:47: bad argument #1 to 'difftime' (integer expected, got float)
+2	false	files.lua:48: bad argument #1 to 'difftime' (number expected, got string)
+2	false	files.lua:49: bad argument #1 to 'getenv' (string expected, got number)
+2	false	files.lua:50: bad argument #1 to 'setlocale' (string expected, got number)
+2	false	files.lua:51: bad argument #2 to 'setlocale' (string expected, got number)
+2	false	files.lua:52: bad argument #1 to 'execute' (string expected, got number)
+2	false	files.lua:53: bad argument #1 to 'remove' (string expected, got number)
+2	false	files.lua:54: bad argument #1 to 'rename' (string expected, got number)
+2	false	files.lua:55: bad argument #2 to 'rename' (string expected, got number)
+2	false	files.lua:56: bad argument #1 to 'exit' (integer expected, got float)
+2	false	files.lua:57: bad argument #1 to 'exit' (number expected, got string)
+2	false	no truth
+2	12	3.5
+3	 rest	nil	true
+2	false	files.lua:66: field 'year' is not an integer
+2	false	files.lua:67: field 'month' is not an integer
+2	false	files.lua:68: field 'hour' is not an integer
+2	946728000	946728000
+2	946724400	946728000
+4	C	C	nil	nil
+2	false	files.lua:77: bad argument #1 to 'open' (path outside the allowed directory)
+2	false	files.lua:78: bad argument #1 to 'open' (path outside the allowed directory)
+2	false	files.lua:79: bad argument #1 to 'remove' (path outside the allowed directory)
+2	false	files.lua:80: bad argument #1 to 'rename' (path outside the allowed directory)
+2	false	files.lua:81: bad argument #2 to 'rename' (path outside the allowed directory)
+2	false	files.lua:82: bad argument #1 to 'popen' (no unrestricted file access)
+2	false	files.lua:83: no unrestricted file access
+2	false	files.lua:84: no unrestricted file access
+2	false	files.lua:85: bad argument #1 to 'execute' (no unrestricted file access)
+2	false	true

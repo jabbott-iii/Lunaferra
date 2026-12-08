@@ -51,7 +51,12 @@ its output, or an output without a script, fails the runner too.
 
 The conformance runner, a Rust test in `crates/lunaferra/tests/conformance.rs` (M2.14), runs each
 script through the embedding API in a fresh state with hash seed 0 and the standard library, which
-is the base library until M3 builds the rest. It names the chunk `@` and the script's file name,
+is the base library until M3 builds the rest. Since M3.9, the state has every function of `os` and
+`io` under a read-write file access policy on an empty folder of the run's own, so the files a
+script makes by name go there, as its twin's go to its folder under `lua`; local time is UTC, as
+the state's clock gives it (ADR-0068), and the state has no error sink and no input source, so
+what a script writes to `io.stderr` is dropped and `io.stdin` reads an empty file. It names the
+chunk `@` and the script's file name,
 captures what the script prints, drops the state so that the finalizers that run then print too,
 and compares the bytes with the expected output. It writes each warning into the output as
 `lua -W` writes one to standard error, `Lua warning: ` and the warning, with `@on` and `@off`
@@ -63,7 +68,8 @@ feature), so CI will run the runner with the feature on.
 
 The runner's binary pass, `every_conformance_script_prints_what_puc_rio_printed_for_its_twin` in
 `crates/cli/tests/run.rs` (M2.15), runs each conformance script through `lunaferra run` instead,
-from the script's folder under its file name, as `cargo xtask record` runs each twin. It passes
+under the script's file name, as `cargo xtask record` runs each twin, from a copy of the script in
+a folder of its own, where the files it makes go. It passes
 when the binary prints the twin's `.out` file, writes nothing to standard error, and exits with 0.
 `run` starts with warnings off and writes them to standard error, as `lua` does, so the pass leaves
 out the extension scripts, whose written output can hold the warnings that the runner turns on, as
@@ -336,7 +342,8 @@ Build tasks run with `cargo xtask`, written with the standard library alone:
   - It runs each script as `lua -E goto.lua` from that folder, so Lua names the chunk `goto.lua`,
     as the twins require. `-E` makes Lua ignore `LUA_INIT`, `LUA_PATH`, and its other
     environment variables, which could change what a script prints, and each script reads an empty
-    standard input.
+    standard input. Since M3.9, it sets `TZ=UTC`, so a twin's local time is UTC, as the
+    conformance runner's state has it (ADR-0068).
   - A named script must be one of the `.lua` files in `tests/conformance/reference/`, so it
     refuses the Lunaferra script `tests/conformance/goto.lua`.
   - It saves the `.out` files only after Lua has run every script and exited with status 0 each

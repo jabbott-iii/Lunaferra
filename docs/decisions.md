@@ -4217,3 +4217,109 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** a host asks `os.clock` for the processor time its process used, the standard
   library gains a clock of processor time, or M3.9's local time needs a method of `Clock` that a
   default body can't give.
+
+## ADR-0068 — Grant `io` and the rest of `os` with interim options, route the standard streams through the host, give local time from the clock, and stop a script with `os.exit`
+
+- **Status:** Accepted
+- **Date:** 2026-12-08
+- **Context:**
+  - M3.9 (stdlib: `io` and `os`, under the file access policy) builds §6.8 and §6.9 of the Lua 5.5
+    manual, `dofile`, and `loadfile`. The sandbox spec grants `io` with one of four file access
+    policies and keeps the rest of `os` off by default, but the switches that grant libraries come
+    with M3.13's allowlist, which depends on M3.9's dependents.
+  - PUC-Rio Lua 5.5.1's `io.stdin`, `io.stdout`, and `io.stderr` are the process's C streams. A
+    `lunaferra` state sends `print` to the host's output sink, which drops it when the host sets
+    none, and the conformance runner checks what a script prints through that sink.
+  - ADR-0067 (the host's clock as a `Clock` trait) left M3.9 to decide how `os.date` and `os.time`
+    with a table find the local time zone. Rust's standard library has no time zones, and reading
+    the system's needs a reader of TZif files and POSIX `TZ` rules on Linux and macOS, and system
+    calls that take `unsafe` on Windows.
+  - The task spans `lunaferra-vm`, which raises the error of `os.exit`, `lunaferra-stdlib`,
+    `lunaferra`, and `lunaferra-cli`, whose spec says `lunaferra run` passes on the status of
+    `os.exit(n)`.
+  - On 2026-12-08 the agent asked the owner four questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for each of the four questions on
+  2026-12-08):
+  - **Granting.** Until M3.13, two options of `lunaferra::Options` grant the libraries that are off
+    by default. `Options::file_access(FileAccess)` grants `io`, `dofile`, and `loadfile` under one
+    of four policies: `FileAccess::NoFiles`, `ReadOnly(dir)`, `ReadWrite(dir)`, or `Unrestricted`.
+    `Options::os(Os::All)` grants the rest of `os`, whose `remove`, `rename`, and `tmpname` follow
+    the same policy, and reach no file when the host gave none. `io.popen` works only under
+    `Unrestricted`. M3.13 moves both switches into `Libraries` and keeps `FileAccess`.
+  - **Streams through the host.** `io.stdout` and `io.write` write to the output sink that `print`
+    uses, `io.stderr` writes to a new error sink, and `io.stdin` reads from a new input source,
+    which the host sets with `Lua::set_error_sink` and `Lua::set_input_source`. Without a sink,
+    what goes to it is dropped, and without an input source, a read finds the end of the file.
+    `lunaferra run` connects all three to the process's streams.
+  - **Local time from the clock.** `Clock` gains `zone(time)`, with a default body that gives UTC:
+    a `Zone` with the offset from UTC in seconds, whether daylight saving time is on, and the
+    zone's name, which `%Z` writes. `SystemClock` keeps the default, so local time is UTC unless a
+    host's clock gives another zone, an intended difference from PUC-Rio that the stdlib spec
+    lists.
+  - **One task, with the command-line tool.** M3.9 builds everything its `Do` lines list, and
+    `lunaferra run` grants unrestricted file access and the rest of `os`, and exits with the status
+    of `os.exit`.
+  - The agent chose the rest the same day, as the conventional options or as PUC-Rio does:
+    - **`os.exit`** raises the VM's `Error::Exit`, with the status and whether to close the state.
+      No protected call catches it, and it stops the call as a limit does (ADR-0059: no Lua code
+      runs after a limit stops a call): no `__close` or message handler runs, and the finalizers
+      wait for the next collection. The host gets `lunaferra::Error::Exit`. `lunaferra run` drops
+      the state first, which runs its finalizers, only when the script asked to close it, as
+      `lua_close` runs them in PUC-Rio. Before it raises the error, `os.exit` writes what the
+      buffer of each file the state's scripts opened holds, as C's `exit` flushes every stream, so
+      a host that ends its process without dropping the state loses none of it.
+    - **Paths under a directory policy** are resolved against the directory. The longest part of a
+      path that exists is resolved with its symbolic links followed, and must lie inside the
+      directory, and at most one name after it may be new, so a file can be made but no symbolic
+      link that points nowhere is followed. A path outside raises the argument error
+      `path outside the allowed directory`, a write under `ReadOnly` raises `path is read-only`,
+      and any path under `NoFiles` raises `no file access`. `io.popen`, `io.tmpfile`, and
+      `os.tmpname` reach outside any directory, so they need `Unrestricted`, and `os.execute()`
+      gives `false` without it, as on a system without a shell. The race between the check and the
+      open stays, as the sandbox spec says.
+    - **The system's errors** are written as PUC-Rio's `strerror` writes them: on Unix, with the
+      system's error number and message, and on other targets, with the number and message that
+      glibc on Linux gives the error's kind, so a twin recorded on Linux reads the same.
+    - **Work.** Each `io` function counts a work unit for each byte it reads, skips, or writes, and
+      makes room under the memory limit for a result before it grows, as ADR-0060 (every string
+      function counts the work it does) has the string functions do. A read that waits on a pipe or
+      on the host's input source isn't counted while it waits.
+    - **Without a clock**, `os.time` and `os.clock` are absent, and `os.date` needs its time, as
+      ADR-0028 (the services a browser lacks come from the host) says.
+    - **Arguments.** `io.write` and `file:write` write a number as `tostring` writes it, as
+      PUC-Rio's do, since writing is what they are for, as `print` is. The fields of a date table
+      take integers only, as every integer argument does (ADR-0023, ADR-0024). `os.setlocale`
+      knows only the locale `C`.
+    - **Reads.** `read` with a negative count raises `resulting string too large`, as PUC-Rio's
+      buffer does, and a count past what is left reads what is left, without making room for the
+      whole count first as PUC-Rio does, so a script can't make a state reserve memory it never
+      fills.
+    - **`dofile`** runs its chunk with a plain call, so a yield inside it raises
+      `attempt to yield across a C-call boundary`, an intended difference from PUC-Rio, as
+      `pairs` has for `__pairs` (ADR-0054).
+    - **Recording.** `cargo xtask record` runs PUC-Rio with `TZ=UTC`, so a twin's local time is
+      UTC, as the conformance runner's state has it, on any machine.
+- **Consequences:**
+  - Good: a host grants `io` or the rest of `os` today, and M3.13 changes only the switches' names.
+  - Good: what a script writes to `io.stdout` reaches the host in order with `print`, the
+    conformance runner checks it in the same process, and a sandboxed script can't make its host
+    wait on the process's standard input.
+  - Good: local time is the same on every target, and a host gives a zone in one method.
+  - Bad: `os.date()` and `os.time` with a table give UTC on a machine in another zone, unless the
+    host's clock gives it.
+  - Bad: a `dofile` chunk can't yield, and a blocked read can't be stopped by the instruction limit.
+  - Bad: the task is large: four crates, two conformance scripts, and the web check by hand.
+  - Follow-up: M3.13 moves `Options::file_access` and `Options::os` into `Libraries`; M3.14's
+    `--sandbox` refuses `io.open` with them.
+- **Alternatives considered:**
+  - One switch, `FileAccess` alone, whose `Unrestricted` also grants the rest of `os`: no host could
+    have `os.exit` without unrestricted files until M3.13.
+  - `Libraries` pulled forward with `io` and `os` flags: settles part of M3.13's design now.
+  - The process's own streams, as PUC-Rio has them: `io.write` would skip the host's sink and land
+    out of order with `print`, and only the binary pass could check it.
+  - `SystemClock` reading the system's zone from `TZ` and `/etc/localtime`: about 800 lines more,
+    a reader of files from outside the program, and still UTC on Windows, Android, and the web.
+  - Splitting `os` into a task of its own: two smaller changes, but the owner had moved the web
+    check of `os.time` into M3.9 (ADR-0067).
+- **Revisit when:** a host asks for the system's time zone without writing a clock, M3.13 builds
+  `Libraries`, or a script needs to yield inside `dofile`.

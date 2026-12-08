@@ -15,8 +15,9 @@
 //!    `Lua 5.5.1  Copyright (C) 1994-2026 Lua.org, PUC-Rio` is.
 //! 4. It runs `lua -E <name>` on each script, from the scripts' folder, so that Lua names the chunk
 //!    after the file alone, as the conformance runner will. `-E` makes Lua ignore `LUA_INIT` and the
-//!    other environment variables that could change what a script prints, and the script reads an
-//!    empty standard input.
+//!    other environment variables that could change what a script prints, `TZ=UTC` makes local
+//!    time UTC, as the conformance runner's clock has it (ADR-0068), and the script reads an empty
+//!    standard input.
 //! 5. Only when every script ran and exited with status 0 does it save the `.out` files. A file
 //!    that already holds what the script printed is left as it is.
 //!
@@ -157,13 +158,14 @@ fn record(lua: &OsStr, folder: &Path, name: &OsStr) -> Result<Vec<u8>, Error> {
     })
 }
 
-/// Runs `lua -E <arg>` in `folder`, with an empty standard input, and its standard error on the
-/// terminal.
+/// Runs `lua -E <arg>` in `folder`, with local time in UTC, an empty standard input, and its
+/// standard error on the terminal.
 fn run_lua(lua: &OsStr, arg: &OsStr, folder: &Path) -> Result<Output, Error> {
     Command::new(lua)
         .arg("-E")
         .arg(arg)
         .current_dir(folder)
+        .env("TZ", "UTC")
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()

@@ -1,9 +1,10 @@
 //! What the VM gives the standard library (ADR-0054): object IDs and the objects' text, the load of
-//! source text, the registry, the output and warning sinks, and the operations of a native
-//! function's call that make plain calls: `tostring`, an index, a store, a length, a test of truth,
-//! and the comparisons `<` and `==` (ADR-0062), with the name a call gives the native function and
-//! the room it has to push results. Each test runs Lunaferra source through `Vm::load_text`, with
-//! native functions of the test's own that call the operation it checks.
+//! source text, the registry, the output, warning, and error sinks and the input source
+//! (ADR-0068), and the operations of a native function's call that make plain calls: `tostring`,
+//! an index, a store, a length, a test of truth, and the comparisons `<` and `==` (ADR-0062), with
+//! the name a call gives the native function and the room it has to push results. Each test runs
+//! Lunaferra source through `Vm::load_text`, with native functions of the test's own that call the
+//! operation it checks.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -109,6 +110,32 @@ fn write(call: &mut NativeCall<'_>) -> Result<(), Error> {
         call.write_output(&bytes);
     }
     Ok(())
+}
+
+/// Writes its argument, a string, to the error sink.
+fn complain(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    if let Value::String(handle) = argument(call, 0) {
+        let bytes = call.heap().string_bytes(handle)?.to_vec();
+        call.write_error(&bytes);
+    }
+    Ok(())
+}
+
+/// Reads at most four bytes from the input source, and returns them, or `nil` and the error's
+/// text when the read fails.
+fn read(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let mut buffer = [0; 4];
+    match call.read_input(&mut buffer) {
+        Ok(count) => {
+            let bytes = call.heap().create_string(&buffer[..count])?;
+            call.push(bytes)
+        }
+        Err(error) => {
+            let text = call.heap().create_string(error.to_string().as_bytes())?;
+            call.push(Value::Nil)?;
+            call.push(text)
+        }
+    }
 }
 
 /// Sends its argument, a string, to the warning sink.
@@ -217,7 +244,7 @@ fn error(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// The native functions the tests' sources call by name.
-const NATIVES: [(&str, NativeFunction); 22] = [
+const NATIVES: [(&str, NativeFunction); 24] = [
     ("setmetatable", setmetatable),
     ("error", error),
     ("text", text),
@@ -233,6 +260,8 @@ const NATIVES: [(&str, NativeFunction); 22] = [
     ("callee", callee),
     ("write", write),
     ("warn", warn),
+    ("complain", complain),
+    ("read", read),
     ("registry", registry),
     ("load", load),
     ("catch", catch),
@@ -862,6 +891,51 @@ fn output_and_warnings_go_to_their_sinks() {
     );
     assert_eq!(*output.borrow(), [b"one\n".to_vec(), b"two\n".to_vec()]);
     assert_eq!(*warnings.borrow(), [b"@on".to_vec(), b"careful".to_vec()]);
+}
+
+#[test]
+fn errors_go_to_the_error_sink_and_reads_come_from_the_input_source() {
+    let mut vm = state();
+    // Without a sink, errors are dropped, and without a source, a read finds the end at once.
+    assert_eq!(
+        run_in(&mut vm, "complain('lost') return read()"),
+        Ok(vec![String::new()])
+    );
+    assert!(format!("{vm:?}").contains("input: Source(none)"));
+    let errors = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&errors);
+    vm.set_error_sink(move |bytes| sink.borrow_mut().push(bytes.to_vec()));
+    vm.set_input_source(&b"typed text"[..]);
+    assert!(format!("{vm:?}").contains("input: Source(set)"));
+    assert_eq!(
+        run_in(
+            &mut vm,
+            "complain('one') local a, b, c = read(), read(), read() \
+             complain('two') return a, b, c, read()"
+        ),
+        Ok(vec![
+            "type".to_owned(),
+            "d te".to_owned(),
+            "xt".to_owned(),
+            String::new()
+        ])
+    );
+    assert_eq!(*errors.borrow(), [b"one".to_vec(), b"two".to_vec()]);
+    // A source's error reaches the native function that reads.
+    vm.set_input_source(Failing);
+    assert_eq!(
+        run_in(&mut vm, "return read()"),
+        Ok(vec!["nil".to_owned(), "the source failed".to_owned()])
+    );
+}
+
+/// An input source whose every read fails.
+struct Failing;
+
+impl std::io::Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("the source failed"))
+    }
 }
 
 #[test]

@@ -113,8 +113,9 @@ fn conformance_folder() -> PathBuf {
 
 #[test]
 fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
-    // The binary pass of the conformance runner: each script runs from its folder under its file
-    // name alone, as `cargo xtask record` runs each twin, so messages name the same chunk.
+    // The binary pass of the conformance runner: each script runs under its file name alone, as
+    // `cargo xtask record` runs each twin, so messages name the same chunk, from a copy in a folder
+    // of its own, where the files it makes go.
     let folder = conformance_folder();
     let mut names: Vec<String> = fs::read_dir(&folder)
         .expect("the folder can be read")
@@ -128,13 +129,15 @@ fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
         })
         .collect();
     names.sort();
-    assert_eq!(names.len(), 18);
+    assert_eq!(names.len(), 20);
     let failures: Vec<String> = names
         .iter()
         .filter_map(|name| {
             let expected = fs::read(folder.join("reference").join(name).with_extension("out"))
                 .expect("the twin's output can be read");
-            let output = run_in(&folder, &[name]);
+            let copy = crate::folder(&format!("conformance-{name}"));
+            fs::copy(folder.join(name), copy.join(name)).expect("the script can be copied");
+            let output = run_in(&copy, &[name]);
             let ran = (output.stdout, output.stderr, output.status.code());
             (ran != (expected, Vec::new(), Some(0))).then(|| {
                 format!(
@@ -562,4 +565,173 @@ fn stops_with_status_2_when_the_output_cannot_be_written() {
         )
     );
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// Runs `lunaferra run script.lua` in `folder`, with `input` as its standard input and the
+/// environment variables `vars` set, and returns what it printed and its status.
+fn run_with(folder: &Path, input: &[u8], vars: &[(&str, &Path)]) -> Output {
+    let mut command = lunaferra(folder, &[OsStr::new("run"), OsStr::new("script.lua")]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    let mut child = spawn(&mut command);
+    child
+        .stdin
+        .take()
+        .expect("the input is piped")
+        .write_all(input)
+        .expect("the input can be written");
+    child.wait_with_output().expect("the binary runs")
+}
+
+#[test]
+fn exits_with_the_status_that_os_exit_gives() {
+    for (call, status) in [
+        ("os.exit()", 0),
+        ("os.exit(3)", 3),
+        ("os.exit(true)", 0),
+        ("os.exit(false)", 1),
+        ("os.exit(0, true)", 0),
+    ] {
+        let folder = script("exit", format!("print('before')\n{call}\nprint('after')\n"));
+        let output = run_in(&folder, &["script.lua"]);
+        assert_eq!(
+            (stdout(&output), stderr(&output), output.status.code()),
+            ("before\n", "", Some(status)),
+            "{call}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn passes_on_the_low_8_bits_of_the_status_as_unix_keeps_them() {
+    let folder = script("exit-low-bits", "os.exit(256 + 7)\n");
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(output.status.code(), Some(7));
+}
+
+#[test]
+fn runs_the_finalizers_at_os_exit_only_when_the_script_asks_to_close_the_state() {
+    for (call, printed) in [("os.exit(4, true)", "finalized\n"), ("os.exit(4)", "")] {
+        let folder = script(
+            "exit-finalizers",
+            format!(
+                "global kept = setmetatable({{}}, {{__gc = function() print('finalized') end}})\n{call}\n"
+            ),
+        );
+        let output = run_in(&folder, &["script.lua"]);
+        assert_eq!(
+            (stdout(&output), output.status.code()),
+            (printed, Some(4)),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn writes_what_open_files_hold_before_os_exit_ends_the_binary() {
+    let folder = script(
+        "exit-flush",
+        "global f = io.open('kept.txt', 'w')\nf:write('kept')\nos.exit(5)\n",
+    );
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(
+        fs::read_to_string(folder.join("kept.txt")).expect("the file can be read"),
+        "kept"
+    );
+}
+
+#[test]
+fn reads_standard_input_and_writes_standard_output_and_error_in_order() {
+    let folder = script(
+        "streams",
+        "io.write('a')\nprint('b')\nio.stdout:write('c\\n')\n\
+         io.stderr:write('to stderr ', 1, '\\n')\n\
+         print(io.read('l'))\nprint(io.read('n', 'a'))\n\
+         for line in io.lines() do print(line) end\nprint(io.read())\n",
+    );
+    let output = run_with(&folder, b"line one\n42 rest\n", &[]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "ab\nc\nline one\n42\t rest\n\nnil\n",
+            "to stderr 1\n",
+            Some(0)
+        )
+    );
+}
+
+#[test]
+fn loads_a_chunk_from_standard_input_with_dofile_and_loadfile() {
+    let folder = script("stdin-chunk", "print(dofile())\nprint(loadfile()())\n");
+    let output = run_with(&folder, b"#!ignored\nreturn 'from stdin', ...\n", &[]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("from stdin\n\n", "", Some(0))
+    );
+}
+
+#[test]
+fn reaches_every_file_and_runs_commands() {
+    let outer = folder("unrestricted");
+    let folder = outer.join("inner");
+    fs::create_dir(&folder).expect("the folder can be made");
+    fs::write(
+        folder.join("script.lua"),
+        "local f = assert(io.open('../outside.txt', 'w'))\nf:write('out')\nf:close()\n\
+         print(io.open('../outside.txt'):read('a'))\n\
+         print(os.execute('exit 3'))\n\
+         print(os.execute('kill -9 $$'))\n\
+         print(os.execute())\n\
+         print(io.popen('echo piped'):read('a'))\n\
+         print(io.popen('exit 2'):close())\n\
+         local p = io.popen('cat > written.txt', 'w')\np:write('to the pipe')\nprint(p:close())\n\
+         print(io.open('written.txt'):read('a'))\n\
+         print(io.popen('true', 'w'):read())\n\
+         local name = os.tmpname()\nprint(io.type(io.open(name)), os.remove(name))\n\
+         local t = io.tmpfile()\nt:write('temporary')\nt:seek('set')\nprint(t:read('a'))\n",
+    )
+    .expect("the script can be written");
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "out\nnil\texit\t3\nnil\tsignal\t9\ntrue\npiped\n\nnil\texit\t2\ntrue\texit\t0\n\
+             to the pipe\nnil\tBad file descriptor\t9\nfile\ttrue\ntemporary\n",
+            "",
+            Some(0)
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(outer.join("outside.txt")).expect("the file can be read"),
+        "out"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_a_missing_folder_for_temporary_files_and_a_command_too_long_to_start() {
+    let folder = script(
+        "no-temporary-folder",
+        "print(io.tmpfile())\nprint(pcall(os.tmpname))\n\
+         print(os.execute(string.rep('x', 200000)))\n\
+         print(select(2, io.popen(string.rep('x', 200000))))\n",
+    );
+    let missing = folder.join("missing");
+    let output = run_with(&folder, b"", &[("TMPDIR", &missing)]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "nil\tNo such file or directory\t2\nfalse\tunable to generate a unique filename\n\
+             nil\tArgument list too long\t7\n7\n",
+            "",
+            Some(0)
+        )
+    );
 }
