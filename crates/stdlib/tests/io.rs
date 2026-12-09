@@ -96,21 +96,22 @@ fn a_read_with_more_formats_than_the_stack_has_room_for_raises_stack_overflow() 
     let mut state = State::new("formats");
     state.write("lines.txt", b"x\n");
     // The stack holds 1,000,000 values, as PUC-Rio's does, the frames below the call's included:
-    // here 499,987 formats on it leave no room for 499,987 values more and the 20 a native
-    // function may push, and `read` reads nothing, but 499,986 do.
+    // here 499,986 formats on it leave no room for 499,986 values more and the 20 a native
+    // function may push, and `read` reads nothing, but 499,985 do. The numeric `for` stops before
+    // its end, so it stores `count` formats.
     for (count, printed) in [
         (
-            499_987,
+            499_986,
             "false\ttest:1: stack overflow (too many arguments)\nx\tnil\n",
         ),
-        (499_986, "true\tx\tnil\nnil\n"),
+        (499_985, "true\tx\tnil\nnil\n"),
     ] {
         let source = format!(
             "local formats = {{}} for i = 0, {} do formats[i] = 'l' end \
              local f = io.open('lines.txt') \
              print(pcall(function() local all = {{f:read(table.unpack(formats))}} return all[0], all[1] end)) \
              print(f:read('l', 'l'))",
-            count - 1
+            count
         );
         assert_eq!(state.run(&source), Ok(printed.to_owned()), "{count}");
     }
