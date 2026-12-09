@@ -1689,6 +1689,19 @@ what PUC-Rio Lua 5.5.1 prints for their Lua 5.5 twins, with memory freed by refe
     of `lunaferra-vm`, up from 7,114 and 9,812. The branches that only a refused allocation or a
     broken invariant could take are written as chains of `Result` combinators, as the rest of the
     crate's are, so an error whose message string can't be allocated has the value `nil` (ADR-0051).
+  - Note: 2026-12-09, the owner's choices (ADR-0069: a protected call of a native function's own
+    arguments, used by `pcall` and `xpcall` only): `NativeCall::protected_call_of_arguments` calls
+    the arguments where they lie, as PUC-Rio's `lua_pcallk` does, with an argument as the message
+    handler if one is named, so `pcall` and `xpcall` no longer push a copy of each. Before, the
+    copy halved the room for arguments: `pcall(select, "#", table.unpack(t))` took at most 499,994
+    values, against PUC-Rio's 999,965, and past 499,995 the copy's own overflow came before the
+    protected call, so that `pcall` didn't catch it. Now `table.unpack` refuses before `pcall`
+    overflows, at 999,991 values. `tests/conformance/errors.lua` calls both with 900,000
+    arguments, `crates/vm/tests/errors.rs` and `crates/stdlib/tests/base.rs` check the call up to a
+    full stack, and `errors.log` and `io.log` were recorded again. With its script unchanged, four
+    of `errors.log`'s collections came two instructions later, with the same bytes, and the new
+    lines moved the rest; `io.lua`, without the copies, no longer allocates enough for its second
+    collection.
   - Note (from M2.18): A comparison of lists or tuples that waits for an element's metamethod is in
     `Vm::waiting`, with its levels in `Vm::levels`, each naming its frame's base. `unwind` drops
     those of the frames it leaves (`abandon_comparisons` in `crates/vm/src/vm/compare.rs`), so a
@@ -3057,6 +3070,13 @@ scripts within limits, and gets every standard library it grants.
     difference comes from the protected calls that M2.11 built in the VM, not from `io`, and is
     left for a task of its own; `crates/stdlib/tests/io.rs` calls `read` from a Lua function
     instead.
+  - Note: 2026-12-09, ADR-0069 makes `pcall` and `xpcall` call their arguments where they lie, as
+    M2.11's note of that day says, so `pcall(f.read, f, ...)` now reads 499,985 formats, and with
+    499,986 returns `false` and `stack overflow (too many arguments)`, as a call from a Lua
+    function does. The note above overstated the old overflow: it passed only the `pcall` whose
+    copy overflowed, and a protected call around that one caught it. The numeric `for` stops before
+    its end, so the test in `crates/stdlib/tests/io.rs` stored one format fewer than its comment
+    said; it now stores the 499,986 and 499,985 formats its comment names.
   - Note: checked by hand on 2026-12-08, as M3.16's check was, since Rust's test harness can't run
     in a browser until M3.17: a WebAssembly module built for the check with Rust 1.100.0, kept
     outside the repository, ran in headless Google Chrome 158.0.8127.107. There, a state made with
@@ -4441,4 +4461,5 @@ following the guide, on any of the six platforms.
 | Module names relative to the requiring module, such as `require(".lexer")`, as Rust's `crate::` and `super::` give (ADR-0038) | A user reports that renaming a package meant editing every `require` inside it |
 | A test runner, `lunaferra test`, that runs each script in a package's `tests/` | A package author asks for one |
 | A checksum over each package's files, to check path and vendored sources too (ADR-0039) | The standard library gains a cryptographic hash, or the owner approves one in a decision record |
+| `select`, `assert`, `coroutine.resume`, `coroutine.yield`, and the functions `coroutine.wrap` makes, passing on their arguments where they lie; each pushes a copy of each argument, so each takes about half the arguments PUC-Rio's takes (ADR-0069) | A script or a host needs one of them to take more than about 500,000 arguments |
 | Downloads over HTTPS without Git (ADR-0039) | The standard library gains TLS, or a user can't install Git |

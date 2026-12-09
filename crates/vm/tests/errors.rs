@@ -1011,3 +1011,203 @@ fn a_close_that_would_be_the_201st_nested_call_is_not_called() {
     returns(&source.replace("DEPTH", "198"), &["x", "1"]);
     returns(&source.replace("DEPTH", "199"), &["C stack overflow", "0"]);
 }
+
+/// Calls its first argument with the others, where they lie, in a protected call, as `pcall` does
+/// (ADR-0069).
+fn pcall_here(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    call.protected_call_of_arguments(None)
+}
+
+/// Calls its first argument with the arguments after its second, where they lie, in a protected
+/// call whose message handler is its second, as `xpcall` does (ADR-0069).
+fn xpcall_here(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    call.protected_call_of_arguments(Some(1))
+}
+
+/// Calls its second argument with the arguments after it in a protected call whose message handler
+/// is its first.
+fn handler_first(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    call.protected_call_of_arguments(Some(0))
+}
+
+/// Calls its first argument with the others in a protected call whose message handler would be its
+/// tenth, which it never gets.
+fn handler_past(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    call.protected_call_of_arguments(Some(9))
+}
+
+/// Asks for a protected call of its arguments whose message handler is its second, then pushes a
+/// copy of each argument it has left, which the callee gets after them.
+fn then_pushes(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    call.protected_call_of_arguments(Some(1))?;
+    let arguments = call.arguments().to_vec();
+    push_all(call, &arguments)
+}
+
+/// Asks for a protected call of its arguments whose message handler is its first, then for one with
+/// no handler, which releases the first, so it calls its second argument with the others.
+fn asks_twice(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    call.protected_call_of_arguments(Some(0))?;
+    call.protected_call_of_arguments(None)
+}
+
+/// Asks for a protected call of its arguments whose message handler is its first, then fails,
+/// which cancels it.
+fn cancels_here(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    call.protected_call_of_arguments(Some(0))?;
+    Err(Error::NotIndexable("cancelled"))
+}
+
+/// Returns the integers from 0 up to, but not including, its argument.
+fn many(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let Value::Integer(count) = argument(call, 0) else {
+        return Err(Error::NotIndexable("no count"));
+    };
+    (0..count).try_for_each(|n| call.push(Value::Integer(n)))
+}
+
+/// Returns how many arguments it got.
+fn arguments_count(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let count = i64::try_from(call.arguments().len()).expect("a count fits");
+    call.push(Value::Integer(count))
+}
+
+/// The native functions the tests of protected calls of arguments add to [`NATIVES`].
+const IN_PLACE: [(&str, NativeFunction); 9] = [
+    ("pcall_here", pcall_here),
+    ("xpcall_here", xpcall_here),
+    ("handler_first", handler_first),
+    ("handler_past", handler_past),
+    ("then_pushes", then_pushes),
+    ("asks_twice", asks_twice),
+    ("cancels_here", cancels_here),
+    ("many", many),
+    ("arguments_count", arguments_count),
+];
+
+/// Returns a state whose globals hold [`NATIVES`] and [`IN_PLACE`].
+fn state_in_place() -> Vm {
+    let mut vm = state();
+    let Value::Table(globals) = vm.globals() else {
+        unreachable!("the globals are a table");
+    };
+    for (name, function) in IN_PLACE {
+        let heap = vm.heap_mut();
+        let native = heap.create_native(function).expect("a native function");
+        let key = heap.create_string(name.as_bytes()).expect("a string");
+        heap.table_set(globals, key, native).expect("a store");
+        heap.release(key).expect("a release");
+        heap.release(native).expect("a release");
+    }
+    vm
+}
+
+/// Returns `texts` as owned strings.
+fn owned(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|&text| text.to_owned()).collect()
+}
+
+#[test]
+fn a_protected_call_of_arguments_calls_them_where_they_lie() {
+    let mut vm = state_in_place();
+    let cases: [(&str, &[&str]); 8] = [
+        (
+            "return pcall_here(function(a, b) return b, a end, 1, 2)",
+            &["true", "2", "1"],
+        ),
+        ("return pcall_here(error, \"x\")", &["false", "x"]),
+        (
+            "return pcall_here()",
+            &["false", "attempt to call a nil value"],
+        ),
+        (
+            "return xpcall_here(function(a, b) return b, a end, count, 1, 2)",
+            &["true", "2", "1"],
+        ),
+        (
+            "return xpcall_here(error, function(m) return \"H:\" + m end, \"x\")",
+            &["false", "H:x"],
+        ),
+        (
+            "return handler_first(function(m) return \"H:\" + m end, error, \"x\")",
+            &["false", "H:x"],
+        ),
+        ("return handler_past(error, \"x\")", &["false", "x"]),
+        // The handler is no longer an argument, and what the native pushes follows the arguments.
+        (
+            "return then_pushes(function(...) return ... end, count, 1, 2)",
+            &["true", "1", "2", "function", "1", "2"],
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run_in(&mut vm, source), Ok(owned(expected)), "{source}");
+    }
+}
+
+#[test]
+fn a_protected_call_of_arguments_releases_the_handler_it_took_when_replaced_or_cancelled() {
+    let mut vm = state_in_place();
+    let source = "local a, b = asks_twice(function(m) return \"never\" end, error, \"x\")
+        local c, d = pcall(cancels_here, function(m) return \"never\" end, 1)
+        return a, b, c, d";
+    let expected = owned(&["false", "x", "false", "attempt to index a cancelled value"]);
+    // A collection after each run empties the loop collector's list of candidates, whose room the
+    // heap counts too, and frees nothing that a leaked reference still holds.
+    assert_eq!(run_in(&mut vm, source), Ok(expected.clone()));
+    vm.collect().expect("a collection");
+    let before = vm.heap().bytes();
+    assert_eq!(run_in(&mut vm, source), Ok(expected));
+    vm.collect().expect("a collection");
+    assert_eq!(vm.heap().bytes(), before);
+}
+
+/// Returns the stack overflow raised outside every protected call.
+fn overflow() -> Error {
+    Error::Runtime(Box::new(RuntimeError::new(
+        Error::StackOverflow,
+        None,
+        None,
+    )))
+}
+
+#[test]
+fn a_protected_call_of_arguments_takes_as_many_as_the_stack_holds() {
+    let mut vm = state_in_place();
+    // A copy of each argument needs twice the room, so the test's own `pcall`, which pushes one,
+    // overflows the stack before its protected call begins, and no protected call catches that.
+    assert_eq!(
+        run_in(&mut vm, "return pcall(arguments_count, many(900000))"),
+        Err(overflow())
+    );
+    // `many` fills the stack's 1,000,000 slots above the chunk's function, the registers below its
+    // values, which hold the functions, and its own argument: 999,995 values under `pcall_here`,
+    // and one fewer under `xpcall_here`, whose handler takes a register too. Each of them is an
+    // argument.
+    for (source, count) in [
+        ("return pcall_here(arguments_count, many(999995))", "999995"),
+        (
+            "return xpcall_here(arguments_count, count, many(999994))",
+            "999994",
+        ),
+    ] {
+        assert_eq!(
+            run_in(&mut vm, source),
+            Ok(owned(&["true", count])),
+            "{source}"
+        );
+    }
+    // One value more overflows the stack in `many`, before the protected call.
+    assert_eq!(
+        run_in(&mut vm, "return pcall_here(arguments_count, many(999996))"),
+        Err(overflow())
+    );
+    // An overflow inside the protected call is its own to catch: `return ...` copies each of the
+    // 600,000 arguments.
+    assert_eq!(
+        run_in(
+            &mut vm,
+            "return pcall_here(function(...) return ... end, many(600000))"
+        ),
+        Ok(owned(&["false", "test.lua:1: stack overflow"]))
+    );
+}

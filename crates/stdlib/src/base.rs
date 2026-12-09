@@ -598,10 +598,11 @@ fn pairs(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// `pcall(f, ...)`: calls `f` with the other arguments in a protected call, and returns `true`
-/// and its results, or `false` and the error's value.
+/// and its results, or `false` and the error's value. The arguments are called where they lie,
+/// with no copy, as PUC-Rio's are (ADR-0069).
 fn pcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
     check_any(call, 1)?;
-    push_arguments(call, 1).and_then(|()| call.protected_call(None))
+    call.protected_call_of_arguments(None)
 }
 
 /// `print(...)`: writes the text of each argument, as `tostring` gives it, separated by tabs and
@@ -839,15 +840,11 @@ fn warn(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// `xpcall(f, msgh, ...)`: calls `f` with the arguments after `msgh` in a protected call whose
-/// message handler is `msgh`, and returns what `pcall` returns.
+/// message handler is `msgh`, and returns what `pcall` returns. The arguments are called where they
+/// lie, with `msgh` taken out from among them, as PUC-Rio's are (ADR-0069).
 fn xpcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
-    let handler = match argument(call, 2) {
-        Some(handler @ (Value::Function(_) | Value::Native(_))) => handler,
-        _ => return Err(type_error(call, 2, "function")),
-    };
-    let function = value(call, 1);
-    push_copy(call, function)
-        .and_then(|()| push_arguments(call, 3))
-        .and_then(|()| call.heap().increment(handler))
-        .and_then(|()| call.protected_call(Some(handler)))
+    match argument(call, 2) {
+        Some(Value::Function(_) | Value::Native(_)) => call.protected_call_of_arguments(Some(1)),
+        _ => Err(type_error(call, 2, "function")),
+    }
 }

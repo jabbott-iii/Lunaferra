@@ -2750,7 +2750,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0051 — Check M2.11's script in the VM's tests, run protected calls as frames of the one loop, keep runtime errors typed, and let `pcall` catch all but internal errors
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0069 adds a protected call of a native function's own arguments, where
+  they lie, which `pcall` and `xpcall` make
 - **Date:** 2026-12-02
 - **Context:**
   - M2.11 builds errors as values, `pcall` and `xpcall`, `__close` when an error closes a variable,
@@ -4323,3 +4324,55 @@ it is `Proposed`, and no code may depend on it.
     check of `os.time` into M3.9 (ADR-0067).
 - **Revisit when:** a host asks for the system's time zone without writing a clock, M3.13 builds
   `Libraries`, or a script needs to yield inside `dofile`.
+
+## ADR-0069 — Let a native function make a protected call of its own arguments where they lie, and use it in `pcall` and `xpcall`
+
+- **Status:** Accepted
+- **Date:** 2026-12-09
+- **Context:**
+  - ADR-0051 (protected calls as frames of the one loop) has a native function end its call by
+    handing the VM a protected call of the values it pushed, so `pcall` and `xpcall` push a copy of
+    each argument first. PUC-Rio Lua 5.5.1's `lua_pcallk` calls the function with its arguments
+    where they lie: `luaB_pcall` puts one `true` below them, and `luaB_xpcall` moves the arguments
+    after the handler up two slots, to make room for `true` and the function.
+  - The copy holds every argument twice, so a protected call takes about half the arguments the
+    stack has room for. Measured on 2026-12-09 on x86-64 Linux with the debug build of the
+    `lunaferra` binary and PUC-Rio's `lua`, `pcall(select, "#", table.unpack(t))` returned `true`
+    and the count for up to 499,994 values in `t` in Lunaferra, and 999,965 in PUC-Rio, and one
+    value more made each return `false` and `stack overflow`. From 499,996 values on, the copy
+    itself overflowed the stack before the protected call began, so that `pcall` didn't catch the
+    error, and only a protected call around it did.
+  - M3.9 (the `io` and `os` libraries) found the difference, and its roadmap note left it for a
+    task of its own. `select`, `assert`, `coroutine.resume`, `coroutine.yield`, and the functions
+    that `coroutine.wrap` makes push copies of their arguments too.
+  - On 2026-12-09 the agent asked the owner two questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for both questions on 2026-12-09):
+  - **A protected call in place.** `NativeCall::protected_call_of_arguments(handler)` ends a
+    native function's call with a protected call of its own arguments, where they lie: the VM calls
+    the first argument with the others, and then the values the native pushed, without copying
+    them. With `Some(index)`, the argument at `index`, counted from 0, is the message handler: the
+    call takes it out of the arguments at once, and the values after it move down one slot. An
+    index past the last argument gives no handler. The results, the errors caught, and the
+    handler's rules are those of `NativeCall::protected_call`, which stays for a native function
+    that builds the call it makes.
+  - **`pcall` and `xpcall` only.** Both make the new call, `xpcall` with its second argument as the
+    handler. `select`, `assert`, and the three coroutine functions keep their copies, and the
+    roadmap's backlog holds them.
+- **Consequences:**
+  - Good: a protected call takes as many arguments as the stack has room for, and an overflow
+    inside it is the protected call's to catch, as in PUC-Rio.
+  - Good: `pcall` and `xpcall` no longer count and release a copy of each argument.
+  - Bad: `NativeCall` has two ways to ask for a protected call.
+  - Bad: `select`, `assert`, and the coroutine functions still overflow the stack with about half
+    the arguments PUC-Rio's take.
+  - Follow-up: the backlog's line for those five functions.
+- **Alternatives considered:**
+  - `NativeCall::keep_arguments(from)`, which would make the arguments from `from` on the first
+    values the native pushed: `select`, `assert`, and the coroutine functions could use it too,
+    but `xpcall` would still need its handler taken out of the arguments.
+  - `protected_call` calling the arguments when the native pushed nothing: no new method, but a
+    change to documented behavior, since pushing nothing calls `nil` today, and `xpcall` would
+    still need its handler taken out.
+- **Revisit when:** a script or a host needs `select`, `assert`, or a coroutine function to take
+  more than about 500,000 arguments, or another request of a native function needs its arguments
+  in place.

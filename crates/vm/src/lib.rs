@@ -64,11 +64,12 @@
 //!   metamethod for an [`Event`].
 //! - [`NativeFunction`] is a Rust function that scripts call, and [`NativeCall`] what it gets: its
 //!   arguments, the heap, the place for its results, plain calls of functions, ways to end its call
-//!   with a protected call or a coroutine's resume, yield, or close, or with the resume that a
-//!   function of `coroutine.wrap` makes ([`NativeCall::resume_wrapped`]), the positions of the Lua
-//!   functions that called it, and what the standard library needs: a value's text, its text by a
-//!   format spec, an index and a test of truth through metamethods, the name its call gives it, and
-//!   loading text.
+//!   with a protected call of the values it pushed or of its own arguments, where they lie
+//!   ([`NativeCall::protected_call_of_arguments`], ADR-0069), or with a coroutine's resume, yield,
+//!   or close, or with the resume that a function of `coroutine.wrap` makes
+//!   ([`NativeCall::resume_wrapped`]), the positions of the Lua functions that called it, and what
+//!   the standard library needs: a value's text, its text by a format spec, an index and a test of
+//!   truth through metamethods, the name its call gives it, and loading text.
 //! - [`Clock`] is the clock a host gives a state: a wall clock, a processor clock, and the local
 //!   time [`Zone`], UTC unless the clock gives another, which native functions read with
 //!   [`NativeCall::clock`], as the `os` library's time functions do (ADR-0068). [`SystemClock`] is

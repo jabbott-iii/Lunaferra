@@ -818,8 +818,13 @@ left open:
   `NativeCall::protected_call`: the VM calls the first value it pushed with the others, as a frame
   of its one loop, and the native's results become `true` and the callee's results, or `false` and
   the error's value. The callee and its arguments stay where the native pushed them, and the
-  native's own slot holds the handler, since nothing reads the native any more. Each protected call
-  counts as a nested call, as a C call does, and the 201st nested at once ends with `false` and
+  native's own slot holds the handler, since nothing reads the native any more. Through
+  `NativeCall::protected_call_of_arguments`, the VM calls the native's own arguments instead, where
+  they lie, the first with the others and then the values it pushed, so a protected call takes as
+  many arguments as the stack has room for, as PUC-Rio's `lua_pcallk` does; the argument at the
+  index it gives, if any, is the message handler, taken out of the arguments as `xpcall` takes its
+  handler out (ADR-0069). `pcall` and `xpcall` make this call. Each protected call counts as a
+  nested call, as a C call does, and the 201st nested at once ends with `false` and
   `C stack overflow`, raised inside it. A protected call in a tail call keeps its caller's frame,
   whose `RETURN` after the `TAILCALL` returns its outcome.
 - **What a protected call catches.** Every runtime error, every error value, and `OutOfMemory`,
@@ -1109,13 +1114,17 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   and `set` libraries, prints its written output, and `crates/vm/tests/hostile_code.rs` runs
   `APPEND` and `TUPLE` of values that aren't lists, and `TUPLE` of a list another register holds.
 - Invariants 16 and 17, and the rest of [Errors](#errors): `tests/conformance/errors.lua` prints
-  each message `pcall` and `xpcall` catch, `error`'s values and levels, handlers, and `__close` on
-  an error, which the conformance runner compares with its twin's recorded output (ADR-0051).
-  `crates/vm/tests/errors.rs` checks each error's kind, position, and variable, the names of
-  Lunaferra's own errors and of each metamethod, errors from native functions, `position` at each
-  kind of frame, protected calls the host makes, internal errors passing through, the limits of 200
-  nested protected calls and 220 for handlers, the 200 slots of a full stack, 20,001 `__close` calls
-  on a 256 KiB stack, and two rounds of protected calls ending with the same bytes. Unit tests in
+  each message `pcall` and `xpcall` catch, `error`'s values and levels, handlers, `__close` on an
+  error, and protected calls of 900,000 arguments, which the conformance runner compares with its
+  twin's recorded output (ADR-0051, ADR-0069). `crates/vm/tests/errors.rs` checks each error's
+  kind, position, and variable, the names of Lunaferra's own errors and of each metamethod, errors
+  from native functions, `position` at each kind of frame, protected calls the host makes, internal
+  errors passing through, the limits of 200 nested protected calls and 220 for handlers, the 200
+  slots of a full stack, 20,001 `__close` calls on a 256 KiB stack, two rounds of protected calls
+  ending with the same bytes, and protected calls of a native's own arguments: each place the
+  handler may be, values pushed after the arguments, a handler released when the request is
+  replaced or cancelled, and as many arguments as fill the stack, with an overflow inside the call
+  caught by it. Unit tests in
   `crates/vm/src/error.rs` check chunk names and each message's form.
 - Invariants 18 and 19, and the rest of [Coroutines](#coroutines): `crates/vm/tests/coroutines.rs`
   runs scripts with test-written `create`, `resume`, `yield`, `status`, `close`, and a `sort` whose

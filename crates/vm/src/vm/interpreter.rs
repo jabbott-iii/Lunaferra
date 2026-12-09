@@ -880,7 +880,7 @@ impl Vm {
     ) -> Result<Flow, Error> {
         let lua = frame.kind != Kind::Base;
         match request {
-            Request::Protected { handler } => self.protect(frame, func, pushed, handler, kind),
+            Request::Protected { handler, .. } => self.protect(frame, func, pushed, handler, kind),
             Request::Resume(thread) => {
                 self.resume_thread(frame, func, pushed, thread, kind, Purpose::Resume)
             }

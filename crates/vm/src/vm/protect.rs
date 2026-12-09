@@ -36,8 +36,8 @@ pub(super) struct Protection {
     /// The slot of the native function that asked for the protected call, where its results go,
     /// and which holds the message handler, if any, while the protected call runs.
     func: usize,
-    /// The slot of the function it calls, the first value the native pushed, and of the error's
-    /// value while the frames above it are left.
+    /// The slot of the function it calls, the first value the native pushed or its first argument,
+    /// and of the error's value while the frames above it are left.
     callee: usize,
     /// What the native function's return does.
     returns: Kind,
@@ -91,8 +91,9 @@ fn widen(count: u32) -> usize {
 
 impl Vm {
     /// Starts the protected call that the native function in slot `func` asked for with the
-    /// `pushed` values it pushed last, the function and then its arguments, which stay where they
-    /// are, and the message handler `handler`, a counted reference it takes over, which goes to the
+    /// `pushed` values at the top of the stack, the function and then its arguments, which stay
+    /// where they are: the values it pushed, or its own arguments and then those it pushed
+    /// (ADR-0069). The message handler `handler`, a counted reference it takes over, goes to the
     /// native's own slot, since nothing reads the native any more. The native's call was of kind
     /// `kind`, from the running frame `frame`, which waits while the protected call runs.
     ///

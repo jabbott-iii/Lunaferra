@@ -122,3 +122,9 @@ show(xpcall(recurse, function(m) return "H:" .. m end))
 show(xpcall(recurse, function(m) return recurse() end))
 local function nest() local ok, e = pcall(nest); if not ok then error(e, 0) end end
 show(pcall(nest))
+
+-- A protected call takes its arguments where they lie, so it takes as many as the stack holds.
+local many = {}
+for i = 1, 900000 do many[i] = i end
+show(pcall(select, "#", table.unpack(many)))
+show(xpcall(select, print, "#", table.unpack(many)))

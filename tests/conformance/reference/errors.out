@@ -79,3 +79,5 @@ false	table	7
 2	false	H:errors.lua:119: stack overflow
 2	false	error in error handling
 2	false	C stack overflow
+2	true	900000
+2	true	900000

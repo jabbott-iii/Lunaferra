@@ -36,7 +36,7 @@ use crate::stack::{MAX_SLOTS, Stack};
 use crate::{Arenas, Clock, Error, Handle, Heap, Object, Value};
 
 use metamethods::Finish;
-use native::Request;
+use native::{Called, Request};
 use protect::Protection;
 use thread::State;
 
@@ -912,7 +912,17 @@ impl Vm {
         match called {
             Ok(()) => failed
                 .map_or(Ok(()), |(at, frames)| self.unwind(at, frames))
-                .map(|()| (self.stack.len().saturating_sub(end), request)),
+                .map(|()| {
+                    // A protected call of the native's arguments counts them as values it pushed.
+                    let start = match request {
+                        Some(Request::Protected {
+                            called: Called::Arguments,
+                            ..
+                        }) => first,
+                        _ => end,
+                    };
+                    (self.stack.len().saturating_sub(start), request)
+                }),
             Err(error) => {
                 let error = if caller.kind == Kind::Base {
                     error
@@ -923,6 +933,7 @@ impl Vm {
                 match request {
                     Some(Request::Protected {
                         handler: Some(handler),
+                        ..
                     }) => self.heap.release(handler).and(Err(error)),
                     _ => Err(error),
                 }

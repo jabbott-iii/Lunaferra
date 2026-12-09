@@ -133,6 +133,13 @@ impl Stack {
         self.slots.get_mut(slot).map_or(Value::Nil, mem::take)
     }
 
+    /// Takes the value out of `slot`, with the counted reference it held, and moves the values
+    /// after it down one slot, so the stack ends one slot sooner. Past the end it changes nothing
+    /// and gives `None`.
+    pub(crate) fn remove(&mut self, slot: usize) -> Option<Value> {
+        (slot < self.slots.len()).then(|| self.slots.remove(slot))
+    }
+
     /// Ends the slots in use at `len`, releasing the value of each slot past it. A stack no
     /// longer than `len` is left as it is. Every value is released, even after one fails.
     pub(crate) fn truncate(&mut self, len: usize, heap: &mut Heap) -> Result<(), Error> {

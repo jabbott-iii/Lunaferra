@@ -19,8 +19,17 @@ fn thread(call: &mut NativeCall<'_>) -> Result<(), Error> {
     call.push(thread)
 }
 
-/// The native functions of the tests' own, which the libraries of later tasks will give.
-const NATIVES: [(&str, NativeFunction); 1] = [("thread", thread)];
+/// Returns the integers from 0 up to, but not including, its argument.
+fn many(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let Some(&Value::Integer(count)) = call.arguments().first() else {
+        return Err(Error::NotIndexable("no count"));
+    };
+    (0..count).try_for_each(|n| call.push(Value::Integer(n)))
+}
+
+/// The native functions of the tests' own: one the libraries of later tasks will give, and one that
+/// returns many values at once, as `table.unpack` would, which the base library alone lacks.
+const NATIVES: [(&str, NativeFunction); 2] = [("thread", thread), ("many", many)];
 
 /// A state with the base and set libraries, and what it printed and warned.
 struct State {
@@ -570,5 +579,22 @@ fn pairs_calls_pairs_by_a_plain_call_where_no_coroutine_can_yield() {
              print(resume(co))"
         ),
         Ok("false\tattempt to yield across a C-call boundary\n".to_owned())
+    );
+}
+
+#[test]
+fn pcall_and_xpcall_take_their_arguments_where_they_lie() {
+    // Each argument is on the stack once, as in PUC-Rio Lua 5.5.1, so a protected call takes every
+    // value that `many` can push: the stack's 1,000,000 slots less the chunk's function, the
+    // registers below `many`'s values, which hold the functions and `'#'`, and `many`'s argument
+    // (ADR-0069). A copy of each would take twice the room. An overflow inside the protected call
+    // is its own to catch.
+    prints(
+        "print(pcall(select, '#', many(999993))) \
+         print(xpcall(select, print, '#', many(999992))) \
+         print(pcall(function(...) return ... end, many(600000))) \
+         print(xpcall(function(...) return ... end, function(m) return 'H:' + m end, many(600000)))",
+        "true\t999993\ntrue\t999992\n\
+         false\ttest:1: stack overflow\nfalse\tH:test:1: stack overflow\n",
     );
 }

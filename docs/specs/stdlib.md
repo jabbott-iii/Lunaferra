@@ -802,7 +802,9 @@ The `#` keeps an ID from reading as a number or as an address.
   after a read, and what `os.exit` writes before it stops a script, with and without `io`; and
   `crates/stdlib/tests/os.rs`, which checks the local time of a clock whose zone has daylight
   saving time, a clock the host takes away or that gives the time -1, and `os.remove` on an empty
-  folder and a full one.
+  folder and a full one. Since ADR-0069 (protected calls of a native's own arguments),
+  `crates/stdlib/tests/base.rs` checks that `pcall` and `xpcall` take as many arguments as fill the
+  stack, and that an overflow inside their call is theirs to catch.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the

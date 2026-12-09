@@ -1,11 +1,11 @@
 -- Runtime errors as Lua 5.5 has them: the messages `pcall` and `xpcall` catch, with the chunk and
 -- line and the variable each names, as in `(global 'x')`, `(local 'x')`, `(field 'x')`,
 -- `(upvalue 'x')`, and `(method 'x')`; `error` with each kind of value and level; message handlers;
--- `__close` when an error leaves its block; and the limits of the stack and of nested calls. The
--- conformance runner compares what this script prints with reference/errors.out, which PUC-Rio
--- Lua 5.5.1 printed for its twin, reference/errors.lua, and its collection log with
--- logs/errors.log. `crates/vm/tests/errors.rs` checks the kinds, positions, and variables of the
--- errors behind these messages (ADR-0051).
+-- `__close` when an error leaves its block; the limits of the stack and of nested calls; and
+-- protected calls of 900,000 arguments. The conformance runner compares what this script prints
+-- with reference/errors.out, which PUC-Rio Lua 5.5.1 printed for its twin, reference/errors.lua,
+-- and its collection log with logs/errors.log. `crates/vm/tests/errors.rs` checks the kinds,
+-- positions, and variables of the errors behind these messages (ADR-0051, ADR-0069).
 
 local function show(...) print(select("#", ...), ...) end
 local function with(mt) return setmetatable({}, mt) end
@@ -122,3 +122,9 @@ show(xpcall(recurse, function(m) return "H:" + m end))
 show(xpcall(recurse, function(m) return recurse() end))
 local function nest() local ok, e = pcall(nest); if not ok then error(e, 0) end end
 show(pcall(nest))
+
+-- A protected call takes its arguments where they lie, so it takes as many as the stack holds.
+local many = {}
+for i = 0, 900000 do many[i] = i end
+show(pcall(select, "#", table.unpack(many)))
+show(xpcall(select, print, "#", table.unpack(many)))

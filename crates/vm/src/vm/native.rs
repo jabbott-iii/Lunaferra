@@ -66,9 +66,12 @@ pub struct NativeCall<'a> {
 /// What a native function's call ends with, once the native function returns.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Request {
-    /// A protected call of the first value it pushed with the others, with the message handler, a
-    /// counted reference, if any.
-    Protected { handler: Option<Value> },
+    /// A protected call of what `called` says, with the message handler, a counted reference, if
+    /// any.
+    Protected {
+        handler: Option<Value>,
+        called: Called,
+    },
     /// A resume of the coroutine with the values it pushed.
     Resume(Handle),
     /// A resume of the coroutine with the values it pushed, as a function of `coroutine.wrap`
@@ -78,6 +81,16 @@ pub(super) enum Request {
     Yield,
     /// A close of the coroutine.
     Close(Handle),
+}
+
+/// What a protected call that a native function asked for calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Called {
+    /// The first value the native function pushed, with the others as arguments.
+    Pushed,
+    /// The native function's first argument, where it lies, with the other arguments and then the
+    /// values it pushed as arguments (ADR-0069).
+    Arguments,
 }
 
 impl<'a> NativeCall<'a> {
@@ -485,6 +498,7 @@ impl NativeCall<'_> {
         let released = match self.request.replace(request) {
             Some(Request::Protected {
                 handler: Some(handler),
+                ..
             }) => self.vm.heap.release(handler),
             _ => Ok(()),
         };
@@ -512,6 +526,10 @@ impl NativeCall<'_> {
     ///
     /// Asking again, or making another request, replaces the earlier request, releasing its
     /// handler. An error the native function returns cancels the request.
+    ///
+    /// The callee and its arguments are pushed copies, so they need room on the stack beside the
+    /// native's own arguments; [`NativeCall::protected_call_of_arguments`] calls the arguments
+    /// where they lie instead, as `pcall` and `xpcall` do (ADR-0069).
     ///
     /// # Example
     ///
@@ -552,13 +570,99 @@ impl NativeCall<'_> {
     /// and the stack can't hold the `nil` to call.
     pub fn protected_call(&mut self, handler: Option<Value>) -> Result<(), Error> {
         // With nothing pushed, the function called is `nil`, in a slot of its own.
-        self.ask(Request::Protected { handler }).and_then(|()| {
+        self.ask(Request::Protected {
+            handler,
+            called: Called::Pushed,
+        })
+        .and_then(|()| {
             if self.vm.stack.len() > self.first + self.count {
                 Ok(())
             } else {
                 self.push(Value::Nil)
             }
         })
+    }
+
+    /// Ends the call with a protected call of its own arguments, where they lie on the stack, as
+    /// PUC-Rio Lua 5.5.1's `pcall` and `xpcall` make one (ADR-0069): once the native function
+    /// returns `Ok`, the VM calls the first argument with the others, and then the values the
+    /// native pushed, as arguments. Nothing is copied, so a protected call takes as many arguments
+    /// as the stack has room for, where [`NativeCall::protected_call`] needs room for a copy of
+    /// each. The results, the errors the call catches, and the rules of its message handler are
+    /// those of [`NativeCall::protected_call`]. Without an argument or a value pushed, it calls
+    /// `nil`.
+    ///
+    /// With `handler`, the index of an argument, counted from 0, that argument is the message
+    /// handler: the call takes it out of the arguments at once, with its counted reference, and the
+    /// values after it move down one slot, as PUC-Rio's `xpcall` moves them, so
+    /// [`NativeCall::arguments`] no longer gives it. An index past the last argument gives no
+    /// handler.
+    ///
+    /// Asking again, or making another request, replaces the earlier request, releasing its
+    /// handler. An error the native function returns cancels the request.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, NativeCall, Value, Vm};
+    ///
+    /// /// Calls its first argument with the arguments after its second, in a protected call whose
+    /// /// message handler is its second, as `xpcall` does.
+    /// fn xpcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    ///     call.protected_call_of_arguments(Some(1))
+    /// }
+    ///
+    /// /// Raises its argument as an error.
+    /// fn raise(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    ///     let value = call.arguments().first().copied().unwrap_or(Value::Nil);
+    ///     call.heap().increment(value)?;
+    ///     Err(Error::Value(value))
+    /// }
+    ///
+    /// /// Returns its argument plus one.
+    /// fn next(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    ///     match call.arguments() {
+    ///         [Value::Integer(n)] => call.push(Value::Integer(n + 1)),
+    ///         _ => Ok(()),
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut vm = Vm::with_seed(1)?;
+    /// let xpcall = vm.heap_mut().create_native(xpcall)?;
+    /// let raise = vm.heap_mut().create_native(raise)?;
+    /// let next = vm.heap_mut().create_native(next)?;
+    /// let results = vm.call(xpcall, &[raise, next, Value::Integer(41)])?;
+    /// assert_eq!(results, [Value::Boolean(false), Value::Integer(42)]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of releasing an earlier request's handler, which only a stale handle
+    /// gives, and [`Error::StackOverflow`] or [`Error::OutOfMemory`] when the call has no argument
+    /// left and pushed nothing, and the stack can't hold the `nil` to call.
+    pub fn protected_call_of_arguments(&mut self, handler: Option<usize>) -> Result<(), Error> {
+        // The frames of a failed plain call lie above the values pushed, so they go before any
+        // value moves.
+        let settled = self.settle();
+        let handler = handler
+            .filter(|&index| index < self.count)
+            .and_then(|index| self.vm.stack.remove(self.first + index))
+            .inspect(|_| self.count -= 1);
+        settled
+            .and(self.ask(Request::Protected {
+                handler,
+                called: Called::Arguments,
+            }))
+            .and_then(|()| {
+                if self.vm.stack.len() > self.first {
+                    Ok(())
+                } else {
+                    self.push(Value::Nil)
+                }
+            })
     }
 
     /// Ends the call with a resume of the coroutine `thread`, as `coroutine.resume` does
