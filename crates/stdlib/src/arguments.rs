@@ -11,7 +11,9 @@
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md#arguments-and-errors
 
+use std::any::Any;
 use std::convert::identity;
+use std::rc::Rc;
 
 use lunaferra_vm::{Arenas, Error, Event, Handle, Heap, NativeCall, Value, VariableKind};
 
@@ -37,6 +39,16 @@ pub(crate) const fn table_handle(value: Value) -> Option<Handle> {
         Value::Table(handle) => Some(handle),
         _ => None,
     }
+}
+
+/// Returns the Rust value of type `T` that `value` holds, when it is a userdata of one.
+pub(crate) fn userdata_at<T: Any>(heap: &Heap, value: Value) -> Option<Rc<T>> {
+    let Value::Userdata(handle) = value else {
+        return None;
+    };
+    heap.userdata(handle)
+        .ok()
+        .and_then(|data| Rc::clone(data).downcast::<T>().ok())
 }
 
 /// Returns argument `n`, or raises `value expected` when the call has fewer, as `luaL_checkany`

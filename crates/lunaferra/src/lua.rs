@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::io::Read;
 
 use lunaferra_stdlib::{
-    FileAccess, Os, open_base, open_coroutine, open_io, open_list, open_math, open_os, open_set,
-    open_string, open_table, open_tuple, open_utf8,
+    FileAccess, Loader, Os, open_base, open_coroutine, open_io, open_list, open_math, open_os,
+    open_package, open_set, open_string, open_table, open_tuple, open_utf8,
 };
 use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, Vm};
 
@@ -57,13 +57,18 @@ const ID_SIZE: usize = 60;
 ///     .limits(Limits::default().memory(1 << 20).instructions(1_000_000))
 ///     .clock(Stopped)
 ///     .file_access(FileAccess::NoFiles)
-///     .os(Os::All);
+///     .os(Os::All)
+///     .package(FileAccess::ReadOnly("scripts".into()));
 /// assert_eq!(options.hash_seed, Some(7));
 /// assert_eq!(options.gc.pause, 200);
 /// assert_eq!(options.limits.memory, Some(1 << 20));
 /// assert_eq!(options.clock.map(|clock| clock.time()), Some(1_700_000_000));
 /// assert_eq!(options.file_access, Some(FileAccess::NoFiles));
 /// assert_eq!(options.os, Os::All);
+/// assert_eq!(
+///     format!("{:?}", options.package),
+///     r#"Some(ReadOnly("scripts"))"#
+/// );
 /// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -106,6 +111,14 @@ pub struct Options {
     /// functions, and [`Os::All`] the rest too, `os.exit` and `os.getenv` among them (ADR-0068).
     /// M3.13 moves this switch into the allowlist of libraries.
     pub os: Os,
+    /// The loader that grants the `package` library and `require`, or `None`, the default, for
+    /// neither: `require` loads a module's source through it, from the file a template of
+    /// `package.path` names, such as `./game/rules.lua` for `require("game.rules")`. A
+    /// [`FileAccess`] policy loads the files it allows, and a host's own [`Loader`] loads modules
+    /// from anywhere else, such as sources compiled into its binary (ADR-0070: the host gives
+    /// the loader, `package.path` is `./?.lua;./?/init.lua`, and no C module loads). M3.13 moves
+    /// this switch into the allowlist of libraries.
+    pub package: Option<Rc<dyn Loader>>,
 }
 
 impl Options {
@@ -153,6 +166,16 @@ impl Options {
     #[must_use]
     pub fn os(self, os: Os) -> Self {
         Self { os, ..self }
+    }
+
+    /// Returns these options with `package` and `require` granted, loading modules through
+    /// `loader`.
+    #[must_use]
+    pub fn package(self, loader: impl Loader + 'static) -> Self {
+        Self {
+            package: Some(Rc::new(loader)),
+            ..self
+        }
     }
 }
 
@@ -221,10 +244,11 @@ pub struct Lua {
 
 impl Lua {
     /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`,
-    /// `coroutine`, and `os` libraries, and `io`, `dofile`, and `loadfile` when `options` grant a
-    /// file access policy, whose hash seed, loop collector's schedule, limits, clock, and part of
-    /// `os` `options` fix. The hash seed fixes `math.random`'s first seed too. The limits hold from
-    /// the end of this call on: the libraries are made first, and count toward the memory limit.
+    /// `coroutine`, and `os` libraries, `io`, `dofile`, and `loadfile` when `options` grant a file
+    /// access policy, and `package` and `require` when they grant a loader, whose hash seed, loop
+    /// collector's schedule, limits, clock, and part of `os` `options` fix. The hash seed fixes
+    /// `math.random`'s first seed too. The limits hold from the end of this call on: the libraries
+    /// are made first, and count toward the memory limit.
     ///
     /// ```
     /// use lunaferra::{Error, FileAccess, Lua, Options, Os};
@@ -257,6 +281,7 @@ impl Lua {
             clock,
             file_access,
             os,
+            package,
         } = options;
         hash_seed
             .map_or_else(Vm::new, Vm::with_seed)
@@ -274,6 +299,7 @@ impl Lua {
                     .and_then(|()| open_coroutine(&mut vm))
                     .and_then(|()| open_os(&mut vm, os, file_access.clone().unwrap_or_default()))
                     .and_then(|()| file_access.map_or(Ok(()), |files| open_io(&mut vm, files)))
+                    .and_then(|()| package.map_or(Ok(()), |loader| open_package(&mut vm, loader)))
                     .map(|()| vm)
             })
             .map(|mut vm| {

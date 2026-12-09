@@ -3119,7 +3119,7 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`;
     `cargo build -p lunaferra --target wasm32-unknown-unknown --locked`
 
-- [ ] **M3.10 — stdlib: `package` and `require`**
+- [x] **M3.10 — stdlib: `package` and `require`**
   - Note (from M2.13): the registry's `_LOADED`, which `open_base` makes with `_G` naming the
     table of globals, is `package.loaded`; argument errors already search its tables for a
     function's name, as PUC-Rio's `pushglobalfuncname` does, so `string.rep` will be named
@@ -3130,6 +3130,33 @@ scripts within limits, and gets every standard library it grants.
     length, and `FileAccess::resolve` in `crates/stdlib/src/files.rs` keeps a path inside a
     directory policy's directory, should a searcher read files. `_LOADED.io` and `_LOADED.os` hold
     those libraries, so an argument error raised through `pcall` names `io.open` or `os.date`.
+  - Note: built on 2026-12-09 as ADR-0070 decided, with the owner's two choices of that day: a
+    `Loader` trait, which `FileAccess` implements and `Options::package(loader)` takes until M3.13
+    moves it into `Libraries`, and the default path `./?.lua;./?/init.lua` on every target.
+    `lunaferra run` grants `FileAccess::Unrestricted` as the loader, and the conformance runner a
+    read-only policy on the script's folder, so `tests/conformance/require.lua` finds its modules
+    in `tests/conformance/require/` and its twin finds copies of them in
+    `tests/conformance/reference/require/`; the binary pass copies the folder beside the script.
+  - Note: `tests/conformance/require.lua` prints 75 lines, recorded from PUC-Rio Lua 5.5.1 for its
+    twin, which removes PUC-Rio's two C searchers and sets the same path, and
+    `tests/extensions/package.lua` prints 23 lines written from the specs. Circular `require`
+    behaves as in PUC-Rio: a module that requires itself while it runs, directly or through
+    others, runs again, since `package.loaded` doesn't hold it yet. Modules that require each other
+    with no end raise `C stack overflow` at 200 nested plain calls, where PUC-Rio's parser reaches
+    the same limit first and raises it as an error loading the module, an intended difference
+    that ADR-0070 records and `crates/stdlib/tests/package.rs` checks. `package.searchpath` checks
+    its arguments from the last, as PUC-Rio built by GCC does.
+  - Note: the library adds 2,194 bytes to the runner's states, or 2,114 to those whose script
+    holds the empty string, which `package.cpath` already is, so every stored collection log was recorded again,
+    and each difference was read: bytes moved, collections a few instructions later, one
+    collection fewer in `math.log` and `pack.log`, and in `gc.log` each table's ID three higher,
+    for the tables `package`, `package.searchers`, and `_PRELOAD`. The fuzz target's state takes
+    35,710 bytes, so a source of up to 5,754 bytes can be read, which is still every program but
+    four that `generate_program` writes from seeds 0 to 199,999.
+  - Note: `cargo xtask coverage` covered all 37,705 lines and 50,233 regions on 2026-12-09, and
+    `cargo xtask fuzz interpreter --seed 0 --seconds 60` made 30,000 runs with none failing, with a
+    corpus input of its own for `package`, `fuzz/corpus/interpreter/package.lua`, which runs to its
+    end under the target's limits.
   - Depends: M3.9
   - Do:
     - Build `require` with the preload and Lua searchers through the host's loader, and
@@ -3143,6 +3170,15 @@ scripts within limits, and gets every standard library it grants.
   - Note: added on 2026-11-24, when the owner asked for four embedding improvements to draft
     (ADR-0036). It is listed where it is to be done, after M3.10.
   - Note: 2026-11-24, the owner accepted ADR-0036 (modules a host adds for `require`).
+  - Note (from M3.10): `open_package` in `crates/stdlib/src/package.rs` sets `require` only in a
+    state whose host grants `package` with `Options::package(loader)` (ADR-0070: the host's loader,
+    the default path, and two searchers). `require` reads `package.searchers` from the `package`
+    table at each call and tries each from 0 to the first `nil`, as `find_loader` does, then calls
+    the loader and stores its value in the registry's `_LOADED`, which `base::loaded` returns, as
+    `store` does; a state without `package` needs a `require` of its own that finds the host's
+    modules, and one with `package` must try them before `package.searchers[0]`. A source module
+    can be compiled as the Lua searcher compiles a file, by `load_module`, whose syntax errors
+    `require` raises after `error loading module`.
   - Depends: M3.10
   - Do:
     - Build `Lua::add_module`, `Lua::add_source_module`, and `require` in every state, as
@@ -3219,6 +3255,10 @@ scripts within limits, and gets every standard library it grants.
     gets with the default `Os::Time` (ADR-0068). This task moves both switches into `Libraries` and
     keeps `FileAccess`. `hostile_sandbox.rs` already holds the tests of the sandbox spec's
     invariants 4 and 5: the paths that leave a directory, and `os.exit`.
+  - Note (from M3.10): until this task, `Options::package(loader)` grants `package` and `require`
+    with a `Loader`, which `FileAccess` implements (ADR-0070); this task moves that switch into
+    `Libraries` too. `lunaferra run` and the conformance runner grant it, and `hostile_sandbox.rs`
+    checks that a directory policy as the loader finds no module outside its directory.
   - Depends: M3.2, M3.10, M3.11, M3.12
   - Do:
     - Build library selection, `Libraries::SAFE`, and `Libraries::ALL`, and the escape-attempt
@@ -3474,6 +3514,11 @@ based on Cargo. It sits after M3, because a state's packages build on `require` 
   - Verify: `cargo test -p lunaferra-package --locked`
 
 - [ ] **M14.5 — lunaferra: packages in a state**
+  - Note (from M3.10): the Lua searcher opens files through `lunaferra_stdlib::Loader`, whose one
+    method, `open`, takes the path a template of `package.path` names and gives a reader
+    (ADR-0070); a package's loader trait can open its modules the same way. `require` reads and
+    writes `package.loaded` through its metamethods, as PUC-Rio does, so the packages' modules need
+    a table of their own for writing `package.loaded` to change none of them.
   - Depends: M14.4, M3.23
   - Do:
     - Build `Packages`, its loader trait, `Lua::add_packages`, and `ChunkOptions::package`, and

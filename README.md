@@ -127,15 +127,19 @@ to an error sink, and `io.stdin` reads from a source the host gives. The `os` li
 time functions to every state, with local time from the host's clock, UTC by default, and the
 rest of `os` to a state its host grants it. `os.exit` ends no process: it stops the script with an
 error that no `pcall` catches, and the host decides what to do.
+The `package` library gives `require`, which loads each module once, from a loader in
+`package.preload` or from the first file that `package.path`, `./?.lua;./?/init.lua` by default,
+names. A state has it when its host grants a loader, which opens those files: a file access
+policy, or a type of the host's own, such as one over sources built into its binary. A module
+outside a policy's directory is not found, and `package.loadlib` loads no library.
 The embedding crate, `lunaferra`, makes a state with the base, string, table, `list`, `tuple`,
-`set`, `math`, `utf8`, and `coroutine` libraries and the time functions of `os`, and `io` and the
-rest of `os` when the host grants them, runs chunks of source text with the arguments the host
-gives them, sends what `print` writes and each warning to closures the host sets, and gives the
-state's log of loop collections. A host holds a script's tables, functions, lists, tuples,
-sets, and threads through handles that keep them alive, with no lifetime, and that return an error
-when used after their state is gone or with another state. Values convert between Rust and Lua
-types, a `Vec` to and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a
-table among them.
+`set`, `math`, `utf8`, and `coroutine` libraries and the time functions of `os`, and `io`, the rest
+of `os`, and `package` when the host grants them, runs chunks of source text with the arguments the
+host gives them, sends what `print` writes and each warning to closures the host sets, and gives the
+state's log of loop collections. A host holds a script's tables, functions, lists, tuples, sets, and
+threads through handles that keep them alive, with no lifetime, and that return an error when used
+after their state is gone or with another state. Values convert between Rust and Lua types, a `Vec`
+to and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a table among them.
 Scripts call the host's Rust functions, which get their arguments converted, raise PUC-Rio's
 argument errors, and can call back into the script. A Rust function can also make the script that
 called it wait: the host runs a script as a task, which waits each time such a function asks and
@@ -179,18 +183,19 @@ compiles against the rules that the VM's verifier will enforce before it runs co
 register inside the function's frame and every jump inside its code. It also checks that the VM
 loads exactly the inputs that compile. The interpreter's target runs each input with the base,
 string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, the time
-functions of `os`, and `io` with no file access, under a memory limit and an instruction limit,
-so that a program that loops forever stops, and reports each input that makes the VM panic, crash,
-or hang, or gives an internal error. Two more targets test the fuzzer itself. The conformance runner
-runs each of the 20 conformance scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
-`length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
-`base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, `table.lua`, `math.lua`,
-`utf8.lua`, `coroutine.lua`, `io.lua`, and `os.lua`, and the 12 extension scripts through the
-embedding API, twice, compares what each prints with its twin's recorded output or its written
-output, and compares each conformance script's collection log with the one stored for it. Its binary
-pass runs each conformance script through `lunaferra run` too. The continuous integration (CI)
-workflow runs every check on each pull request, and each of its jobs must pass before a merge. The
-next task is M3.10 in the [roadmap](docs/roadmap.md): `package` and `require`.
+functions of `os`, and `io` and `package` with no file access, under a memory limit and an
+instruction limit, so that a program that loops forever stops, and reports each input that makes the
+VM panic, crash, or hang, or gives an internal error. Two more targets test the fuzzer itself. The
+conformance runner runs each of the 21 conformance scripts, `hello.lua`, `lexer.lua`,
+`syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`,
+`errors.lua`, `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`,
+`table.lua`, `math.lua`, `utf8.lua`, `coroutine.lua`, `io.lua`, `os.lua`, and `require.lua`, and the
+13 extension scripts through the embedding API, twice, compares what each prints with its twin's
+recorded output or its written output, and compares each conformance script's collection log with
+the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
+continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
+must pass before a merge. The next task is M3.23 in the [roadmap](docs/roadmap.md): modules a host
+adds for `require`.
 
 ## What is planned
 

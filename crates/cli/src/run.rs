@@ -113,7 +113,8 @@ fn offset(offset: usize) -> u32 {
 fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
     let options = Options::default()
         .file_access(FileAccess::Unrestricted)
-        .os(Os::All);
+        .os(Os::All)
+        .package(FileAccess::Unrestricted);
     Lua::new(options).and_then(|mut lua| {
         lua.set_output_sink(write_output);
         // Standard error is the last place to report anything, so what can't be written there is

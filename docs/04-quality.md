@@ -55,7 +55,11 @@ is the base library until M3 builds the rest. Since M3.9, the state has every fu
 `io` under a read-write file access policy on an empty folder of the run's own, so the files a
 script makes by name go there, as its twin's go to its folder under `lua`; local time is UTC, as
 the state's clock gives it (ADR-0068), and the state has no error sink and no input source, so
-what a script writes to `io.stderr` is dropped and `io.stdin` reads an empty file. It names the
+what a script writes to `io.stderr` is dropped and `io.stdin` reads an empty file. Since M3.10,
+it also has `package` and `require`, whose loader is a read-only file access policy on the
+script's folder, so a script finds its modules in a folder named after it beside it, such as
+`tests/conformance/require/`, and its twin finds copies of them in a folder beside the twin, such
+as `tests/conformance/reference/require/`, as `./require/counter.lua` under both. It names the
 chunk `@` and the script's file name,
 captures what the script prints, drops the state so that the finalizers that run then print too,
 and compares the bytes with the expected output. It writes each warning into the output as
@@ -69,7 +73,8 @@ feature), so CI will run the runner with the feature on.
 The runner's binary pass, `every_conformance_script_prints_what_puc_rio_printed_for_its_twin` in
 `crates/cli/tests/run.rs` (M2.15), runs each conformance script through `lunaferra run` instead,
 under the script's file name, as `cargo xtask record` runs each twin, from a copy of the script in
-a folder of its own, where the files it makes go. It passes
+a folder of its own, where the files it makes go, beside a copy of the folder of the modules it
+requires. It passes
 when the binary prints the twin's `.out` file, writes nothing to standard error, and exits with 0.
 `run` starts with warnings off and writes them to standard error, as `lua` does, so the pass leaves
 out the extension scripts, whose written output can hold the warnings that the runner turns on, as
@@ -174,9 +179,9 @@ counters while a program runs. It makes up for that in three ways:
   can pass each limit and reach its error. The corpus also holds constructors and an f-string long
   enough that `SETLIST`, `APPEND`, and `JOIN` take their parts in more than one batch, and a source
   of the statements that control flow. The `interpreter` target's corpus holds programs that call
-  the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, which
-  generated programs never do. Twelve run to their end under the target's limits, one for each of
-  these:
+  the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine`, `io`, and
+  `package` libraries and the time functions of `os`, which generated programs never do. Fourteen
+  run to their end under the target's limits, one for each of these:
   errors and protected calls; the metamethods of the operators, of indexing, and of calls;
   finalizers and weak tables with the loop collector; lists, tuples, sets, f-strings, and `load`;
   each string function with each kind of pattern item and the errors of bad patterns; each
@@ -190,8 +195,12 @@ counters while a program runs. It makes up for that in three ways:
   function, with `lax`, positions at both ends, and the errors of bad positions and of bytes that
   start no character; and each `coroutine` function, with generators that `wrap` makes, yields
   across protected calls and metamethods, `close` with pending `<close>` variables, resumes nested
-  past their limit, and coroutines left suspended or holding themselves. The thirteenth runs to the
-  memory limit, with loops of garbage for the collector on the way.
+  past their limit, and coroutines left suspended or holding themselves; `io` with no file access,
+  with reads of every format, writes to the standard files, refused paths, and dates written by
+  each conversion of `os.date`; and `package` with no file access, with loaders in
+  `package.preload`, searchers of the program's own, `package.searchpath` with each separator,
+  and the errors of bad names, paths, and searchers. The fifteenth runs to the memory limit, with
+  loops of garbage for the collector on the way.
 - **Generation:** a target with a generator, which the `lexer`, `parser`, `compiler`, and
   `interpreter` targets have, makes each run's input in one of three ways, each about as likely: a
   valid program that `generate_program` writes, such a program changed by one to eight edits, or a
@@ -249,8 +258,9 @@ against its own memory limit:
   a line and a span inside the input, and that each compile error's span lies inside it. Last, it
   checks that `Vm::load_text` gives a function for each input that compiles and a syntax error for
   any other.
-- `interpreter` runs the input in a new state with the base, string, table, `list`, `tuple`, and
-  `set` libraries, under a memory limit of 1 MiB and an instruction limit of 10,000 instructions and
+- `interpreter` runs the input in a new state with the base, string, table, `list`, `tuple`, `set`,
+  `math`, `utf8`, and `coroutine` libraries, the time functions of `os`, and `io` and `package` with
+  no file access, under a memory limit of 1 MiB and an instruction limit of 10,000 instructions and
   work units for each call (M3.2), so that a program that loops forever, as many generated programs
   do, stops at a limit. So does a pattern that makes the matcher backtrack, since each of its steps
   is a work unit (ADR-0060: the string functions count their work, and the fuzzer runs the string

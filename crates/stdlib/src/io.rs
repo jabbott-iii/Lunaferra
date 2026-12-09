@@ -30,7 +30,7 @@ use lunaferra_vm::{Arenas, Error, Heap, NativeCall, NativeFunction, Value, Vm};
 
 use crate::arguments::{
     argument, argument_error, check_any, check_option, check_string, get, has_integer_value,
-    opt_integer, opt_string, raise, table_handle, type_error, type_name, value,
+    opt_integer, opt_string, raise, table_handle, type_error, type_name, userdata_at, value,
 };
 use crate::base::{bytes_of, check_mode, open_library, push_copy, push_loaded, set};
 use crate::files::{Access, FileAccess, c_string, system_error};
@@ -346,12 +346,7 @@ fn standard(
 
 /// Returns the file handle `value` holds, if it is one.
 fn file_at(heap: &Heap, value: Value) -> Option<Rc<FileHandle>> {
-    let Value::Userdata(handle) = value else {
-        return None;
-    };
-    heap.userdata(handle)
-        .ok()
-        .and_then(|data| Rc::clone(data).downcast::<FileHandle>().ok())
+    userdata_at(heap, value)
 }
 
 /// Returns the file handle that is argument `n`, open or closed, or raises `FILE* expected`, as
@@ -1146,7 +1141,7 @@ fn read_chunk(
 
 /// Returns the message of `luaL_loadfilex`'s error in `what` the file `name`: `cannot open name`,
 /// and the system's message after `: ` when there is an error, as PUC-Rio's `errfile` writes it.
-fn cannot(name: &[u8], what: &str, error: Option<&io::Error>) -> Vec<u8> {
+pub(crate) fn cannot(name: &[u8], what: &str, error: Option<&io::Error>) -> Vec<u8> {
     let mut message = [b"cannot ", what.as_bytes(), b" ", name].concat();
     if let Some(error) = error {
         message.extend_from_slice(b": ");
@@ -1158,7 +1153,7 @@ fn cannot(name: &[u8], what: &str, error: Option<&io::Error>) -> Vec<u8> {
 /// Returns `bytes`, a file's, as `luaL_loadfilex` gives them to the loader: a byte-order mark
 /// skipped, as PUC-Rio's `skipBOM` skips it, losing the bytes it read when they aren't one, and a
 /// first line that starts with `#` skipped, with a newline in its place before a text chunk.
-fn skip_comment(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn skip_comment(bytes: &[u8]) -> Vec<u8> {
     let (first, mut rest): (Option<u8>, &[u8]) = match bytes {
         [0xEF, 0xBB, 0xBF, rest @ ..] => (rest.first().copied(), rest.get(1..).unwrap_or_default()),
         [0xEF, 0xBB, _, rest @ ..] | [0xEF, _, rest @ ..] => (Some(0xEF), rest),

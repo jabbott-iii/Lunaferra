@@ -1,0 +1,23 @@
+3	nil	dynamic libraries not enabled; check your Lua installation	absent
+3	nil	dynamic libraries not enabled; check your Lua installation	absent
+2	false	bad argument #1 to 'package.loadlib' (string expected, got no value)
+2	false	bad argument #2 to 'package.loadlib' (string expected, got no value)
+2	false	bad argument #1 to 'package.loadlib' (string expected, got number)
+3	./?.lua;./?/init.lua		2
+3	function	function	nil
+2	false	module 'missing' not found:
+	no field package.preload['missing']
+	no file './missing.lua'
+	no file './missing/init.lua'
+2	false	module 'missing' not found:
+2	false	bad argument #1 to 'require' (string expected, got number)
+2	false	bad argument #1 to 'package.searchpath' (string expected, got number)
+2	false	bad argument #3 to 'package.searchpath' (string expected, got number)
+2	false	'package.path' must be a string
+2	false	module 'missing' not found:
+	no field package.preload['missing']
+	no file './missing.lua'
+	no file './missing/init.lua'
+3	3	0	0.0
+1	./package.lua
+2	nil	no file '../conformance/hello.lua'

@@ -3,24 +3,26 @@
 //!
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base,
 //! string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
-//! functions of `os` each state gets, with `io` and the rest of `os` where its host grants them,
-//! and hosts reach the rest of Lunaferra only through it. M2.14 in the [roadmap] built a
-//! minimal API, M3.1 the handles, the conversions, Rust functions, and the errors with their kinds,
-//! M3.26 userdata, M3.21 the host's API described once, M3.2 the limits a host sets, M3.22 host
-//! functions that yield and tasks, M3.16 the clock and the hash seed a host gives a state, and M3.9
-//! the `io` and `os` libraries a host grants and the exit of `os.exit`.
-//! Later tasks add the libraries a host grants (M3.13), finite limits by default (M3.20), and the
-//! declaration file an [`Api`] writes (M6.12).
+//! functions of `os` each state gets, with `io`, the rest of `os`, and `package` where its host
+//! grants them, and hosts reach the rest of Lunaferra only through it. M2.14 in the [roadmap] built
+//! a minimal API, M3.1 the handles, the conversions, Rust functions, and the errors with their
+//! kinds, M3.26 userdata, M3.21 the host's API described once, M3.2 the limits a host sets, M3.22
+//! host functions that yield and tasks, M3.16 the clock and the hash seed a host gives a state,
+//! M3.9 the `io` and `os` libraries a host grants and the exit of `os.exit`, and M3.10 the
+//! `package` library and `require`, which a host grants with a [`Loader`]. Later tasks add the
+//! libraries a host grants (M3.13), finite limits by default (M3.20), and the declaration file an
+//! [`Api`] writes (M6.12).
 //!
 //! # The parts
 //!
 //! - [`Lua`] is a state, made with [`Options`], which fix its hash seed, its loop collector's
 //!   [`Gc`] schedule, its [`Limits`], which [`Lua::set_limits`] changes between calls, and its
 //!   [`Clock`], the host's or else a [`SystemClock`] made with the state, which [`Lua::clock`]
-//!   returns, and grant `io`, `dofile`, and `loadfile` under a [`FileAccess`] policy and the rest
-//!   of `os` with [`Os::All`]. Its output sink takes what `print` and `io.write` write, its error
-//!   sink what `io.stderr` writes, its input source what `io.stdin` reads, and its warning sink
-//!   each warning.
+//!   returns, and grant `io`, `dofile`, and `loadfile` under a [`FileAccess`] policy, the rest of
+//!   `os` with [`Os::All`], and `package` and `require` with a [`Loader`], which opens the files of
+//!   modules, such as a [`FileAccess`] policy. Its output sink takes what `print` and `io.write`
+//!   write, its error sink what `io.stderr` writes, its input source what `io.stdin` reads, and its
+//!   warning sink each warning.
 //!   [`Lua::collect`] runs the loop collector at a point the host chooses.
 //! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names,
 //!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or
@@ -151,7 +153,7 @@ pub use api::{Api, Item, ItemKind, Signature};
 pub use error::{Error, Limit, Location, RuntimeError};
 pub use handle::{Function, List, Set, Table, Thread, Tuple};
 pub use lua::{Chunk, Gc, Lua, Options};
-pub use lunaferra_stdlib::{FileAccess, Os};
+pub use lunaferra_stdlib::{FileAccess, Loader, Os};
 pub use lunaferra_vm::Error as ErrorKind;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use lunaferra_vm::SystemClock;

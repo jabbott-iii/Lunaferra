@@ -1,0 +1,75 @@
+3	true	true	true
+4	nil	./?.lua;./?/init.lua		/
+;
+?
+!
+-
+
+3	2	function	function
+4	require.counter	./require/counter.lua	./require/counter.lua	1
+3	true	1	true
+3	1	true	1
+3	false	2	./require/counter.lua
+2	true	./require/nothing.lua
+2	true	1
+2	false	./require/falsy.lua
+3	false	2	false
+3	0	0	1
+3		true	1
+2	require.pkg from ./require/pkg/init.lua	./require/pkg/init.lua
+2	require.pre and :preload:	:preload:
+2	require.pre and :preload:	1
+3	15	15	nil
+2	the preloaded one	:preload:
+2	set by the module	./require/sets_own.lua
+4	a	b	true	true
+inner	3	./require/again.lua
+inner	2	./require/again.lua
+3	1	1	3
+2	false	./require/fails.lua:3: fails on purpose
+2	false	./require/fails.lua:3: fails on purpose
+2	2	nil
+2	false	error loading module 'require.broken' from file './require/broken.lua':
+	./require/broken.lua:2: unexpected symbol near '='
+2	false	module 'require.missing' not found:
+	no field package.preload['require.missing']
+	no file './require/missing.lua'
+	no file './require/missing/init.lua'
+2	false	require.lua:88: module 'require.missing' not found:
+	no field package.preload['require.missing']
+	no file './require/missing.lua'
+	no file './require/missing/init.lua'
+2	false	attempt to yield across a C-call boundary
+2	false	bad argument #1 to 'require' (string expected, got no value)
+1	no field package.preload['require.missing']
+3	function	./require/counter.lua	2
+2	require.counter	3
+1	no file './require/missing.lua'
+	no file './require/missing/init.lua'
+2	false	bad argument #1 to '?' (string expected, got no value)
+1	./require/counter.lua
+1	./require/counter.lua
+1	./require/counter.lua
+2	nil	no file './require.counter.lua'
+2	nil	no file 'a-b'
+	no file 'a-b.x'
+	no file ''
+2	nil	no file ''
+1	./require/counter.lua
+2	false	bad argument #2 to 'package.searchpath' (string expected, got no value)
+2	false	bad argument #4 to 'package.searchpath' (string expected, got table)
+2	require.custom with custom data	custom data
+2	false	module 'require.unknown' not found:
+	no field package.preload['require.unknown']
+	no file './require/unknown.lua'
+	no file './require/unknown/init.lua'
+	no custom module 'require.unknown'
+2	false	require.lua:121: the searcher fails
+2	false	module 'require.unknown' not found:
+2	false	'package.searchers' must be a table
+2	false	'package.path' must be a string
+2	counter	4
+1	from __index
+2	returned, stored	:preload:
+2	require.anything from :preload:	:preload:
+2	past the mark	./require/marked.lua

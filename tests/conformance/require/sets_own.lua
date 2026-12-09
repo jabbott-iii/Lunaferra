@@ -1,0 +1,3 @@
+-- A module of require.lua: sets package.loaded for its own name, and returns nothing.
+local name = ...
+package.loaded[name] = "set by the module"

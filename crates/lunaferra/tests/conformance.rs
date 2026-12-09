@@ -10,11 +10,14 @@
 //! without a script, and an output without a script each fail the runner.
 //!
 //! Each script runs twice, each time in a fresh state with hash seed 0, the libraries every state
-//! gets, the whole `os` library, and `io` under `FileAccess::ReadWrite` of an empty folder of its
-//! own, under the chunk name `@` and its file name alone, as `lua` names a script it runs from the
+//! gets, the whole `os` library, `io` under `FileAccess::ReadWrite` of an empty folder of its own,
+//! and `package` and `require` with a loader of `FileAccess::ReadOnly` of the script's folder,
+//! under the chunk name `@` and its file name alone, as `lua` names a script it runs from the
 //! script's folder. A script names the files it makes by names alone, which reach that folder here
-//! and the twin's own folder under `lua`, and removes them before it ends. After the script ends,
-//! the state is dropped, so the finalizers that run then print too.
+//! and the twin's own folder under `lua`, and removes them before it ends. The modules it requires
+//! are in a folder named after it beside it, and the twin's copies in one beside the twin, so
+//! `./require/counter.lua` names the same module under both. After the script ends, the state is
+//! dropped, so the finalizers that run then print too.
 //! A warning goes into the output as `lua -W` writes one to standard error: `Lua warning: `, the
 //! warning, and a line feed. Warnings start on, a warning of `@off` or `@on` turns them off or on,
 //! and any other that starts with `@` is ignored.
@@ -223,7 +226,13 @@ fn run(script: &Path) -> Result<Run, String> {
     let options = Options::default()
         .hash_seed(0)
         .file_access(FileAccess::ReadWrite(files_folder(script)))
-        .os(Os::All);
+        .os(Os::All)
+        .package(FileAccess::ReadOnly(
+            script
+                .parent()
+                .expect("a script has a folder")
+                .to_path_buf(),
+        ));
     let mut lua = Lua::new(options).map_err(|error| error.to_string())?;
     lua.record_collections();
     let sink = Rc::clone(&printed);
@@ -352,14 +361,14 @@ fn check_all(cases: &[Case]) {
 #[test]
 fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
     let cases = conformance_cases(&tests_folder().join("conformance")).expect("every script pairs");
-    assert_eq!(cases.len(), 20);
+    assert_eq!(cases.len(), 21);
     check_all(&cases);
 }
 
 #[test]
 fn every_extension_script_prints_its_written_output() {
     let cases = extension_cases(&tests_folder().join("extensions")).expect("every script pairs");
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 13);
     check_all(&cases);
 }
 

@@ -111,11 +111,26 @@ fn conformance_folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance")
 }
 
+/// Copies the folder `from`, with every file and folder in it, to `to`.
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("the folder can be made");
+    for entry in fs::read_dir(from).expect("the folder can be read") {
+        let path = entry.expect("the entry can be read").path();
+        let target = to.join(path.file_name().expect("an entry has a name"));
+        if path.is_dir() {
+            copy_folder(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("the file can be copied");
+        }
+    }
+}
+
 #[test]
 fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
     // The binary pass of the conformance runner: each script runs under its file name alone, as
     // `cargo xtask record` runs each twin, so messages name the same chunk, from a copy in a folder
-    // of its own, where the files it makes go.
+    // of its own, where the files it makes go, beside a copy of the folder of the modules it
+    // requires, which is named after it.
     let folder = conformance_folder();
     let mut names: Vec<String> = fs::read_dir(&folder)
         .expect("the folder can be read")
@@ -129,7 +144,7 @@ fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
         })
         .collect();
     names.sort();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 21);
     let failures: Vec<String> = names
         .iter()
         .filter_map(|name| {
@@ -137,6 +152,10 @@ fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
                 .expect("the twin's output can be read");
             let copy = crate::folder(&format!("conformance-{name}"));
             fs::copy(folder.join(name), copy.join(name)).expect("the script can be copied");
+            let modules = Path::new(name).with_extension("");
+            if folder.join(&modules).is_dir() {
+                copy_folder(&folder.join(&modules), &copy.join(&modules));
+            }
             let output = run_in(&copy, &[name]);
             let ran = (output.stdout, output.stderr, output.status.code());
             (ran != (expected, Vec::new(), Some(0))).then(|| {

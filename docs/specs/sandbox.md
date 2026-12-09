@@ -64,6 +64,21 @@ moves it into `Libraries` (ADR-0068: the paths a directory policy allows):
   directory, so only `Unrestricted` allows them; under a directory policy they raise
   `no unrestricted file access`, and `os.execute()` gives `false`, as on a system without a shell.
 
+### Modules
+
+A host that grants `package` gives it a loader, which opens the files that `require` and
+`package.searchpath` look for. Built in M3.10 as `lunaferra_stdlib::Loader`, which
+`Options::package` takes until M3.13 moves it into `Libraries`, and which `FileAccess` implements
+(ADR-0070: the host's loader, the default path, and two searchers):
+
+- A file the loader can't open is a file that isn't there, so a module outside a directory policy's
+  directory, whatever form its path takes, is not found, and under `NoFiles` no file is, though the
+  loaders a script puts in `package.preload` still run. A host on the web implements `Loader` over
+  the sources it holds.
+- `package.loadlib` never loads a library, and `package.searchers` has no C searcher (ADR-0017).
+- Until M3.23 builds the host's modules, a state has `require` only when its host grants
+  `package`.
+
 ### Exiting
 
 `os.exit` never ends the host process. It stops the script and returns an exit error with the
@@ -226,7 +241,9 @@ memory is.
   every function that names a file, under `ReadWrite`, `ReadOnly`, and `NoFiles`, with the
   symbolic links on Unix; the Windows paths wait for M3.18, which runs the tests on Windows.
   `tests/extensions/files.lua` prints the refusals of a folder's policy in a script, against
-  output written from this spec.
+  output written from this spec. Built in M3.10 for `package.searchpath` and `require` with
+  `ReadOnly` and `ReadWrite` as the loader, each of which finds no file outside the directory, and
+  `tests/extensions/package.lua` prints one in a script.
 - Invariant 5: `os.exit` with and without a status, inside `pcall` and a coroutine. Built in M3.9,
   with the status of `true`, `false`, and integers past 32 bits, and `os.exit` inside `xpcall`, a
   `<close>` block, `coroutine.resume`, a function of `coroutine.wrap`, `__index`, `__tostring`, a

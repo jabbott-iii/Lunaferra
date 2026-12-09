@@ -184,12 +184,18 @@ pub fn open_base(vm: &mut Vm) -> Result<(), Error> {
 /// Returns the registry's `_LOADED`, a counted reference that the caller owns, made first when the
 /// registry has none, as PUC-Rio's `luaL_getsubtable` does.
 pub(crate) fn loaded(heap: &mut Heap, registry: Value) -> Result<Value, Error> {
-    get(heap, registry, LOADED).and_then(|loaded| {
-        if table_handle(loaded).is_some() {
-            Ok(loaded)
+    subtable(heap, registry, LOADED)
+}
+
+/// Returns the table that the field `name` of `table` holds, a counted reference that the caller
+/// owns, made first when the field holds no table, as PUC-Rio's `luaL_getsubtable` does.
+pub(crate) fn subtable(heap: &mut Heap, table: Value, name: &[u8]) -> Result<Value, Error> {
+    get(heap, table, name).and_then(|found| {
+        if table_handle(found).is_some() {
+            Ok(found)
         } else {
             heap.create_table(0, 1)
-                .and_then(|table| set(heap, registry, LOADED, table).map(|()| table))
+                .and_then(|made| set(heap, table, name, made).map(|()| made))
         }
     })
 }

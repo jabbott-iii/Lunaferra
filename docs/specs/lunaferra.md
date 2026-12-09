@@ -41,7 +41,8 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
 
 - `Lua::new(Options)` makes a state and opens the base, string, table, `list`, `tuple`, `set`,
   `math`, `utf8`, and `coroutine` libraries, and since M3.9 the time functions of `os`, and `io`,
-  `dofile`, `loadfile`, and the rest of `os` when the options grant them. `Options` is
+  `dofile`, `loadfile`, and the rest of `os` when the options grant them, and since M3.10
+  `package` and `require` when they grant a loader. `Options` is
   `#[non_exhaustive]`, so a host starts from `Options::default()`; its first field, `hash_seed`, is
   `None` for a random seed, and `Options::hash_seed(seed)` fixes it, which fixes `math.random`'s
   sequence too (ADR-0064). M3.1 added `gc`, M3.2 `limits`, and M3.16 `clock`, after which
@@ -475,6 +476,13 @@ assert_eq!(result, "hello, world");
   and after which the state takes another call; the host decides whether to end its process and
   whether to drop the state first, which runs its finalizers, as `lunaferra run` does when `close`
   is true.
+- Built in M3.10 (ADR-0070: the host's loader, the default path, and two searchers):
+  `Options::package(loader)` grants `package` and `require`, with a loader of the `Loader` trait,
+  re-exported from `lunaferra-stdlib`, whose one method, `open(&self, path: &[u8])`, opens the file
+  a template of `package.path` names and returns a reader of it. A `FileAccess` policy is a loader,
+  and a host's own type can be one, such as one over sources compiled into its binary on the web.
+  M3.13 will move the option into `Libraries`, and M3.23 will give every state `require` with the
+  host's modules.
 - `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
   the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: since M3.2,
   its finalizers count against the instruction limit, and if the limit stops them, it returns the

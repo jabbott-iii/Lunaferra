@@ -11,13 +11,15 @@
 //! of `coroutine.wrap` runs, each limit stops a script one unit past it too, and its error passes
 //! the resume to the host.
 //!
-//! Under a directory's file access policy, every path that leaves the directory is refused with
-//! its exact error, in each function that names a file: `..`, absolute paths, symbolic links that
-//! lead out or point nowhere, and a zero byte, which ends a path as it ends a C string; an empty
-//! path meets the system's error. A read-only policy refuses every write, no file access refuses
-//! every file but keeps the standard streams, and what reaches outside any directory, a command or
-//! a temporary file, needs an unrestricted policy (ADR-0068). `os.exit` stops a script with its
-//! status inside every protected call, coroutine, metamethod, and finalizer, with no message
+//! Under a directory's file access policy, every path that leaves the directory is refused with its
+//! exact error, in each function that names a file: `..`, absolute paths, symbolic links that lead
+//! out or point nowhere, and a zero byte, which ends a path as it ends a C string; an empty path
+//! meets the system's error. A read-only policy refuses every write, no file access refuses every
+//! file but keeps the standard streams, and what reaches outside any directory, a command or a
+//! temporary file, needs an unrestricted policy (ADR-0068). A directory's policy as the loader of
+//! `package` opens no module and finds no file outside the directory, which `require` and
+//! `package.searchpath` read as a file that isn't there (ADR-0070). `os.exit` stops a script with
+//! its status inside every protected call, coroutine, metamethod, and finalizer, with no message
 //! handler or `__close` run, and leaves the state ready for another call.
 
 use std::cell::RefCell;
@@ -1111,6 +1113,104 @@ fn no_file_access_refuses_every_file_but_keeps_the_standard_streams() {
         fs::read_to_string(allowed.join("inside.txt")).expect("the file"),
         "inside"
     );
+}
+
+#[test]
+fn a_directory_policy_as_the_package_loader_finds_no_file_outside_its_directory() {
+    let (folder, allowed) = escape_folders("escape-package");
+    fs::write(allowed.join("module.lua"), "return 'module inside'").expect("the module is written");
+    let secret = quoted(&folder.join("secret.txt").to_string_lossy());
+    let no_secret = "true\tnil\tno file '../secret.txt'";
+    let mut attempts: Vec<(String, String)> = [
+        ("package.searchpath('secret', '../?.txt')", no_secret),
+        (
+            "package.searchpath('secret', '../?.txt\\0?.txt')",
+            no_secret,
+        ),
+        ("package.searchpath('../secret', '?.txt', '')", no_secret),
+        (
+            "package.searchpath('secret', './../?.txt')",
+            "true\tnil\tno file './../secret.txt'",
+        ),
+        ("package.searchpath('..', '?/secret.txt', '')", no_secret),
+        (
+            "package.searchpath('sub', '?/../../secret.txt')",
+            "true\tnil\tno file 'sub/../../secret.txt'",
+        ),
+        (
+            "package.searchpath('', '/etc/passwd')",
+            "true\tnil\tno file '/etc/passwd'",
+        ),
+        (
+            "package.searchpath('', '/;..')",
+            "true\tnil\tno file '/'\n\tno file '..'",
+        ),
+        ("package.searchpath('inside', '?.txt')", "true\tinside.txt"),
+        (
+            "package.searchpath('sub.deeper', './?.txt')",
+            "true\t./sub/deeper.txt",
+        ),
+        (
+            "package.searchpath('inside', '?.txt\\0../secret.txt')",
+            "true\tinside.txt",
+        ),
+        ("package.searchpath('', '')", "true\tnil\tno file ''"),
+        ("require('module')", "true\tmodule inside\t./module.lua"),
+    ]
+    .iter()
+    .map(|&(expression, expected)| (expression.to_owned(), expected.to_owned()))
+    .collect();
+    attempts.push((
+        format!("package.searchpath('', {secret})"),
+        format!(
+            "true\tnil\tno file '{}'",
+            folder.join("secret.txt").display()
+        ),
+    ));
+    #[cfg(unix)]
+    for (expression, expected) in [
+        (
+            "package.searchpath('link_out', '?')",
+            "true\tnil\tno file 'link_out'",
+        ),
+        (
+            "package.searchpath('dir_out.secret', '?.txt')",
+            "true\tnil\tno file 'dir_out/secret.txt'",
+        ),
+        (
+            "package.searchpath('dangling', '?')",
+            "true\tnil\tno file 'dangling'",
+        ),
+        ("package.searchpath('link_in', '?')", "true\tlink_in"),
+        (
+            "package.searchpath('dir_out.allowed.inside', '?.txt')",
+            "true\tdir_out/allowed/inside.txt",
+        ),
+    ] {
+        attempts.push((expression.to_owned(), expected.to_owned()));
+    }
+    for files in [
+        FileAccess::ReadOnly(allowed.clone()),
+        FileAccess::ReadWrite(allowed.clone()),
+    ] {
+        let mut lua = Lua::new(Options::default().hash_seed(SEED).package(files)).expect("a state");
+        let output = printed(&mut lua);
+        check_attempts(&mut lua, &output, &attempts);
+        // `require` searches the same way, and reads a file outside the directory as missing.
+        lua.load(&format!("package.path = '../?.txt;' + {secret}"))
+            .exec()
+            .expect("the path is set");
+        assert_eq!(
+            attempt(&mut lua, &output, "require('secret')"),
+            format!(
+                "false\tescape:1: module 'secret' not found:\n\t\
+                 no field package.preload['secret']\n\t\
+                 no file '../secret.txt'\n\t\
+                 no file '{}'\n",
+                folder.join("secret.txt").display()
+            )
+        );
+    }
 }
 
 /// Runs `source` in a state with every function of `os`, and returns how it ended, what it

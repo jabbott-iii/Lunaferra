@@ -15,8 +15,8 @@ ADR-0067), and object IDs where PUC-Rio prints addresses
 can run long counts its work against the instruction limit. M2.13 built the base library, M3.3 to
 M3.5 the string library apart from `dump` and `join`, M3.6 the table library, M3.7 the `math` and
 `utf8` libraries, M3.8 the `coroutine` library, and M3.15 the `list`, `tuple`, and `set` libraries
-and `string.join`, M3.9 the `io` and `os` libraries, `dofile`, and `loadfile`, and the rest lands
-in M3.
+and `string.join`, M3.9 the `io` and `os` libraries, `dofile`, and `loadfile`, M3.10 the
+`package` library and `require`, and the rest lands in M3.
 
 ## Why port behavior and never code
 
@@ -440,6 +440,63 @@ differences below. The code settled what the design left open:
   it does) has the string functions do. A read that waits on a pipe or on the host's input source
   isn't counted while it waits, so the instruction limit can't stop it (ADR-0068).
 
+Built in M3.10 as `lunaferra_stdlib::open_package`, which takes a `Loader` and puts the `package`
+library and the global `require` in a state (ADR-0070: the host's loader, the default path, and two
+searchers). Until M3.23 gives every state `require` and the host's modules, a state has `require`
+only when its host grants `package`. `open_package` sets the table `package` in the table of
+globals and in the registry's `_LOADED`, as PUC-Rio's `luaopen_package` does, with `loaded`, which
+is the registry's `_LOADED`; `preload`, the registry's `_PRELOAD`; `path`, `cpath`, `config`,
+`searchers`, `searchpath`, and `loadlib`. `Loader` has one method, `open`, which opens the file a
+template of `package.path` names, as C's `fopen` does for PUC-Rio's searcher, and `FileAccess`
+implements it under its policy, so a path that the policy refuses fails to open. Each function is a
+port of PUC-Rio Lua 5.5.1's `loadlib.c`, and returns what PUC-Rio's returns, apart from the
+differences below. The code settled what the design left open:
+
+- `package.searchers` holds two searchers, the preload searcher at 0 and the Lua searcher at 1, and
+  `require` calls them with the name, each with a plain call, from 0 to the first `nil`. No C module
+  loads (ADR-0017), so there is no C searcher, `package.cpath` is the empty string, and
+  `package.loadlib` returns `nil`, `dynamic libraries not enabled; check your Lua installation`,
+  and `absent`, as PUC-Rio built without dynamic libraries does. `package.config` is `/`, `;`, `?`,
+  `!`, and `-`, a line each, on every target.
+- `package.path` is `./?.lua;./?/init.lua` on every target, and no environment variable changes
+  it: PUC-Rio's default path also searches the folders of a Lua 5.5 installation, whose modules
+  Lunaferra can't run. A `module 'x' not found` message therefore lists the preload field and the
+  files of the path only.
+- The Lua searcher, as `package.searchpath` does, replaces each `.` of the name with `/`, and each
+  `?` of the path's templates with the name, and opens each file in turn through the loader. A
+  file that the loader can't open, for any reason, is a file that isn't there, as one that
+  `fopen` can't open is for PUC-Rio. The searcher reads the file it opens as `loadfile` reads one,
+  past a byte order mark and a first line that starts with `#`, at most the state's source length,
+  and loads it with mode `bt`. A failed read gives `cannot read` and the file's name, and a syntax
+  error, a source past the source length among them, gives its message, each raised after
+  `error loading module 'x' from file 'f':`, a line feed, and a tab, as PUC-Rio's `checkload`
+  raises it.
+- A name, `package.path`, and each argument of `package.searchpath` must be a string, never a
+  number, and a searcher's message counts only when it is a string (ADR-0023). Each is read up to
+  its first zero byte, as C reads it, though a loader gets the name as `require` got it.
+  `package.searchpath` checks its arguments from the last to the first, as PUC-Rio built by GCC on
+  x86-64 Linux does, since C leaves the order of a call's arguments to the compiler, so a call
+  with two bad arguments names the same one.
+- `require` takes a module as loaded when `package.loaded` holds neither `nil` nor `false` for it,
+  as library functions test for "no value" (ADR-0026), so a module that returns `0`, `""`, or an
+  empty table loads once, as in PUC-Rio. It reads and writes the registry's `_LOADED`, and the
+  preload searcher reads `_PRELOAD`, through their metamethods, so a metatable that a script sets
+  on `package.loaded` or `package.preload` takes effect. At each call, `require` reads
+  `package.searchers`, and the Lua searcher `package.path`, from the `package` table, through its
+  metamethods too.
+- The loader runs with a plain call, so a yield inside a module raises
+  `attempt to yield across a C-call boundary`, as in PUC-Rio. A module that requires itself while
+  it runs, directly or through others, runs again, since `package.loaded` doesn't hold it yet.
+  Modules that require each other with no end raise `C stack overflow` when 200 plain calls are
+  nested. PUC-Rio's parser counts its nesting against the same limit of 200 C calls and reaches it
+  first, so PUC-Rio raises `error loading module 'b' from file './b.lua':`, a line feed, a tab, and
+  `C stack overflow`, an intended difference: Lunaferra's parser has its own depth limit, which the
+  plain calls don't share.
+- `require` and `package.searchpath` count a work unit for each byte they compare or make while
+  they build the names of the files and the message of the files they tried, and make room under
+  the memory limit before each name grows; `require` counts one for each searcher it tries, and
+  the Lua searcher one for each byte it reads, as `loadfile` does (ADR-0060).
+
 ## Lists, tuples, and sets
 
 Each collection's methods live in its library, which its shared metatable's `__index` names, so
@@ -804,7 +861,18 @@ The `#` keeps an ID from reading as a number or as an address.
   saving time, a clock the host takes away or that gives the time -1, and `os.remove` on an empty
   folder and a full one. Since ADR-0069 (protected calls of a native's own arguments),
   `crates/stdlib/tests/base.rs` checks that `pcall` and `xpcall` take as many arguments as fill the
-  stack, and that an overflow inside their call is theirs to catch.
+  stack, and that an overflow inside their call is theirs to catch. Built in M3.10 for `package` and
+  `require` as `tests/conformance/require.lua`, which requires the modules of
+  `tests/conformance/require/`, whose twin requires copies of them: modules that load once, as
+  files, folders' `init.lua`, and preload loaders, with the name and data they get; what `require`
+  stores; modules that require themselves or each other; `package.searchpath` with each
+  separator; searchers of a script's own; `package`'s fields read through metamethods; and each
+  error; `tests/extensions/package.lua`, which prints where `package` differs on purpose, against
+  output written from this spec: `loadlib`, the defaults, searchers from 0, numbers refused, and
+  modules whose value Python's truth calls false; and `crates/stdlib/tests/package.rs`, which
+  checks a loader of the host's own and one whose reader fails, a module that is a directory, the
+  searchers' argument errors, errors in `package`'s metamethods, and modules that require each
+  other with no end.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
@@ -828,7 +896,11 @@ The `#` keeps an ID from reading as a number or as an address.
   counts a unit for each byte it reads and stops at the instruction limit, that a read makes room
   for what it reads before it reads, and that `dofile` and `loadfile` stop at the memory limit
   both in reading a chunk and in compiling it, and `crates/stdlib/tests/os.rs` checks the unit
-  `os.date` counts for each byte it writes and the room it makes for them.
+  `os.date` counts for each byte it writes and the room it makes for them. Since M3.10,
+  `crates/stdlib/tests/package.rs` checks that a search stops at the instruction limit for the
+  bytes it compares in a name and a path and makes of the files it tried, and at the memory limit
+  before the names it makes, that a module's read stops at either limit and its compile at the
+  memory limit, and that a long list of searchers stops at the instruction limit.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal

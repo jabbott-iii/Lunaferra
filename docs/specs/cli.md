@@ -183,6 +183,10 @@ every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
   of which Unix keeps the low 8 bits. With `os.exit(n, true)` the state is dropped first, which runs
   the finalizers still waiting, as `lua_close` runs them; without it, none runs, as C's `exit` ends
   `lua`. Either way, `os.exit` writes what the open files' buffers hold first.
+- Built in M3.10 (ADR-0070: the host's loader, the default path, and two searchers): the state gets
+  `package` and `require` with `FileAccess::Unrestricted` as its loader, so `require` finds a
+  script's modules in `./?.lua` and `./?/init.lua` from the current folder, as `lua` finds them,
+  but not the modules of a Lua 5.5 installation, which `lua`'s default path also searches.
 - Built in M2.21, in `failure` in `crates/cli/src/run.rs`: after a runtime error's message come
   where it points in the script and its hint, in the text format of
   [`diagnostics.md`](diagnostics.md#the-text-format) (ADR-0029: runtime errors with their source
@@ -267,10 +271,10 @@ They start `git` from the `PATH`. `lunaferra` reads no other environment variabl
   that run only when the script asks to close the state, and a file's buffer written before the
   binary ends; standard input read by `io.read`, `io.lines`, `dofile`, and `loadfile`, standard
   error written by `io.stderr`, and `io.write` in order with `print`; a file outside the script's
-  folder, `os.execute` and `io.popen` with exit codes and a signal, `os.tmpname`, and
-  `io.tmpfile`; and a missing folder for temporary files and a command too long to start. The
-  binary pass runs each conformance script from a copy in a folder of its own, where the files it
-  makes go. `tests/cli.rs`
+  folder, `os.execute` and `io.popen` with exit codes and a signal, `os.tmpname`, and `io.tmpfile`;
+  and a missing folder for temporary files and a command too long to start. The binary pass runs
+  each conformance script from a copy in a folder of its own, where the files it makes go, and since
+  M3.10 beside a copy of the folder of the modules it requires, named after it. `tests/cli.rs`
   checks the help, each usage error, and a standard output that is a closed pipe, both when the
   buffer is flushed and while the tree is written. Unit tests beside the code check the argument
   parser, the text format, the tree printer, the bounded read, and the parts of `run`: where a

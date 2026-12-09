@@ -3,15 +3,15 @@
 //! [standard library spec] describes. It builds on `lunaferra-vm`, whose native functions it
 //! writes, and on `lunaferra-math` for the math functions, and the `lunaferra` crate, which hosts
 //! depend on, puts the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and
-//! `coroutine` libraries and the time functions of `os` in each state, and `io` and the rest of
-//! `os` in each state its host grants them.
+//! `coroutine` libraries and the time functions of `os` in each state, and `io`, the rest of `os`,
+//! and `package` in each state its host grants them.
 //!
 //! The base library is built (M2.13), with `format` (M3.4), the string library's functions from
 //! `byte` to `upper` (M3.3), with `format` (M3.4), `pack`, `packsize`, and `unpack` (M3.5), and
 //! `join` (M3.15), the table library (M3.6), the `math` and `utf8` libraries (M3.7), the
-//! `coroutine` library (M3.8), the `list`, `tuple`, and `set` libraries (M3.15), and the `io` and
-//! `os` libraries, with `dofile` and `loadfile` (M3.9); the other libraries come in M3 of the
-//! [roadmap].
+//! `coroutine` library (M3.8), the `list`, `tuple`, and `set` libraries (M3.15), the `io` and
+//! `os` libraries, with `dofile` and `loadfile` (M3.9), and the `package` library and `require`
+//! (M3.10); the other libraries come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
@@ -63,6 +63,12 @@
 //!   [`Os::Time`], and also `execute`, `exit`, `getenv`, `remove`, `rename`, `setlocale`, and
 //!   `tmpname` for [`Os::All`], whose files follow the [`FileAccess`] it gets. `os.exit` raises
 //!   [`Error::Exit`](lunaferra_vm::Error::Exit), which ends no process (ADR-0068).
+//! - [`open_package`] puts the `package` library and the global `require` in a
+//!   [`Vm`](lunaferra_vm::Vm): the table `package`, with `loaded`, `preload`, `path`, `cpath`,
+//!   `config`, `searchers`, `searchpath`, and `loadlib`. Its Lua searcher and `searchpath` open
+//!   files through a [`Loader`], the host's, which [`FileAccess`] implements under its policy.
+//!   `package.searchers` holds the preload searcher and the Lua searcher, at 0 and 1,
+//!   `package.path` is `./?.lua;./?/init.lua`, and `package.loadlib` loads no library (ADR-0070).
 //! - [`argument_error`] gives the error of a native function's bad argument, worded as the
 //!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
 //!   crate's Rust functions run in.
@@ -114,6 +120,9 @@
 //!   `math.max` one for each argument after the first (ADR-0064).
 //! - The `coroutine` functions count no work units of their own, and a coroutine's instructions
 //!   count against the limits of the host's call that resumed it, as the main thread's do.
+//! - `require` and `package.searchpath` count a work unit for each byte they compare or make while
+//!   they build the names of files, `require` one for each searcher it tries, and the Lua searcher
+//!   one for each byte it reads (ADR-0070).
 //! - A state with a fixed seed draws the same `math.random` numbers on every run and every target,
 //!   and the math functions that IEEE 754 doesn't define exactly give the same bits on every
 //!   target (ADR-0027).
@@ -133,6 +142,7 @@ mod list;
 mod math;
 mod os;
 mod pack;
+mod package;
 mod pattern;
 mod sequence;
 mod set;
@@ -149,6 +159,7 @@ pub use io::open_io;
 pub use list::open_list;
 pub use math::open_math;
 pub use os::{Os, open_os};
+pub use package::{Loader, open_package};
 pub use sequence::open_tuple;
 pub use set::open_set;
 pub use string::open_string;

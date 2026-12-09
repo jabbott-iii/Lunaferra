@@ -4376,3 +4376,75 @@ it is `Proposed`, and no code may depend on it.
 - **Revisit when:** a script or a host needs `select`, `assert`, or a coroutine function to take
   more than about 500,000 arguments, or another request of a native function needs its arguments
   in place.
+
+## ADR-0070 — Grant `package` with a `Loader` the host gives, search `./?.lua;./?/init.lua` by default, and keep two searchers
+
+- **Status:** Accepted
+- **Date:** 2026-12-09
+- **Context:**
+  - M3.10 (stdlib: `package` and `require`) builds `require` with the preload and Lua searchers
+    "through the host's loader", and `package.loadlib` returning an error (ADR-0017: no Lua C
+    API). The sandbox spec grants `package` "with a module loader the host supplies", and ADR-0028
+    (the services a browser lacks come from the host) says that file-based `require` exists on the
+    web only through a host's loader, but no document said what that loader is.
+  - The switches that grant libraries come with M3.13's allowlist, as `io`'s and `os`'s do until
+    then (ADR-0068: interim options that grant `io` and the rest of `os`).
+  - PUC-Rio Lua 5.5.1's `package.path` comes from `LUA_PATH_5_5` or `LUA_PATH`, or else from
+    `/usr/local/share/lua/5.5/?.lua;/usr/local/share/lua/5.5/?/init.lua;/usr/local/lib/lua/5.5/?.lua;/usr/local/lib/lua/5.5/?/init.lua;./?.lua;./?/init.lua`
+    on Linux. Those folders hold Lua 5.5 modules, which Lunaferra can't run (ADR-0023: a language
+    of its own), and the command-line spec says `lunaferra` reads no environment variable but its
+    own, as it reads no `LUA_INIT` (ADR-0024).
+  - On 2026-12-09 the agent asked the owner two questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for both questions on 2026-12-09):
+  - **A loader trait.** `lunaferra_stdlib::Loader`, which `lunaferra` re-exports, has one method,
+    `open(&self, path: &[u8]) -> io::Result<Box<dyn Read>>`, which opens the file a template of
+    `package.path` names, as PUC-Rio's `fopen` does. `FileAccess` implements it under its policy,
+    and a path that the policy refuses fails to open, so the searcher reads it as a missing file. A
+    web host implements it over sources it holds. Until M3.13, `Options::package(loader)` grants
+    `package` and `require`, as `Options::file_access` grants `io`; M3.13 moves the switch into
+    `Libraries`.
+  - **The default path** is `./?.lua;./?/init.lua` on every target, so Lunaferra looks for its own
+    modules only, in the current folder, or a directory policy's folder. No environment variable
+    changes it, and a script or the host sets `package.path` for more.
+  - The agent chose the rest the same day, as PUC-Rio's `loadlib.c` does or as the conventional
+    option:
+    - **Two searchers.** `package.searchers` holds the preload searcher at 0 and the Lua searcher
+      at 1, the indexes counted from 0 (ADR-0023), and `require` tries them from 0 to the first
+      `nil`. With no C searchers, a `module 'x' not found` message lists the preload field and the
+      files of `package.path` only.
+    - **`package.loadlib`** returns what PUC-Rio built without dynamic libraries returns: `nil`,
+      `dynamic libraries not enabled; check your Lua installation`, and `absent`.
+      `package.cpath` is the empty string, since no searcher reads it, and `package.config` is
+      `/`, `;`, `?`, `!`, and `-`, a line each, on every target.
+    - **Truth.** `require` takes a module as loaded when `package.loaded[name]` is neither `nil`
+      nor `false`, as ADR-0026 has library functions test for "no value", so a module that
+      returns `0`, `""`, or an empty table loads once.
+    - **Strings only.** A searcher's message counts when it is a string, and `package.path` must
+      be one, as no library function converts a number to a string (ADR-0023).
+    - **Reads.** The Lua searcher reads a file as `loadfile` does, past a byte order mark and a
+      first line that starts with `#`, at most the state's source length, with a work unit for
+      each byte, and loads it with mode `bt`.
+- **Consequences:**
+  - Good: a host on any platform grants file-based modules, from a folder or from sources in its
+    binary, with one trait, and a sandboxed folder's modules stay inside it.
+  - Good: no module from a Lua 5.5 installation is loaded by mistake.
+  - Bad: a `module 'x' not found` message lists fewer files than PUC-Rio's, so a conformance twin
+    removes PUC-Rio's two C searchers and sets the same path to print the same message.
+  - Bad: a second interim option for M3.13 to replace.
+  - Bad, found while building it: modules that require each other with no end raise
+    `C stack overflow` when 200 plain calls are nested, but PUC-Rio's parser counts its nesting
+    against the same limit and reaches it first, so PUC-Rio's message names the module it was
+    loading: `error loading module 'b' from file './b.lua':`, a line feed, a tab, and
+    `C stack overflow`. Matching it would count the parser's depth, which has a limit of its own
+    (M1.8), against the plain calls' limit.
+  - Follow-up: M3.13 moves `Options::package` into `Libraries`; M3.23 adds the host's modules
+    that `require` finds first, and `require` in every state; M14.5 builds `Packages`, whose loader
+    trait may reuse this one.
+- **Alternatives considered:**
+  - `Options::package(FileAccess)` with no trait: a smaller API, but no file-based `require` on the
+    web until a later task.
+  - `package` reading through `io`'s policy, turned on by a flag: the smallest change, but a host
+    couldn't grant `package` without `io`, which the sandbox spec keeps as separate switches.
+  - PUC-Rio's default path: its messages word for word, but folders of Lua 5.5 code searched.
+- **Revisit when:** a host asks for `require` to read `LUA_PATH`-style variables, for a loader
+  that lists a folder, or M14.5's `Packages` needs a loader of another shape.
