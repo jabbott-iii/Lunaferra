@@ -3166,10 +3166,22 @@ scripts within limits, and gets every standard library it grants.
       returns `nil` and a message.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.23 — lunaferra: modules a host adds for `require`**
+- [x] **M3.23 — lunaferra: modules a host adds for `require`**
   - Note: added on 2026-11-24, when the owner asked for four embedding improvements to draft
     (ADR-0036). It is listed where it is to be done, after M3.10.
   - Note: 2026-11-24, the owner accepted ADR-0036 (modules a host adds for `require`).
+  - Note: 2026-12-09, the owner chose that the host's modules load into a cache of their own, not
+    the registry's `_LOADED`, so `require("string")` is found only with `package`, and that
+    `module 'x' not found` carry its hint as a new VM error kind, `Error::ModuleNotFound`
+    (ADR-0071: the host's modules' cache, and the error of a module not found).
+  - Note: built as `lunaferra_stdlib::open_require`, `add_module`, and `add_source_module` in
+    `crates/stdlib/src/package.rs`, which `Lua::new` and `Lua::add_module` and
+    `Lua::add_source_module` call. The first module the host adds makes the registry's
+    `_HOST_MODULES`, so no state without host modules holds more bytes, and no stored collection
+    log changed. A source module's chunk is named `=name` and gets the name and `:host:`.
+    `NativeCall::error_leaves_script` and `NativeCall::did_you_mean` let `require` raise the error
+    kind with its hint only when the error leaves the script. The tests are in
+    `crates/lunaferra/tests/modules.rs`.
   - Note (from M3.10): `open_package` in `crates/stdlib/src/package.rs` sets `require` only in a
     state whose host grants `package` with `Options::package(loader)` (ADR-0070: the host's loader,
     the default path, and two searchers). `require` reads `package.searchers` from the `package`
@@ -3200,6 +3212,10 @@ scripts within limits, and gets every standard library it grants.
     count user values from 0; past the last, the first gives `None` and the second returns `false`
     and changes nothing, as `lua_getiuservalue` and `lua_setiuservalue` report one a userdata lacks,
     which `debug.getuservalue` and `debug.setuservalue` need.
+  - Note (from M3.23): once the host adds a module, the registry also holds `_HOST_MODULES`, which
+    maps each name to its module or, for a source module not yet loaded, to a userdata with no
+    metatable that holds the source (ADR-0071). `debug.getregistry` gives scripts this table, so
+    a script with `debug` can replace a host's module.
   - Depends: M2.12
   - Do:
     - Build §6.10 on Lunaferra's frames, with locals and upvalues numbered from 0 (ADR-0024), and
@@ -3259,6 +3275,9 @@ scripts within limits, and gets every standard library it grants.
     with a `Loader`, which `FileAccess` implements (ADR-0070); this task moves that switch into
     `Libraries` too. `lunaferra run` and the conformance runner grant it, and `hostile_sandbox.rs`
     checks that a directory policy as the loader finds no module outside its directory.
+  - Note (from M3.23): every state has `require`: `Lua::new` calls `open_package` when the host
+    grants `package` and `open_require` when it doesn't, so `Libraries` keeps `require` on in
+    every set, `SAFE` included, and turns only `package` on and off (ADR-0036, ADR-0071).
   - Depends: M3.2, M3.10, M3.11, M3.12
   - Do:
     - Build library selection, `Libraries::SAFE`, and `Libraries::ALL`, and the escape-attempt
@@ -3519,6 +3538,11 @@ based on Cargo. It sits after M3, because a state's packages build on `require` 
     (ADR-0070); a package's loader trait can open its modules the same way. `require` reads and
     writes `package.loaded` through its metamethods, as PUC-Rio does, so the packages' modules need
     a table of their own for writing `package.loaded` to change none of them.
+  - Note (from M3.23): `require_from` in `crates/stdlib/src/package.rs` looks in the registry's
+    `_HOST_MODULES` first, then, with `package`, in `package.loaded` and the searchers; the
+    packages' modules go between the two. `not_found` raises `module 'x' not found`, and takes the
+    host's modules for its hint, which may take the package's names too. A host can add a module
+    at any time, so a check at install time sees only the modules added before it (ADR-0071).
   - Depends: M14.4, M3.23
   - Do:
     - Build `Packages`, its loader trait, `Lua::add_packages`, and `ChunkOptions::package`, and

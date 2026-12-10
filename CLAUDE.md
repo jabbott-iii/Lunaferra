@@ -92,7 +92,10 @@ runs out (M3.22), and `Clock`, the clock a host gives a state with `Vm::set_cloc
 functions read with `NativeCall::clock`, `SystemClock`, the standard library's, and the fixed seed
 0 that `Heap::new` takes on `wasm32-unknown-unknown` (M3.16), and the error sink and the input
 source, which `io.stderr` and `io.stdin` reach, `Clock::zone`, the local time `Zone`, UTC by
-default, and `Error::Exit`, which `os.exit` raises and no protected call catches (M3.9);
+default, and `Error::Exit`, which `os.exit` raises and no protected call catches (M3.9), and
+`Error::ModuleNotFound`, `NativeCall::error_leaves_script`, and `NativeCall::did_you_mean`, with
+which a native function raises an error with a hint of its own when the error leaves the script
+(M3.23);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 built with `io`, with PUC-Rio's results and argument errors, `select` and
 `ipairs` counting from 0, and no argument converted between strings and numbers (M2.13), and `set`,
@@ -126,7 +129,9 @@ whose files follow the same policy and whose `os.exit` raises the VM's exit erro
 the `package` library and `require`, with the preload searcher and a Lua searcher that opens files
 through the host's `Loader`, which `FileAccess` implements under its policy, the path
 `./?.lua;./?/init.lua`, `package.searchpath`, and `package.loadlib`, which loads no library
-(M3.10);
+(M3.10), and the host's modules, which `add_module` and `add_source_module` add and `require`
+finds first, in a cache no script reaches, and `open_require`, which gives a state without
+`package` a `require` that finds them alone (M3.23);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base,
 string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
 functions of `os`, its options,
@@ -153,7 +158,10 @@ host gives no clock, except on `wasm32-unknown-unknown`, where it has none (M3.1
 `Options::file_access` and `Options::os`, which grant `io`, `dofile`, `loadfile`, and the rest of
 `os`, `Lua::set_error_sink` and `Lua::set_input_source`, `Error::Exit`, and the hostile tests of
 paths that leave a directory and of `os.exit` (M3.9), and `Options::package` and `Loader`, which
-grant `package` and `require`, with the hostile tests of modules outside a directory (M3.10);
+grant `package` and `require`, with the hostile tests of modules outside a directory (M3.10),
+and `Lua::add_module` and `Lua::add_source_module`, which add modules that the `require` of every
+state finds, and whose `module 'x' not found` reaches the host with the kind `ModuleNotFound` and
+a hint (M3.23);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -198,8 +206,8 @@ and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.23,
-modules a host adds for `require`.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.11,
+the `debug` library.
 
 ## Read before working
 

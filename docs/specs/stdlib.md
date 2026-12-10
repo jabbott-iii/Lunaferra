@@ -442,8 +442,8 @@ differences below. The code settled what the design left open:
 
 Built in M3.10 as `lunaferra_stdlib::open_package`, which takes a `Loader` and puts the `package`
 library and the global `require` in a state (ADR-0070: the host's loader, the default path, and two
-searchers). Until M3.23 gives every state `require` and the host's modules, a state has `require`
-only when its host grants `package`. `open_package` sets the table `package` in the table of
+searchers). M3.23 gives a state without `package` a `require` of its own, as the host's modules
+below describe. `open_package` sets the table `package` in the table of
 globals and in the registry's `_LOADED`, as PUC-Rio's `luaopen_package` does, with `loaded`, which
 is the registry's `_LOADED`; `preload`, the registry's `_PRELOAD`; `path`, `cpath`, `config`,
 `searchers`, `searchpath`, and `loadlib`. `Loader` has one method, `open`, which opens the file a
@@ -496,6 +496,37 @@ differences below. The code settled what the design left open:
   they build the names of the files and the message of the files they tried, and make room under
   the memory limit before each name grows; `require` counts one for each searcher it tries, and
   the Lua searcher one for each byte it reads, as `loadfile` does (ADR-0060).
+
+The host's modules, which `require` finds before any other, were built in M3.23 as
+`lunaferra_stdlib::add_module`, `add_source_module`, and `open_require`, which `Lua::add_module` and
+`Lua::add_source_module` call ([`sandbox.md`](sandbox.md#modules); ADR-0036: modules a host adds
+for `require`; ADR-0071: their cache, and the error of a module not found):
+
+- `open_require` puts the global `require` in a state without `package`. It finds the host's
+  modules and no others, so a name the host didn't add raises `module 'x' not found`, with no
+  colon after it. `open_package` puts in a `require` that looks through `package` after the host's
+  modules.
+- The first module the host adds makes the registry's table `_HOST_MODULES`, so a state without
+  host modules holds no more bytes than before. It maps each name to its module once it has loaded,
+  or to a userdata that holds a source module's bytes until it does. No script reaches it, and
+  `package.loaded` never holds a host's module.
+- `add_module(name, value)` stores the value at once, or `true` for `nil`, as `require` stores
+  `true` for a loader's `nil`; `false` stays `false`, and is a loaded module, unlike `false` in
+  `package.loaded`. `add_source_module(name, source)` stores the source. Either replaces what the
+  name held, loaded or not, from the next `require` on.
+- `require` returns a loaded module alone. For a source module, it reads the source as the Lua
+  searcher reads a file, names the chunk `=name`, so a message shows `game:3:`, and calls it with a
+  plain call, with the name and `:host:`, as the preload searcher's loaders get `:preload:`. It
+  stores the first result, or `true` for `nil`, and returns it and `:host:`. A syntax error raises
+  `error loading module 'x' from the host:`, a line feed, a tab, and its message, and leaves the
+  source in place, so the next `require` reads it again. A module that requires itself while it
+  runs runs again, and modules that require each other with no end raise `C stack overflow`, as
+  files' modules do.
+- When `module 'x' not found` leaves the script, which `NativeCall::error_leaves_script` tells,
+  `require` raises it as the VM's `Error::ModuleNotFound` inside `Error::Runtime`, with its
+  caller's chunk and line and the hint that `NativeCall::did_you_mean` gives over the names of the
+  host's modules ([`vm.md`](vm.md#errors)). Otherwise it raises the message's string, as PUC-Rio's
+  `luaL_error` does, so a script that catches it sees the same message.
 
 ## Lists, tuples, and sets
 
@@ -872,7 +903,9 @@ The `#` keeps an ID from reading as a number or as an address.
   modules whose value Python's truth calls false; and `crates/stdlib/tests/package.rs`, which
   checks a loader of the host's own and one whose reader fails, a module that is a directory, the
   searchers' argument errors, errors in `package`'s metamethods, and modules that require each
-  other with no end.
+  other with no end. Built in M3.23 for the host's modules: the examples of `open_require` and
+  `add_source_module`, and `crates/lunaferra/tests/modules.rs`, as
+  [`lunaferra.md`](lunaferra.md#tests) lists.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the

@@ -7,7 +7,7 @@
 use super::compare::Question;
 use super::metamethods::MAX_NESTED;
 use super::{FRAME_CHARGE, Frame, Kind, ThreadStatus, Vm, position_at_level};
-use crate::error::{Position, RuntimeError, Variable};
+use crate::error::{Hint, Position, RuntimeError, Variable};
 use crate::meter;
 use crate::stack::MAX_SLOTS;
 use crate::{Arenas, Clock, Error, Handle, Heap, Value};
@@ -833,6 +833,29 @@ impl NativeCall<'_> {
             .map_or(self.vm.frames.len(), |(_, frames)| frames);
         let below = self.vm.frames.get(..frames).unwrap_or(&[]);
         position_at_level(&self.vm.heap, below, &self.caller, level)
+    }
+
+    /// Returns whether an error this native function raises now would leave the script, so that
+    /// only the host would see it: no protected call, finalizer, or coroutine of the script would
+    /// catch it, as on the main thread or in a task's coroutine, whose error the host gets. A
+    /// native function asks before it works out a hint, which an error that leaves the script
+    /// carries in [`RuntimeError::hint`], as the VM gathers one for an instruction's error
+    /// (ADR-0056).
+    #[must_use]
+    pub fn error_leaves_script(&self) -> bool {
+        self.vm.error_leaves_script()
+    }
+
+    /// Returns the hint "did you mean" with the string key closest to `name` among the keys of the
+    /// tables in `tables`: one or two edits away, and fewer edits away than `name` has bytes, the
+    /// fewest edits first, then the lowest in byte order, as the VM's hint for a global or a field
+    /// finds one, though a candidate may be any string, such as a module's name with dots in it. A
+    /// name longer than 64 bytes, or more than 1,000 keys in all, gives none (ADR-0071). A value
+    /// that isn't a table adds no key. It changes nothing in the state: no count, no counted byte,
+    /// and no work unit.
+    #[must_use]
+    pub fn did_you_mean(&self, name: &[u8], tables: &[Value]) -> Option<Hint> {
+        self.vm.closest_key(name, tables)
     }
 }
 

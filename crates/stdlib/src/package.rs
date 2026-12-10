@@ -15,18 +15,27 @@
 //!   (ADR-0023). `require` takes a module as loaded when `package.loaded` holds neither `nil` nor
 //!   `false` for it, as library functions test for "no value" (ADR-0026).
 //!
+//! It also holds the modules a host adds with [`add_module`] and [`add_source_module`], which
+//! `require` finds first, in every state, with `package` or without it, and which load into a cache
+//! that no script reaches (ADR-0036: modules a host adds for `require`; ADR-0071: their cache, and
+//! the error of a module not found). [`open_require`] gives a state without `package` its
+//! `require`.
+//!
 //! It is a module of its own because it is the one library that loads code from outside the
-//! program, through the host's loader.
+//! program, through the host's loader and the host's own modules.
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md#libraries
 
 use std::convert;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, Cursor, ErrorKind, Read};
+use std::mem;
 use std::rc::Rc;
 
-use lunaferra_vm::{Arenas, Error, Handle, Heap, NativeCall, NativeFunction, Value, Vm};
+use lunaferra_vm::{
+    Arenas, Error, Handle, Heap, NativeCall, NativeFunction, RuntimeError, Value, Vm,
+};
 
 use crate::arguments::{LOADED, check_string, get, opt_string, raise, table_handle, userdata_at};
 use crate::base::{check_mode, first, open_library, set, subtable};
@@ -39,6 +48,18 @@ use crate::string::{push_bytes, text};
 /// The registry's table of the loaders that `package.preload` holds, PUC-Rio's
 /// `LUA_PRELOAD_TABLE`.
 const PRELOAD: &[u8] = b"_PRELOAD";
+
+/// The registry's table of the host's modules, which the first module the host adds makes: each
+/// name's module once it has loaded, or a [`Source`] for a source module that hasn't (ADR-0071).
+/// No script reaches it, even with `package`.
+const HOST_MODULES: &[u8] = b"_HOST_MODULES";
+
+/// What a host's source module gets after its name, and what `require` returns after a module it
+/// has just loaded from the host, as the preload searcher's data is `:preload:`.
+const HOST_DATA: &[u8] = b":host:";
+
+/// Where a host's source module comes from, as an error that loads one names it.
+const FROM_HOST: &[u8] = b"the host";
 
 /// The default `package.path`: the current folder's modules, as files and as folders with an
 /// `init.lua` (ADR-0070).
@@ -130,6 +151,131 @@ impl Loader for FileAccess {
 /// `package.searchpath` hold as an upvalue.
 #[derive(Debug)]
 struct Modules(Rc<dyn Loader>);
+
+/// The source of a host's source module that hasn't loaded yet: the value of the userdata that
+/// stands for the module in the registry's `_HOST_MODULES`. Its bytes stay outside the heap's
+/// count until `require` reads them, as a file's bytes do (ADR-0071).
+#[derive(Debug)]
+struct Source(Box<[u8]>);
+
+/// Puts the global `require` in `vm`, a state without the `package` library, which finds the
+/// modules the host adds with [`add_module`] and [`add_source_module`] and no others: a name the
+/// host didn't add raises `module 'name' not found` (ADR-0036, ADR-0071). [`open_package`] puts
+/// in a `require` that looks through `package` too.
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] when the system refuses an allocation, and
+/// [`Error::MemoryLimit`] when `require` would take the heap past its memory limit.
+///
+/// # Example
+///
+/// ```
+/// use lunaferra_stdlib::{add_module, open_base, open_require};
+/// use lunaferra_vm::{Error, Value, Vm};
+///
+/// # fn main() -> Result<(), Error> {
+/// let mut vm = Vm::with_seed(1)?;
+/// open_base(&mut vm)?;
+/// open_require(&mut vm)?;
+/// add_module(&mut vm, b"answer", Value::Integer(42))?;
+/// let source = b"return require('answer'), pcall(require, 'string')";
+/// let chunk = vm.load_text(source, b"=demo", None)?;
+/// let results = vm.call(chunk, &[])?;
+/// assert_eq!(results[..2], [Value::Integer(42), Value::Boolean(false)]);
+/// let message = vm.heap().error_text(&Error::Value(results[2]));
+/// assert_eq!(message, b"module 'string' not found");
+/// # Ok(())
+/// # }
+/// ```
+pub fn open_require(vm: &mut Vm) -> Result<(), Error> {
+    let globals = vm.globals();
+    let heap = vm.heap_mut();
+    let require = heap.create_native(require);
+    put(heap, globals, b"require", require)
+}
+
+/// Adds `value` as the host's module `name`, which `require(name)` returns in every state, before
+/// any module of `package` (ADR-0036). It replaces a module of that name the host added before,
+/// loaded or not, from the next `require` on. A `nil` module is stored as `true`, as `require`
+/// stores a loader's `nil`. The module stays in the registry's `_HOST_MODULES`, which no script
+/// reaches, so no script can replace it (ADR-0071).
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] when the system refuses an allocation, [`Error::MemoryLimit`]
+/// when the module would take the heap past its memory limit, and [`Error::StaleHandle`] when
+/// `value` refers to no live object.
+pub fn add_module(vm: &mut Vm, name: &[u8], value: Value) -> Result<(), Error> {
+    let value = if matches!(value, Value::Nil) {
+        Value::Boolean(true)
+    } else {
+        value
+    };
+    add(vm, name, value)
+}
+
+/// Adds `source`, Lunaferra source text, as the host's module `name`, which `require(name)`
+/// compiles and runs the first time a script asks for it, as it does a file's module, and returns
+/// after that without running it again (ADR-0036). It replaces a module of that name the host added
+/// before, loaded or not, from the next `require` on.
+///
+/// The chunk is named `=name`, so a message shows `name:3:`, and it gets the name and `:host:` as
+/// `...`; `require` returns its first result, or `true` when it gives `nil`, and `:host:` the first
+/// time. `require` reads it as `loadfile` reads a file: past a byte order mark and a first line
+/// that starts with `#`, at most the state's source length, counting a work unit for each byte, and
+/// a syntax error raises `error loading module 'name' from the host:`, a line feed, a tab, and the
+/// message (ADR-0071). The source's bytes stay outside the heap's count until then.
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] when the system refuses an allocation, and
+/// [`Error::MemoryLimit`] when the module would take the heap past its memory limit.
+///
+/// # Example
+///
+/// ```
+/// use lunaferra_stdlib::{add_source_module, open_base, open_require, open_string};
+/// use lunaferra_vm::{Error, Value, Vm};
+///
+/// # fn main() -> Result<(), Error> {
+/// let mut vm = Vm::with_seed(1)?;
+/// open_base(&mut vm)?;
+/// open_string(&mut vm)?;
+/// open_require(&mut vm)?;
+/// let greet = b"local name, data = ... return name + ' from ' + data";
+/// add_source_module(&mut vm, b"greet", greet)?;
+/// let source = b"local a, b = require('greet') return a, b, require('greet')";
+/// let chunk = vm.load_text(source, b"=demo", None)?;
+/// let results = vm.call(chunk, &[])?;
+/// let texts: Vec<Vec<u8>> = results
+///     .iter()
+///     .map(|&value| vm.heap().error_text(&Error::Value(value)))
+///     .collect();
+/// assert_eq!(texts, [&b"greet from :host:"[..], b":host:", b"greet from :host:"]);
+/// # Ok(())
+/// # }
+/// ```
+pub fn add_source_module(vm: &mut Vm, name: &[u8], source: &[u8]) -> Result<(), Error> {
+    vm.heap_mut()
+        .create_userdata(Rc::new(Source(Box::from(source))), 0)
+        .and_then(|marker| {
+            let added = add(vm, name, marker);
+            vm.heap_mut().release(marker).and(added)
+        })
+}
+
+/// Sets `entry` as the host's module `name` in the registry's `_HOST_MODULES`, which it makes when
+/// the host adds its first module.
+fn add(vm: &mut Vm, name: &[u8], entry: Value) -> Result<(), Error> {
+    vm.registry().and_then(|registry| {
+        let heap = vm.heap_mut();
+        subtable(heap, registry, HOST_MODULES).and_then(|host| {
+            let added = set(heap, host, name, entry);
+            heap.release(host).and(added)
+        })
+    })
+}
 
 /// Puts the `package` library in `vm`, with `loader` to open the files its Lua searcher reads:
 /// the table `package`, in the table of globals and the registry's `_LOADED`, and the global
@@ -472,38 +618,62 @@ fn load_module(
     file: &[u8],
     mut reader: Box<dyn Read>,
 ) -> Result<(), Error> {
-    let longest = u64::from(call.heap().limits().source_len).saturating_add(1);
+    let longest = longest_source(call);
     let read = read_source(call, &mut reader, longest)?;
     drop(reader);
-    let loaded = match read {
-        Some(bytes) => {
-            let source = skip_comment(&bytes);
-            let chunk = [&b"@"[..], file].concat();
-            match check_mode(&source, Some(b"bt"))
-                .and_then(|()| call.load_text(&source, &chunk, None))
-            {
-                Ok(function) => Ok(function),
-                Err(Error::Syntax(message)) => Err(message.into_vec()),
-                Err(other) => return Err(other),
-            }
-        }
-        None => Err(cannot(file, "read", None)),
-    };
-    match loaded {
-        Ok(function) => call.push(function).and_then(|()| push_bytes(call, file)),
-        Err(message) => {
-            let text = [
-                &b"error loading module '"[..],
+    let from = [&b"file '"[..], file, b"'"].concat();
+    let function = match read {
+        Some(bytes) => compile(call, name, &[&b"@"[..], file].concat(), &from, &bytes)?,
+        None => {
+            return Err(loading_error(
+                call,
                 name,
-                b"' from file '",
-                file,
-                b"':\n\t",
-                &message,
-            ]
-            .concat();
-            Err(raise(call, &text))
+                &from,
+                &cannot(file, "read", None),
+            ));
         }
+    };
+    call.push(function).and_then(|()| push_bytes(call, file))
+}
+
+/// Returns the most bytes of a module that its searcher reads: one past the state's source length,
+/// so that a longer source is read far enough for the compiler to refuse it.
+fn longest_source(call: &mut NativeCall<'_>) -> u64 {
+    u64::from(call.heap().limits().source_len).saturating_add(1)
+}
+
+/// Compiles `bytes`, the source of the module `name` that `from` names, as the chunk `chunk`, past
+/// a byte order mark and a first line that starts with `#`, with mode `bt`, as `loadfile` reads a
+/// file, and returns its function. A syntax error raises
+/// `error loading module 'name' from <from>:`, a line feed, a tab, and its message, as PUC-Rio's
+/// `checkload` raises it.
+fn compile(
+    call: &mut NativeCall<'_>,
+    name: &[u8],
+    chunk: &[u8],
+    from: &[u8],
+    bytes: &[u8],
+) -> Result<Value, Error> {
+    let source = skip_comment(bytes);
+    match check_mode(&source, Some(b"bt")).and_then(|()| call.load_text(&source, chunk, None)) {
+        Err(Error::Syntax(message)) => Err(loading_error(call, name, from, &message)),
+        loaded => loaded,
     }
+}
+
+/// Returns the error `error loading module 'name' from <from>:`, a line feed, a tab, and `message`,
+/// with the caller's position before it, as PUC-Rio's `checkload` raises it.
+fn loading_error(call: &mut NativeCall<'_>, name: &[u8], from: &[u8], message: &[u8]) -> Error {
+    let text = [
+        &b"error loading module '"[..],
+        name,
+        b"' from ",
+        from,
+        b":\n\t",
+        message,
+    ]
+    .concat();
+    raise(call, &text)
 }
 
 /// Reads what `reader` holds, at most `longest` bytes, a buffer at a time, counting a work unit for
@@ -528,11 +698,15 @@ fn read_source(
     }
 }
 
-/// `require(name)`: returns the module `name`, loaded once, as PUC-Rio's `ll_require` does: the
-/// value `package.loaded[name]` holds when it is neither `nil` nor `false` (ADR-0026); otherwise
-/// the value of the loader that the first of `package.searchers` to find one gives, called with
-/// the name and the searcher's data, which it stores in `package.loaded[name]`, or `true` when it
-/// gives `nil` and stores nothing, and the searcher's data after it.
+/// `require(name)`: returns the module `name`, loaded once. The host's module of the name comes
+/// first: the one the registry's `_HOST_MODULES` holds, run first when it is a source module that
+/// hasn't loaded, and stored there, and `:host:` after it the first time (ADR-0071). In a state
+/// with `package`, which the upvalue 0 of this `require` holds, the rest goes as PUC-Rio's
+/// `ll_require` does: the value `package.loaded[name]` holds when it is neither `nil` nor `false`
+/// (ADR-0026); otherwise the value of the loader that the first of `package.searchers` to find one
+/// gives, called with the name and the searcher's data, which it stores in `package.loaded[name]`,
+/// or `true` when it gives `nil` and stores nothing, and the searcher's data after it. Without
+/// `package`, a name the host didn't add raises `module 'name' not found`.
 ///
 /// The loader runs with a plain call, so a yield inside it raises
 /// `attempt to yield across a C-call boundary`, as in PUC-Rio, and a loop of modules that require
@@ -543,20 +717,134 @@ fn require(call: &mut NativeCall<'_>) -> Result<(), Error> {
     call.heap().create_string(&name).and_then(|key| {
         let required = call
             .registry()
-            .and_then(|registry| subtable(call.heap(), registry, LOADED))
-            .and_then(|loaded| {
-                let required = require_in(call, loaded, key, Value::String(handle), &name);
-                call.heap().release(loaded).and(required)
+            .and_then(|registry| get(call.heap(), registry, HOST_MODULES))
+            .and_then(|host| {
+                let required = require_from(call, host, key, Value::String(handle), &name);
+                call.heap().release(host).and(required)
             });
         call.heap().release(key).and(required)
     })
 }
 
+/// Pushes the module that `key`, the string of `name`, names: the host's, from `host`, the
+/// registry's `_HOST_MODULES`, or `nil` before the host adds a module; then, in a state with
+/// `package`, one that `package.loaded` holds or a searcher finds. `original` is the name as
+/// `require` got it, which a loader gets.
+fn require_from(
+    call: &mut NativeCall<'_>,
+    host: Value,
+    key: Value,
+    original: Value,
+    name: &[u8],
+) -> Result<(), Error> {
+    table_handle(host)
+        .map_or(Ok(Value::Nil), |table| call.heap().table_get(table, key))
+        .and_then(|entry| match entry {
+            Value::Nil if call.upvalue(0).is_some() => call
+                .registry()
+                .and_then(|registry| subtable(call.heap(), registry, LOADED))
+                .and_then(|loaded| {
+                    let required = require_in(call, host, loaded, key, original, name);
+                    call.heap().release(loaded).and(required)
+                }),
+            Value::Nil => Err(not_found(call, host, name, None)),
+            entry => require_host(call, host, key, original, name, entry),
+        })
+}
+
+/// Pushes the host's module `entry`, a counted reference that the call takes over, which
+/// `_HOST_MODULES`, `host`, holds for `key`, the string of `name`: the module itself once it has
+/// loaded, or else the module that running its [`Source`] gives, which it stores in `host` in
+/// place of the source, and `:host:` after it.
+fn require_host(
+    call: &mut NativeCall<'_>,
+    host: Value,
+    key: Value,
+    original: Value,
+    name: &[u8],
+    entry: Value,
+) -> Result<(), Error> {
+    match userdata_at::<Source>(call.heap(), entry) {
+        Some(source) => call
+            .heap()
+            .release(entry)
+            .and_then(|()| run_source(call, host, key, original, name, &source.0)),
+        None => call.push(entry),
+    }
+}
+
+/// Reads and compiles `source`, the host's source module `name`, as a file's module is read, runs
+/// it with `original` and `:host:`, stores its first result in `host` for `key`, or `true` for
+/// `nil`, and pushes that and `:host:`.
+fn run_source(
+    call: &mut NativeCall<'_>,
+    host: Value,
+    key: Value,
+    original: Value,
+    name: &[u8],
+    source: &[u8],
+) -> Result<(), Error> {
+    let chunk = [&b"="[..], name].concat();
+    let longest = longest_source(call);
+    // A reader over bytes in memory never fails, so the read gives the bytes.
+    let function = read_source(call, &mut Cursor::new(source), longest)
+        .and_then(|read| compile(call, name, &chunk, FROM_HOST, &read.unwrap_or_default()))?;
+    let results = call.heap().create_string(HOST_DATA).and_then(|data| {
+        let results = call.call(function, &[original, data]);
+        call.heap().release(data).and(results)
+    });
+    let module = call
+        .heap()
+        .release(function)
+        .and(results)
+        .and_then(|results| first(call, results))?;
+    // A module that gives nothing loads as `true`, as `require` stores a loader's `nil`.
+    let module = if matches!(module, Value::Nil) {
+        Value::Boolean(true)
+    } else {
+        module
+    };
+    let stored =
+        table_handle(host).map_or(Ok(()), |table| call.heap().table_set(table, key, module));
+    call.push(module)
+        .and(stored)
+        .and_then(|()| push_bytes(call, HOST_DATA))
+}
+
+/// Returns the error of the module `name` that the host didn't add and, in a state with `package`,
+/// no searcher found: `module 'name' not found`, then a colon and `tried`, what the searchers
+/// said, when there is `package`.
+///
+/// When the error leaves the script, so that only the host sees it, it is
+/// [`Error::ModuleNotFound`] inside [`Error::Runtime`], with the caller's position and the hint of
+/// the host's module whose name is closest to `name`, from `host`, the registry's `_HOST_MODULES`
+/// (ADR-0071). Otherwise it is the string of its message, with the caller's position before it, as
+/// PUC-Rio's `luaL_error` raises it, so a script sees the same bytes either way.
+fn not_found(call: &mut NativeCall<'_>, host: Value, name: &[u8], tried: Option<Vec<u8>>) -> Error {
+    if call.error_leaves_script() {
+        let kind = Error::ModuleNotFound {
+            name: Box::from(name),
+            tried: tried.map(Vec::into_boxed_slice),
+        };
+        let mut error = RuntimeError::new(kind, call.position(1), None);
+        error.hint = call.did_you_mean(name, &[host]);
+        return Error::Runtime(Box::new(error));
+    }
+    let mut text = [&b"module '"[..], name, b"' not found"].concat();
+    if let Some(tried) = tried {
+        text.push(b':');
+        text.extend_from_slice(&tried);
+    }
+    raise(call, &text)
+}
+
 /// Pushes the module that `key`, the string of `name`, names in `loaded`, the registry's
 /// `_LOADED`, loading it first unless it is there; `original` is the name as `require` got it,
-/// which the loader gets.
+/// which the loader gets, and `host` is the registry's `_HOST_MODULES`, or `nil`, for the hint of
+/// a module not found.
 fn require_in(
     call: &mut NativeCall<'_>,
+    host: Value,
     loaded: Value,
     key: Value,
     original: Value,
@@ -566,7 +854,7 @@ fn require_in(
     if !matches!(present, Value::Nil | Value::Boolean(false)) {
         return call.push(present);
     }
-    let (loader, data) = find_loader(call, key, name)?;
+    let (loader, data) = find_loader(call, host, key, name)?;
     let module = call
         .call(loader, &[original, data])
         .and_then(|results| first(call, results))
@@ -615,12 +903,14 @@ enum Step {
 
 /// Returns the loader and its data that the first of `package.searchers` to find one gives for
 /// `key`, the string of `name`, as PUC-Rio's `findloader` does, or raises
-/// `module 'name' not found:` and each searcher's message, a line each.
+/// `module 'name' not found:` and each searcher's message, a line each, with the hint of the
+/// host's module closest to `name`, from `host`, when the error leaves the script.
 ///
 /// Each searcher tried counts a work unit, so a long list of searchers stops at the instruction
 /// limit.
 fn find_loader(
     call: &mut NativeCall<'_>,
+    host: Value,
     key: Value,
     name: &[u8],
 ) -> Result<(Value, Value), Error> {
@@ -638,8 +928,7 @@ fn find_loader(
             Ok(Step::Next) => n += 1,
             Ok(Step::End) => {
                 message.truncate(message.len().saturating_sub(2));
-                let text = [&b"module '"[..], name, b"' not found:", &message].concat();
-                break Err(raise(call, &text));
+                break Err(not_found(call, host, name, Some(mem::take(&mut message))));
             }
             Err(error) => break Err(error),
         }

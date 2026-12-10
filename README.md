@@ -132,6 +132,10 @@ The `package` library gives `require`, which loads each module once, from a load
 names. A state has it when its host grants a loader, which opens those files: a file access
 policy, or a type of the host's own, such as one over sources built into its binary. A module
 outside a policy's directory is not found, and `package.loadlib` loads no library.
+Every state has `require`. It finds the modules a host adds, each a value or source text that runs
+once, before any other module, and finds only those when the host doesn't grant `package`. No
+script can replace them, and a name no module answers raises `module 'x' not found`, with a hint
+that names the closest module the host added, such as ``did you mean `game`?``.
 The embedding crate, `lunaferra`, makes a state with the base, string, table, `list`, `tuple`,
 `set`, `math`, `utf8`, and `coroutine` libraries and the time functions of `os`, and `io`, the rest
 of `os`, and `package` when the host grants them, runs chunks of source text with the arguments the
@@ -194,8 +198,8 @@ conformance runner runs each of the 21 conformance scripts, `hello.lua`, `lexer.
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.23 in the [roadmap](docs/roadmap.md): modules a host
-adds for `require`.
+must pass before a merge. The next task is M3.11 in the [roadmap](docs/roadmap.md): the `debug`
+library.
 
 ## What is planned
 

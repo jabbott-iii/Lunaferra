@@ -450,9 +450,14 @@ assert_eq!(result, "hello, world");
   `api.declarations()` writes the declaration file that the type checker and the language server
   read (M6.12), and strict mode and the type checker take the host's globals from the names an
   installed `Api` defines (M4.6). `create_function` stays, for functions a host makes on the fly.
-- `Lua::add_module(name, value)` and `Lua::add_source_module(name, source)` add modules that
-  `require` finds in every state, even without `package`, and that load once per state (ADR-0036:
-  modules a host adds for `require`; M3.23).
+- Built in M3.23: `Lua::add_module(name, value)` and `Lua::add_source_module(name, source)` add
+  modules that `require` finds in every state, even without `package`, before any module of
+  `package`, and that load once per state (ADR-0036: modules a host adds for `require`). They load
+  into a cache in the registry that no script reaches, and a name that no module answers raises
+  `module 'x' not found`; when that error reaches the host, `RuntimeError::kind` gives
+  `ErrorKind::ModuleNotFound`, and `RuntimeError::hint` names the closest module the host added
+  (ADR-0071: the host's modules' cache, and the error of a module not found), as
+  [`sandbox.md`](sandbox.md#modules) describes.
 - `Packages` holds the packages of one lock file, read through a loader trait the host implements:
   from a folder, or from sources compiled into the host's binary. `Lua::add_packages(packages)`
   installs them, and `ChunkOptions::package` names the package a chunk the host loads belongs to.
@@ -481,8 +486,8 @@ assert_eq!(result, "hello, world");
   re-exported from `lunaferra-stdlib`, whose one method, `open(&self, path: &[u8])`, opens the file
   a template of `package.path` names and returns a reader of it. A `FileAccess` policy is a loader,
   and a host's own type can be one, such as one over sources compiled into its binary on the web.
-  M3.13 will move the option into `Libraries`, and M3.23 will give every state `require` with the
-  host's modules.
+  M3.13 will move the option into `Libraries`. Since M3.23, a state without `package` has a
+  `require` that finds the host's modules alone.
 - `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
   the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: since M3.2,
   its finalizers count against the instruction limit, and if the limit stops them, it returns the
@@ -642,6 +647,17 @@ assert_eq!(task.resume(&mut lua, ())?, Poll::Done(Value::String(b"later".to_vec(
   can't run, M3.17's web runner will check that a state given no seed takes the seed 0 and one
   given no clock has none; until then a module built for the check runs in a headless browser by
   hand (ADR-0067).
+- The host's modules, built in M3.23: `crates/lunaferra/tests/modules.rs` checks that `require`
+  returns a module the host added, in a state without `package` and before `package.preload`,
+  `package.loaded`, and files in one with it; that a source module runs once, gets its name and
+  `:host:`, and returns `:host:` the first time; that `nil` loads as `true` and `false` stays
+  `false`; that adding a name again replaces its module; the message, kind, and hint of a module
+  not found, with and without `package`, from the main chunk and from a task, and the string a
+  protected call, a message handler, and a coroutine of the script get instead; a source module's
+  syntax and runtime errors; modules that require each other with no end; a handle of another
+  state; and a source module under the memory limit, the instruction limit, and the source
+  length. `crates/vm/src/error.rs` checks `Error::ModuleNotFound`'s message with and without what
+  the searchers said, and with a name that isn't valid UTF-8.
 - Invariant 1: `using_a_handle_after_its_state_is_dropped_returns_state_dropped` in
   `crates/lunaferra/tests/handles.rs` keeps a value, a table, a function, a list, and a set, drops
   their state, and checks that each use returns `Error::StateDropped` and each drop does nothing.

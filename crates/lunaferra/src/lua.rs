@@ -7,8 +7,9 @@ use std::rc::Rc;
 use std::io::Read;
 
 use lunaferra_stdlib::{
-    FileAccess, Loader, Os, open_base, open_coroutine, open_io, open_list, open_math, open_os,
-    open_package, open_set, open_string, open_table, open_tuple, open_utf8,
+    FileAccess, Loader, Os, add_module, add_source_module, open_base, open_coroutine, open_io,
+    open_list, open_math, open_os, open_package, open_require, open_set, open_string, open_table,
+    open_tuple, open_utf8,
 };
 use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, Vm};
 
@@ -19,8 +20,8 @@ use crate::multi::{counted_all, owned_all, release_all};
 use crate::state::{Access, Shared, create_table, enter, sealed};
 use crate::userdata::{self, UserData};
 use crate::{
-    Api, Context, Error, FromLuaMulti, Function, IntoLuaMulti, Table, Task, Thread, UserDataRef,
-    Value, Values,
+    Api, Context, Error, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Table, Task, Thread,
+    UserDataRef, Value, Values,
 };
 
 /// The most bytes of a chunk's name that a message shows: PUC-Rio Lua 5.5.1's `LUA_IDSIZE`, which
@@ -299,7 +300,10 @@ impl Lua {
                     .and_then(|()| open_coroutine(&mut vm))
                     .and_then(|()| open_os(&mut vm, os, file_access.clone().unwrap_or_default()))
                     .and_then(|()| file_access.map_or(Ok(()), |files| open_io(&mut vm, files)))
-                    .and_then(|()| package.map_or(Ok(()), |loader| open_package(&mut vm, loader)))
+                    .and_then(|()| match package {
+                        Some(loader) => open_package(&mut vm, loader),
+                        None => open_require(&mut vm),
+                    })
                     .map(|()| vm)
             })
             .map(|mut vm| {
@@ -577,6 +581,109 @@ impl Lua {
     pub fn install(&mut self, api: &Api) -> Result<(), Error> {
         self.globals()
             .and_then(|globals| api::install(self, &globals, api.items()))
+    }
+
+    /// Adds `module` as the host's module `name`, which `require(name)` returns in this state,
+    /// with `package` or without it, before any module that `package.loaded` holds or a searcher
+    /// finds (ADR-0036: modules a host adds for `require`). It replaces a module of that name that
+    /// the host added before, loaded or not, from the next `require` on. A `nil` module is stored
+    /// as `true`, as `require` stores a loader's `nil`.
+    ///
+    /// The state keeps the module in a cache of its own in the registry, which no script reaches,
+    /// so no script can replace it, even through `package.loaded` (ADR-0071: the host's modules'
+    /// cache). A name the host didn't add, in a state without `package`, makes `require` raise
+    /// `module 'name' not found`, and when that error leaves the script, its
+    /// [`RuntimeError`](crate::RuntimeError) has the kind
+    /// [`ErrorKind::ModuleNotFound`](crate::ErrorKind::ModuleNotFound) and the hint of the
+    /// module the host added whose name is closest, such as ``did you mean `game`?``.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StateDropped`] or [`Error::WrongState`] when `module` is a handle of
+    /// another state, [`Error::Memory`] when the system refuses an allocation, and
+    /// [`Error::Limit`] when one would pass the memory limit.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let game = lua.create_table()?;
+    /// game.raw_set(&mut lua, "level", 3)?;
+    /// lua.add_module("game", game)?;
+    /// assert_eq!(lua.load("return require('game').level").eval::<i64>()?, 3);
+    ///
+    /// let missing = lua.load("require('gmae')").exec().unwrap_err();
+    /// assert_eq!(
+    ///     missing.to_string(),
+    ///     "[string \"require('gmae')\"]:1: module 'gmae' not found"
+    /// );
+    /// if let Error::Runtime(error) = missing {
+    ///     assert_eq!(error.hint.as_deref(), Some("did you mean `game`?"));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn add_module(
+        &mut self,
+        name: impl AsRef<[u8]>,
+        module: impl IntoLua,
+    ) -> Result<(), Error> {
+        module.into_lua(self).and_then(|module| {
+            self.enter(|shared, vm| {
+                module
+                    .to_counted(shared, vm.heap_mut())
+                    .and_then(|counted| {
+                        let added = add_module(vm, name.as_ref(), counted);
+                        vm.heap_mut().release(counted).and(added).map_err(Fault::Vm)
+                    })
+            })
+        })
+    }
+
+    /// Adds `source`, Lunaferra source text, as the host's module `name`, which `require(name)`
+    /// compiles and runs the first time a script asks for it, as it runs a file's module, and
+    /// returns after that without running it again. It is found before any module of `package`, in
+    /// this state, with `package` or without it, and replaces a module of that name that the host
+    /// added before, loaded or not, from the next `require` on (ADR-0036: modules a host adds for
+    /// `require`).
+    ///
+    /// The chunk is named `=name`, so its errors show `name:3:`, and it gets the name and `:host:`
+    /// as `...`, as a file's module gets the name and its file's. `require` returns its first
+    /// result, or `true` when it gives `nil`, and `:host:` the first time, and keeps the module in
+    /// the cache that [`Lua::add_module`] describes (ADR-0071). The source is read as a file is:
+    /// past a byte order mark and a first line that starts with `#`, counting a work unit for each
+    /// byte against the instruction limit, and refused past the source length. A syntax error
+    /// raises `error loading module 'name' from the host:`, a line feed, a tab, and its message.
+    /// The source's bytes stay outside the memory the state counts until a script requires it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Memory`] when the system refuses an allocation, and [`Error::Limit`] when one
+    /// would pass the memory limit.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// lua.add_source_module("counter", "global count count = count + 1 return {start = 10}")?;
+    /// lua.globals()?.raw_set(&mut lua, "count", 0)?;
+    /// let start: i64 = lua
+    ///     .load("return require('counter').start + require('counter').start")
+    ///     .eval()?;
+    /// assert_eq!(start, 20);
+    /// // The module ran once.
+    /// assert_eq!(lua.load("return count").eval::<i64>()?, 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn add_source_module(
+        &mut self,
+        name: impl AsRef<[u8]>,
+        source: impl AsRef<[u8]>,
+    ) -> Result<(), Error> {
+        self.enter(|_, vm| add_source_module(vm, name.as_ref(), source.as_ref()).map_err(Fault::Vm))
     }
 
     /// Returns a new thread, a coroutine whose body is `function`, which a script resumes with

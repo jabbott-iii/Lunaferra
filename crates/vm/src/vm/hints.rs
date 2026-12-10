@@ -128,22 +128,22 @@ impl Vm {
                 .map(|name| name.as_bytes());
             locals.chain(upvalues)
         });
-        let candidates: Vec<&[u8]> = keys
-            .chain(visible.into_iter().flatten())
-            .take(MAX_CANDIDATES + 1)
-            .collect();
-        if name.len() > MAX_NAME || candidates.len() > MAX_CANDIDATES {
-            return None;
-        }
-        candidates
-            .into_iter()
-            .filter(|candidate| {
-                is_name(candidate) && candidate.len().abs_diff(name.len()) <= MAX_EDITS
+        closest(name, keys.chain(visible.into_iter().flatten()), is_name)
+    }
+
+    /// Returns "did you mean" with the string key closest to `name` among the keys of the tables in
+    /// `tables`, by the rule of a global's or a field's hint, but without its condition that a
+    /// candidate be a name a script can write, since a module's name may hold dots (ADR-0071). A
+    /// value that isn't a table adds no key.
+    pub(super) fn closest_key(&self, name: &[u8], tables: &[Value]) -> Option<Hint> {
+        let keys = tables
+            .iter()
+            .filter_map(|&table| match table {
+                Value::Table(handle) => Some(handle),
+                _ => None,
             })
-            .map(|candidate| (edits(name, candidate), candidate))
-            .filter(|&(edits, _)| (1..=MAX_EDITS).contains(&edits) && edits < name.len())
-            .min()
-            .map(|(_, candidate)| Hint::DidYouMean(String::from_utf8_lossy(candidate).into()))
+            .flat_map(|table| self.string_keys(table));
+        closest(name, keys, |_| true)
     }
 
     /// Returns the table that the access at `access`, which set a register that the instruction at
@@ -269,6 +269,28 @@ fn names_nil(kind: &Error) -> bool {
             | Error::Length("nil")
             | Error::Membership("nil")
     )
+}
+
+/// Returns "did you mean" with the candidate closest to `name` among those `accept` takes: one or
+/// two edits away, and fewer edits away than `name` has bytes, the fewest edits first, then the
+/// lowest in byte order. A name longer than [`MAX_NAME`] bytes, or more than [`MAX_CANDIDATES`]
+/// candidates, gives none, which bounds the cost.
+fn closest<'a>(
+    name: &[u8],
+    candidates: impl Iterator<Item = &'a [u8]>,
+    accept: impl Fn(&[u8]) -> bool,
+) -> Option<Hint> {
+    let candidates: Vec<&[u8]> = candidates.take(MAX_CANDIDATES + 1).collect();
+    if name.len() > MAX_NAME || candidates.len() > MAX_CANDIDATES {
+        return None;
+    }
+    candidates
+        .into_iter()
+        .filter(|candidate| accept(candidate) && candidate.len().abs_diff(name.len()) <= MAX_EDITS)
+        .map(|candidate| (edits(name, candidate), candidate))
+        .filter(|&(edits, _)| (1..=MAX_EDITS).contains(&edits) && edits < name.len())
+        .min()
+        .map(|(_, candidate)| Hint::DidYouMean(String::from_utf8_lossy(candidate).into()))
 }
 
 /// Returns whether `proto` has a local named `name` at the instruction `pc`.

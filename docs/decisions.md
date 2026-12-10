@@ -1681,7 +1681,7 @@ it is `Proposed`, and no code may depend on it.
 ## ADR-0036 — Let a host add modules that `require` finds, without granting `package`
 
 - **Status:** Accepted; ADR-0038, proposed, adds the modules of packages, which `require` finds
-  after the host's
+  after the host's; ADR-0071 settles the host's modules' cache and the error of a module not found
 - **Date:** 2026-11-24
 - **Context:**
   - `package` and `require` are off by default, and a host grants them with a module loader of its
@@ -4448,3 +4448,90 @@ it is `Proposed`, and no code may depend on it.
   - PUC-Rio's default path: its messages word for word, but folders of Lua 5.5 code searched.
 - **Revisit when:** a host asks for `require` to read `LUA_PATH`-style variables, for a loader
   that lists a folder, or M14.5's `Packages` needs a loader of another shape.
+
+## ADR-0071 — Keep the host's modules in a cache of their own, and raise `module 'x' not found` as an error kind that carries its hint
+
+- **Status:** Accepted
+- **Date:** 2026-12-09
+- **Context:**
+  - M3.23 (lunaferra: modules a host adds for `require`) builds what ADR-0036 decided:
+    `Lua::add_module`, `Lua::add_source_module`, and `require` in every state, which finds the
+    host's modules first and raises `module 'x' not found` with a hint that names the closest
+    module the host added (ADR-0029: runtime errors with a hint). ADR-0036 left two things open,
+    and the documents disagreed on the first.
+  - **The cache.** ADR-0036 says that without `package`, scripts can't read or replace the cache of
+    loaded modules "because `package.loaded` doesn't exist", which implies that the cache is the
+    registry's `_LOADED`, the table `package.loaded` is when `package` is granted. But `_LOADED`
+    also holds each library a state opens, so `require("string")` would find the string library,
+    while the sandbox spec says `require` finds only the modules the host added.
+    [`specs/package.md`](specs/package.md#names-in-require) (ADR-0038, proposed: packages and
+    modules) says `package.loaded` holds only what `package`'s own searchers load, and that a
+    package's modules load into a cache that no script can reach.
+  - **The hint.** A library function raises its error as a string value, as PUC-Rio's
+    `luaL_error` does, which has no room for a hint, and the VM works out hints only for errors
+    that instructions raise (ADR-0056: the hint is gathered when the error leaves the script).
+  - The stored collection logs of the conformance scripts count every byte a state allocates, so a
+    design that makes every state bigger changes all 21 logs.
+  - On 2026-12-09 the agent asked the owner two questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for both questions on 2026-12-09):
+  - **A cache of their own.** The host's modules load into a table in the registry that no script
+    reaches, with or without `package`. `require` looks there first, and only then, in a state with
+    `package`, in `package.loaded` and through `package.searchers`. Without `package`, `require`
+    finds the host's modules alone, so `require("string")` isn't found. With it, `package.loaded`
+    holds only what `package`'s searchers load, and a script can't replace or unload a host's
+    module.
+  - **An error kind that carries the hint.** `lunaferra_vm::Error::ModuleNotFound` holds the name
+    and, in a state with `package`, what its searchers said. When no protected call, coroutine, or
+    finalizer of the script can catch the error, so that only the host sees it, `require` raises
+    this kind inside `Error::Runtime`, with its caller's chunk and line and the hint "did you mean
+    `game`?" for the closest module the host added. Otherwise it raises the message as a string
+    value, as before. Either way a script sees the same message, and a host can match the kind with
+    `RuntimeError::kind`.
+  - The agent chose the rest the same day:
+    - **Every state has `require`.** `lunaferra_stdlib::open_require` puts it in a state without
+      `package`, and `open_package` puts in the one that reads `package` too.
+    - **One table in the registry, `_HOST_MODULES`, made by the first module the host adds,** so a
+      state without host modules holds no more bytes than before and the logs stay as they are. It
+      maps each name to its module once the module has loaded, or to a userdata that holds the
+      source of a source module that hasn't. The source's bytes stay outside the heap's count
+      until `require` reads them, as a file's bytes do, and one table gives `require` one lookup
+      and the hint one set of names. `add_module(name, value)` stores the value at once, `true` for
+      `nil`, as `require` stores `true` for a loader that returns `nil`; `false` stays `false`, and
+      counts as loaded. `add_source_module(name, source)` stores the source in its place. Either
+      replaces what the name held, loaded or not, from the next `require` on. `require` replaces a
+      source with the module it gives, or with `true` for `nil`; unlike PUC-Rio's `require`, it
+      doesn't read the cache again after the module runs, since no script reaches the cache.
+    - **A source module loads as a file does:** read past a byte order mark and a first line that
+      starts with `#`, at most the state's source length, with a work unit for each byte, and named
+      `=name`, so messages show `game.rules:3:`. Its chunk gets the name and `:host:` as `...`, as a
+      preload loader gets `:preload:`, and `require` returns the module and `:host:` when it loads
+      it, and the module alone after that, as PUC-Rio's `require` returns a module it has loaded.
+      A syntax error raises `error loading module 'game' from the host:`, a line feed, a tab, and
+      the message.
+    - **The hint's rule** is ADR-0056's rule for "did you mean", over the names of the host's
+      modules, loaded or not, without the condition that a candidate be a name a script can write,
+      since a module's name may hold dots.
+- **Consequences:**
+  - Good: a host's module is the same in every state, whatever a script does to `package.loaded`,
+    as M14.5's packages will be.
+  - Good: a host tells a missing module from other errors by its kind, and a learner gets a hint
+    for a misspelled module.
+  - Good: a state without host modules holds no more bytes than before, so no stored collection
+    log changes.
+  - Bad: `require("string")` works only with `package`, unlike PUC-Rio's, where every library is a
+    module in `package.loaded`.
+  - Bad: one error has two forms, by whether the script can catch it, though both have the same
+    message. A host's message, and a `__close` handler's argument, show a byte of the name that
+    isn't valid UTF-8 as U+FFFD, as the messages of other runtime error kinds do.
+  - Follow-up: M3.11's `debug.getregistry` shows `_HOST_MODULES`; M3.13's `Libraries::SAFE` keeps
+    `require` on; M14.5 looks for the packages' modules after the host's.
+- **Alternatives considered:**
+  - The registry's `_LOADED` as the one cache, as in PUC-Rio: `require("string")` in every state,
+    but a script with `package` could replace a host's module, and the sandbox and package specs
+    would change.
+  - A way for any native function to raise an error value with a hint: more general, but every
+    place the VM handles an error value would have to carry the hint.
+  - The `lunaferra` crate adding the hint to any error whose message reads
+    `module '...' not found`: no VM change, but a script's own `error` with that text would get one.
+- **Revisit when:** a host asks to read or clear its modules' cache, or scripts need
+  `require("string")` without `package`.

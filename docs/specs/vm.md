@@ -778,6 +778,19 @@ and `crates/vm/src/vm/hints.rs` holds the hints:
     tuple indexed out of range when the failing instruction's operand is one, not a table whose
     `__index` led to it.
 
+Built in M3.23, as ADR-0071 decided (the host's modules' cache, and `module 'x' not found` as an
+error kind that carries its hint): a native function can raise an error with a hint of its own.
+`NativeCall::error_leaves_script` tells whether an error it raised now would leave the script, by
+the test `describe` makes, and `NativeCall::did_you_mean(name, tables)` gives `DidYouMean` for the
+string key of `tables` closest to `name`, by the rule above but without the condition that a
+candidate be a name a script can write, since a module's name may hold dots. Like `describe`, it
+changes nothing in the state. `require` uses both: when `module 'x' not found` leaves the script, it
+raises `Error::ModuleNotFound { name, tried }` inside `Error::Runtime`, with its caller's position
+and the hint over the names of the host's modules. Its `Display` is `module 'x' not found`, then a
+colon and `tried`, the messages of `package`'s searchers, in a state with `package`. Otherwise
+`require` raises the message's string, as PUC-Rio's `luaL_error` does, so a script that catches the
+error sees the same message ([`stdlib.md`](stdlib.md#libraries)).
+
 Built in M2.11, as ADR-0051 decided (the script checked in the VM's tests, protected calls as
 frames of the one loop, runtime errors kept typed, and `pcall` catching all but internal errors).
 `crates/vm/src/vm/protect.rs` holds protected calls and unwinding, and

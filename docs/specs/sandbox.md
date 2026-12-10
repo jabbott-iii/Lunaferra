@@ -76,8 +76,24 @@ A host that grants `package` gives it a loader, which opens the files that `requ
   loaders a script puts in `package.preload` still run. A host on the web implements `Loader` over
   the sources it holds.
 - `package.loadlib` never loads a library, and `package.searchers` has no C searcher (ADR-0017).
-- Until M3.23 builds the host's modules, a state has `require` only when its host grants
-  `package`.
+
+Every state has `require`, which finds the modules the host added first. Built in M3.23 as
+`Lua::add_module` and `Lua::add_source_module` (ADR-0036: modules a host adds for `require`;
+ADR-0071: their cache, and the error of a module not found):
+
+- Without `package`, `require` finds the host's modules and no others: a library such as `string`
+  is a global, not a module, so `require("string")` isn't found. With `package`, it looks through
+  `package.loaded` and `package.searchers` after the host's modules.
+- The host's modules load into a table in the registry that no script reaches, so a script can't
+  replace or unload one, even through `package.loaded`. A script can still test which names its
+  host added, by calling `require`.
+- A source module is read as a file's module is: at most the state's source length, with a work
+  unit for each byte, and with room made under the memory limit before the source grows. Its bytes
+  stay outside the memory the state counts until a script requires it.
+- A name no module answers raises `module 'x' not found`, with what `package`'s searchers said
+  after it when the state has `package`. When the error leaves the script, its kind is
+  `ModuleNotFound`, and its hint names the module the host added whose name is closest, such as
+  ``did you mean `game`?``; a script that catches it gets the string of its message.
 
 ### Exiting
 
@@ -249,7 +265,9 @@ memory is.
   `<close>` block, `coroutine.resume`, a function of `coroutine.wrap`, `__index`, `__tostring`, a
   finalizer, a chunk from `load`, `string.gsub`'s replacement function, and a Rust function that
   returns the error of the Lua function it called.
-- Invariant 6: two states in one test, one changing shared names, the other checking them.
+- Invariant 6: two states in one test, one changing shared names, the other checking them. Built
+  in M3.23 for the host's modules: in `crates/lunaferra/tests/modules.rs`, a module one state adds
+  and loads is not found in another.
 - Invariant 7: scripts pass every kind of object to `tostring`, `print`, `string.format` with
   `%p` and `%s`, `debug.upvalueid`, and error messages, and check that no result contains an
   address of the test process, read from `/proc/self/maps`.

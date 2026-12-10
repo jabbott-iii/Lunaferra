@@ -452,11 +452,7 @@ impl Vm {
         }
         // The running instruction is the one before the next.
         let pc = frame.pc.saturating_sub(1);
-        // The error leaves the script when no protected call, finalizer, or coroutine of the script
-        // catches it: on the main thread, or in a task's coroutine, whose error the host gets.
-        let leaves = self.running.is_none_or(|thread| self.is_task(thread))
-            && self.protections.is_empty()
-            && !self.heap.finalizing;
+        let leaves = self.error_leaves_script();
         let (position, variable, hint) =
             self.heap
                 .prototypes
@@ -485,6 +481,15 @@ impl Vm {
         let mut runtime = RuntimeError::new(error, position, variable);
         runtime.hint = hint;
         Error::Runtime(Box::new(runtime))
+    }
+
+    /// Returns whether an error raised now would leave the script, so that only the host sees it:
+    /// no protected call, finalizer, or coroutine of the script catches it, as on the main thread,
+    /// or in a task's coroutine, whose error the host gets (ADR-0056).
+    pub(super) fn error_leaves_script(&self) -> bool {
+        self.running.is_none_or(|thread| self.is_task(thread))
+            && self.protections.is_empty()
+            && !self.heap.finalizing
     }
 
     /// Returns the variable or metamethod that the message of `error`, which `instruction` at

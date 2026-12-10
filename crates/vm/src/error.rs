@@ -206,6 +206,20 @@ pub enum Error {
     /// A `close` of the main thread, from the main thread (ADR-0065). Its message is PUC-Rio Lua
     /// 5.5.1's.
     CloseMain,
+    /// A `require` of a module that neither the host added nor, in a state with `package`, any of
+    /// `package.searchers` found. Its message is PUC-Rio Lua 5.5.1's, `module 'name' not found`,
+    /// then, with `package`, a colon and what the searchers said (ADR-0071: the host's modules and
+    /// the error of a module not found). `require` raises it, inside [`Error::Runtime`] with its
+    /// caller's position and a hint, only when the error leaves the script, and else raises its
+    /// message as a string, as PUC-Rio's `luaL_error` does. The bytes are the module's name and the
+    /// searchers' messages, which need not be valid UTF-8.
+    ModuleNotFound {
+        /// The module's name, up to its first zero byte, as `require` reads it.
+        name: Box<[u8]>,
+        /// What `package.searchers` said, each message after a line feed and a tab, in a state with
+        /// `package`; `None` in a state without it, whose message has no colon.
+        tried: Option<Box<[u8]>>,
+    },
     /// A chunk of source text that [`Vm::load_text`](crate::Vm::load_text) couldn't compile. It
     /// holds PUC-Rio Lua 5.5.1's message for the first error, as `load` returns it: the chunk's
     /// name and the line before the message, such as `input:1: unexpected symbol near '='`, or
@@ -496,7 +510,8 @@ impl fmt::Display for Variable {
 pub enum Hint {
     /// The visible name closest to the one the message names, whose value is `nil`: a key of the
     /// table it was read from, or of the tables that table's `__index` leads to, and for a global
-    /// also a local or an upvalue, within two edits.
+    /// also a local or an upvalue, within two edits; or, for [`Error::ModuleNotFound`], the closest
+    /// module the host added (ADR-0071).
     DidYouMean(Box<str>),
     /// The local this name, read before any assignment, would be in the nearest enclosing function
     /// that has a local of the name, which a `nonlocal` declaration reaches.
@@ -676,6 +691,13 @@ impl fmt::Display for Error {
             Self::ResumeResults => f.write_str("too many results to resume"),
             Self::CloseNormal => f.write_str("cannot close a normal coroutine"),
             Self::CloseMain => f.write_str("cannot close main thread"),
+            Self::ModuleNotFound { name, tried } => write!(
+                f,
+                "module '{}' not found{}{}",
+                String::from_utf8_lossy(name),
+                if tried.is_some() { ":" } else { "" },
+                String::from_utf8_lossy(tried.as_deref().unwrap_or_default())
+            ),
             Self::Syntax(message) => f.write_str(&String::from_utf8_lossy(message)),
             Self::MemoryLimit { limit } => write!(f, "memory limit of {limit} bytes reached"),
             Self::InstructionLimit { limit } => {
@@ -875,6 +897,28 @@ mod tests {
             .to_string(),
             "invalid format specifier '\u{fffd}' for object of type 'string'"
         );
+    }
+
+    #[test]
+    fn a_module_not_found_has_puc_rio_s_message_with_what_the_searchers_said() {
+        let without_package = Error::ModuleNotFound {
+            name: Box::from(&b"gmae"[..]),
+            tried: None,
+        };
+        assert_eq!(without_package.to_string(), "module 'gmae' not found");
+        let with_package = Error::ModuleNotFound {
+            name: Box::from(&b"g\xffme"[..]),
+            tried: Some(Box::from(&b"\n\tno field package.preload['g\xffme']"[..])),
+        };
+        assert_eq!(
+            with_package.to_string(),
+            "module 'g\u{fffd}me' not found:\n\tno field package.preload['g\u{fffd}me']"
+        );
+        let no_searchers = Error::ModuleNotFound {
+            name: Box::from(&b"x"[..]),
+            tried: Some(Box::from(&b""[..])),
+        };
+        assert_eq!(no_searchers.to_string(), "module 'x' not found:");
     }
 
     #[test]
