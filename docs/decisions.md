@@ -4742,12 +4742,13 @@ it is `Proposed`, and no code may depend on it.
     last one pass `pause` percent of the bytes in use, which are 108 more.
   - Bad: the verifier checks the code's structure, not what a register holds when the code runs,
     which only the compiler guarantees. The `chunk` fuzz target found a verified chunk whose
-    `APPEND` adds to a register that holds a string, at run 43,049 from seed 0. The VM checks
-    those rules as it runs, as it did before, and refuses such code with `InvalidCode`, which ends
-    the host's call and which no protected call catches (ADR-0051), so the `chunk` target fails
-    only a stale handle, a panic, a crash, or a hang. The other rules of this kind are that `TUPLE`
-    reads a list, `SETLIST` a table, and `FORMAT` a string spec, that a numeric loop's registers
-    keep what its `FORPREP` put there, and that no `TAILCALL` leaves a `<close>` variable open.
+    `APPEND` adds to a register that holds a string, at run 43,049 from seed 0. The VM checks those
+    rules as it runs, as it did before, and refuses such code with `InvalidCode`, which ends the
+    host's call and which no protected call catches (ADR-0051), so the `chunk` target fails only a
+    stale handle, a panic, a crash, or a hang, as the owner chose to keep on 2026-12-11. The other
+    rules of this kind are that `TUPLE` reads a list, `SETLIST` a table, and `FORMAT` a string spec,
+    that a numeric loop's registers keep what its `FORPREP` put there, and that no `TAILCALL` leaves
+    a `<close>` variable open.
   - Follow-up: M3.13 moves `Options::binary_chunks` into `Libraries`; M4.3's hints and M4.7's
     arity checks add their fields to the format, under a new format version; M5's JIT relies on
     the verifier's rules (ADR-0013), so it must check what a register holds where the VM does.

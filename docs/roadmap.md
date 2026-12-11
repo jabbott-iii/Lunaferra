@@ -3277,10 +3277,11 @@ scripts within limits, and gets every standard library it grants.
     `APPEND` adds to a register that holds a string, which the VM refused with `InvalidCode`. The
     verifier checks the code's structure, not what a register holds when it runs, so the target
     fails a stale handle, a panic, a crash, or a hang, and not `InvalidCode` (ADR-0073). The input
-    is saved in `fuzz/regressions/chunk/` and replays as passed. After that change, one million
-    runs from seed 0 failed none, on 2026-12-11, in about 30 minutes of a debug build. Two changes
-    came after that run and change no behavior: the reader's upvalues read in one closure, and
-    `VerifyError`'s text written at once, each for coverage of a path no input takes.
+    is saved in `fuzz/regressions/chunk/` and replays as passed. On 2026-12-11 the owner chose to
+    keep `InvalidCode` a pass for the target. After that change, one million runs from seed 0
+    failed none, on 2026-12-11, in about 30 minutes of a debug build. Two changes came after that
+    run and change no behavior: the reader's upvalues read in one closure, and `VerifyError`'s
+    text written at once, each for coverage of a path no input takes.
   - Note: the conformance runner grants binary chunks, which adds 108 bytes to its states, so
     every stored collection log was recorded again, and each difference was read: each line 108
     bytes higher, and six collections 1 to 10 instructions later. `tests/extensions/chunks.lua`
