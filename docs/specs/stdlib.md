@@ -16,7 +16,7 @@ can run long counts its work against the instruction limit. M2.13 built the base
 M3.5 the string library apart from `dump` and `join`, M3.6 the table library, M3.7 the `math` and
 `utf8` libraries, M3.8 the `coroutine` library, and M3.15 the `list`, `tuple`, and `set` libraries
 and `string.join`, M3.9 the `io` and `os` libraries, `dofile`, and `loadfile`, M3.10 the
-`package` library and `require`, and the rest lands in M3.
+`package` library and `require`, and M3.11 the `debug` library; `string.dump` lands in M3.12.
 
 ## Why port behavior and never code
 
@@ -117,7 +117,7 @@ Pattern capture numbers, stack levels, line numbers, `file:seek` offsets, and th
 | `math` | Every function IEEE 754 doesn't define exactly comes from `lunaferra-math`, with the same bits on every target (ADR-0027: six platforms, the same results everywhere); `math.random` uses xoshiro256**, seeded as PUC-Rio seeds it, so `math.randomseed(42)` gives the same sequence; the generator's first seed, and the seed that `math.randomseed()` takes without an argument, come from `Heap::make_seed`, a keyed hash of the state's seed (ADR-0064: seeds from the state's seed, `utf8.offset` from 0, and a work unit for each byte) |
 | `io` | File handles as userdata with `__close` and `__gc`, shown by their IDs; opened only under the file access policy; the standard files go through the host's sinks and input source (ADR-0068) |
 | `os` | Time functions always, read through `NativeCall::clock` from the state's clock: the host's, or else the standard library's, whose processor clock for `os.clock` counts the wall time since the state was made, not the processor time its process used, and none on the web without the host's ([`lunaferra.md`](lunaferra.md#the-api); ADR-0067: the host's clock as a `Clock` trait); the rest only when granted; `os.exit` returns an exit error to the host |
-| `debug` | Every function in §6.10, working on Lunaferra's frames, locals, and upvalues; `upvalueid` returns an integer ID |
+| `debug` | Every function in §6.10, working on Lunaferra's frames, locals, and upvalues, with locals, upvalues, and user values counted from 0; `upvalueid` returns an integer ID; hooks run as plain calls (ADR-0072: `debug` on a list of native calls in progress) |
 | `list`, `tuple`, and `set` | The methods of [Lists, tuples, and sets](#lists-tuples-and-sets) |
 
 Built in M2.13 as `lunaferra_stdlib::open_base`, which puts the base library in a state, with every
@@ -528,6 +528,73 @@ for `require`; ADR-0071: their cache, and the error of a module not found):
   host's modules ([`vm.md`](vm.md#errors)). Otherwise it raises the message's string, as PUC-Rio's
   `luaL_error` does, so a script that catches it sees the same message.
 
+Built in M3.11 as `lunaferra_stdlib::open_debug`, which puts the `debug` library in a state, with
+its 16 functions, in PUC-Rio's order, in the table `debug`, which it sets in the table of globals
+and in the registry's `_LOADED`, as PUC-Rio's `luaopen_debug` does. Each function is a port of
+PUC-Rio Lua 5.5.1's `ldblib.c`, and `traceback` of `luaL_traceback`, built on the VM's levels and
+hooks ([`vm.md`](vm.md#debug-hooks)). The code settled what the design left open (ADR-0072: `debug`
+on a list of native calls in progress, hooks run as plain calls, `Options::debug`, and the host as
+the main thread's last level):
+
+- Stack levels count as PUC-Rio counts them: level 0 is the running native function, such as
+  `debug.getinfo` itself, and level 1 the function that called it. Below the first function the
+  host called, the main thread has a level for the host, with no function, which `getinfo` gives
+  as `what` `C` and a traceback as `[C]: in ?`, as `lua`'s `pmain` shows. A coroutine has none.
+- Locals, upvalues, and user values count from 0 (ADR-0024: what Python's operators and 0-based
+  indexes leave open). Local 0 of a level is the first local active where it runs, as PUC-Rio's
+  local 1 is; past the active locals come `(temporary)` registers, a native function's locals are
+  `(C temporary)`, and a negative number names an extra argument, -1 the first, as `(vararg)`. A
+  function-wide local that no assignment has reached reads as `nil`. For a function, `getlocal`
+  gives the name of fixed parameter n, or `nil`. `getuservalue` and `setuservalue` take user
+  value 0 when they're given no number, where PUC-Rio takes 1; a number past the userdata's user
+  values, or below 0, gives `nil` and changes nothing, as `Heap::user_value` and
+  `Heap::set_user_value` report one a userdata lacks (M3.26).
+- `getinfo` fills each option's fields in PUC-Rio's order, so its table's keys come in PUC-Rio's
+  order. `source` is the whole chunk name `load` was given, and `short_src` at most 59 bytes of it,
+  as PUC-Rio's `luaO_chunkid` writes it. `linedefined` and `lastlinedefined` are the lines of
+  `function` and its `end`, 0 for a main chunk and -1 for a native function. `name` and `namewhat`
+  are the name an error message gives the function ([`vm.md`](vm.md#debug-hooks)), and `namewhat`
+  is the empty string when there is none. `ftransfer` counts from 0, as the locals do, so
+  `debug.getlocal(2, ftransfer)` in a hook reads the first value transferred. `activelines` holds
+  every line the function's code is on, so a function with a function-wide local has the line of
+  its `function` too, where the `UNASSIGN` that Lunaferra adds for the local runs. A level the
+  stack doesn't have gives `nil` before the options are checked, as in PUC-Rio, and an option `>`
+  raises `invalid option '>'`.
+- `traceback` writes PUC-Rio's lines: where each level runs, the name of its function, first the
+  name its caller gave it, then `main chunk`, then a global name found in `_LOADED` with `_G.`
+  removed, as `function 'name'`, then `function <file:line>`, else `?`, and
+  `(...tail calls...)` after a level a tail call made. Past 22 levels it shows the first 10, a line
+  that says how many it skips, and the last 11. Its level is 1 by default for the running thread
+  and 0 for another. A message that isn't a string or `nil` comes back untouched, a number too,
+  since no argument converts between strings and numbers (ADR-0023), where PUC-Rio's
+  `lua_tostring` turns `12` into `"12"`.
+- `upvalueid` returns an integer, the object ID of the cell that holds a Lua function's upvalue,
+  which every function that shares the upvalue shares, or an ID of its own for a native function's
+  upvalue (ADR-0019: object IDs, never memory addresses). `upvaluejoin` makes the first function's
+  upvalue share the second's cell, and raises `invalid upvalue index` and `Lua function expected`
+  as PUC-Rio does.
+- `sethook` sets the hook of the running thread, or of the thread it is given: its function runs
+  on each call for a `c` in the mask, each return for an `r`, each new line for an `l`, and every
+  `count` instructions for a count above 0, as a plain call that can't yield. Without a function,
+  the thread has no hook. A coroutine made afterward gets the mask and the count but not the
+  function, so `gethook` on it gives `nil`, the mask, and the count. The hook's function stays in
+  its thread, so the registry holds no `_HOOKKEY`. The count counts Lunaferra's instructions,
+  which differ from PUC-Rio's where Lunaferra adds one, so a count hook can run at another point.
+- `getmetatable` and `setmetatable` reach a metatable that `__metatable` protects, and
+  `setmetatable` of a value that isn't a table or a userdata sets its type's metatable, as
+  `Heap::metatable` and `Heap::set_metatable` do (M2.10). `getregistry` returns `Vm::registry`,
+  with `_LOADED`, the base library's `_NEXT` and `_IPAIRS`, and `_HOST_MODULES` once the host adds
+  a module, so a script with `debug` can replace a host's module.
+- `debug.debug` reads each line, at most 249 bytes, as `fgets` with PUC-Rio's buffer of 250 reads
+  it, from the input source that `io.stdin` reads, and writes its prompt, `lua_debug> `, and each
+  failed line's error, from `tostring` with a line feed, to the error sink that `io.stderr`
+  writes to (ADR-0068), until the input ends or a line is `cont`. It runs each line as a chunk
+  named `=(debug command)`.
+- Reading a stack's levels counts a work unit for each frame and native call it looks at, and
+  makes room for them under the memory limit first, and `traceback` counts a unit for each byte it
+  writes and makes room for its text before it grows. The other functions count none of their own,
+  apart from the table reads that name functions in a traceback, which count as table reads do.
+
 ## Lists, tuples, and sets
 
 Each collection's methods live in its library, which its shared metatable's `__index` names, so
@@ -905,7 +972,24 @@ The `#` keeps an ID from reading as a number or as an address.
   searchers' argument errors, errors in `package`'s metamethods, and modules that require each
   other with no end. Built in M3.23 for the host's modules: the examples of `open_require` and
   `add_source_module`, and `crates/lunaferra/tests/modules.rs`, as
-  [`lunaferra.md`](lunaferra.md#tests) lists.
+  [`lunaferra.md`](lunaferra.md#tests) lists. Built in M3.11 for the `debug` library as
+  `tests/conformance/debug.lua`, which prints tracebacks of the running thread, of a message
+  handler's error, and of coroutines suspended, running, normal, and ended by an error; `getinfo`
+  with each option on levels and functions, with the names callers give functions; locals and
+  upvalues read, set, and joined, on levels, on other threads, and of a native function; hooks of each event, a tail
+  call's among them, in the running thread and in a coroutine; metatables past `__metatable`; user
+  values; and each argument error; `tests/extensions/debug.lua`, which prints where `debug`
+  differs on purpose, against output written from this spec: `ftransfer` from 0, integer upvalue
+  IDs, a number as a traceback's message, the host's level, the names and values of Lunaferra's
+  metamethods and function-wide locals, the active lines that a function-wide local's mark adds,
+  and options that must be a string; `crates/stdlib/tests/debug.rs`, which checks `debug.debug`'s
+  commands, the results it releases, errors, prompts, and input that ends, fails, or runs past 249
+  bytes, a call hook when the host calls a native function, a hook's results dropped, a hook 201
+  plain calls deep, errors in count and line hooks, a host's userdata's user values, and the IDs
+  of a native function and its upvalues refunded when it is freed, each upvalue that has one; and `crates/vm/tests/debug.rs`, which checks the levels, locals,
+  upvalues, and hooks that the VM gives for values a script can't reach: the host's native call, a
+  freed thread, freed values set as a hook or a local, an upvalue with no name, and values that
+  aren't live functions.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the
@@ -933,7 +1017,11 @@ The `#` keeps an ID from reading as a number or as an address.
   `crates/stdlib/tests/package.rs` checks that a search stops at the instruction limit for the
   bytes it compares in a name and a path and makes of the files it tried, and at the memory limit
   before the names it makes, that a module's read stops at either limit and its compile at the
-  memory limit, and that a long list of searchers stops at the instruction limit.
+  memory limit, and that a long list of searchers stops at the instruction limit. Since M3.11,
+  `crates/stdlib/tests/debug.rs` checks that a traceback, `getinfo` of levels and of a function,
+  the reads and changes of locals, upvalues, hooks, and metatables, and the frame that a coroutine
+  an error ended keeps stop with the limit's error at every instruction limit and every memory
+  limit below the ones they need.
 - Invariant 3: the allowlist test in `hostile_sandbox.rs`.
 - Invariant 4: a property test on generated bit patterns, including every class of special value.
   Built in M3.4 as `crates/stdlib/tests/format.rs`: 20,000 floats made from random bits, subnormal

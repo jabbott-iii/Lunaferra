@@ -7,9 +7,9 @@ use std::rc::Rc;
 use std::io::Read;
 
 use lunaferra_stdlib::{
-    FileAccess, Loader, Os, add_module, add_source_module, open_base, open_coroutine, open_io,
-    open_list, open_math, open_os, open_package, open_require, open_set, open_string, open_table,
-    open_tuple, open_utf8,
+    FileAccess, Loader, Os, add_module, add_source_module, open_base, open_coroutine, open_debug,
+    open_io, open_list, open_math, open_os, open_package, open_require, open_set, open_string,
+    open_table, open_tuple, open_utf8,
 };
 use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, Vm};
 
@@ -59,7 +59,8 @@ const ID_SIZE: usize = 60;
 ///     .clock(Stopped)
 ///     .file_access(FileAccess::NoFiles)
 ///     .os(Os::All)
-///     .package(FileAccess::ReadOnly("scripts".into()));
+///     .package(FileAccess::ReadOnly("scripts".into()))
+///     .debug();
 /// assert_eq!(options.hash_seed, Some(7));
 /// assert_eq!(options.gc.pause, 200);
 /// assert_eq!(options.limits.memory, Some(1 << 20));
@@ -70,6 +71,7 @@ const ID_SIZE: usize = 60;
 ///     format!("{:?}", options.package),
 ///     r#"Some(ReadOnly("scripts"))"#
 /// );
+/// assert!(options.debug);
 /// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -120,6 +122,11 @@ pub struct Options {
     /// the loader, `package.path` is `./?.lua;./?/init.lua`, and no C module loads). M3.13 moves
     /// this switch into the allowlist of libraries.
     pub package: Option<Rc<dyn Loader>>,
+    /// Whether the state gets the `debug` library, `false` by default. It reads and changes every
+    /// local, upvalue, and metatable, protected ones included, so a host that runs scripts it
+    /// didn't write leaves it out (ADR-0072: `debug` granted with `Options::debug`). M3.13 moves
+    /// this switch into the allowlist of libraries.
+    pub debug: bool,
 }
 
 impl Options {
@@ -178,6 +185,15 @@ impl Options {
             ..self
         }
     }
+
+    /// Returns these options with the `debug` library granted.
+    #[must_use]
+    pub fn debug(self) -> Self {
+        Self {
+            debug: true,
+            ..self
+        }
+    }
 }
 
 /// Returns the clock a state gets when its host gives none: a [`SystemClock`] that counts its
@@ -224,8 +240,8 @@ impl Default for Gc {
 }
 
 /// A Lunaferra state: a heap, its globals, its registry, and the base, string, table, `list`,
-/// `tuple`, `set`, `math`, `utf8`, `coroutine`, and `os` libraries, with `io` when the host grants
-/// it, which runs the chunks the host loads.
+/// `tuple`, `set`, `math`, `utf8`, `coroutine`, and `os` libraries, with `io`, `package`, and
+/// `debug` when the host grants them, which runs the chunks the host loads.
 ///
 /// A state isn't `Send`, nor is any handle to its values, so it stays on the thread that made it
 /// (ADR-0058: a state stays on one thread). Every handle keeps a weak link to it: using one after
@@ -246,9 +262,9 @@ pub struct Lua {
 impl Lua {
     /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`,
     /// `coroutine`, and `os` libraries, `io`, `dofile`, and `loadfile` when `options` grant a file
-    /// access policy, and `package` and `require` when they grant a loader, whose hash seed, loop
-    /// collector's schedule, limits, clock, and part of `os` `options` fix. The hash seed fixes
-    /// `math.random`'s first seed too. The limits hold from the end of this call on: the libraries
+    /// access policy, `package` and `require` when they grant a loader, and `debug` when they grant
+    /// it, whose hash seed, loop collector's schedule, limits, clock, and part of `os` `options`
+    /// fix. The hash seed fixes `math.random`'s first seed too. The limits hold from the end of this call on: the libraries
     /// are made first, and count toward the memory limit.
     ///
     /// ```
@@ -256,9 +272,14 @@ impl Lua {
     ///
     /// # fn main() -> Result<(), Error> {
     /// let mut lua = Lua::new(Options::default())?;
-    /// let granted: (bool, bool, bool) =
-    ///     lua.load("return io != nil, os.date != nil, os.exit != nil").eval()?;
-    /// assert_eq!(granted, (false, true, false));
+    /// let granted: (bool, bool, bool, bool) = lua
+    ///     .load("return io != nil, os.date != nil, os.exit != nil, debug != nil")
+    ///     .eval()?;
+    /// assert_eq!(granted, (false, true, false, false));
+    ///
+    /// let mut lua = Lua::new(Options::default().debug())?;
+    /// let line: i64 = lua.load("return debug.getinfo(1, 'l').currentline").eval()?;
+    /// assert_eq!(line, 1);
     ///
     /// let options = Options::default().file_access(FileAccess::NoFiles).os(Os::All);
     /// let mut lua = Lua::new(options)?;
@@ -283,6 +304,7 @@ impl Lua {
             file_access,
             os,
             package,
+            debug,
         } = options;
         hash_seed
             .map_or_else(Vm::new, Vm::with_seed)
@@ -304,6 +326,7 @@ impl Lua {
                         Some(loader) => open_package(&mut vm, loader),
                         None => open_require(&mut vm),
                     })
+                    .and_then(|()| if debug { open_debug(&mut vm) } else { Ok(()) })
                     .map(|()| vm)
             })
             .map(|mut vm| {

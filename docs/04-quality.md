@@ -179,8 +179,8 @@ counters while a program runs. It makes up for that in three ways:
   can pass each limit and reach its error. The corpus also holds constructors and an f-string long
   enough that `SETLIST`, `APPEND`, and `JOIN` take their parts in more than one batch, and a source
   of the statements that control flow. The `interpreter` target's corpus holds programs that call
-  the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine`, `io`, and
-  `package` libraries and the time functions of `os`, which generated programs never do. Fourteen
+  the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine`, `io`, `package`,
+  and `debug` libraries and the time functions of `os`, which generated programs never do. Fifteen
   run to their end under the target's limits, one for each of these:
   errors and protected calls; the metamethods of the operators, of indexing, and of calls;
   finalizers and weak tables with the loop collector; lists, tuples, sets, f-strings, and `load`;
@@ -199,8 +199,11 @@ counters while a program runs. It makes up for that in three ways:
   with reads of every format, writes to the standard files, refused paths, and dates written by
   each conversion of `os.date`; and `package` with no file access, with loaders in
   `package.preload`, searchers of the program's own, `package.searchpath` with each separator,
-  and the errors of bad names, paths, and searchers. The fifteenth runs to the memory limit, with
-  loops of garbage for the collector on the way.
+  and the errors of bad names, paths, and searchers; and `debug`, with tracebacks and `getinfo` of
+  each level, of a coroutine, and of functions, locals and upvalues read, set, and joined, hooks
+  of each event that raise errors and set other hooks, metatables past `__metatable`, and the
+  errors of bad levels, options, and upvalues. The sixteenth runs to the memory limit, with loops
+  of garbage for the collector on the way.
 - **Generation:** a target with a generator, which the `lexer`, `parser`, `compiler`, and
   `interpreter` targets have, makes each run's input in one of three ways, each about as likely: a
   valid program that `generate_program` writes, such a program changed by one to eight edits, or a
@@ -259,8 +262,8 @@ against its own memory limit:
   checks that `Vm::load_text` gives a function for each input that compiles and a syntax error for
   any other.
 - `interpreter` runs the input in a new state with the base, string, table, `list`, `tuple`, `set`,
-  `math`, `utf8`, and `coroutine` libraries, the time functions of `os`, and `io` and `package` with
-  no file access, under a memory limit of 1 MiB and an instruction limit of 10,000 instructions and
+  `math`, `utf8`, `coroutine`, and `debug` libraries, the time functions of `os`, and `io` and
+  `package` with no file access, under a memory limit of 1 MiB and an instruction limit of 10,000 instructions and
   work units for each call (M3.2), so that a program that loops forever, as many generated programs
   do, stops at a limit. So does a pattern that makes the matcher backtrack, since each of its steps
   is a work unit (ADR-0060: the string functions count their work, and the fuzzer runs the string

@@ -291,17 +291,27 @@ pub(crate) fn location(call: &NativeCall<'_>, level: usize) -> Vec<u8> {
 /// when there is none.
 fn global_name(call: &mut NativeCall<'_>) -> Result<Vec<u8>, Error> {
     let function = call.callee();
+    loaded_name(call, function).map(|found| found.unwrap_or_else(|| b"?".to_vec()))
+}
+
+/// Returns the name of `function` as PUC-Rio's `pushglobalfuncname` finds it: a key of a table in
+/// the registry's `_LOADED` whose value is the function, after the table's own key and a `.`,
+/// without the `_G.` of the table of globals, or a key of `_LOADED` itself; or `None`.
+pub(crate) fn loaded_name(
+    call: &mut NativeCall<'_>,
+    function: Value,
+) -> Result<Option<Vec<u8>>, Error> {
     call.registry()
         .and_then(|registry| get(call.heap(), registry, LOADED))
         .and_then(|loaded| {
             let found = find_field(call.heap(), loaded, function, 2);
             found.and_then(|found| call.heap().release(loaded).map(|()| found))
         })
-        .map(|found| match found {
-            Some(name) => name
-                .strip_prefix(b"_G.")
-                .map_or(name.clone(), <[u8]>::to_vec),
-            None => b"?".to_vec(),
+        .map(|found| {
+            found.map(|name| {
+                name.strip_prefix(b"_G.")
+                    .map_or(name.clone(), <[u8]>::to_vec)
+            })
         })
 }
 

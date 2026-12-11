@@ -488,6 +488,12 @@ assert_eq!(result, "hello, world");
   and a host's own type can be one, such as one over sources compiled into its binary on the web.
   M3.13 will move the option into `Libraries`. Since M3.23, a state without `package` has a
   `require` that finds the host's modules alone.
+- Built in M3.11 (ADR-0072: the `debug` library, granted with `Options::debug`):
+  `Options::debug()` sets the public field `debug`, `false` by default, which grants the `debug`
+  library, every function of §6.10. It reads and changes any local, upvalue, and metatable, so a
+  host that runs untrusted scripts leaves it off ([`sandbox.md`](sandbox.md)). `lunaferra run`
+  and the conformance runner grant it, as `lua` has it. M3.13 will move the option into
+  `Libraries`.
 - `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
   the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: since M3.2,
   its finalizers count against the instruction limit, and if the limit stops them, it returns the

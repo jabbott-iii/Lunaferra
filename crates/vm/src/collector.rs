@@ -1250,6 +1250,7 @@ impl Heap {
                 .take_live(handle, &mut self.meter)
                 .and_then(|(native, identified)| {
                     self.forget(identified.then_some(object));
+                    self.forget_upvalues(identified.then_some(handle), native.upvalues().len());
                     self.meter.refund(native.parts_charge());
                     push_all(
                         dropped,
@@ -1259,7 +1260,8 @@ impl Heap {
             Collectable::Cell(handle) => {
                 self.cells
                     .take_live(handle, &mut self.meter)
-                    .and_then(|(cell, _)| {
+                    .and_then(|(cell, identified)| {
+                        self.forget(identified.then_some(object));
                         let reference = match cell {
                             Cell::Closed(value) => Some(value),
                             Cell::Open { thread, .. } => thread.map(Value::Thread),

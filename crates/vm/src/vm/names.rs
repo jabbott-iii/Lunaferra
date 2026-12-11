@@ -136,6 +136,13 @@ impl Code<'_> {
                 Some(Instruction::GetUpval { upvalue, .. }) => {
                     Some(variable(VariableKind::Upvalue, self.upvalue(upvalue)))
                 }
+                // The running closure is the upvalue PUC-Rio's local function has for its name.
+                Some(Instruction::LoadSelf { .. }) => self
+                    .proto
+                    .debug
+                    .running_name
+                    .clone()
+                    .map(|name| variable(VariableKind::Upvalue, name)),
                 Some(Instruction::LoadK { constant, .. }) => self
                     .constant(usize::from(constant))
                     .map(|name| variable(VariableKind::Constant, name)),

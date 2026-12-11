@@ -1,0 +1,11 @@
+call 0 2 7; return 2 2 14
+integer	true
+integer	false
+integer	1.5	integer
+nil	true
+C	[C]	nil
+metamethod:contains metamethod:bool
+total	nil	total	5
+count nil
+68	69	70	71
+false	bad argument #2 to 'debug.getinfo' (string expected, got number)

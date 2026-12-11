@@ -25,13 +25,16 @@ use crate::{Arena, Arenas, Error, Handle, Meter, Object, Value};
 const ID_CHARGE: u64 = 32;
 
 /// An object that can have an ID: one the loop collector knows, or a string, which holds no
-/// references and so is never part of a loop.
+/// references and so is never part of a loop; or an upvalue of a native function, which
+/// `debug.upvalueid` names (ADR-0072).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Named {
-    /// A table, a list, a tuple, a set, a function, a userdata, or a thread.
+    /// A table, a list, a tuple, a set, a function, a cell, a userdata, or a thread.
     Object(Collectable),
     /// A string.
     String(Handle),
+    /// Upvalue `n`, counted from 0, of the native function of the handle.
+    Upvalue(Handle, usize),
 }
 
 impl From<Collectable> for Named {
@@ -200,6 +203,9 @@ pub struct Heap {
     /// Whether a finalizer is running, when the finalizers that wait don't start and no loop
     /// collection runs until it returns.
     pub(crate) finalizing: bool,
+    /// The mask and the count of the running thread's hook, which a new coroutine gets, as
+    /// PUC-Rio's `lua_newthread` copies them (ADR-0072).
+    pub(crate) inherited_hook: (u8, i64),
     /// The loop collector's candidates, weak tables, schedule, and log.
     pub(crate) collector: Collector,
     /// The limits the state runs under, which [`Heap::set_limits`] sets.
@@ -298,6 +304,7 @@ impl Heap {
             finalizers: VecDeque::new(),
             closing: false,
             finalizing: false,
+            inherited_hook: (0, 0),
             collector: Collector::new(),
             limits: Limits::DEFAULT,
             budget_start: 0,
@@ -786,6 +793,88 @@ impl Heap {
         if let Some(object) = object {
             self.ids.remove(&object.into());
             self.meter.refund(ID_CHARGE);
+        }
+    }
+
+    /// Removes the IDs of the first `count` upvalues of the native function `native`, which is
+    /// being freed and had an ID of its own, as each that has one does (ADR-0072).
+    pub(crate) fn forget_upvalues(&mut self, native: Option<Handle>, count: usize) {
+        let Some(native) = native else { return };
+        for n in 0..count {
+            if self.ids.remove(&Named::Upvalue(native, n)).is_some() {
+                self.meter.refund(ID_CHARGE);
+            }
+        }
+    }
+
+    /// Returns the ID of upvalue `n`, counted from 0, of `function`, as `debug.upvalueid` gives it
+    /// (ADR-0072): for a Lua function, the object ID of the cell that holds the upvalue, which the
+    /// functions that share the cell share; for a native function, an ID of the upvalue's own,
+    /// from the same count as object IDs, after the function gets an ID of its own, if it has
+    /// none. Returns `None` for an upvalue the function doesn't have, and for a value that isn't a
+    /// function. Each new ID counts 32 bytes, as an object's does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `function` names no live object, [`Error::MemoryLimit`]
+    /// when a new ID's 32 bytes would pass the memory limit after a loop collection, and
+    /// [`Error::OutOfMemory`] when the system refuses an allocation.
+    pub fn upvalue_id(&mut self, function: Value, n: usize) -> Result<Option<u64>, Error> {
+        match function {
+            Value::Function(closure) => self
+                .closures
+                .get(closure)
+                .map(|closure| closure.cells.get(n).copied())
+                .and_then(|cell| {
+                    cell.map_or(Ok(None), |cell| {
+                        self.with_room(|heap| heap.identify_cell(cell)).map(Some)
+                    })
+                }),
+            Value::Native(native) => self
+                .natives
+                .get(native)
+                .map(|object| n < object.upvalues().len())
+                .and_then(|exists| {
+                    if exists {
+                        self.object_id(function)
+                            .and_then(|_| self.with_room(|heap| heap.identify_upvalue(native, n)))
+                            .map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                }),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the object ID of `cell`, giving it the next when it has none.
+    fn identify_cell(&mut self, cell: Handle) -> Result<u64, Error> {
+        let room = self
+            .meter
+            .admit(ID_CHARGE)
+            .and_then(|()| self.ids.try_reserve(1).map_err(Error::from));
+        let object = Named::Object(Collectable::Cell(cell));
+        self.cells.identify(cell, room).map(|first| {
+            if first {
+                self.assign_id(object)
+            } else {
+                // A cell flagged in its slot has an entry.
+                self.ids.get(&object).copied().unwrap_or(0)
+            }
+        })
+    }
+
+    /// Returns the ID of upvalue `n` of the native function `native`, which has an ID of its own,
+    /// giving it the next when it has none.
+    fn identify_upvalue(&mut self, native: Handle, n: usize) -> Result<u64, Error> {
+        let object = Named::Upvalue(native, n);
+        match self.ids.get(&object) {
+            Some(&id) => Ok(id),
+            None => self
+                .meter
+                .admit(ID_CHARGE)
+                .and_then(|()| self.ids.try_reserve(1).map_err(Error::from))
+                .map(|()| self.assign_id(object)),
         }
     }
 
@@ -1326,13 +1415,18 @@ impl Arenas for Heap {
         }
         if let Some((native, id)) = self.natives.take_dying_identified(&mut self.meter) {
             self.forget(id.map(Collectable::Native));
+            self.forget_upvalues(id, native.upvalues().len());
             self.meter.refund(native.parts_charge());
             for value in native.take_references() {
                 dropped = dropped.and(self.decrement(value));
             }
             return dropped.map(|()| true);
         }
-        match self.cells.take_dying(&mut self.meter) {
+        let cell = self.cells.take_dying_identified(&mut self.meter);
+        if let Some((_, id)) = cell {
+            self.forget(id.map(Collectable::Cell));
+        }
+        match cell.map(|(cell, _)| cell) {
             Some(Cell::Closed(value)) => return self.decrement(value).map(|()| true),
             Some(Cell::Open { thread, .. }) => {
                 return thread

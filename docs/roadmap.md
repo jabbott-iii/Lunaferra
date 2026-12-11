@@ -3201,7 +3201,7 @@ scripts within limits, and gets every standard library it grants.
     - With `package` granted, host modules are found before its searchers.
   - Verify: `cargo test -p lunaferra --locked`
 
-- [ ] **M3.11 — stdlib: the `debug` library**
+- [x] **M3.11 — stdlib: the `debug` library**
   - Note (from M2.13): `Vm::registry` is the table `debug.getregistry` returns; it holds
     `_LOADED` and the base library's `_NEXT` and `_IPAIRS`, the functions `pairs` and `ipairs`
     return (ADR-0054). `Vm::load_text` copies the chunk's name into each prototype, so
@@ -3216,6 +3216,41 @@ scripts within limits, and gets every standard library it grants.
     maps each name to its module or, for a source module not yet loaded, to a userdata with no
     metatable that holds the source (ADR-0071). `debug.getregistry` gives scripts this table, so
     a script with `debug` can replace a host's module.
+  - Note: 2026-12-10, the owner chose three things, each the recommended option: all 16 functions
+    of §6.10 in this task, hooks included; `Options::debug()` to grant the library until M3.13; and
+    the host as the main thread's last level, shown as `[C]: in ?` (ADR-0072: `debug` built on a
+    list of native calls in progress, hooks run as plain calls, `Options::debug`, and the host as
+    the main thread's last level). The record also lists what the agent chose the same day.
+  - Note: built as `lunaferra_stdlib::open_debug` in `crates/stdlib/src/debug.rs`, a port of
+    PUC-Rio's `ldblib.c` and `luaL_traceback`, on the VM's levels and hooks in
+    `crates/vm/src/vm/debug.rs`: each thread's list of native calls in progress, which
+    `NativeCall::stack_levels` reads with the frames, and hooks run by the interpreter's loop as
+    plain calls. The task reached the bytecode crate, for the `DebugInfo` fields
+    `line_defined`, `last_line_defined`, and `running_name`, the compiler, which sets them, and the
+    `lunaferra` and cli crates, for `Options::debug()`, as ADR-0072's context foresaw. An error in a
+    local function that calls itself now names it `upvalue 'f'`, as PUC-Rio's does, which
+    `tests/conformance/errors.lua` prints.
+  - Note: `tests/conformance/debug.lua` prints 242 lines, recorded from PUC-Rio Lua 5.5.1 for its
+    twin, which keeps each statement on its line and adds 1 to each number of a local, an upvalue,
+    and a user value. `tests/extensions/debug.lua` prints 11 lines written from the specs, for the
+    intended differences that ADR-0072 and `docs/specs/stdlib.md` list, among them `activelines`,
+    which has a function's first line when a function-wide local's `UNASSIGN` runs there.
+  - Note: each thread's object grew from 304 bytes to 392 and each prototype's from 232 to 256, and
+    the runner's states hold the `debug` table, so every stored collection log was recorded again,
+    and each difference was read: bytes moved; in `gc.log` each table's ID one higher, for the
+    table `debug`; and in seven logs collections a few to a few hundred instructions earlier or
+    later, as the allocations the schedule counts changed, `errors.log` also for the cases
+    `errors.lua` gained. `crates/vm/tests/coroutines.rs` checks the new thread charge, 392 and
+    391 where it checked 304 and 303. The fuzz target's state takes 38,084 bytes, so a source of
+    up to 5,741 bytes can be read, which is still every program but four that `generate_program`
+    writes from seeds 0 to 199,999.
+  - Note: left for later: `Heap::active_lines` copies a prototype's lines into a vector that no
+    charge counts, at most 4 bytes for each word of the function's code, which the prototype's
+    charge already counts once, before `getinfo` makes room for the table it fills.
+  - Note: `cargo xtask coverage` covered all 39,232 lines and 52,183 regions on 2026-12-10, and
+    `cargo xtask fuzz interpreter --seed 0 --seconds 60` made 36,000 runs with none failing, with a
+    corpus input of its own for `debug`, `fuzz/corpus/interpreter/debug.lua`, which runs to its
+    end under the target's limits.
   - Depends: M2.12
   - Do:
     - Build §6.10 on Lunaferra's frames, with locals and upvalues numbered from 0 (ADR-0024), and
@@ -3251,6 +3286,12 @@ scripts within limits, and gets every standard library it grants.
     included, and an unused operand that isn't 0. A prototype holds its children, so cloning,
     comparing, and dropping one recurse once for each level, and the chunk reader must bound how
     deeply a chunk's prototypes nest.
+  - Note (from M3.11): `DebugInfo` gained three fields that a chunk must carry for `debug.getinfo`
+    and error messages to give what they give for a chunk loaded from text: `line_defined` and
+    `last_line_defined`, the lines of `function` and its `end`, 0 in a main chunk, and
+    `running_name`, the name of the local function whose running closure `LOADSELF` loads, which
+    names it `upvalue 'f'` (ADR-0072). A chunk that `string.dump` strips may drop `running_name`,
+    as PUC-Rio's stripped chunk drops the upvalue's name.
   - Depends: M2.14
   - Do:
     - Build the chunk format, `string.dump`, binary `load`, and the verifier of
@@ -3278,6 +3319,10 @@ scripts within limits, and gets every standard library it grants.
   - Note (from M3.23): every state has `require`: `Lua::new` calls `open_package` when the host
     grants `package` and `open_require` when it doesn't, so `Libraries` keeps `require` on in
     every set, `SAFE` included, and turns only `package` on and off (ADR-0036, ADR-0071).
+  - Note (from M3.11): until this task, `Options::debug()` sets the public field `debug`, which
+    grants the `debug` library (ADR-0072); this task moves that switch into `Libraries`, with
+    `debug` off in `SAFE` and on in `ALL`. `lunaferra run` and the conformance runner grant it,
+    and the example of `Lua::new` checks that a default state has no `debug`.
   - Depends: M3.2, M3.10, M3.11, M3.12
   - Do:
     - Build library selection, `Libraries::SAFE`, and `Libraries::ALL`, and the escape-attempt
@@ -3863,6 +3908,12 @@ output with the JIT on or forced, and the agreed budgets are checked.
     it, and `Vm::pause` stops the chain before that instruction if the walk reaches a task resumed
     with `OnLimit::Pause` before a call that can't yield. Compiled code that hands the instruction
     to the interpreter gets the same pause.
+  - Note (from M3.11): the interpreter runs the hooks in `crates/vm/src/vm/debug.rs`:
+    `Vm::trace` before each instruction for the line and count hooks, `hook_lua_call` and
+    `hook_native_call` when a call starts, and `hook_return` and `hook_native_return` before a
+    return places its results (ADR-0072). A thread's hook mask, `Hook::mask`, is 0 when no hook is
+    on, so compiled code can check one byte to know whether it must hand a function to the
+    interpreter.
   - Depends: M5.6
   - Do:
     - Count instructions and check memory in compiled code, and run functions with breakpoints or
@@ -4334,6 +4385,10 @@ diagnostics without noticeable delay.
 launched by `lunaferra dap` or running inside a host.
 
 - [ ] **M10.1 — vm: the debugger interface**
+  - Note (from M3.11): the hooks exist for each thread, as `debug.sethook` sets them, with a
+    hook's function run as a plain call that can't yield, and no hook inside a hook of the same
+    thread (ADR-0072). `NativeCall::stack_levels`, `level_info`, `local`, and `set_local` read and
+    change a stack's levels, locals, and temporaries. No host sets a hook in Rust yet.
   - Depends: M5.7
   - Do:
     - Build breakpoints, stepping, pausing, and frame inspection on the VM's hooks, as

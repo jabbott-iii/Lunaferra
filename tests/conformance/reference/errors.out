@@ -81,3 +81,5 @@ false	table	7
 2	false	C stack overflow
 2	true	900000
 2	true	900000
+2	false	errors.lua:133: attempt to index a function value (upvalue 'selfish')
+2	false	errors.lua:135: attempt to perform arithmetic on a function value (upvalue 'selfsum')

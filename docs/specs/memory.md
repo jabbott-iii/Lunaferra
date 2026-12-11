@@ -556,7 +556,7 @@ Each task that builds a kind of object or a buffer records its charges here:
 | A set | What a table with its members as keys counts: 104 bytes for its object, and its parts' slots and nodes | M2.18 |
 | The list of levels of the comparisons of collections in progress | 56 bytes for each entry of its capacity: the goal, the two values, the position, and the frame | M2.18 |
 | The list of comparisons that wait for a metamethod | 32 bytes for each entry of its capacity: the frame, the instruction, the first level, and the result | M2.18 |
-| A prototype | 232 bytes for its object; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, and 16 and its bytes for each upvalue's name | M2.8 |
+| A prototype | 256 bytes for its object, 232 until M3.11 gave its debug information the first and last lines of its function and the name of its running closure; 4 for each word of code, 16 for each constant, 8 for each child, and 2 for each upvalue description; and for its debug information, 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and the bytes of its name for each local, 16 and its bytes for each upvalue's name, and 1 for each byte of its running closure's name | M2.8, M3.11 |
 | A closure | 48 bytes for its object, and 8 for each of its cells | M2.8 |
 | A native function | 24 bytes for its object, and 16 for each of the values it holds, a number fixed when it is made; a Rust function's closure, which the object holds through an `Rc`, and what the closure captures aren't counted | M2.8, M3.1, M3.3 |
 | An upvalue cell | 40 bytes for its object; an open cell names its thread and a slot of 32 bits since M2.12, in the same slot | M2.8, M2.12 |
@@ -566,13 +566,14 @@ Each task that builds a kind of object or a buffer records its charges here:
 | The list of objects marked for finalization | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The queue of pending finalizers | 16 bytes for each entry of its capacity: a value | M2.10 |
 | The list of open `<close>` variables | 8 bytes for each entry of its capacity: a slot | M2.10 |
+| The list of native functions' calls in progress | 24 bytes for each entry of its capacity: the native function's slot and handle, how its call returns, and the `__call` metamethods its call went through (ADR-0072) | M3.11 |
 | The list of protected calls in progress | 48 bytes for each entry of its capacity: the slots of the native function and its callee, how the native's call returns, the frames below, and the counts of nested calls and of calls that can't yield (ADR-0051, ADR-0053) | M2.11, M2.12 |
 | A userdata | 64 bytes for its object, and 16 for each of its user values, a number fixed when it is made; the host's Rust value, which the object holds through an `Rc`, isn't counted, as a native function's closure isn't | M3.26 |
-| A thread | 304 bytes for its object; its register stack and its lists of frames, open cells, `<close>` variables, protected calls, levels, and waiting comparisons count by their capacities at the charges of the state's own, which a new thread's stack starts at 4 slots of (ADR-0053) | M2.12 |
+| A thread | 392 bytes for its object, 304 until M3.11 gave it its list of native functions' calls in progress and its hook; its register stack and its lists of frames, open cells, `<close>` variables, protected calls, native functions' calls, levels, and waiting comparisons count by their capacities at the charges of the state's own, which a new thread's stack starts at 4 slots of (ADR-0053) | M2.12, M3.11 |
 | The name of each metamethod event the heap looks up, such as `__index` | A string's charges, from the first lookup of the event until the heap is dropped | M2.10 |
 | The list of candidates for the loop collector | 16 bytes for each entry of its capacity, a value's charge for an object's kind and handle, until a collection frees the list (ADR-0049) | M2.17 |
 | The list of weak tables | 8 bytes for each entry of its capacity: a handle (ADR-0049) | M2.17 |
-| An entry of the table of object IDs | 32 bytes for each object that has an ID: its kind and handle, its ID, and the hash table's room around them (ADR-0054) | M2.13 |
+| An entry of the table of object IDs | 32 bytes for each object that has an ID, and since M3.11 for each upvalue of a native function that `debug.upvalueid` gave an ID: its kind and handle, its ID, and the hash table's room around them (ADR-0054) | M2.13, M3.11 |
 | The registry | A table's charges, from the first time something asks for it until the state is dropped (ADR-0054) | M2.13 |
 
 The intern table's buckets grow by the rule above, before an entry would fill more than 3/4 of

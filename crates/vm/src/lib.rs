@@ -5,8 +5,8 @@
 //! loop collector, which frees the objects only loops of references keep alive. It holds the
 //! interpreter, which runs the prototypes the compiler emits, with the operators on numbers,
 //! strings, and collections, metamethods, finalizers, errors as values, protected calls, and
-//! coroutines, under the memory and instruction limits a host sets. Later tasks of the [roadmap]
-//! add debug hooks, as the [VM spec] and the [memory spec] describe.
+//! coroutines, under the memory and instruction limits a host sets, and the stack levels and hooks
+//! the `debug` library reads and sets, as the [VM spec] and the [memory spec] describe.
 //!
 //! It depends on `lunaferra-bytecode`, whose prototypes and instructions it runs, and on
 //! `lunaferra-syntax` and `lunaferra-compiler`, with which it compiles source text, and contains no
@@ -70,6 +70,11 @@
 //!   ([`NativeCall::resume_wrapped`]), the positions of the Lua functions that called it, and what
 //!   the standard library needs: a value's text, its text by a format spec, an index and a test of
 //!   truth through metamethods, the name its call gives it, and loading text.
+//! - [`NativeCall::stack_levels`] reads a thread's [`StackLevels`], the frames of its Lua functions
+//!   and the native functions whose calls are in progress, as `debug.getinfo` numbers them, with
+//!   the host's level at the bottom of the main thread, and [`NativeCall::level_info`] gives a
+//!   level's [`Info`]. [`NativeCall::set_hook`] sets a thread's hook from a [`HookSpec`], which runs
+//!   as a plain call on calls, returns, new lines, and counts of instructions (ADR-0072).
 //! - [`Clock`] is the clock a host gives a state: a wall clock, a processor clock, and the local
 //!   time [`Zone`], UTC unless the clock gives another, which native functions read with
 //!   [`NativeCall::clock`], as the `os` library's time functions do (ADR-0068). [`SystemClock`] is
@@ -228,4 +233,6 @@ pub use lunaferra_bytecode::ByteRange;
 pub use meta::Event;
 pub use meter::Meter;
 pub use value::Value;
-pub use vm::{NativeCall, OnLimit, Resumed, ThreadStatus, Vm, quote, quoted_len};
+pub use vm::{
+    HookSpec, Info, NativeCall, OnLimit, Resumed, StackLevels, ThreadStatus, Vm, quote, quoted_len,
+};

@@ -3,16 +3,16 @@
 //!
 //! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base,
 //! string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
-//! functions of `os` each state gets, with `io`, the rest of `os`, and `package` where its host
-//! grants them, and hosts reach the rest of Lunaferra only through it. M2.14 in the [roadmap] built
-//! a minimal API, M3.1 the handles, the conversions, Rust functions, and the errors with their
-//! kinds, M3.26 userdata, M3.21 the host's API described once, M3.2 the limits a host sets, M3.22
-//! host functions that yield and tasks, M3.16 the clock and the hash seed a host gives a state,
-//! M3.9 the `io` and `os` libraries a host grants and the exit of `os.exit`, M3.10 the `package`
-//! library and `require`, which a host grants with a [`Loader`], and M3.23 the modules a host adds
-//! for the `require` every state has. Later tasks add the
-//! libraries a host grants (M3.13), finite limits by default (M3.20), and the declaration file an
-//! [`Api`] writes (M6.12).
+//! functions of `os` each state gets, with `io`, the rest of `os`, `package`, and `debug` where
+//! its host grants them, and hosts reach the rest of Lunaferra only through it. M2.14 in the
+//! [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust functions, and the errors
+//! with their kinds, M3.26 userdata, M3.21 the host's API described once, M3.2 the limits a host
+//! sets, M3.22 host functions that yield and tasks, M3.16 the clock and the hash seed a host gives
+//! a state, M3.9 the `io` and `os` libraries a host grants and the exit of `os.exit`, M3.10 the
+//! `package` library and `require`, which a host grants with a [`Loader`], M3.23 the modules a host
+//! adds for the `require` every state has, and M3.11 the `debug` library a host grants. Later
+//! tasks add the libraries a host grants (M3.13), finite limits by default (M3.20), and the
+//! declaration file an [`Api`] writes (M6.12).
 //!
 //! # The parts
 //!
@@ -20,13 +20,14 @@
 //!   [`Gc`] schedule, its [`Limits`], which [`Lua::set_limits`] changes between calls, and its
 //!   [`Clock`], the host's or else a [`SystemClock`] made with the state, which [`Lua::clock`]
 //!   returns, and grant `io`, `dofile`, and `loadfile` under a [`FileAccess`] policy, the rest of
-//!   `os` with [`Os::All`], and `package` with a [`Loader`], which opens the files of modules, such
-//!   as a [`FileAccess`] policy. [`Lua::add_module`] and [`Lua::add_source_module`] add modules
-//!   that `require` finds in every state, before any of `package`'s, and a name no module answers
-//!   raises a [`RuntimeError`] whose [`ErrorKind`] is `ModuleNotFound`, with a hint that names the
-//!   closest module the host added. Its output sink takes what `print` and `io.write`
-//!   write, its error sink what `io.stderr` writes, its input source what `io.stdin` reads, and its
-//!   warning sink each warning.
+//!   `os` with [`Os::All`], `package` with a [`Loader`], which opens the files of modules, such
+//!   as a [`FileAccess`] policy, and `debug` with [`Options::debug`]. [`Lua::add_module`] and
+//!   [`Lua::add_source_module`] add modules that `require` finds in every state, before any of
+//!   `package`'s, and a name no module answers raises a [`RuntimeError`] whose [`ErrorKind`] is
+//!   `ModuleNotFound`, with a hint that names the closest module the host added. Its output sink
+//!   takes what `print` and `io.write` write, its error sink what `io.stderr` writes, its input
+//!   source what `io.stdin` reads and `debug.debug` reads its commands from, and its warning sink
+//!   each warning.
 //!   [`Lua::collect`] runs the loop collector at a point the host chooses.
 //! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names,
 //!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or

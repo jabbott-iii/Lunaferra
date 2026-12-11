@@ -573,6 +573,8 @@ pub enum VariableKind {
     Metamethod,
     /// The iterator of a generic `for`.
     ForIterator,
+    /// A function a hook calls, named `?`, as PUC-Rio's `funcnamefromcall` names it (ADR-0072).
+    Hook,
 }
 
 impl VariableKind {
@@ -588,6 +590,7 @@ impl VariableKind {
             Self::Constant => "constant",
             Self::Metamethod => "metamethod",
             Self::ForIterator => "for iterator",
+            Self::Hook => "hook",
         }
     }
 }

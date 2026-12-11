@@ -6,9 +6,11 @@
 //! (ADR-0059, ADR-0068).
 
 use super::metamethods::MAX_NESTED;
-use super::{Kind, Vm};
+use super::{FRAME_CHARGE, Frame, Kind, Vm};
 use crate::error::{RuntimeError, Variable, VariableKind};
 use crate::meta::Event;
+use crate::meter;
+use crate::stack::MAX_SLOTS;
 use crate::{Arenas, Error, Value};
 
 impl Vm {
@@ -16,7 +18,8 @@ impl Vm {
     /// finalizers themselves queue, unless a finalizer is running already: then they wait for it to
     /// return, as PUC-Rio Lua 5.5.1 runs no finalizer inside another. The registers' top is kept,
     /// so the instruction that follows sees what it would have seen. Those held for the next
-    /// collection don't run.
+    /// collection don't run, and no hook runs while they do, as PUC-Rio's `GCTM` stops hooks
+    /// (ADR-0072).
     ///
     /// # Errors
     ///
@@ -28,7 +31,8 @@ impl Vm {
             return Ok(());
         }
         self.heap.finalizing = true;
-        let top = self.top;
+        let (top, blocked) = (self.top, self.hook.blocked);
+        self.hook.blocked = true;
         let mut ran = Ok(());
         while ran.is_ok()
             && let Some(object) = self.heap.next_finalizer()
@@ -39,8 +43,38 @@ impl Vm {
             self.heap.hold_finalizers();
         }
         self.top = top;
+        self.hook.blocked = blocked;
         self.heap.finalizing = false;
         ran
+    }
+
+    /// Runs the finalizers that wait at the safe point after an instruction of `frame`, the running
+    /// frame, which waits in the list of suspended frames meanwhile, so that it stays a level of
+    /// their stacks, below the finalizer's (ADR-0072). Nothing runs while a finalizer runs already,
+    /// as [`Vm::run_finalizers`] checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Vm::run_finalizers`], and [`Error::MemoryLimit`] or
+    /// [`Error::OutOfMemory`] when the list of suspended frames can't grow.
+    pub(super) fn finalize_after(&mut self, frame: &Frame) -> Result<(), Error> {
+        let frames = self.frames.len();
+        self.heap
+            .with_room(|heap| {
+                meter::reserve(
+                    &mut self.frames,
+                    frames + 1,
+                    MAX_SLOTS,
+                    FRAME_CHARGE,
+                    &mut heap.meter,
+                )
+            })
+            .and_then(|()| {
+                self.frames.push(*frame);
+                let ran = self.run_finalizers();
+                self.frames.truncate(frames);
+                ran
+            })
     }
 
     /// Calls the `__gc` metamethod of `object`, which the queue held a counted reference to, as
@@ -73,7 +107,7 @@ impl Vm {
                         let function = self.stack.take(func + 1);
                         self.put(func, function).and(self.put(func + 1, argument))
                     })
-                    .and_then(|()| self.run(func, 1, Kind::Host))
+                    .and_then(|()| self.run(func, 1, Kind::Finalizer))
                     .and_then(|results| {
                         results
                             .into_iter()

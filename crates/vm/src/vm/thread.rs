@@ -19,11 +19,12 @@
 use std::mem;
 
 use super::compare::{LEVEL_CHARGE, Level, WAITING_CHARGE, Waiting};
+use super::debug::{Hook, NativeLevel};
 use super::metamethods::MAX_NESTED;
 use super::protect::Protection;
 use super::{
-    CLOSE_CHARGE, FRAME_CHARGE, Flow, Frame, Kind, OPEN_CHARGE, Open, PROTECTION_CHARGE, Vm,
-    position_at_level,
+    CLOSE_CHARGE, FRAME_CHARGE, Flow, Frame, Kind, NATIVE_CHARGE, OPEN_CHARGE, Open,
+    PROTECTION_CHARGE, Vm, position_at_level,
 };
 use crate::meter::{self, charge};
 use crate::stack::{MAX_SLOTS, Stack};
@@ -41,6 +42,10 @@ pub(crate) struct State {
     pub(super) protections: Vec<Protection>,
     pub(super) levels: Vec<Level>,
     pub(super) waiting: Vec<Waiting>,
+    /// The native functions whose calls are in progress (ADR-0072).
+    pub(super) natives: Vec<NativeLevel>,
+    /// The thread's hook (ADR-0072).
+    pub(super) hook: Hook,
     /// The calls nested in the thread, counted from `nested_base`.
     nested: usize,
     /// The count of nested calls the thread's own start from: the resumer's, plus one for the
@@ -66,19 +71,21 @@ impl State {
             charge(self.protections.capacity(), PROTECTION_CHARGE),
             charge(self.levels.capacity(), LEVEL_CHARGE),
             charge(self.waiting.capacity(), WAITING_CHARGE),
+            charge(self.natives.capacity(), NATIVE_CHARGE),
         ]
         .into_iter()
         .fold(0, u64::saturating_add)
     }
 
-    /// Returns the values the parts hold counted references to: the stack's slots, and the values
-    /// of the comparisons in progress.
+    /// Returns the values the parts hold counted references to: the stack's slots, the values of
+    /// the comparisons in progress, and the hook's function.
     fn references(&self) -> impl Iterator<Item = Value> {
         self.stack
             .slice(0, self.stack.len())
             .iter()
             .copied()
             .chain(self.levels.iter().flat_map(Level::values))
+            .chain(Some(self.hook.function).filter(|&function| function != Value::Nil))
     }
 }
 
@@ -223,9 +230,9 @@ pub(crate) struct Thread {
 }
 
 impl Object for Thread {
-    /// The slot that holds a thread takes 304 bytes on a 64-bit target, and fewer on a 32-bit one.
+    /// The slot that holds a thread takes 392 bytes on a 64-bit target, and fewer on a 32-bit one.
     /// The capacities of its stack and its lists count on top of this, at the state's charges.
-    const CHARGE: u64 = 304;
+    const CHARGE: u64 = 392;
 }
 
 impl Thread {
@@ -293,7 +300,7 @@ impl Heap {
     /// reference that the caller owns, as `coroutine.create` makes it. The thread counts its own
     /// reference to `function`, so the caller keeps its own.
     ///
-    /// A thread counts 304 bytes, and 16 for each slot of its stack's capacity, which starts at 4,
+    /// A thread counts 392 bytes, and 16 for each slot of its stack's capacity, which starts at 4,
     /// plus the charges of the lists its calls grow, as the state's own do.
     ///
     /// # Errors
@@ -309,9 +316,13 @@ impl Heap {
             .and_then(|()| self.increment(function))
             .and_then(|()| stack.push(function, self))
             .and_then(|()| {
+                // A coroutine gets the mask and the count of the hook of the thread that runs, but no
+                // function, as PUC-Rio's `lua_newthread` copies them (ADR-0072).
+                let (mask, count) = self.inherited_hook;
                 let thread = Thread {
                     state: State {
                         stack,
+                        hook: Hook::inherited(mask, count),
                         ..State::default()
                     },
                     status: Status::Fresh,
@@ -324,7 +335,7 @@ impl Heap {
     }
 
     /// Returns a new object for the main thread, a counted reference that the caller owns, which
-    /// counts 304 bytes and holds nothing.
+    /// counts 392 bytes and holds nothing.
     fn create_main_thread(&mut self) -> Result<Handle, Error> {
         self.make_room(Thread::CHARGE).and_then(|()| {
             let thread = Thread {
@@ -400,7 +411,7 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MemoryLimit`] when the object's 304 bytes would take the heap past its
+    /// Returns [`Error::MemoryLimit`] when the object's 392 bytes would take the heap past its
     /// memory limit, and [`Error::OutOfMemory`] when the system refuses the allocation.
     pub fn main_thread(&mut self) -> Result<Value, Error> {
         match self.main_thread {
@@ -424,6 +435,9 @@ impl Vm {
         mem::swap(&mut self.protections, &mut state.protections);
         mem::swap(&mut self.levels, &mut state.levels);
         mem::swap(&mut self.waiting, &mut state.waiting);
+        mem::swap(&mut self.natives, &mut state.natives);
+        mem::swap(&mut self.hook, &mut state.hook);
+        self.heap.inherited_hook = (self.hook.mask, self.hook.count);
         mem::swap(&mut self.nny, &mut state.nny);
         mem::swap(&mut self.base, &mut state.base);
         let nested = self.nested.saturating_sub(self.nested_base);
@@ -924,6 +938,10 @@ impl Vm {
         }
         let value = self.error_value(error);
         let value = self.no_object(value);
+        // The frame the error stopped stays a level of the dead coroutine's stack (ADR-0072).
+        if let Err(error) = self.suspend(frame) {
+            return self.heap.release(value).and(Err(error));
+        }
         self.heap
             .increment(value)
             .and_then(|()| {
@@ -1108,6 +1126,7 @@ impl Vm {
     /// does. The protected call ends with [`Kind::Closing`].
     fn begin_close(&mut self, frame: &mut Frame, error: Option<Value>) -> Result<Flow, Error> {
         self.frames.clear();
+        self.natives.clear();
         self.protections.clear();
         *frame = Frame::base();
         let protection = Protection::closing(error.is_some());

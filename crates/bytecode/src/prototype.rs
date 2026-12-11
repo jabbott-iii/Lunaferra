@@ -144,6 +144,18 @@ pub struct DebugInfo {
     pub locals: Vec<LocalVar>,
     /// The name of each upvalue, by index, so it is as long as the prototype's upvalues, or empty.
     pub upvalue_names: Vec<Box<str>>,
+    /// The line the function starts on, as PUC-Rio Lua 5.5.1's parser counts it: the line of
+    /// `function` in a function statement, and of the `(` after the name or the keyword otherwise;
+    /// 0 for a main chunk. `debug.getinfo` gives it as `linedefined`.
+    pub line_defined: u32,
+    /// The line of the function's `end`, or 0 for a main chunk. `debug.getinfo` gives it as
+    /// `lastlinedefined`.
+    pub last_line_defined: u32,
+    /// The name of the local function whose running closure `SELF` loads, for a function whose
+    /// code has a `SELF`, or `None`. Error messages and the debug library name the running closure
+    /// as an upvalue of this name, as PUC-Rio Lua 5.5.1 names the upvalue a local function that
+    /// calls itself has there.
+    pub running_name: Option<Box<str>>,
 }
 
 /// A range of bytes in a chunk's source, from `start` up to but not including `end`.

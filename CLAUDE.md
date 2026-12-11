@@ -95,7 +95,12 @@ source, which `io.stderr` and `io.stdin` reach, `Clock::zone`, the local time `Z
 default, and `Error::Exit`, which `os.exit` raises and no protected call catches (M3.9), and
 `Error::ModuleNotFound`, `NativeCall::error_leaves_script`, and `NativeCall::did_you_mean`, with
 which a native function raises an error with a hint of its own when the error leaves the script
-(M3.23);
+(M3.23), and what the `debug` library reads and changes: each thread's list of native functions'
+calls in progress, `NativeCall::stack_levels`, which reads a thread's levels as PUC-Rio's
+`lua_getstack` numbers them, with the host as the main thread's last level, a level's `Info`, its
+locals from 0 and its name, the upvalues of a function, from 0, `Heap::upvalue_id`, an integer ID
+from the object IDs' counter, `Heap::join_upvalues`, and hooks on calls, returns, lines, and
+counts, which belong to a thread and run as plain calls within the call's limits (M3.11);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 built with `io`, with PUC-Rio's results and argument errors, `select` and
 `ipairs` counting from 0, and no argument converted between strings and numbers (M2.13), and `set`,
@@ -131,7 +136,10 @@ through the host's `Loader`, which `FileAccess` implements under its policy, the
 `./?.lua;./?/init.lua`, `package.searchpath`, and `package.loadlib`, which loads no library
 (M3.10), and the host's modules, which `add_module` and `add_source_module` add and `require`
 finds first, in a cache no script reaches, and `open_require`, which gives a state without
-`package` a `require` that finds them alone (M3.23);
+`package` a `require` that finds them alone (M3.23), and the `debug` library: every function of
+§6.10, with locals, upvalues, and user values from 0, `debug.upvalueid`'s integer IDs,
+`debug.debug`'s commands read from the input source, PUC-Rio's `getinfo` tables, and PUC-Rio's
+tracebacks, which count a work unit for each level they read and each byte they write (M3.11);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base,
 string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
 functions of `os`, its options,
@@ -161,7 +169,7 @@ paths that leave a directory and of `os.exit` (M3.9), and `Options::package` and
 grant `package` and `require`, with the hostile tests of modules outside a directory (M3.10),
 and `Lua::add_module` and `Lua::add_source_module`, which add modules that the `require` of every
 state finds, and whose `module 'x' not found` reaches the host with the kind `ModuleNotFound` and
-a hint (M3.23);
+a hint (M3.23), and `Options::debug`, which grants the `debug` library (M3.11);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -172,7 +180,8 @@ folding, and PUC-Rio's errors for the limits on registers, local variables, retu
 results (M2.6), and the statements that control flow, `goto`, labels, `break`, and `<close>`
 variables, with PUC-Rio's errors for labels and `goto` statements (M2.7), and the span of each
 instruction (M2.20), and a `JOIN` after each f-string field that another field follows, so that
-each field is written when it is evaluated (M3.4);
+each field is written when it is evaluated (M3.4), and the lines each function starts and ends on
+and the name of a running closure that `SELF` loads, which `debug.getinfo` gives (M3.11);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10),
 and its `run` command, which runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
@@ -180,34 +189,35 @@ the same way and warnings on with `-W`, with the conformance runner's binary pas
 (M2.15), and prints a runtime error with its source line, carets under the expression at fault,
 and its hint (M2.21), and gives a script every file, the whole `os` library, and the process's
 standard streams, and exits with the status of `os.exit` (M3.9), and gives it `package` and
-`require` with every file as its loader (M3.10);
+`require` with every file as its loader (M3.10), and `debug` (M3.11);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4), the `lexer` and `parser` targets, which also run generated programs (M1.9), of
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6), and the
 `compiler` target, which checks the code of each input that compiles by the verifier's rules, and
 that the VM loads exactly the inputs that compile (M2.16), and the `interpreter` target, which
-runs each input with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and
-`coroutine` libraries, the time functions of `os`, and `io` and `package` with no file access,
+runs each input with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine`,
+and `debug` libraries, the time functions of `os`, and `io` and `package` with no file access,
 under a memory limit and an instruction limit (M3.25, M3.3, M3.6, M3.15, M3.7, M3.8, M3.9,
-M3.10); and
+M3.10, M3.11); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
-`tests/conformance/` holds 21 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
+`tests/conformance/` holds 22 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
 `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, `table.lua`, `math.lua`,
-`utf8.lua`, `coroutine.lua`, `io.lua`, `os.lua`, and `require.lua`, with the modules of
-`require.lua` in `require/`, and their Lua 5.5 twins with the twins' recorded `.out` files and a
-copy of `require/`, and the stored collection logs of all 21 in `tests/conformance/logs/`,
+`utf8.lua`, `coroutine.lua`, `io.lua`, `os.lua`, `require.lua`, and `debug.lua`, with the modules
+of `require.lua` in `require/`, and their Lua 5.5 twins with the twins' recorded `.out` files and a
+copy of `require/`, and the stored collection logs of all 22 in `tests/conformance/logs/`,
 and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `collections.lua`,
-`object_ids.lua`, `positions.lua`, `format.lua`, `files.lua`, `package.lua`, `gc/finalizers.lua`,
+`object_ids.lua`, `positions.lua`, `format.lua`, `files.lua`, `package.lua`, `debug.lua`,
+`gc/finalizers.lua`,
 `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.11,
-the `debug` library.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.12,
+precompiled chunks and the verifier.
 
 ## Read before working
 

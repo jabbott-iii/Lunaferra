@@ -283,6 +283,7 @@ impl Vm {
             value => value,
         };
         self.frames.truncate(protection.frames);
+        self.drop_natives(protection.callee);
         // Leaving the frames calls `__close` metamethods, which can't yield.
         self.nested = self.nested_base + widen(protection.nested) + 1;
         self.nny = widen(protection.nny) + 1;

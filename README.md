@@ -26,8 +26,8 @@ by a fixed charge for each element of each list they fill, refusing a source tha
 and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
 binary. Its `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set the
-same way and warnings on with `-W`, with every file and the process's standard streams, and exits
-with the status the script gives `os.exit`. It shows a runtime error that stops the script with its
+same way and warnings on with `-W`, with every file, the process's standard streams, and the
+`debug` library, and exits with the status the script gives `os.exit`. It shows a runtime error that stops the script with its
 source line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each
 syntax error of a file with its source line and a caret under the mistake, and prints the file's
 lossless syntax tree with `--tree`. The bytecode crate defines the instructions that the compiler
@@ -136,9 +136,14 @@ Every state has `require`. It finds the modules a host adds, each a value or sou
 once, before any other module, and finds only those when the host doesn't grant `package`. No
 script can replace them, and a name no module answers raises `module 'x' not found`, with a hint
 that names the closest module the host added, such as ``did you mean `game`?``.
+The `debug` library, which a state has when its host grants it, gives tracebacks, `getinfo`, the
+locals and upvalues of functions, hooks, and metatables as PUC-Rio Lua 5.5.1 gives them, with
+locals, upvalues, and user values numbered from 0 and an upvalue's ID an integer. Its hooks run on
+calls, returns, new lines, and counts of instructions, within the script's limits, and the main
+thread's last level is the host's, which a traceback shows as `[C]: in ?`.
 The embedding crate, `lunaferra`, makes a state with the base, string, table, `list`, `tuple`,
 `set`, `math`, `utf8`, and `coroutine` libraries and the time functions of `os`, and `io`, the rest
-of `os`, and `package` when the host grants them, runs chunks of source text with the arguments the
+of `os`, `package`, and `debug` when the host grants them, runs chunks of source text with the arguments the
 host gives them, sends what `print` writes and each warning to closures the host sets, and gives the
 state's log of loop collections. A host holds a script's tables, functions, lists, tuples, sets, and
 threads through handles that keep them alive, with no lifetime, and that return an error when used
@@ -186,20 +191,20 @@ the compiler, and the interpreter. The compiler's target checks the bytecode of 
 compiles against the rules that the VM's verifier will enforce before it runs code, such as every
 register inside the function's frame and every jump inside its code. It also checks that the VM
 loads exactly the inputs that compile. The interpreter's target runs each input with the base,
-string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries, the time
+string, table, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine`, and `debug` libraries, the time
 functions of `os`, and `io` and `package` with no file access, under a memory limit and an
 instruction limit, so that a program that loops forever stops, and reports each input that makes the
 VM panic, crash, or hang, or gives an internal error. Two more targets test the fuzzer itself. The
-conformance runner runs each of the 21 conformance scripts, `hello.lua`, `lexer.lua`,
+conformance runner runs each of the 22 conformance scripts, `hello.lua`, `lexer.lua`,
 `syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`,
 `errors.lua`, `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`,
-`table.lua`, `math.lua`, `utf8.lua`, `coroutine.lua`, `io.lua`, `os.lua`, and `require.lua`, and the
-13 extension scripts through the embedding API, twice, compares what each prints with its twin's
+`table.lua`, `math.lua`, `utf8.lua`, `coroutine.lua`, `io.lua`, `os.lua`, `require.lua`, and
+`debug.lua`, and the 14 extension scripts through the embedding API, twice, compares what each prints with its twin's
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.11 in the [roadmap](docs/roadmap.md): the `debug`
-library.
+must pass before a merge. The next task is M3.12 in the [roadmap](docs/roadmap.md): precompiled
+chunks and the verifier.
 
 ## What is planned
 

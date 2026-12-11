@@ -12,7 +12,7 @@ use lunaferra_bytecode::{Instruction, UpvalueDesc};
 use super::metamethods::{Callee, Then, is_number};
 use super::native::Request;
 use super::thread::Purpose;
-use super::{FRAME_CHARGE, Flow, Frame, Kind, Thread, Vm, for_loop, operators};
+use super::{FRAME_CHARGE, Flow, Frame, Kind, NativeLevel, Thread, Vm, for_loop, operators};
 use crate::collection;
 use crate::function::{Cell, closure_charge};
 use crate::meta::Event;
@@ -37,6 +37,12 @@ pub(super) fn slot(frame: &Frame, register: u8) -> usize {
 /// Returns `count` as an integer value.
 pub(super) fn integer(count: usize) -> Value {
     Value::Integer(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// Returns the number of `__call` metamethods that took a call of `asked` arguments to `count`,
+/// each of which added one: at most 15.
+fn added(asked: usize, count: usize) -> u8 {
+    u8::try_from(count.saturating_sub(asked)).unwrap_or(u8::MAX)
 }
 
 /// Returns the index of the instruction `offset` instructions from `pc`, or one past every
@@ -108,7 +114,8 @@ impl Vm {
                     .pausing()
                     .map_or(Err(limit), |task| self.pause(&mut frame, task)),
                 Ok(()) => self
-                    .step(&mut frame)
+                    .trace(&frame)
+                    .and_then(|()| self.step(&mut frame))
                     .and_then(|done| self.collect_if_due().map(|()| done)),
             };
             let done = match stepped {
@@ -119,7 +126,7 @@ impl Vm {
                 return Ok(results);
             }
             if self.heap.has_finalizers() {
-                self.run_finalizers()?;
+                self.finalize_after(&frame)?;
             }
         }
     }
@@ -687,28 +694,39 @@ impl Vm {
 
     /// Returns the cell of the running function's upvalue `upvalue`, and what it holds.
     fn cell(&self, frame: &Frame, upvalue: u8) -> Option<(Handle, Cell)> {
+        self.closure_cell(frame.closure, usize::from(upvalue))
+    }
+
+    /// Returns the cell of upvalue `n`, counted from 0, of the closure `closure`, and what it
+    /// holds, or `None` when the closure has no such upvalue.
+    pub(super) fn closure_cell(&self, closure: Handle, n: usize) -> Option<(Handle, Cell)> {
         self.heap
             .closures
-            .get(frame.closure)
+            .get(closure)
             .ok()
-            .and_then(|closure| closure.cells.get(usize::from(upvalue)).copied())
+            .and_then(|closure| closure.cells.get(n).copied())
             .and_then(|handle| self.heap.cells.get(handle).ok().map(|&cell| (handle, cell)))
     }
 
     /// Returns the value of the running function's upvalue `upvalue`, without a reference of its
     /// own.
     pub(super) fn upvalue(&self, frame: &Frame, upvalue: u8) -> Value {
-        self.cell(frame, upvalue)
-            .map_or(Value::Nil, |(_, cell)| match cell {
-                Cell::Open { thread, slot } => self.open_value(thread, slot),
-                Cell::Closed(value) => value,
-            })
+        self.cell_value(self.cell(frame, upvalue))
+    }
+
+    /// Returns the value the cell `cell` holds, without a reference of its own: its local's while
+    /// it is open, or its own once it is closed; `nil` for no cell.
+    pub(super) fn cell_value(&self, cell: Option<(Handle, Cell)>) -> Value {
+        cell.map_or(Value::Nil, |(_, cell)| match cell {
+            Cell::Open { thread, slot } => self.open_value(thread, slot),
+            Cell::Closed(value) => value,
+        })
     }
 
     /// Returns the value in slot `slot` of the stack of the coroutine `thread`, or of the main
     /// thread for `None`, without a reference of its own: the running thread's stack is the
     /// state's own, and a waiting thread's is in its place.
-    fn open_value(&self, thread: Option<Handle>, slot: u32) -> Value {
+    pub(super) fn open_value(&self, thread: Option<Handle>, slot: u32) -> Value {
         let slot = usize::try_from(slot).unwrap_or(usize::MAX);
         if thread == self.running {
             self.stack.get(slot)
@@ -723,8 +741,24 @@ impl Vm {
 
     /// Puts `value`, a counted reference, in slot `slot` of the stack of the coroutine `thread`, or
     /// of the main thread for `None`, and releases the value it held.
-    fn store_open(&mut self, thread: Option<Handle>, slot: u32, value: Value) -> Result<(), Error> {
-        let slot = usize::try_from(slot).unwrap_or(usize::MAX);
+    pub(super) fn store_open(
+        &mut self,
+        thread: Option<Handle>,
+        slot: u32,
+        value: Value,
+    ) -> Result<(), Error> {
+        self.store_in(thread, usize::try_from(slot).unwrap_or(usize::MAX), value)
+    }
+
+    /// Puts `value`, a counted reference, in slot `slot` of the stack of the coroutine `thread`, or
+    /// of the main thread for `None`, and releases the value it held. A coroutine that was freed
+    /// has no slot to hold it, so it is released at once.
+    pub(super) fn store_in(
+        &mut self,
+        thread: Option<Handle>,
+        slot: usize,
+        value: Value,
+    ) -> Result<(), Error> {
         if thread == self.running {
             return self.put(slot, value);
         }
@@ -740,7 +774,16 @@ impl Vm {
     /// Sets the running function's upvalue `upvalue` to a copy of `value`: the local's slot while
     /// its cell is open, or the cell itself once it is closed.
     fn set_upvalue(&mut self, frame: &Frame, upvalue: u8, value: Value) -> Result<(), Error> {
-        let cell = self.cell(frame, upvalue);
+        self.store_cell(self.cell(frame, upvalue), value)
+    }
+
+    /// Stores a copy of `value` in the cell `cell`: in its local's slot while it is open, or in the
+    /// cell itself once it is closed, releasing the value it replaces; nothing for no cell.
+    pub(super) fn store_cell(
+        &mut self,
+        cell: Option<(Handle, Cell)>,
+        value: Value,
+    ) -> Result<(), Error> {
         self.heap.increment(value).and_then(|()| match cell {
             Some((_, Cell::Open { thread, slot })) => self.store_open(thread, slot, value),
             Some((handle, Cell::Closed(old))) => self
@@ -825,6 +868,7 @@ impl Vm {
     ) -> Result<Flow, Error> {
         let suspends = frame.kind != Kind::Base;
         let frames = self.frames.len() + 1;
+        let asked = count;
         self.callable(func, count)
             .and_then(|(callee, count)| match callee {
                 Callee::Lua(closure) => {
@@ -843,16 +887,18 @@ impl Vm {
                     };
                     reserved
                         .and_then(|()| self.enter(closure, func, count, kind))
-                        .map(|callee| {
+                        .and_then(|mut callee| {
+                            callee.extra = added(asked, count);
                             if suspends {
                                 self.frames.push(*frame);
                             }
                             *frame = callee;
-                            Flow::Run
+                            self.hook_lua_call(frame).map(|()| Flow::Run)
                         })
                 }
                 Callee::Native(native) => {
-                    self.call_native(frame, native, func, count)
+                    let level = NativeLevel::new(func, native, kind, added(asked, count));
+                    self.call_native(frame, level, count)
                         .and_then(|(results, request)| match request {
                             None => Ok(Flow::Returned {
                                 func,
@@ -902,7 +948,7 @@ impl Vm {
         if self.to_close.last().is_some_and(|&open| open >= frame.base) {
             return Err(Error::InvalidCode);
         }
-        let (target, kind) = (frame.func, frame.kind);
+        let (target, kind, asked) = (frame.func, frame.kind, count);
         self.close(frame.base)
             .and_then(|()| self.callable(at, count))
             .and_then(|(callee, count)| match callee {
@@ -912,14 +958,21 @@ impl Vm {
                         self.put(target + index, value)
                     })
                     .and_then(|()| self.enter(closure, target, count, kind))
-                    .map(|callee| {
+                    .and_then(|mut callee| {
+                        callee.tail = true;
+                        callee.extra = added(asked, count);
                         *frame = callee;
-                        Flow::Run
+                        self.hook_lua_call(frame).map(|()| Flow::Run)
                     }),
+                // A native function a tail call reaches is called by the instruction, as PUC-Rio
+                // calls a C function there, so its level is no tail call's.
                 Callee::Native(native) => {
-                    self.call_native(frame, native, at, count)
+                    let level = NativeLevel::new(at, native, Kind::Lua(None), added(asked, count));
+                    self.call_native(frame, level, count)
                         .and_then(|(results, request)| match request {
-                            None => self.leave(frame, at + 1 + count, results),
+                            None => self
+                                .hook_native_return(frame, at, at + 1 + count, results)
+                                .and_then(|()| self.leave(frame, at + 1 + count, results)),
                             // A request can't take the frame's place: the frame waits for it with
                             // every result kept, and its `RETURN` after the `TAILCALL` returns them.
                             Some(request) => {

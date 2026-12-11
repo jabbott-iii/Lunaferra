@@ -2469,6 +2469,9 @@ impl Generator<'_> {
             .map(|upvalue| String::from_utf8_lossy(&resolution[upvalue.var].name).into())
             .collect();
         let mut function = Function::new(line_defined, upvalues, names, self.caps);
+        function.running_name = scope
+            .running
+            .map(|var| String::from_utf8_lossy(&resolution[var].name).into());
         function.line = self.line(close);
         function.span = span;
         function.open_block(BlockKind::Plain);
@@ -2567,6 +2570,7 @@ impl Generator<'_> {
         let end = self.token_span(self.last_token_start(span.end));
         let mut child = self.functions.pop().expect("a function body is open");
         child.line = line;
+        child.last_line_defined = line;
         child.emit_at(Instruction::Return0, end);
         // PUC-Rio joins the body's `goto` statements once it has read the `end`.
         self.after = span.end;

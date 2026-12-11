@@ -206,6 +206,9 @@ pub struct FunctionScope {
     /// Whether a closure nested in the function takes the function's running closure as an
     /// upvalue, so the function keeps its running closure in a register for the whole call.
     pub(crate) keeps_running: bool,
+    /// The variable whose name is the function's running closure inside its body, for a
+    /// self-recursive function.
+    pub(crate) running: Option<VarId>,
 }
 
 /// One upvalue of a function: the variable it holds, and where the closure gets it from when the

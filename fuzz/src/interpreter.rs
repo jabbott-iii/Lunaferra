@@ -1,6 +1,6 @@
 //! The `interpreter` target, which runs each input that loads, in a state with the base, string,
-//! table, list, tuple, set, math, utf8, and coroutine libraries, the time functions of `os`, and
-//! `io` and `package` with no file access, under a memory limit and an instruction limit.
+//! table, list, tuple, set, math, utf8, coroutine, and `debug` libraries, the time functions of
+//! `os`, and `io` and `package` with no file access, under a memory limit and an instruction limit.
 //!
 //! The limits end every run: a program that loops forever, as many that `generate_program` writes
 //! do, stops at the instruction limit, and one that keeps what it makes stops at the memory limit,
@@ -14,12 +14,14 @@
 //! each element it reads, writes, moves, or compares (ADR-0063), and a utf8 function, which counts
 //! one for each byte it reads or makes (ADR-0064), and an `io` function, which counts one for each
 //! byte it reads or writes (ADR-0068), and `require` and `package.searchpath`, which count one for
-//! each byte they compare or make and one for each searcher tried (ADR-0070). The limits count what
+//! each byte they compare or make and one for each searcher tried (ADR-0070), and a read of a
+//! stack's levels, which counts one for each level, and `debug.traceback`, which counts one for each
+//! byte it writes (ADR-0072). A hook runs within the call's limits too. The limits count what
 //! every coroutine of a call runs and holds, so a coroutine that loops forever ends the call that
 //! resumed it (ADR-0053).
 //!
 //! For each input, the target makes a state with [`Vm::with_seed`], opens the base, string, table,
-//! list, tuple, set, math, utf8, and coroutine libraries in it, `os` with [`Os::Time`], and `io`
+//! list, tuple, set, math, utf8, coroutine, and `debug` libraries in it, `os` with [`Os::Time`], and `io`
 //! and `package` with [`FileAccess::NoFiles`], so that no input reaches a file, a command, or the
 //! process's streams, and `require` finds only the loaders of `package.preload` and the searchers
 //! an input adds, and the state has no clock, so `os.date` needs its time. It sets the limits, and
@@ -34,13 +36,13 @@
 //!
 //! Like the other targets, it fails an input through [`check`], so it holds no branch that only a
 //! bug could take. No sink or input source is set, so what `print`, `warn`, `io.write`, and
-//! `io.stderr` write goes nowhere, `io.read` finds the end of its input at once, and the child
-//! process's standard streams stay the fuzzer's.
+//! `io.stderr` write goes nowhere, `io.read` and `debug.debug` find the end of their input at once,
+//! and the child process's standard streams stay the fuzzer's.
 
 use std::rc::Rc;
 
 use lunaferra_stdlib::{
-    FileAccess, Os, open_base, open_coroutine, open_io, open_list, open_math, open_os,
+    FileAccess, Os, open_base, open_coroutine, open_debug, open_io, open_list, open_math, open_os,
     open_package, open_set, open_string, open_table, open_tuple, open_utf8,
 };
 use lunaferra_vm::{Arenas, Error, Heap, Limits, Value, Vm};
@@ -51,9 +53,9 @@ use crate::syntax::check;
 const CHUNK: &[u8] = b"=fuzz";
 
 /// The most bytes a state may hold: 1 MiB, 1,048,576 bytes. A new state with the base, string,
-/// table, list, tuple, set, math, utf8, coroutine, `os`, `io`, and `package` libraries takes
-/// 35,710 of them, and reading a source at most 176 for each byte (ADR-0042), so every source of up
-/// to 5,754 bytes can be read: each input of the corpus, and all but four of the programs that
+/// table, list, tuple, set, math, utf8, coroutine, `debug`, `os`, `io`, and `package` libraries takes
+/// 38,084 of them, and reading a source at most 176 for each byte (ADR-0042), so every source of up
+/// to 5,741 bytes can be read: each input of the corpus, and all but four of the programs that
 /// `generate_program` writes from seeds 0 to 199,999, whose median length is 47 bytes. The limit
 /// also bounds the bytes that one instruction can copy, as [`INSTRUCTIONS`] describes.
 const MEMORY: u64 = 1 << 20;
@@ -71,7 +73,7 @@ const INSTRUCTIONS: u64 = 10_000;
 const CALLS: usize = 2;
 
 /// Runs `input` in a state of its own with the base, string, table, list, tuple, set, math, utf8,
-/// coroutine, `os`, `io`, and `package` libraries, under the target's limits, and checks how each
+/// coroutine, `debug`, `os`, `io`, and `package` libraries, under the target's limits, and checks how each
 /// step ends, as the module's docs describe.
 pub(crate) fn interpreter(input: &[u8]) {
     let ran = state().and_then(|mut vm| {
@@ -90,8 +92,8 @@ pub(crate) fn interpreter(input: &[u8]) {
 }
 
 /// Returns a new state, made from seed 0, with the base, string, table, list, tuple, set, math,
-/// utf8, and coroutine libraries, `os`'s time functions, and `io` and `package` with no file
-/// access, and no limits yet.
+/// utf8, coroutine, and `debug` libraries, `os`'s time functions, and `io` and `package` with no
+/// file access, and no limits yet.
 ///
 /// # Errors
 ///
@@ -107,6 +109,7 @@ fn state() -> Result<Vm, Error> {
             .and_then(|()| open_math(&mut vm))
             .and_then(|()| open_utf8(&mut vm))
             .and_then(|()| open_coroutine(&mut vm))
+            .and_then(|()| open_debug(&mut vm))
             .and_then(|()| open_os(&mut vm, Os::Time, FileAccess::NoFiles))
             .and_then(|()| open_io(&mut vm, FileAccess::NoFiles))
             .and_then(|()| open_package(&mut vm, Rc::new(FileAccess::NoFiles)))
@@ -190,9 +193,9 @@ mod tests {
     use super::{interpreter, limits, loads, no_internal_error, release, state, within_limit};
 
     #[test]
-    fn opens_the_twelve_libraries_in_35710_bytes() {
+    fn opens_the_thirteen_libraries_in_38084_bytes() {
         let mut vm = state().unwrap();
-        assert_eq!(vm.heap().bytes(), 35_710);
+        assert_eq!(vm.heap().bytes(), 38_084);
         let source = b"local t = {3, 1, 2} table.sort(t) \
                        return t[0], t[2], select('#', table.unpack(t)), \
                          string.rep('a', 2) == 'aa', \
@@ -202,7 +205,8 @@ mod tests {
                          os.time == nil and os.date('!%Y', 0) == '1970', \
                          io.type(io.write('x')) == 'file' and io.read() == nil, \
                          pcall(io.open, 'x') == false, \
-                         package.loadlib('x', 'y') == nil and not pcall(require, 'x')";
+                         package.loadlib('x', 'y') == nil and not pcall(require, 'x'), \
+                         debug.getinfo(1, 'S').what == 'main' and debug.debug() == nil";
         let chunk = vm.load_text(source, b"=t", None).unwrap();
         assert_eq!(
             vm.call(chunk, &[]).unwrap(),
@@ -217,6 +221,7 @@ mod tests {
                 Value::Integer(2),
                 Value::Integer(1),
                 Value::Integer(4),
+                Value::Boolean(true),
                 Value::Boolean(true),
                 Value::Boolean(true),
                 Value::Boolean(true),

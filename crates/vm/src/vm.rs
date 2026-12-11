@@ -7,6 +7,7 @@
 //! modules of their own.
 
 mod compare;
+mod debug;
 mod finalizers;
 mod for_loop;
 mod hints;
@@ -35,11 +36,13 @@ use crate::meter;
 use crate::stack::{MAX_SLOTS, Stack};
 use crate::{Arenas, Clock, Error, Handle, Heap, Object, Value};
 
+use debug::{Hook, NativeLevel};
 use metamethods::Finish;
 use native::{Called, Request};
 use protect::Protection;
 use thread::State;
 
+pub use debug::{HookSpec, Info, StackLevels};
 pub use native::NativeCall;
 pub use text::{quote, quoted_len};
 pub(crate) use thread::Thread;
@@ -56,6 +59,10 @@ const CLOSE_CHARGE: u64 = 8;
 
 /// The bytes each entry of the list of protected calls in progress counts.
 const PROTECTION_CHARGE: u64 = 48;
+
+/// The bytes each entry of the list of native functions' calls in progress counts: a slot, the
+/// function, and how it was called (ADR-0072).
+const NATIVE_CHARGE: u64 = 24;
 
 /// A state that runs Lunaferra's bytecode: a [`Heap`], the register stack, the frames of the Lua
 /// functions that are running, and the table of globals.
@@ -200,6 +207,11 @@ pub struct Vm {
     base: Option<usize>,
     /// The protected calls in progress, the innermost last.
     protections: Vec<Protection>,
+    /// The running thread's native functions whose calls are in progress, from the lowest slot
+    /// (ADR-0072).
+    natives: Vec<NativeLevel>,
+    /// The running thread's hook (ADR-0072).
+    hook: Hook,
     /// Whether the last [`Error::NotIndexable`] that an index or an assignment raised was about the
     /// value the instruction gave it, not about a value its `__index` or `__newindex` led to, so
     /// that the error names the instruction's operand.
@@ -313,6 +325,12 @@ enum Kind {
     /// A plain call that a native function called by a Lua function made: its return ends the loop
     /// that runs it, as a host's call's does, and below it is the native function.
     Plain,
+    /// A finalizer's call: its return ends the loop that runs it, as a host's call's does, and its
+    /// name is `__gc`'s (ADR-0072).
+    Finalizer,
+    /// A hook's call: its return ends the loop that runs it, as a host's call's does, and below it
+    /// is the function the hook runs for (ADR-0072).
+    Hook,
 }
 
 impl Kind {
@@ -324,7 +342,9 @@ impl Kind {
             | Self::Base
             | Self::Coroutine
             | Self::Closing
-            | Self::Plain => None,
+            | Self::Plain
+            | Self::Finalizer
+            | Self::Hook => None,
             Self::Lua(wanted) => wanted,
             Self::Meta(Finish::Discard) | Self::Unwind => Some(0),
             Self::Meta(_) | Self::Handler => Some(1),
@@ -371,6 +391,11 @@ pub(crate) struct Frame {
     varargs: usize,
     /// What its return does.
     kind: Kind,
+    /// Whether a tail call made it, in the place of the frame that made the call.
+    tail: bool,
+    /// The number of `__call` metamethods its call went through, each of which added an argument
+    /// (ADR-0072).
+    extra: u8,
 }
 
 /// Returns the chunk and line of the instruction that `frame`, a Lua function's, runs: the one
@@ -426,9 +451,11 @@ pub(crate) fn position_at_level(
     for _ in 1..level {
         at = match at {
             Level::Lua(frame, below) => match frame.kind {
-                Kind::Host | Kind::Base | Kind::Coroutine | Kind::Closing => Level::End,
+                Kind::Host | Kind::Base | Kind::Coroutine | Kind::Closing | Kind::Finalizer => {
+                    Level::End
+                }
                 Kind::Protected | Kind::Unwind | Kind::Plain => Level::Native(below),
-                Kind::Lua(_) | Kind::Meta(_) | Kind::Handler => lua_below(below),
+                Kind::Lua(_) | Kind::Meta(_) | Kind::Handler | Kind::Hook => lua_below(below),
             },
             Level::Native(below) => lua_below(below),
             Level::End => break,
@@ -457,6 +484,8 @@ impl Frame {
             extent: 0,
             varargs: 0,
             kind: Kind::Base,
+            tail: false,
+            extra: 0,
         }
     }
 }
@@ -510,6 +539,8 @@ impl Vm {
                 nny: 0,
                 base: None,
                 protections: Vec::new(),
+                natives: Vec::new(),
+                hook: Hook::default(),
                 operand_fault: false,
                 levels: Vec::new(),
                 waiting: Vec::new(),
@@ -809,6 +840,7 @@ impl Vm {
     /// releases every value from `func` on.
     fn unwind(&mut self, func: usize, frames: usize) -> Result<(), Error> {
         self.frames.truncate(frames);
+        self.drop_natives(func);
         let open = self.to_close.partition_point(|&slot| slot < func);
         self.to_close.truncate(open);
         self.abandon_comparisons(func)
@@ -873,22 +905,25 @@ impl Vm {
                         extent,
                         varargs,
                         kind,
+                        tail: false,
+                        extra: 0,
                     })
             })
     }
 
-    /// Calls the native function `native`, in slot `func`, with the `count` arguments after it,
-    /// for the running frame `caller`, and returns the number of values it pushed after them and
-    /// the request it made, if any. An error it returns gets no position, as an error a C function
-    /// raises gets none in PUC-Rio (ADR-0051). The frames of a plain call that failed, and whose
-    /// error the native dropped, are left before its results are counted.
+    /// Calls the native function of `level`, in its slot, with the `count` arguments after it, for
+    /// the running frame `caller`, and returns the number of values it pushed after them and the
+    /// request it made, if any. Its call is in progress from now until its results are placed, and
+    /// the call hook runs first, if one is set (ADR-0072). An error it returns gets no position, as
+    /// an error a C function raises gets none in PUC-Rio (ADR-0051). The frames of a plain call
+    /// that failed, and whose error the native dropped, are left before its results are counted.
     fn call_native(
         &mut self,
         caller: &Frame,
-        native: Handle,
-        func: usize,
+        level: NativeLevel,
         count: usize,
     ) -> Result<(usize, Option<Request>), Error> {
+        let (native, func) = (level.native, level.slot);
         let first = func + 1;
         let end = first + count;
         let mut request = None;
@@ -896,6 +931,8 @@ impl Vm {
         let called = self
             .stack
             .truncate(end, &mut self.heap)
+            .and_then(|()| self.begin_native(level))
+            .and_then(|()| self.hook_native_call(caller, count))
             .and_then(|()| {
                 self.heap
                     .natives
@@ -952,6 +989,7 @@ impl Vm {
         wanted: Option<u8>,
     ) -> Result<usize, Error> {
         let kept = wanted.map_or(count, usize::from);
+        self.drop_natives(func);
         (0..kept)
             .try_for_each(|index| {
                 let value = if index < count {
@@ -973,12 +1011,15 @@ impl Vm {
     fn leave(&mut self, frame: &mut Frame, first: usize, count: usize) -> Result<Flow, Error> {
         let callee = *frame;
         self.close(callee.base)
+            .and_then(|()| self.hook_return(&callee, first, count))
             .and_then(|()| self.place_results(callee.func, first, count, callee.kind.wanted()))
             .and_then(|kept| {
                 self.top = callee.func + kept;
                 match callee.kind {
                     // A frame of no function never runs, so it never returns.
-                    Kind::Host | Kind::Base | Kind::Plain => Ok(Flow::Done(kept)),
+                    Kind::Host | Kind::Base | Kind::Plain | Kind::Finalizer | Kind::Hook => {
+                        Ok(Flow::Done(kept))
+                    }
                     // A Lua function's frame and a metamethod's always have a caller.
                     Kind::Lua(_) | Kind::Meta(_) => self
                         .frames
@@ -986,6 +1027,7 @@ impl Vm {
                         .ok_or(Error::InvalidCode)
                         .and_then(|caller| {
                             *frame = caller;
+                            self.returned_to(&caller);
                             self.heap
                                 .with_room(|heap| self.stack.ensure(caller.extent, &mut heap.meter))
                         })
@@ -1012,8 +1054,9 @@ impl Vm {
     }
 
     /// Delivers the `count` results from slot `first` of a call of kind `kind` whose function was
-    /// in slot `func`: places as many as the kind keeps at `func`, then goes on as the kind says,
-    /// for `frame`, the caller's frame when the call was a Lua function's or a metamethod's.
+    /// in slot `func`: runs the return hook of a native function's call, if one is set, places as
+    /// many as the kind keeps at `func`, then goes on as the kind says, for `frame`, the caller's
+    /// frame when the call was a Lua function's or a metamethod's.
     fn complete(
         &mut self,
         frame: &mut Frame,
@@ -1022,21 +1065,25 @@ impl Vm {
         count: usize,
         kind: Kind,
     ) -> Result<Flow, Error> {
-        let kept = self.place_results(func, first, count, kind.wanted());
+        let kept = self
+            .hook_native_return(frame, func, first, count)
+            .and_then(|()| self.place_results(func, first, count, kind.wanted()));
         kept.and_then(|kept| match kind {
             // A frame of no function never calls, so no call returns to one.
-            Kind::Host | Kind::Base | Kind::Plain => {
+            Kind::Host | Kind::Base | Kind::Plain | Kind::Finalizer | Kind::Hook => {
                 self.top = func + kept;
                 Ok(Flow::Done(kept))
             }
             Kind::Lua(_) => {
                 self.top = func + kept;
+                self.returned_to(frame);
                 self.heap
                     .with_room(|heap| self.stack.ensure(frame.extent, &mut heap.meter))
                     .map(|()| Flow::Run)
             }
             Kind::Meta(finish) => {
                 self.top = func + kept;
+                self.returned_to(frame);
                 self.heap
                     .with_room(|heap| self.stack.ensure(frame.extent, &mut heap.meter))
                     .and_then(|()| {

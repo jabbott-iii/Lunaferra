@@ -233,6 +233,9 @@ pub(super) struct Function {
     /// The register that holds the running closure, for the closures nested in it that take it
     /// as an upvalue, if any does.
     pub(super) running: Option<u8>,
+    /// The name of the variable that is the running closure in the function's body, for a
+    /// self-recursive function, which the debug information keeps when the code has a `SELF`.
+    pub(super) running_name: Option<Box<str>>,
     /// The registers that hold no local variable but stay in use for the whole call: the running
     /// closure's, which PUC-Rio's limit on local variables doesn't count.
     hidden: u8,
@@ -252,6 +255,8 @@ pub(super) struct Function {
     /// The line PUC-Rio counts the function from, which its limit errors name, or 0 for the main
     /// chunk.
     pub(super) line_defined: u32,
+    /// The line of the function's `end`, once it is read, or 0 for the main chunk.
+    pub(super) last_line_defined: u32,
     /// The first limit the code passed, which the code generator reports.
     pub(super) failed: Option<Fail>,
 }
@@ -287,6 +292,7 @@ impl Function {
             params: 0,
             varargs: Varargs::None,
             running: None,
+            running_name: None,
             hidden: 0,
             active: 0,
             free: 0,
@@ -295,6 +301,7 @@ impl Function {
             line: line_defined,
             span: ByteRange::default(),
             line_defined,
+            last_line_defined: 0,
             failed: None,
         }
     }
@@ -1020,6 +1027,13 @@ impl Function {
         prototype.debug.spans = self.spans;
         prototype.debug.locals = self.locals;
         prototype.debug.upvalue_names = self.upvalue_names;
+        let loads_self = self
+            .code
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::LoadSelf { .. }));
+        prototype.debug.running_name = self.running_name.filter(|_| loads_self);
+        prototype.debug.line_defined = self.line_defined;
+        prototype.debug.last_line_defined = self.last_line_defined;
         prototype
     }
 

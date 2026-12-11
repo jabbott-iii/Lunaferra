@@ -2758,6 +2758,24 @@ fn each_instruction_takes_the_line_puc_rio_gives_it() {
     assert_eq!(prototype("").debug.lines, [1]);
 }
 
+#[test]
+fn each_function_records_the_lines_it_starts_and_ends_on_as_puc_rio_does() {
+    // PUC-Rio Lua 5.5.1's `debug.getinfo` gave these `linedefined` and `lastlinedefined` for the
+    // same source on 2026-12-10: a function statement starts on its `function` keyword, and a
+    // local function and an anonymous one on the `(` of their parameters.
+    let p = prototype(
+        "local t = {}\nfunction\nt.f\n(\n)\nend\nlocal function\ng\n(\n)\n\nend\nlocal h = function\n(\n) end",
+    );
+    let lines: Vec<(u32, u32)> = p
+        .children
+        .iter()
+        .map(|child| (child.debug.line_defined, child.debug.last_line_defined))
+        .collect();
+    assert_eq!(lines, [(2, 6), (9, 12), (14, 15)]);
+    // A main chunk has neither.
+    assert_eq!((p.debug.line_defined, p.debug.last_line_defined), (0, 0));
+}
+
 // Spans.
 
 /// Returns each instruction of `prototype`'s code beside the text of `source` that its span

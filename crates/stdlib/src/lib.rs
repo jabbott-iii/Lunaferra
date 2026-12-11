@@ -4,15 +4,15 @@
 //! writes, and on `lunaferra-math` for the math functions, and the `lunaferra` crate, which hosts
 //! depend on, puts the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, and
 //! `coroutine` libraries and the time functions of `os` in each state, and `io`, the rest of `os`,
-//! and `package` in each state its host grants them.
+//! `package`, and `debug` in each state its host grants them.
 //!
 //! The base library is built (M2.13), with `format` (M3.4), the string library's functions from
 //! `byte` to `upper` (M3.3), with `format` (M3.4), `pack`, `packsize`, and `unpack` (M3.5), and
 //! `join` (M3.15), the table library (M3.6), the `math` and `utf8` libraries (M3.7), the
 //! `coroutine` library (M3.8), the `list`, `tuple`, and `set` libraries (M3.15), the `io` and
 //! `os` libraries, with `dofile` and `loadfile` (M3.9), the `package` library and `require`
-//! (M3.10), and the modules a host adds for `require` (M3.23); the other libraries come in M3 of
-//! the [roadmap].
+//! (M3.10), the modules a host adds for `require` (M3.23), and the `debug` library (M3.11); the
+//! other libraries come in M3 of the [roadmap].
 //!
 //! # The parts
 //!
@@ -76,6 +76,11 @@
 //!   reaches, and a name no module answers raises `module 'x' not found`, as
 //!   [`Error::ModuleNotFound`](lunaferra_vm::Error::ModuleNotFound) with the hint of the closest
 //!   module the host added when the error leaves the script (ADR-0036, ADR-0071).
+//! - [`open_debug`] puts the `debug` library in a [`Vm`](lunaferra_vm::Vm): the table `debug`,
+//!   with every function of §6.10 of the Lua 5.5 manual, on the VM's stack levels and hooks. Its
+//!   locals, upvalues, and user values count from 0, `debug.upvalueid` returns an integer ID, and
+//!   a hook runs as a plain call that can't yield (ADR-0072). It reads and changes any local,
+//!   upvalue, and metatable, so a host that runs untrusted scripts leaves it out.
 //! - [`argument_error`] gives the error of a native function's bad argument, worded as the
 //!   libraries word theirs, for a host's own native functions, such as those the `lunaferra`
 //!   crate's Rust functions run in.
@@ -142,6 +147,7 @@ mod base;
 mod collection;
 mod coroutine;
 mod date;
+mod debug;
 mod files;
 mod format;
 mod io;
@@ -161,6 +167,7 @@ mod utf8;
 pub use arguments::argument_error;
 pub use base::open_base;
 pub use coroutine::open_coroutine;
+pub use debug::open_debug;
 pub use files::FileAccess;
 pub use io::open_io;
 pub use list::open_list;

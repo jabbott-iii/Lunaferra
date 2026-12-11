@@ -1371,7 +1371,7 @@ fn the_main_thread_takes_one_thread_s_charge_once() {
     let before = vm.heap().bytes();
     let main = vm.main_thread().expect("the main thread");
     let after = vm.heap().bytes();
-    assert_eq!(after - before, 304);
+    assert_eq!(after - before, 392);
     // The state holds the object, so the value needs no release.
     let again = vm.main_thread().expect("the main thread");
     assert_eq!((again, vm.heap().bytes()), (main, after));
@@ -1385,7 +1385,7 @@ fn the_main_thread_takes_one_thread_s_charge_once() {
 fn the_main_thread_stops_at_the_memory_limit() {
     let mut vm = state();
     vm.collect().expect("a collection");
-    let limit = vm.heap().bytes() + 303;
+    let limit = vm.heap().bytes() + 391;
     vm.heap_mut()
         .set_limits(lunaferra_vm::Limits::default().memory(limit));
     assert_eq!(vm.main_thread(), Err(Error::MemoryLimit { limit }));

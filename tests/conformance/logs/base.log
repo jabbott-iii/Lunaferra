@@ -1,6 +1,6 @@
-instruction 1: 83666 -> 79570 bytes, freed nothing
-instruction 136: 80586 -> 80074 bytes, freed nothing
-instruction 139: 80138 -> 80074 bytes, freed nothing
-instruction 166: 80138 -> 80074 bytes, freed nothing
-instruction 172: 80225 -> 80161 bytes, freed nothing
-instruction 1572: 85353 -> 81257 bytes, freed nothing
+instruction 1: 87168 -> 83072 bytes, freed nothing
+instruction 136: 84696 -> 83672 bytes, freed nothing
+instruction 139: 83736 -> 83672 bytes, freed nothing
+instruction 166: 83736 -> 83672 bytes, freed nothing
+instruction 172: 83823 -> 83759 bytes, freed nothing
+instruction 1592: 88961 -> 84865 bytes, freed nothing

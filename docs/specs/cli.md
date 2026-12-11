@@ -187,6 +187,10 @@ every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
   `package` and `require` with `FileAccess::Unrestricted` as its loader, so `require` finds a
   script's modules in `./?.lua` and `./?/init.lua` from the current folder, as `lua` finds them,
   but not the modules of a Lua 5.5 installation, which `lua`'s default path also searches.
+- Built in M3.11 (ADR-0072: the `debug` library, granted with `Options::debug`): the state gets
+  `debug`, as `lua` has it. `debug.debug` reads its commands from standard input and writes its
+  prompt and errors to standard error, and a traceback of the script's main thread ends with
+  `[C]: in ?`, as under `lua`.
 - Built in M2.21, in `failure` in `crates/cli/src/run.rs`: after a runtime error's message come
   where it points in the script and its hint, in the text format of
   [`diagnostics.md`](diagnostics.md#the-text-format) (ADR-0029: runtime errors with their source

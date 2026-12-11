@@ -690,6 +690,45 @@ fn concat_makes_room_for_each_piece_it_adds() {
 }
 
 #[test]
+fn refusing_a_string_stops_at_the_memory_limit_under_each_limit_below_the_room_it_needs() {
+    // A state that hasn't made the name `__newindex` makes it to refuse a string, then the error's
+    // message, so under each limit below the room for both the refusal stops with the limit's
+    // error, at the name or at the message.
+    let refuse = |room: u64| {
+        let mut state = State::new();
+        let insert = state.function("insert");
+        let values = state.values("return 'abc', 'x'");
+        state.vm.collect().expect("a collection");
+        let limit = state.vm.heap().bytes() + room;
+        let result = state.call(insert, &values, Limits::default().memory(limit));
+        let refused = match result {
+            Err(Error::MemoryLimit { limit: at }) => {
+                assert_eq!(at, limit, "{room}");
+                false
+            }
+            Err(error) => {
+                assert_eq!(
+                    state.vm.heap().error_text(&error),
+                    b"bad argument #1 to 'table.insert' (table expected, got string)",
+                    "{room}"
+                );
+                if let Error::Value(value) = error {
+                    state.release(&[value]);
+                }
+                true
+            }
+            Ok(count) => panic!("{count} results"),
+        };
+        state.release(&values);
+        refused
+    };
+    let needed = least(0, 100_000, refuse);
+    for room in 0..needed {
+        assert!(!refuse(room), "{room}");
+    }
+}
+
+#[test]
 fn the_first_check_for_newindex_makes_room_for_its_name() {
     // A string has no __newindex, and the heap makes the name `__newindex` the first time it looks
     // for one, so a state that hasn't made it needs more room to refuse a string than one that has.

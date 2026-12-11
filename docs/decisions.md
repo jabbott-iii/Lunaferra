@@ -4535,3 +4535,115 @@ it is `Proposed`, and no code may depend on it.
     `module '...' not found`: no VM change, but a script's own `error` with that text would get one.
 - **Revisit when:** a host asks to read or clear its modules' cache, or scripts need
   `require("string")` without `package`.
+
+## ADR-0072 — Build `debug` on a list of native calls in progress, run hooks as plain calls, grant `debug` with `Options::debug`, and show the host as the main thread's last level
+
+- **Status:** Accepted
+- **Date:** 2026-12-10
+- **Context:**
+  - M3.11 (stdlib: the `debug` library) builds §6.10 of the Lua 5.5 manual on Lunaferra's frames,
+    with locals and upvalues numbered from 0 (ADR-0024: what Python's operators and 0-based indexes
+    leave open) and `debug.upvalueid` returning an integer (ADR-0019: object IDs, never memory
+    addresses).
+  - `debug.getinfo`, `debug.traceback`, `debug.getlocal`, and `debug.setlocal` work on a stack's
+    levels, and PUC-Rio Lua 5.5.1 keeps a `CallInfo` for every call, a C function's included. The VM
+    keeps frames only for Lua functions (ADR-0051: protected calls as frames of the one loop): a
+    native function runs inside the call of the instruction that called it, so no list says which
+    native functions are in progress, and the frame of the Lua function that called the running
+    one lives in the interpreter's loop, not in the list of suspended frames.
+  - `debug.sethook` and `debug.gethook` need the VM to call a hook on each call, each return, each
+    new line, and every n instructions, which [`specs/vm.md`](specs/vm.md#debug-hooks) describes and
+    M10.1's debugger builds on. They reach the bytecode, compiler, VM, stdlib, `lunaferra`, and cli
+    crates, more than the task names.
+  - The sandbox spec keeps `debug` off by default, because it reads and changes any local and
+    upvalue. M3.13 builds the allowlist of libraries, and until then each library a host grants
+    has an option of its own (ADR-0068, ADR-0070).
+  - PUC-Rio's `lua` runs a script's main chunk inside its C function `pmain`, so a traceback of the
+    main thread ends with `[C]: in ?`, and `debug.getinfo` finds one C level past the main chunk. A
+    C host that calls `lua_pcall` from `main` gets no such level.
+  - On 2026-12-10 the agent asked the owner three questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for all three on 2026-12-10):
+  - **All of §6.10 in M3.11, hooks included.** A hook runs as a plain call of its function, as
+    PUC-Rio's `hookf` calls it with `lua_call`, so a hook can't yield, and no hook runs inside a
+    hook in the same thread.
+  - **`Options::debug()`** grants `debug` until M3.13 moves the switch into `Libraries`.
+    `lunaferra run` and the conformance runner grant it, as `lua` has it.
+  - **The host is the main thread's last level.** Below the first function the host called, the
+    main thread has one level for the host, a native one with no function, which a traceback shows
+    as `[C]: in ?`, as `lua`'s `pmain`. A coroutine has none.
+  - The agent chose the rest the same day:
+    - **A list of native calls in progress.** Each thread keeps the stack slot and the function of
+      each native function whose call is in progress, from the moment the call starts until its
+      results are placed: while the native function runs, while a protected call, a resume, a
+      yield, or a close it asked for runs, and, after it returns an error, until a protected call
+      handles the error or the error leaves the loop. So a message handler's traceback shows
+      `[C]: in global 'error'` above the function that called `error`, and a coroutine that an
+      error ended shows where it was, as in PUC-Rio. A stack's levels are its Lua functions' frames
+      and these entries, in the order of their slots. The frame a finalizer interrupts waits in the
+      list of suspended frames while the finalizer runs, so a finalizer's traceback goes on below it
+      too.
+    - **Hooks belong to a thread,** as PUC-Rio's do: `debug.sethook` sets the running thread's, or
+      the given one's. A coroutine gets the mask and the count of the thread that made it, but no
+      function, so its hook calls nothing and `debug.gethook` on it returns `nil`, the mask, and the
+      count, as PUC-Rio's does with a coroutine that its table of hooks has no entry for. The VM
+      keeps the hook function in the thread, where PUC-Rio keeps it in the registry's `_HOOKKEY`,
+      so `debug.getregistry()` holds no `_HOOKKEY`: an intended difference.
+    - **The count hook counts Lunaferra's instructions,** which differ from PUC-Rio's where Lunaferra
+      adds an instruction, such as `UNASSIGN` and `CHECKASSIGNED` for function-wide locals or
+      `LOADSELF` for a function that calls itself, so a count can differ where the code does.
+    - **A local's number counts the active locals from 0,** in the order the debug information
+      lists them, as PUC-Rio's `luaF_getlocalname` does, and names the local's own register, which
+      for a function that keeps its running closure in a register of its own isn't the number. Past
+      the active locals, the numbers name the registers above the last one a local holds, as
+      `(temporary)`, and a native function's arguments and the values it pushed, as
+      `(C temporary)`. A function-wide local that no assignment has reached reads as `nil`.
+    - **`ftransfer` counts from 0,** as the numbers of locals do, so `debug.getlocal(2, ftransfer)`
+      in a hook reads the first value transferred.
+    - **User values count from 0** too, as `Heap::user_value` counts them (M3.26), so
+      `debug.getuservalue` and `debug.setuservalue` take user value 0 when they're given no number,
+      where PUC-Rio takes 1.
+    - **A local function that calls itself is named as an upvalue.** Its body loads its running
+      closure with `LOADSELF`, where PUC-Rio's reads an upvalue, so the compiler records the
+      function's name in a new field of the bytecode's `DebugInfo`, `running_name`, and the VM
+      names the closure `upvalue 'f'` in `debug.getinfo`, tracebacks, and error messages, as
+      PUC-Rio does. Error messages named no variable for it before.
+    - **`debug.upvalueid`** returns the object ID of the cell that holds a Lua function's upvalue,
+      and for a native function's upvalue an ID of its own, from the same counter, never reused.
+    - **`debug.traceback` converts no number to a string,** as no argument converts between strings
+      and numbers (ADR-0023): a number as the message is returned untouched, as any other value
+      that isn't a string is, where PUC-Rio's `lua_tostring` turns `12` into `"12"`.
+    - **`linedefined` and `lastlinedefined`** come from two new fields of the bytecode's
+      `DebugInfo`, which the compiler sets as PUC-Rio's parser does: the line of `function` and the
+      line of its `end`, and 0 for the main chunk.
+    - **`debug.debug`** reads its lines from the input source that `io.stdin` reads and writes its
+      prompt and errors to the error sink that `io.stderr` writes to (ADR-0068), each line at most
+      249 bytes, as `fgets` with PUC-Rio's buffer of 250 reads it.
+- **Consequences:**
+  - Good: tracebacks and `debug.getinfo` give `lua`'s output for the conformance script, levels of
+    native functions and of the host included, and a message handler's traceback shows the native
+    function that raised the error.
+  - Good: hooks exist for M10.1's debugger, per thread, and never nest in one thread.
+  - Good: an error in a local function that calls itself names the function as PUC-Rio's does.
+  - Bad: each native function's call pushes and pops an entry of its thread's list, and each
+    thread's object grows by the list and the hook's state, from 304 bytes to 392, and each
+    prototype's by its two lines and its running closure's name, from 232 bytes to 256, so every
+    stored collection log changes.
+  - Bad: a hook can't yield, where PUC-Rio's C hooks can, and no host sets a hook of its own until
+    M10.1.
+  - Bad: the intended differences above: no `_HOOKKEY`, a number as `traceback`'s message, and
+    counts of instructions where Lunaferra's code differs.
+  - Follow-up: M3.13 moves `Options::debug` into `Libraries`; M3.12's chunk format carries the two
+    new line fields; M5.7 runs a function with hooks interpreted; M10.1 builds its debugger on the
+    hooks.
+- **Alternatives considered:**
+  - Hooks in a task of their own: a smaller change now, but §6.10 would stay incomplete.
+  - `debug` in every state until M3.13: no new option, against the sandbox spec.
+  - Tracebacks that end at the function the host called: true to a C host's `lua_pcall`, but no
+    script's traceback would match `lua`'s.
+  - Levels found from the records the VM keeps already, the protected calls and the resumes,
+    without a list of native calls: no cost on a native's call, but a plain call's native function,
+    a native function that a protected call called, and one that raised the error a handler handles
+    leave no record.
+  - The hook function in the registry's `_HOOKKEY`, as PUC-Rio keeps it: true to `getregistry`,
+    but the VM would look up a table of the standard library's on each event.
+- **Revisit when:** a host asks to set a hook in Rust, or a script needs a hook that yields.

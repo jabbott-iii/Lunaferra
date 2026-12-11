@@ -6,7 +6,9 @@
 
 use super::compare::Question;
 use super::metamethods::MAX_NESTED;
-use super::{FRAME_CHARGE, Frame, Kind, ThreadStatus, Vm, position_at_level};
+use super::{
+    FRAME_CHARGE, Frame, HookSpec, Info, Kind, StackLevels, ThreadStatus, Vm, position_at_level,
+};
 use crate::error::{Hint, Position, RuntimeError, Variable};
 use crate::meter;
 use crate::stack::MAX_SLOTS;
@@ -833,6 +835,111 @@ impl NativeCall<'_> {
             .map_or(self.vm.frames.len(), |(_, frames)| frames);
         let below = self.vm.frames.get(..frames).unwrap_or(&[]);
         position_at_level(&self.vm.heap, below, &self.caller, level)
+    }
+
+    /// Reads the levels of the stack of the thread `thread`, or of the running thread for `None`,
+    /// as `debug.getinfo`, `debug.getlocal`, `debug.setlocal`, and `debug.traceback` number them
+    /// (ADR-0072): level 0 of the running thread is this native function, level 1 the function
+    /// that called it, and so on down, to the host's level at the bottom of the main thread. A
+    /// coroutine that yielded starts with `coroutine.yield`, and one that an error ended keeps the
+    /// levels it had when the error left it. It counts a work unit for each frame and each native
+    /// function's call it looks at, and makes room for the levels first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `thread` names no live thread,
+    /// [`Error::InstructionLimit`] when the work units would pass the instruction limit, and
+    /// [`Error::MemoryLimit`] or [`Error::OutOfMemory`] when there is no room for the levels.
+    pub fn stack_levels(&mut self, thread: Option<Handle>) -> Result<StackLevels, Error> {
+        self.vm.stack_levels(thread, &self.caller, self.failed)
+    }
+
+    /// Returns what `debug.getinfo` gives of level `level` of `levels`, which
+    /// [`NativeCall::stack_levels`] read in this call, or `None` past the last level.
+    #[must_use]
+    pub fn level_info(&self, levels: &StackLevels, level: usize) -> Option<Info> {
+        self.vm.level_info(levels, level)
+    }
+
+    /// Returns the name and the value, without a counted reference of its own, of local `n` of
+    /// level `level` of `levels`, as `debug.getlocal` gives them, with locals counted from 0
+    /// (ADR-0072): a Lua function's locals active where it runs, then `(temporary)` for each
+    /// register above them, and `(vararg)` for its extra argument −`n` for a negative `n`; a
+    /// native function's arguments and the values it pushed, as `(C temporary)`. A function-wide
+    /// local that no assignment has reached reads as `nil`. Returns `None` for a local the level
+    /// doesn't have.
+    #[must_use]
+    pub fn local(&self, levels: &StackLevels, level: usize, n: i64) -> Option<(Box<str>, Value)> {
+        self.vm.level_local(levels, level, n)
+    }
+
+    /// Sets local `n` of level `level` of `levels`, as [`NativeCall::local`] numbers them, to
+    /// `value`, which its slot then holds a counted reference to, as `debug.setlocal` does, and
+    /// returns its name; or returns `None` and changes nothing for a local the level doesn't have.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `value` names no live object.
+    pub fn set_local(
+        &mut self,
+        levels: &StackLevels,
+        level: usize,
+        n: i64,
+        value: Value,
+    ) -> Result<Option<Box<str>>, Error> {
+        self.vm.set_level_local(levels, level, n, value)
+    }
+
+    /// Returns the name and the value, without a counted reference of its own, of upvalue `n`,
+    /// counted from 0, of `function`, as `debug.getupvalue` gives them: a Lua function's upvalue
+    /// with its name, or `(no name)` when its debug information has none, and a native function's
+    /// with an empty name. Returns `None` for an upvalue the function doesn't have, and for a value
+    /// that isn't a function.
+    #[must_use]
+    pub fn function_upvalue(&self, function: Value, n: usize) -> Option<(Box<str>, Value)> {
+        self.vm.function_upvalue(function, n)
+    }
+
+    /// Sets upvalue `n`, counted from 0, of `function` to `value`, which the upvalue then holds a
+    /// counted reference to, as `debug.setupvalue` does, and returns its name, as
+    /// [`NativeCall::function_upvalue`] gives it; or returns `None` and changes nothing for an
+    /// upvalue the function doesn't have, or a value that isn't a function. Every closure that
+    /// shares the upvalue sees the new value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `value` names no live object.
+    pub fn set_function_upvalue(
+        &mut self,
+        function: Value,
+        n: usize,
+        value: Value,
+    ) -> Result<Option<Box<str>>, Error> {
+        self.vm.set_function_upvalue(function, n, value)
+    }
+
+    /// Sets the hook of the thread `thread`, or of the running thread for `None`, to `hook`, as
+    /// `debug.sethook` does (ADR-0072): a hook with no events is none, and its count starts again.
+    /// A coroutine made afterward by the running thread gets its events and its count, but not its
+    /// function. The thread holds a counted reference to the function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `thread` names no live thread, or the hook's function
+    /// no live object.
+    pub fn set_hook(&mut self, thread: Option<Handle>, hook: HookSpec) -> Result<(), Error> {
+        self.vm.set_hook(thread, hook)
+    }
+
+    /// Returns the hook of the thread `thread`, or of the running thread for `None`, as
+    /// `debug.gethook` gives it, with its function without a counted reference of its own, or
+    /// `None` when it has no events.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `thread` names no live thread.
+    pub fn hook(&self, thread: Option<Handle>) -> Result<Option<HookSpec>, Error> {
+        self.vm.hook_of(thread)
     }
 
     /// Returns whether an error this native function raises now would leave the script, so that

@@ -310,6 +310,10 @@ register reused for other values would change what the closure sees. The functio
 therefore keeps its running closure, loaded with `SELF` before anything else runs, in a register of
 its own for the whole call, and each such closure captures that register.
 
+Since M3.11, a function whose code has a `SELF` records its own name in `DebugInfo::running_name`,
+so that an error message and `debug.getinfo` name the running closure as PUC-Rio Lua 5.5.1 names
+the upvalue it reads in its place: `upvalue 'f'` (ADR-0072: the `debug` library).
+
 ### Lines
 
 Each instruction takes the line that PUC-Rio's gives the same instruction: the line where the last
@@ -322,6 +326,10 @@ the jump back of a `while`, and a block's `CLOSE` are on the line of the last to
 `else`, `elseif`, or `end`; a `FORPREP` or `TFORPREP` is on the line of its `do`; and a
 `FORLOOP` is on the line of its `for`, and a `TFORCALL` and a `TFORLOOP` on the line of their
 loop's first value.
+
+Since M3.11, each prototype also records the lines its function starts and ends on, as PUC-Rio's
+parser sets `linedefined` and `lastlinedefined`: the line of `function` and the line of its `end`,
+and 0 for both in the main chunk. `debug.getinfo` gives them.
 
 ### Spans
 

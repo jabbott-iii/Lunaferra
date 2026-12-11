@@ -128,3 +128,9 @@ local many = {}
 for i = 0, 900000 do many[i] = i end
 show(pcall(select, "#", table.unpack(many)))
 show(xpcall(select, print, "#", table.unpack(many)))
+
+-- A local function that calls itself names itself as an upvalue, as its own name is one to it.
+local function selfish(n) if n == 0 then return selfish.field end; local r = selfish(n - 1); return r end
+show(pcall(selfish, 1))
+local function selfsum(n) if n == 0 then return selfsum + 1 end; local r = selfsum(n - 1); return r end
+show(pcall(selfsum, 1))

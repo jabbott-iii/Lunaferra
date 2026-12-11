@@ -992,6 +992,66 @@ The VM can call a hook on each new line, each call, each return, and every n ins
 breakpoints, which the interpreter checks only in functions that have one. A function with a
 breakpoint always runs interpreted.
 
+Built in M3.11 for the `debug` library, with the levels of a stack that `debug.getinfo`,
+`debug.getlocal`, `debug.setlocal`, and `debug.traceback` read (ADR-0072: `debug` built on a list of
+native calls in progress, hooks run as plain calls, and the host shown as the main thread's last
+level). M10.1 builds the breakpoints. The code settled what the design left open:
+
+- Each thread keeps a list of the native functions whose calls are in progress: each one's stack
+  slot, its function, what its return does, and the `__call` metamethods its call went through.
+  An entry goes in when the call starts and comes out when the call's results are placed. So it
+  stays while a protected call, a resume, a yield, or a close that the function asked for runs,
+  and, after the function returns an error, until a protected call handles the error or the error
+  leaves the loop. A message handler's traceback thus shows `[C]: in global 'error'` above the
+  function that called `error`. Each entry takes the charge of
+  [`memory.md`](memory.md#charges-and-growth).
+- `NativeCall::stack_levels` reads a thread's levels, numbered as PUC-Rio Lua 5.5.1's
+  `lua_getstack` numbers them: the frames of its Lua functions and the entries of its native
+  functions, in the order of their stack slots from the top down, and at the bottom of the main
+  thread a level for the host, a native one with no function. A coroutine has no host's level: a
+  suspended one starts with `coroutine.yield`, and one that an error ended keeps the levels it had
+  when the error left it. A frame that a finalizer or a hook interrupts waits in the list of
+  suspended frames meanwhile, so it is a level below them. Reading the levels counts a work unit
+  for each frame and entry it looks at, and makes room for 96 bytes a level first.
+- `NativeCall::level_info` gives a level's `Info`, the fields of `debug.getinfo`'s table, and
+  `NativeCall::local` and `NativeCall::set_local` its locals. `NativeCall::function_upvalue` and
+  `NativeCall::set_function_upvalue` read and change a function's upvalues, and
+  `Heap::function_info`, `Heap::function_source`, `Heap::active_lines`, `Heap::parameter_name`,
+  `Heap::upvalue_id`, and `Heap::join_upvalues` work on a function apart from any level.
+- A level's locals count from 0 (ADR-0024: what Python's operators and 0-based indexes leave
+  open): the locals active where it runs, in the order of the debug information, each in its own
+  register, then `(temporary)` for each register above the last that holds one, and `(vararg)` for
+  extra argument −n. A native function's locals are its arguments and the values it pushed, as
+  `(C temporary)`. A level's temporaries end where the level above starts: at that level's
+  function, or, for a Lua function that takes extra arguments, at its register 0, past the
+  arguments, as PUC-Rio's `luaT_adjustvarargs` moves the function there.
+- A level's name is the one an error message would give the function its caller called
+  ([Errors](#errors)), worked out from the caller's code in the same way: none for a level a tail
+  call made, `metamethod '__gc'` for a finalizer, `hook '?'` for a hook's function, and the event
+  for a metamethod, `__contains` and `__bool` among them. A local function that calls itself loads
+  its running closure with `LOADSELF`, which names it `upvalue`, from the name the compiler records
+  in `DebugInfo::running_name`, as PUC-Rio names the upvalue it reads.
+- A hook belongs to a thread, and its function stays in the thread, not in the registry.
+  `NativeCall::set_hook` sets the events and the count of the running thread, which a coroutine it
+  makes afterward gets without the function, as PUC-Rio's `lua_newthread` copies them, or of
+  another thread. A hook runs as a plain call of its function with the event's name, `call`,
+  `tail call`, `return`, `line`, or `count`, and the new line for `line`, as PUC-Rio's `hookf`
+  calls it. It can't yield, no hook runs while a hook or a finalizer of its thread runs, and the
+  201st nested call raises `C stack overflow`. The frame that runs waits in the list of suspended
+  frames while the hook runs, so the hook's level 2 is the function the event is for.
+- The call hook runs when a Lua function's frame starts and before a native function runs, the
+  return hook before a function's results are placed, and the line and count hooks before each
+  instruction, as PUC-Rio's `luaD_hookcall`, `rethook`, and `luaG_traceexec` run them. The line hook
+  runs at an instruction on another line than the last one it looked at, or at or before that one,
+  as after a jump back, and the instruction after a call counts as on the call's line. The count
+  hook counts Lunaferra's instructions, so a count can differ from PUC-Rio's where Lunaferra adds
+  an instruction, such as `UNASSIGN` for a function-wide local. A call or return hook's level gives
+  the values the event passes as `ftransfer`, the number of the first local, from 0, and
+  `ntransfer`.
+- `Heap::upvalue_id` gives a Lua function's upvalue the object ID of the cell that holds it, and a
+  native function's an ID of its own from the same counter, never reused, which the heap keeps
+  while the native function lives (ADR-0019: object IDs, never memory addresses).
+
 ## The compiled tier
 
 ```rust
@@ -1061,8 +1121,9 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
 - Invariant 2: the `interpreter` fuzz target, in `fuzz/src/interpreter.rs`, runs generated,
   edited, and mutated programs with the base library under an instruction limit and a memory
   limit, twice in each state, and fails on a panic, a crash, a hang, or an internal error (M3.25).
-  Since M3.3 it opens the string library too (ADR-0060), and since M3.6 the table library
-  (ADR-0062).
+  Since M3.3 it opens the string library too (ADR-0060), since M3.6 the table library
+  (ADR-0062), and since M3.11 the `debug` library, so its programs can set hooks, which the loop
+  runs within the call's limits (ADR-0072).
   `crates/vm/tests/hostile_code.rs` runs
   prototypes built by hand that break each rule of the verifier that the interpreter meets, and
   checks that each raises `Error::InvalidCode` or reads `nil`.
@@ -1209,3 +1270,13 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `crates/vm/tests/coroutines.rs` does the same inside a coroutine that the host resumes, and
   checks that a coroutine a limit stops is dead. Unit tests in `crates/vm/src/table.rs` check that
   a resize past the memory limit leaves the table as it was.
+- [Debug hooks](#debug-hooks), since M3.11: `tests/conformance/debug.lua` prints the levels,
+  names, locals, upvalues, and hook events of the running thread and of coroutines against
+  PUC-Rio's output, and `tests/extensions/debug.lua` where they differ on purpose, as
+  [`stdlib.md`](stdlib.md#tests) lists. `crates/vm/tests/debug.rs` checks what no script reaches:
+  the host's level below a native function the host calls, a freed thread's levels and hook, a
+  freed value set as a hook or a local, a native function's arguments as its locals, an upvalue
+  with no name in the debug information, and the heap's functions given values that aren't live
+  functions. `crates/stdlib/tests/debug.rs` checks a hook 201 plain calls deep, errors in count
+  and line hooks, and that reading levels and running hooks stop at every limit below the ones
+  they need.

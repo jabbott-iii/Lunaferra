@@ -78,17 +78,18 @@ pub(crate) struct Proto {
 }
 
 impl Object for Proto {
-    /// The slot that holds a prototype takes 232 bytes on a 64-bit target, and fewer on a 32-bit
+    /// The slot that holds a prototype takes 256 bytes on a 64-bit target, and fewer on a 32-bit
     /// one. Its code, constants, children, upvalue descriptions, and debug information count on top
     /// of this.
-    const CHARGE: u64 = 232;
+    const CHARGE: u64 = 256;
 }
 
 impl Proto {
     /// Returns the bytes the prototype's parts count, by their lengths: 4 for each word of code, 16
     /// for each constant, 8 for each child, 2 for each upvalue description, and for its debug
     /// information 1 for each byte of the chunk's name, 4 for each line, 8 for each span, 32 and
-    /// its name's bytes for each local, and 16 and its bytes for each upvalue name.
+    /// its name's bytes for each local, 16 and its bytes for each upvalue name, and the bytes of
+    /// the name of the running closure, whose box the object holds.
     pub(crate) fn parts_charge(&self) -> u64 {
         let debug = &self.debug;
         let locals = debug.locals.iter().fold(0, |bytes: u64, local| {
@@ -111,6 +112,10 @@ impl Proto {
             charge(debug.spans.len(), SPAN_CHARGE),
             locals,
             names,
+            debug
+                .running_name
+                .as_ref()
+                .map_or(0, |name| charge(name.len(), 1)),
         ]
         .into_iter()
         .fold(0, u64::saturating_add)

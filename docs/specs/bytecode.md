@@ -419,8 +419,12 @@ The code settled what the sketch left open:
 - `DebugInfo` holds the chunk's name, as any bytes, as `load` was given it; the line and the span
   of each word of code, a span being a `ByteRange` of byte offsets into the source, which the
   compiler records as [`compiler.md`](compiler.md#spans) lists (M2.20); each `LocalVar`, with its name, its register, and the range of code
-  where the register holds it; and the name of each upvalue. M3.12 settles which parts a chunk
-  that `string.dump` strips keeps.
+  where the register holds it; the name of each upvalue; and the lines the function starts and
+  ends on, as PUC-Rio Lua 5.5.1's parser counts them, which `debug.getinfo` gives as `linedefined`
+  and `lastlinedefined`, 0 for a main chunk; and, for a function whose code has a `SELF`, the name
+  of the local function its running closure is, which error messages and `debug.getinfo` give as
+  an upvalue's, as PUC-Rio names the upvalue it reads in its place (M3.11). M3.12 settles which
+  parts a chunk that `string.dump` strips keeps.
 - A `TypeHint` gives a register a `HintType` over a range of code. M4.3, which has the compiler
   record hints, settles which annotations become hints.
 - A prototype holds its children, so cloning, comparing, and dropping one recurse once for each

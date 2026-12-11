@@ -1264,6 +1264,11 @@ impl<'t> Resolver<'t> {
             names.push((occurrence.span.start, meaning));
         }
         walked?;
+        // Each function is defined once, so at most one variable names its running closure, and
+        // each definition names a function of this resolution.
+        for (&var, &function) in &running {
+            self.functions[function].scope.running = Some(var);
+        }
         // A closure that takes its enclosing function's running closure as an upvalue captures it
         // from a register, which that function keeps for the whole call.
         for at in 0..self.functions.len() {
