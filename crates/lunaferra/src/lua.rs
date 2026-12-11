@@ -6,16 +6,13 @@ use std::rc::Rc;
 
 use std::io::Read;
 
-use lunaferra_stdlib::{
-    FileAccess, Loader, Os, add_module, add_source_module, open_base, open_coroutine, open_debug,
-    open_io, open_list, open_math, open_os, open_package, open_require, open_set, open_string,
-    open_table, open_tuple, open_utf8,
-};
+use lunaferra_stdlib::{FileAccess, Loader, add_module, add_source_module};
 use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, Vm};
 
 use crate::api;
 use crate::error::{Fault, bare};
 use crate::function::create;
+use crate::libraries::{self, Libraries};
 use crate::multi::{counted_all, owned_all, release_all};
 use crate::state::{Access, Shared, create_table, enter, sealed};
 use crate::userdata::{self, UserData};
@@ -30,13 +27,13 @@ const ID_SIZE: usize = 60;
 
 /// The options a state is made with.
 ///
-/// More will come, such as the allowlist of libraries a host grants (M3.13), so a host starts from
-/// [`Options::default`] and changes what it needs:
+/// More will come, such as the JIT mode (M5.4), so a host starts from [`Options::default`] and
+/// changes what it needs:
 ///
 /// ```
 /// use std::time::Duration;
 ///
-/// use lunaferra::{Clock, FileAccess, Gc, Limits, Options, Os};
+/// use lunaferra::{Clock, FileAccess, Gc, Libraries, Limits, Options};
 ///
 /// /// A clock stopped at one time, as a test or a replay of a recorded run gives.
 /// #[derive(Debug)]
@@ -57,23 +54,19 @@ const ID_SIZE: usize = 60;
 ///     .gc(Gc { pause: 200, automatic: true })
 ///     .limits(Limits::default().memory(1 << 20).instructions(1_000_000))
 ///     .clock(Stopped)
-///     .file_access(FileAccess::NoFiles)
-///     .os(Os::All)
-///     .package(FileAccess::ReadOnly("scripts".into()))
-///     .debug()
-///     .binary_chunks();
+///     .libraries(Libraries::SAFE | Libraries::IO | Libraries::PACKAGE)
+///     .file_access(FileAccess::ReadWrite("saves".into()))
+///     .loader(FileAccess::ReadOnly("scripts".into()));
 /// assert_eq!(options.hash_seed, Some(7));
 /// assert_eq!(options.gc.pause, 200);
 /// assert_eq!(options.limits.memory, Some(1 << 20));
 /// assert_eq!(options.clock.map(|clock| clock.time()), Some(1_700_000_000));
-/// assert_eq!(options.file_access, Some(FileAccess::NoFiles));
-/// assert_eq!(options.os, Os::All);
+/// assert!(options.libraries.contains(Libraries::IO));
+/// assert_eq!(options.file_access, FileAccess::ReadWrite("saves".into()));
 /// assert_eq!(
-///     format!("{:?}", options.package),
+///     format!("{:?}", options.loader),
 ///     r#"Some(ReadOnly("scripts"))"#
 /// );
-/// assert!(options.debug);
-/// assert!(options.binary_chunks);
 /// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -105,39 +98,27 @@ pub struct Options {
     ///
     /// [`SystemClock`]: crate::SystemClock
     pub clock: Option<Rc<dyn Clock>>,
-    /// The file access policy that grants the `io` library, `dofile`, and `loadfile`, or `None`,
-    /// the default, for none of them: [`FileAccess::NoFiles`] grants only the standard streams,
-    /// [`FileAccess::ReadOnly`] and [`FileAccess::ReadWrite`] the files under one directory, and
-    /// [`FileAccess::Unrestricted`] every file, `io.popen`, and `io.tmpfile` (ADR-0068). The
-    /// policy holds for `os.remove`, `os.rename`, `os.tmpname`, and `os.execute` too. M3.13 moves
-    /// this switch into the allowlist of libraries.
-    pub file_access: Option<FileAccess>,
-    /// Which part of the `os` library the state gets: [`Os::Time`], the default, gives the time
-    /// functions, and [`Os::All`] the rest too, `os.exit` and `os.getenv` among them (ADR-0068).
-    /// M3.13 moves this switch into the allowlist of libraries.
-    pub os: Os,
-    /// The loader that grants the `package` library and `require`, or `None`, the default, for
-    /// neither: `require` loads a module's source through it, from the file a template of
-    /// `package.path` names, such as `./game/rules.lua` for `require("game.rules")`. A
-    /// [`FileAccess`] policy loads the files it allows, and a host's own [`Loader`] loads modules
+    /// The libraries the state opens, [`Libraries::SAFE`] by default: the libraries that only
+    /// compute, and the time functions of `os`. A script reaches no other library, and every state
+    /// has `require`, which finds the modules the host added (ADR-0014: the VM is the sandbox;
+    /// ADR-0074: libraries granted with a set of flags).
+    pub libraries: Libraries,
+    /// The files that every function that names one reaches: `io`, `dofile`, `loadfile`,
+    /// `os.remove`, `os.rename`, `os.tmpname`, and `os.execute`, and the modules of `package`
+    /// unless [`Options::loader`] gives another loader. [`FileAccess::NoFiles`], the default,
+    /// reaches none, though the standard streams, which go through the host, still work;
+    /// [`FileAccess::ReadOnly`] and [`FileAccess::ReadWrite`] reach the files under one directory;
+    /// and [`FileAccess::Unrestricted`] every file, commands, and temporary files (ADR-0068). It
+    /// grants no library: [`Libraries::IO`], [`Libraries::OS_SYSTEM`], and [`Libraries::PACKAGE`]
+    /// do.
+    pub file_access: FileAccess,
+    /// The loader through which `package` loads a module's source, from the file a template of
+    /// `package.path` names, such as `./game/rules.lua` for `require("game.rules")`, or `None`,
+    /// the default, for the [`Options::file_access`] policy. A host's own [`Loader`] loads modules
     /// from anywhere else, such as sources compiled into its binary (ADR-0070: the host gives
-    /// the loader, `package.path` is `./?.lua;./?/init.lua`, and no C module loads). M3.13 moves
-    /// this switch into the allowlist of libraries.
-    pub package: Option<Rc<dyn Loader>>,
-    /// Whether the state gets the `debug` library, `false` by default. It reads and changes every
-    /// local, upvalue, and metatable, protected ones included, so a host that runs scripts it
-    /// didn't write leaves it out (ADR-0072: `debug` granted with `Options::debug`). M3.13 moves
-    /// this switch into the allowlist of libraries.
-    pub debug: bool,
-    /// Whether the state's scripts may load and dump precompiled chunks, `false` by default: with
-    /// it, `load`, `loadfile`, and `dofile` read a binary chunk when their mode allows `b`,
-    /// `require` loads a precompiled module, and the string library has `string.dump`; without
-    /// it, `load` gives `attempt to load a binary chunk (mode is 't')`, and `string.dump` is `nil`.
-    /// The verifier checks every chunk before it runs, but a chunk can hold any code the format
-    /// allows, so a host that runs scripts it didn't write leaves it out (ADR-0073: binary chunks
-    /// granted with `Options::binary_chunks`). It doesn't change [`Chunk::mode`], which the host
-    /// sets for its own chunks. M3.13 moves this switch into the allowlist of libraries.
-    pub binary_chunks: bool,
+    /// the loader, `package.path` is `./?.lua;./?/init.lua`, and no C module loads). It grants no
+    /// library: [`Libraries::PACKAGE`] does.
+    pub loader: Option<Rc<dyn Loader>>,
 }
 
 impl Options {
@@ -172,45 +153,27 @@ impl Options {
         }
     }
 
-    /// Returns these options with `io`, `dofile`, and `loadfile` granted under `files`.
+    /// Returns these options with `libraries` as the libraries the state opens.
+    #[must_use]
+    pub fn libraries(self, libraries: Libraries) -> Self {
+        Self { libraries, ..self }
+    }
+
+    /// Returns these options with `files` as the policy of every function that names a file.
     #[must_use]
     pub fn file_access(self, files: FileAccess) -> Self {
         Self {
-            file_access: Some(files),
+            file_access: files,
             ..self
         }
     }
 
-    /// Returns these options with `os` as the part of the `os` library the state gets.
+    /// Returns these options with `loader` as the loader of `package`'s modules, in place of the
+    /// file access policy.
     #[must_use]
-    pub fn os(self, os: Os) -> Self {
-        Self { os, ..self }
-    }
-
-    /// Returns these options with `package` and `require` granted, loading modules through
-    /// `loader`.
-    #[must_use]
-    pub fn package(self, loader: impl Loader + 'static) -> Self {
+    pub fn loader(self, loader: impl Loader + 'static) -> Self {
         Self {
-            package: Some(Rc::new(loader)),
-            ..self
-        }
-    }
-
-    /// Returns these options with the `debug` library granted.
-    #[must_use]
-    pub fn debug(self) -> Self {
-        Self {
-            debug: true,
-            ..self
-        }
-    }
-
-    /// Returns these options with precompiled chunks granted to the state's scripts.
-    #[must_use]
-    pub fn binary_chunks(self) -> Self {
-        Self {
-            binary_chunks: true,
+            loader: Some(Rc::new(loader)),
             ..self
         }
     }
@@ -259,9 +222,8 @@ impl Default for Gc {
     }
 }
 
-/// A Lunaferra state: a heap, its globals, its registry, and the base, string, table, `list`,
-/// `tuple`, `set`, `math`, `utf8`, `coroutine`, and `os` libraries, with `io`, `package`, and
-/// `debug` when the host grants them, which runs the chunks the host loads.
+/// A Lunaferra state: a heap, its globals, its registry, and the [`Libraries`] its host granted,
+/// which runs the chunks the host loads.
 ///
 /// A state isn't `Send`, nor is any handle to its values, so it stays on the thread that made it
 /// (ADR-0058: a state stays on one thread). Every handle keeps a weak link to it: using one after
@@ -280,15 +242,14 @@ pub struct Lua {
 }
 
 impl Lua {
-    /// Returns a new state with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`,
-    /// `coroutine`, and `os` libraries, `io`, `dofile`, and `loadfile` when `options` grant a file
-    /// access policy, `package` and `require` when they grant a loader, and `debug` when they grant
-    /// it, whose hash seed, loop collector's schedule, limits, clock, and part of `os` `options`
-    /// fix. The hash seed fixes `math.random`'s first seed too. The limits hold from the end of this call on: the libraries
+    /// Returns a new state with the libraries that `options` grant, [`Libraries::SAFE`] unless
+    /// they say otherwise, and `require` in any case, whose hash seed, loop collector's schedule,
+    /// limits, clock, file access policy, and loader of modules `options` fix. The hash seed fixes
+    /// `math.random`'s first seed too. The limits hold from the end of this call on: the libraries
     /// are made first, and count toward the memory limit.
     ///
     /// ```
-    /// use lunaferra::{Error, FileAccess, Lua, Options, Os};
+    /// use lunaferra::{Error, FileAccess, Libraries, Lua, Options};
     ///
     /// # fn main() -> Result<(), Error> {
     /// let mut lua = Lua::new(Options::default())?;
@@ -297,11 +258,13 @@ impl Lua {
     ///     .eval()?;
     /// assert_eq!(granted, (false, true, false, false));
     ///
-    /// let mut lua = Lua::new(Options::default().debug())?;
+    /// let mut lua = Lua::new(Options::default().libraries(Libraries::SAFE | Libraries::DEBUG))?;
     /// let line: i64 = lua.load("return debug.getinfo(1, 'l').currentline").eval()?;
     /// assert_eq!(line, 1);
     ///
-    /// let options = Options::default().file_access(FileAccess::NoFiles).os(Os::All);
+    /// let options = Options::default()
+    ///     .libraries(Libraries::ALL)
+    ///     .file_access(FileAccess::NoFiles);
     /// let mut lua = Lua::new(options)?;
     /// let opened = lua.load("return io.open('notes.txt')").exec();
     /// assert_eq!(
@@ -321,36 +284,16 @@ impl Lua {
             gc,
             limits,
             clock,
+            libraries,
             file_access,
-            os,
-            package,
-            debug,
-            binary_chunks,
+            loader,
         } = options;
         hash_seed
             .map_or_else(Vm::new, Vm::with_seed)
             .and_then(|mut vm| {
                 // The clock comes first, since `os` has `os.time` and `os.clock` only with one.
                 vm.set_clock(clock.or_else(standard_clock));
-                // The switch comes before the string library, which has `dump` only with it.
-                vm.set_binary_chunks(binary_chunks);
-                open_base(&mut vm)
-                    .and_then(|()| open_string(&mut vm))
-                    .and_then(|()| open_table(&mut vm))
-                    .and_then(|()| open_list(&mut vm))
-                    .and_then(|()| open_tuple(&mut vm))
-                    .and_then(|()| open_set(&mut vm))
-                    .and_then(|()| open_math(&mut vm))
-                    .and_then(|()| open_utf8(&mut vm))
-                    .and_then(|()| open_coroutine(&mut vm))
-                    .and_then(|()| open_os(&mut vm, os, file_access.clone().unwrap_or_default()))
-                    .and_then(|()| file_access.map_or(Ok(()), |files| open_io(&mut vm, files)))
-                    .and_then(|()| match package {
-                        Some(loader) => open_package(&mut vm, loader),
-                        None => open_require(&mut vm),
-                    })
-                    .and_then(|()| if debug { open_debug(&mut vm) } else { Ok(()) })
-                    .map(|()| vm)
+                libraries::open(&mut vm, libraries, file_access, loader).map(|()| vm)
             })
             .map(|mut vm| {
                 let heap = vm.heap_mut();
@@ -439,10 +382,10 @@ impl Lua {
     /// the instruction limit doesn't count.
     ///
     /// ```
-    /// use lunaferra::{Error, FileAccess, Lua, Options};
+    /// use lunaferra::{Error, Libraries, Lua, Options};
     ///
     /// # fn main() -> Result<(), Error> {
-    /// let mut lua = Lua::new(Options::default().file_access(FileAccess::NoFiles))?;
+    /// let mut lua = Lua::new(Options::default().libraries(Libraries::SAFE | Libraries::IO))?;
     /// lua.set_input_source(&b"3 4\nrest of the line\n"[..]);
     /// let read: (i64, i64, String) = lua.load("return io.read('n', 'n', 'l')").eval()?;
     /// assert_eq!(read, (3, 4, String::new()));
@@ -930,17 +873,19 @@ impl<'lua> Chunk<'lua> {
     }
 
     /// Returns the chunk with `mode` as the kinds of chunk it reads, in place of
-    /// [`ChunkMode::Text`], whatever [`Options::binary_chunks`] says, since the host asks for it.
+    /// [`ChunkMode::Text`], whatever [`Libraries::BINARY_CHUNKS`] grants scripts, since the host
+    /// asks for it.
     /// A chunk of a kind the mode doesn't allow gives PUC-Rio's [`Error::Syntax`],
     /// `attempt to load a binary chunk (mode is 't')` or
     /// `attempt to load a text chunk (mode is 'b')`, and a precompiled chunk that the reader or the
     /// verifier refuses gives `name: bad binary format (why)`.
     ///
     /// ```
-    /// use lunaferra::{ChunkMode, Error, Function, Lua, Options};
+    /// use lunaferra::{ChunkMode, Error, Function, Libraries, Lua, Options};
     ///
     /// # fn main() -> Result<(), Error> {
-    /// let mut lua = Lua::new(Options::default().binary_chunks())?;
+    /// let options = Options::default().libraries(Libraries::SAFE | Libraries::BINARY_CHUNKS);
+    /// let mut lua = Lua::new(options)?;
     /// let chunk: Vec<u8> = lua
     ///     .load("return string.dump(function(n) return n * 2 end)")
     ///     .eval()?;

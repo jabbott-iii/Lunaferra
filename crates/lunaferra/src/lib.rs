@@ -1,31 +1,31 @@
 //! `lunaferra` is the embedding API: the crate a Rust program adds to load and run Lunaferra
 //! scripts, give them Rust functions, and hold their values, as the [embedding spec] describes.
 //!
-//! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose base,
-//! string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
-//! functions of `os` each state gets, with `io`, the rest of `os`, `package`, and `debug` where
-//! its host grants them, and hosts reach the rest of Lunaferra only through it. M2.14 in the
-//! [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust functions, and the errors
-//! with their kinds, M3.26 userdata, M3.21 the host's API described once, M3.2 the limits a host
-//! sets, M3.22 host functions that yield and tasks, M3.16 the clock and the hash seed a host gives
-//! a state, M3.9 the `io` and `os` libraries a host grants and the exit of `os.exit`, M3.10 the
-//! `package` library and `require`, which a host grants with a [`Loader`], M3.23 the modules a host
-//! adds for the `require` every state has, and M3.11 the `debug` library a host grants. Later
-//! tasks add the libraries a host grants (M3.13), finite limits by default (M3.20), and the
-//! declaration file an [`Api`] writes (M6.12).
+//! It wires `lunaferra-vm`, which compiles and runs a chunk, to `lunaferra-stdlib`, whose
+//! libraries each state gets as its host grants them, and hosts reach the rest of Lunaferra only
+//! through it. M2.14 in the [roadmap] built a minimal API, M3.1 the handles, the conversions, Rust
+//! functions, and the errors with their kinds, M3.26 userdata, M3.21 the host's API described
+//! once, M3.2 the limits a host sets, M3.22 host functions that yield and tasks, M3.16 the clock
+//! and the hash seed a host gives a state, M3.9 the `io` and `os` libraries and the exit of
+//! `os.exit`, M3.10 the `package` library and `require`, which load modules through a [`Loader`],
+//! M3.23 the modules a host adds for the `require` every state has, M3.11 the `debug` library,
+//! and M3.13 the [`Libraries`] a host grants. Later tasks add finite limits by default (M3.20) and
+//! the declaration file an [`Api`] writes (M6.12).
 //!
 //! # The parts
 //!
 //! - [`Lua`] is a state, made with [`Options`], which fix its hash seed, its loop collector's
 //!   [`Gc`] schedule, its [`Limits`], which [`Lua::set_limits`] changes between calls, and its
 //!   [`Clock`], the host's or else a [`SystemClock`] made with the state, which [`Lua::clock`]
-//!   returns, and grant `io`, `dofile`, and `loadfile` under a [`FileAccess`] policy, the rest of
-//!   `os` with [`Os::All`], `package` with a [`Loader`], which opens the files of modules, such as
-//!   a [`FileAccess`] policy, `debug` with [`Options::debug`], and precompiled chunks, which
-//!   `string.dump` writes and `load` reads, with [`Options::binary_chunks`]. [`Lua::add_module`]
-//!   and [`Lua::add_source_module`] add modules that `require` finds in every state, before any of
-//!   `package`'s, and a name no module answers raises a [`RuntimeError`] whose [`ErrorKind`] is
-//!   `ModuleNotFound`, with a hint that names the closest module the host added. Its output sink
+//!   returns. They grant its [`Libraries`], a set of flags: [`Libraries::SAFE`] by default, the
+//!   libraries that only compute and the time functions of `os`, and [`Libraries::ALL`] with `io`,
+//!   the rest of `os`, `package`, `debug`, and precompiled chunks, which `string.dump` writes and
+//!   `load` reads. The [`FileAccess`] policy of [`Options::file_access`] sets the files that every
+//!   function that names one reaches, and [`Options::loader`] gives `package` a [`Loader`] of its
+//!   own, which opens the files of modules. [`Lua::add_module`] and [`Lua::add_source_module`] add
+//!   modules that `require` finds in every state, before any of `package`'s, and a name no module
+//!   answers raises a [`RuntimeError`] whose [`ErrorKind`] is `ModuleNotFound`, with a hint that
+//!   names the closest module the host added. Its output sink
 //!   takes what `print` and `io.write` write, its error sink what `io.stderr` writes, its input
 //!   source what `io.stdin` reads and `debug.debug` reads its commands from, and its warning sink
 //!   each warning.
@@ -129,11 +129,16 @@
 //!   M3.20 gives them finite defaults (ADR-0030), so a host that runs scripts it didn't write sets
 //!   them. A source is read with at most 16 MB of text, which the limits change, and 197 levels
 //!   of nesting.
+//! - A state's scripts reach only the [`Libraries`] its host granted, and every state has
+//!   `require`, which finds the modules the host added (ADR-0074: libraries granted with a set of
+//!   flags). [`Libraries::DEBUG`] reads and changes every local and upvalue, and
+//!   [`Libraries::BINARY_CHUNKS`] runs code the compiler didn't make, so a host that runs scripts
+//!   it didn't write leaves both out.
 //! - A precompiled chunk is verified before any of it runs, and a host's [`Chunk`] reads one only
-//!   when [`Chunk::mode`] asks, whatever [`Options::binary_chunks`] grants scripts (ADR-0073). A
+//!   when [`Chunk::mode`] asks, whatever [`Libraries::BINARY_CHUNKS`] grants scripts (ADR-0073). A
 //!   verified chunk whose code breaks a rule about what a register holds, which the compiler never
 //!   does, ends the call with an internal error that no `pcall` catches.
-//! - A state reaches no file until [`Options::file_access`] grants a policy, and then only the
+//! - A state reaches no file until [`Options::file_access`] gives a policy, and then only the
 //!   files it allows: under a directory's policy, a path that leaves the directory raises an
 //!   error. `os.exit` ends no process: it stops the script with [`Error::Exit`], which no `pcall`
 //!   catches, and the host decides what to do (ADR-0068).
@@ -152,6 +157,7 @@ mod collections;
 mod error;
 mod function;
 mod handle;
+mod libraries;
 mod lua;
 mod multi;
 mod state;
@@ -163,8 +169,9 @@ mod value;
 pub use api::{Api, Item, ItemKind, Signature};
 pub use error::{Error, Limit, Location, RuntimeError};
 pub use handle::{Function, List, Set, Table, Thread, Tuple};
+pub use libraries::Libraries;
 pub use lua::{Chunk, ChunkMode, Gc, Lua, Options};
-pub use lunaferra_stdlib::{FileAccess, Loader, Os};
+pub use lunaferra_stdlib::{FileAccess, Loader};
 pub use lunaferra_vm::Error as ErrorKind;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use lunaferra_vm::SystemClock;

@@ -3334,7 +3334,24 @@ scripts within limits, and gets every standard library it grants.
   - Verify: `cargo test -p lunaferra-bytecode --locked`;
     `cargo xtask fuzz chunk --seed 0 --runs 1000000`
 
-- [ ] **M3.13 — lunaferra: the library allowlist**
+- [x] **M3.13 — lunaferra: the library allowlist**
+  - Note: 2026-12-11, the owner's choices (ADR-0074): `Libraries` is a set of flags that `|`
+    combines and `-` takes apart, with `NONE`, `SAFE`, and `ALL` as constants, and the file access
+    policy and the loader stay apart from it, as `Options::file_access`, `NoFiles` by default, and
+    `Options::loader`, which `package` uses in place of the policy. Every library has a flag, the
+    ones on by default included, and `require` stays in every state.
+  - Note: the flags are `BASE`, `STRING`, `TABLE`, `LIST`, `TUPLE`, `SET`, `MATH`, `UTF8`,
+    `COROUTINE`, `OS_TIME`, `OS_SYSTEM`, `IO`, `PACKAGE`, `DEBUG`, and `BINARY_CHUNKS`, in
+    `crates/lunaferra/src/libraries.rs`, and no two grant the same function. `lunaferra_stdlib::Os`
+    gained `System`, the rest of `os` without its time functions. `Options` lost `os`, `package`,
+    `debug`, and `binary_chunks`, its `file_access` is a `FileAccess`, no longer an `Option`, and
+    `lunaferra` no longer re-exports `Os`. The libraries open in the order they did, so no stored
+    collection log changed.
+  - Note: `hostile_sandbox.rs` lists a state's names through the host's API, which reads a table as
+    a `HashMap`, so a state without the base library lists its names too. A `SAFE` state has 127
+    names, `require` among them, an `ALL` state 175, and a script in a `SAFE` state finds each of
+    the 48 others absent. The address test reads `/proc/self/maps`, so it runs on Linux and Android
+    only.
   - Note (from M3.12): until this task, `Options::binary_chunks()` sets the public field
     `binary_chunks`, which lets scripts load precompiled chunks with `load`, `loadfile`, `dofile`,
     and `require`, and write them with `string.dump`, through `Vm::set_binary_chunks` (ADR-0073).
@@ -3382,6 +3399,9 @@ scripts within limits, and gets every standard library it grants.
   - Note: 2026-11-24, the owner accepted ADR-0030 (finite limits by default).
   - Note (from M2.15): `execute` in `crates/cli/src/run.rs` makes the state of `lunaferra run` with
     `Options::default()`, which ADR-0030 replaces with `Options::trusted()`.
+  - Note (from M3.13): libraries and the files they reach are two settings (ADR-0074), so
+    `Options::trusted()` grants `Libraries::ALL`, and this task decides whether it also sets
+    `FileAccess::Unrestricted`, as `execute` in `crates/cli/src/run.rs` does now.
   - Depends: M3.2, M3.13
   - Do:
     - Set the default limits of ADR-0030, add `Options::trusted()` and `Limits::none()`, and name
@@ -3407,6 +3427,8 @@ scripts within limits, and gets every standard library it grants.
     `FileAccess::Unrestricted` and `Os::All`, connects `io.stderr` and `io.stdin` to the process's
     streams, and ends the binary with the status of `os.exit`, dropping the state first only for
     `os.exit(n, true)` (ADR-0068). `--sandbox` gives neither option, so `io` is absent.
+  - Note (from M3.13): `execute` gives `Libraries::ALL` and `FileAccess::Unrestricted`, and
+    `--sandbox` gives the default `Libraries::SAFE`, whose state has no `io` (ADR-0074).
   - Depends: M3.13
   - Do:
     - Add `-e`, `-l`, and `--sandbox`, as PUC-Rio's `lua` handles them, and `LUNAFERRA_INIT` where

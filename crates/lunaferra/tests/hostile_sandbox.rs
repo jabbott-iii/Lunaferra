@@ -25,15 +25,25 @@
 //! A script loads no precompiled chunk and has no `string.dump` unless the host grants binary
 //! chunks, and a host's own chunk is text unless it asks for a binary one. A granted chunk whose
 //! code breaks a rule of the verifier is refused before any of it runs (ADR-0073).
+//!
+//! A state made with the default libraries, `Libraries::SAFE`, has exactly the names the sandbox
+//! spec lists, a script finds every other name of the full library absent, and each flag of
+//! `Libraries` grants exactly its own names (ADR-0074: libraries granted with a set of flags). A
+//! string, a list, a tuple, or a set has methods only in a state with its library. A script in a
+//! safe state reaches no withheld library through `require`, `_ENV`, `rawget`, the string
+//! metatable, `load`, or a coroutine. A change to one state's globals, metatables, or modules
+//! leaves another state as it was, and nothing a script prints or computes, nor any error message,
+//! holds an address of the process.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use lunaferra::{
-    ChunkMode, Collectable, Error, FileAccess, Function, Gc, Limit, Limits, Lua, Options, Os,
-    Table, Thread, UserData, UserDataMethods, Value,
+    ChunkMode, Collectable, Error, FileAccess, FromLua, Function, Gc, Libraries, Limit, Limits,
+    Lua, Options, Table, Thread, UserData, UserDataMethods, Value,
 };
 use lunaferra_vm::{Arenas, Heap};
 
@@ -593,10 +603,17 @@ fn the_source_length_limits_the_chunks_of_the_host_and_of_load() {
     );
 }
 
+/// Returns the options of a state with [`SEED`] and the safe libraries, whose scripts may load and
+/// dump precompiled chunks.
+fn binary_chunks() -> Options {
+    Options::default()
+        .hash_seed(SEED)
+        .libraries(Libraries::SAFE | Libraries::BINARY_CHUNKS)
+}
+
 #[test]
 fn a_script_loads_no_binary_chunk_unless_the_host_grants_binary_chunks() {
-    let mut granted =
-        Lua::new(Options::default().hash_seed(SEED).binary_chunks()).expect("a state");
+    let mut granted = Lua::new(binary_chunks()).expect("a state");
     let chunk: Vec<u8> = granted
         .load("return string.dump(function() return 'ran' end)")
         .eval()
@@ -629,7 +646,7 @@ fn a_script_loads_no_binary_chunk_unless_the_host_grants_binary_chunks() {
 
 #[test]
 fn a_chunk_whose_code_breaks_a_verifier_rule_never_runs() {
-    let mut lua = Lua::new(Options::default().hash_seed(SEED).binary_chunks()).expect("a state");
+    let mut lua = Lua::new(binary_chunks()).expect("a state");
     // The first word of the function's code starts at byte 23: after the signature and the
     // version, its chunk's name, `=test`, and its length, its two lines, its parameters, flags,
     // and frame, and the count of its code. Its first byte is the opcode, and 93 names none.
@@ -797,13 +814,13 @@ fn the_limits_a_state_is_made_with_hold_from_its_first_call() {
     );
 }
 
-/// Returns a new state with [`SEED`], the file access policy `files`, and every function of `os`,
-/// whose output sink fills the list it returns too.
+/// Returns a new state with [`SEED`], the file access policy `files`, `io`, and every function of
+/// `os`, whose output sink fills the list it returns too.
 fn granted(files: FileAccess) -> (Lua, Rc<RefCell<Vec<u8>>>) {
     let options = Options::default()
         .hash_seed(SEED)
-        .file_access(files)
-        .os(Os::All);
+        .libraries(Libraries::SAFE | Libraries::OS_SYSTEM | Libraries::IO)
+        .file_access(files);
     let mut lua = Lua::new(options).expect("a state");
     let output = printed(&mut lua);
     (lua, output)
@@ -1256,7 +1273,11 @@ fn a_directory_policy_as_the_package_loader_finds_no_file_outside_its_directory(
         FileAccess::ReadOnly(allowed.clone()),
         FileAccess::ReadWrite(allowed.clone()),
     ] {
-        let mut lua = Lua::new(Options::default().hash_seed(SEED).package(files)).expect("a state");
+        let options = Options::default()
+            .hash_seed(SEED)
+            .libraries(Libraries::SAFE | Libraries::PACKAGE)
+            .file_access(files);
+        let mut lua = Lua::new(options).expect("a state");
         let output = printed(&mut lua);
         check_attempts(&mut lua, &output, &attempts);
         // `require` searches the same way, and reads a file outside the directory as missing.
@@ -1406,5 +1427,532 @@ fn os_exit_passes_every_protected_call_coroutine_metamethod_and_finalizer() {
             (Err(Error::Exit { status, close }), printed, true),
             "{source}"
         );
+    }
+}
+
+/// The names each flag grants a script, written from the sandbox spec's table of libraries and the
+/// functions the stdlib spec gives each library: PUC-Rio Lua 5.5.1's, with Lunaferra's `format`,
+/// `string.join`, `list`, `tuple`, and `set`. Each is a global, or a library's table and one of its
+/// fields, as `table.field`. `require` is in every state and `string.dump` needs two flags, so
+/// neither is here.
+const GRANTED: [(Libraries, &[&str]); 15] = [
+    (
+        Libraries::BASE,
+        &[
+            "_G",
+            "_VERSION",
+            "assert",
+            "collectgarbage",
+            "error",
+            "format",
+            "getmetatable",
+            "ipairs",
+            "load",
+            "next",
+            "pairs",
+            "pcall",
+            "print",
+            "rawequal",
+            "rawget",
+            "rawlen",
+            "rawset",
+            "select",
+            "setmetatable",
+            "tonumber",
+            "tostring",
+            "type",
+            "warn",
+            "xpcall",
+        ],
+    ),
+    (
+        Libraries::STRING,
+        &[
+            "string.byte",
+            "string.char",
+            "string.find",
+            "string.format",
+            "string.gmatch",
+            "string.gsub",
+            "string.join",
+            "string.len",
+            "string.lower",
+            "string.match",
+            "string.pack",
+            "string.packsize",
+            "string.rep",
+            "string.reverse",
+            "string.sub",
+            "string.unpack",
+            "string.upper",
+        ],
+    ),
+    (
+        Libraries::TABLE,
+        &[
+            "table.concat",
+            "table.create",
+            "table.insert",
+            "table.move",
+            "table.pack",
+            "table.remove",
+            "table.sort",
+            "table.unpack",
+        ],
+    ),
+    (
+        Libraries::LIST,
+        &[
+            "list.append",
+            "list.clear",
+            "list.copy",
+            "list.count",
+            "list.extend",
+            "list.index",
+            "list.insert",
+            "list.pop",
+            "list.remove",
+            "list.reverse",
+            "list.slice",
+            "list.sort",
+            "list.unpack",
+        ],
+    ),
+    (
+        Libraries::TUPLE,
+        &["tuple.count", "tuple.index", "tuple.slice", "tuple.unpack"],
+    ),
+    (
+        Libraries::SET,
+        &[
+            "set.add",
+            "set.clear",
+            "set.copy",
+            "set.difference",
+            "set.discard",
+            "set.intersection",
+            "set.isdisjoint",
+            "set.issubset",
+            "set.issuperset",
+            "set.pop",
+            "set.remove",
+            "set.symmetric_difference",
+            "set.union",
+        ],
+    ),
+    (
+        Libraries::MATH,
+        &[
+            "math.abs",
+            "math.acos",
+            "math.asin",
+            "math.atan",
+            "math.ceil",
+            "math.cos",
+            "math.deg",
+            "math.exp",
+            "math.floor",
+            "math.fmod",
+            "math.frexp",
+            "math.huge",
+            "math.ldexp",
+            "math.log",
+            "math.max",
+            "math.maxinteger",
+            "math.min",
+            "math.mininteger",
+            "math.modf",
+            "math.pi",
+            "math.rad",
+            "math.random",
+            "math.randomseed",
+            "math.sin",
+            "math.sqrt",
+            "math.tan",
+            "math.tointeger",
+            "math.type",
+            "math.ult",
+        ],
+    ),
+    (
+        Libraries::UTF8,
+        &[
+            "utf8.char",
+            "utf8.charpattern",
+            "utf8.codepoint",
+            "utf8.codes",
+            "utf8.len",
+            "utf8.offset",
+        ],
+    ),
+    (
+        Libraries::COROUTINE,
+        &[
+            "coroutine.close",
+            "coroutine.create",
+            "coroutine.isyieldable",
+            "coroutine.resume",
+            "coroutine.running",
+            "coroutine.status",
+            "coroutine.wrap",
+            "coroutine.yield",
+        ],
+    ),
+    (
+        Libraries::OS_TIME,
+        &["os.clock", "os.date", "os.difftime", "os.time"],
+    ),
+    (
+        Libraries::OS_SYSTEM,
+        &[
+            "os.execute",
+            "os.exit",
+            "os.getenv",
+            "os.remove",
+            "os.rename",
+            "os.setlocale",
+            "os.tmpname",
+        ],
+    ),
+    (
+        Libraries::IO,
+        &[
+            "dofile",
+            "loadfile",
+            "io.close",
+            "io.flush",
+            "io.input",
+            "io.lines",
+            "io.open",
+            "io.output",
+            "io.popen",
+            "io.read",
+            "io.stderr",
+            "io.stdin",
+            "io.stdout",
+            "io.tmpfile",
+            "io.type",
+            "io.write",
+        ],
+    ),
+    (
+        Libraries::PACKAGE,
+        &[
+            "package.config",
+            "package.cpath",
+            "package.loaded",
+            "package.loadlib",
+            "package.path",
+            "package.preload",
+            "package.searchers",
+            "package.searchpath",
+        ],
+    ),
+    (
+        Libraries::DEBUG,
+        &[
+            "debug.debug",
+            "debug.gethook",
+            "debug.getinfo",
+            "debug.getlocal",
+            "debug.getmetatable",
+            "debug.getregistry",
+            "debug.getupvalue",
+            "debug.getuservalue",
+            "debug.sethook",
+            "debug.setlocal",
+            "debug.setmetatable",
+            "debug.setupvalue",
+            "debug.setuservalue",
+            "debug.traceback",
+            "debug.upvalueid",
+            "debug.upvaluejoin",
+        ],
+    ),
+    (Libraries::BINARY_CHUNKS, &[]),
+];
+
+/// Returns the names the sandbox spec gives a state with `libraries`, sorted: those [`GRANTED`]
+/// gives each of their flags, `require`, and `string.dump` when they hold both `STRING` and
+/// `BINARY_CHUNKS`.
+fn expected(libraries: Libraries) -> Vec<String> {
+    let mut names: Vec<String> = GRANTED
+        .iter()
+        .filter(|&&(flag, _)| libraries.contains(flag))
+        .flat_map(|&(_, names)| names.iter().map(|&name| name.to_owned()))
+        .collect();
+    names.push("require".to_owned());
+    if libraries.contains(Libraries::STRING | Libraries::BINARY_CHUNKS) {
+        names.push("string.dump".to_owned());
+    }
+    names.sort();
+    names
+}
+
+/// Returns a new state with [`SEED`] and `libraries`.
+fn with(libraries: Libraries) -> Lua {
+    Lua::new(Options::default().hash_seed(SEED).libraries(libraries)).expect("a state")
+}
+
+/// Returns every name a script in `lua` reaches without a metatable, sorted: each global, and each
+/// field of a global that holds a table other than `_G`, as `table.field`. The host's API reads
+/// them, so a state without the base library lists its names too.
+fn names(lua: &mut Lua) -> Vec<String> {
+    let globals = lua.globals().expect("the globals");
+    let globals = HashMap::<String, Value>::from_lua(Value::Table(globals), lua)
+        .expect("the globals convert");
+    let mut names = Vec::new();
+    for (name, value) in globals {
+        match value {
+            Value::Table(library) if name != "_G" => {
+                let fields = HashMap::<String, Value>::from_lua(Value::Table(library), lua)
+                    .expect("a library's fields convert");
+                names.extend(fields.into_keys().map(|field| format!("{name}.{field}")));
+            }
+            _ => names.push(name),
+        }
+    }
+    names.sort();
+    names
+}
+
+#[test]
+fn a_safe_state_has_exactly_the_names_the_sandbox_spec_lists() {
+    let mut lua = Lua::new(Options::default().hash_seed(SEED)).expect("a state");
+    assert_eq!(names(&mut lua), expected(Libraries::SAFE));
+    // A script finds none of the rest of the full library: each name is `nil`, or its library is.
+    let safe = expected(Libraries::SAFE);
+    let withheld: Vec<String> = expected(Libraries::ALL)
+        .into_iter()
+        .filter(|name| !safe.contains(name))
+        .collect();
+    assert_eq!(withheld.len(), 48);
+    let output = printed(&mut lua);
+    for name in &withheld {
+        let library = name.split_once('.').map(|(library, _)| library);
+        let found = match library {
+            Some(library)
+                if !safe
+                    .iter()
+                    .any(|name| name.starts_with(&format!("{library}."))) =>
+            {
+                format!("false\tescape:1: attempt to index a nil value (global '{library}')\n")
+            }
+            _ => "true\tnil\n".to_owned(),
+        };
+        assert_eq!(attempt(&mut lua, &output, name), found, "{name}");
+    }
+}
+
+#[test]
+fn each_flag_grants_exactly_the_names_the_sandbox_spec_lists_for_it() {
+    for (flag, _) in GRANTED {
+        assert_eq!(names(&mut with(flag)), expected(flag), "{flag:?}");
+    }
+    for libraries in [
+        Libraries::NONE,
+        Libraries::OS_TIME | Libraries::OS_SYSTEM,
+        Libraries::STRING | Libraries::BINARY_CHUNKS,
+        Libraries::ALL,
+    ] {
+        assert_eq!(
+            names(&mut with(libraries)),
+            expected(libraries),
+            "{libraries:?}"
+        );
+    }
+    assert_eq!(expected(Libraries::NONE), ["require"]);
+}
+
+#[test]
+fn each_type_has_methods_only_in_a_state_with_its_library() {
+    let methods = |lua: &mut Lua| -> Vec<String> {
+        let set = HashSet::from([1_i64]);
+        let call = function(lua, "local s = ... return s:copy()");
+        [
+            lua.load("return ('abc'):upper()")
+                .name("=methods")
+                .eval::<String>(),
+            lua.load("return ([1, 2, 1]):count(1)")
+                .name("=methods")
+                .eval::<i64>()
+                .map(|n| n.to_string()),
+            lua.load("return ((1, 2, 1)):count(1)")
+                .name("=methods")
+                .eval::<i64>()
+                .map(|n| n.to_string()),
+            call.call::<_, _, HashSet<i64>>(lua, set)
+                .map(|copy| format!("{copy:?}")),
+        ]
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|error| error.to_string()))
+        .collect()
+    };
+    assert_eq!(
+        methods(&mut with(Libraries::NONE)),
+        [
+            "methods:1: attempt to index a string value (constant 'abc')",
+            "methods:1: attempt to index a list value",
+            "methods:1: attempt to index a tuple value",
+            "[string \"local s = ... return s:copy()\"]:1: attempt to index a set value (local 's')",
+        ]
+    );
+    let libraries = Libraries::STRING | Libraries::LIST | Libraries::TUPLE | Libraries::SET;
+    assert_eq!(methods(&mut with(libraries)), ["ABC", "2", "2", "{1}"]);
+}
+
+#[test]
+fn a_safe_script_reaches_no_withheld_library_by_another_route() {
+    let mut lua = Lua::new(Options::default().hash_seed(SEED)).expect("a state");
+    let output = printed(&mut lua);
+    let mut attempts = Vec::new();
+    // `require` without `package` finds the host's modules alone, and no library by its name.
+    for library in ["io", "os", "debug", "package", "string"] {
+        attempts.push((
+            format!("require('{library}')"),
+            format!("false\tescape:1: module '{library}' not found"),
+        ));
+    }
+    for expression in [
+        "rawget(_G, 'debug')",
+        "_ENV.io",
+        "_G.package",
+        "getmetatable('').__index.dump",
+        "load('return debug')()",
+        "load('return io', 'io', 't', {})()",
+        "coroutine.wrap(function() return package end)()",
+        "getmetatable(_G)",
+    ] {
+        attempts.push((expression.to_owned(), "true\tnil".to_owned()));
+    }
+    attempts.push((
+        "load('\\27Lunaferra')".to_owned(),
+        "true\tnil\tattempt to load a binary chunk (mode is 't')".to_owned(),
+    ));
+    check_attempts(&mut lua, &output, &attempts);
+}
+
+#[test]
+fn a_change_to_one_states_globals_metatables_or_modules_is_invisible_to_another() {
+    let libraries = Libraries::SAFE | Libraries::PACKAGE;
+    let (mut changed, mut other) = (with(libraries), with(libraries));
+    let check = "return f'{x} {y} {rawget(_G, \"print\") != nil} {string.upper(\"a\")} \
+                 {(\"abc\"):len()} {([1]):count(1)} {math.pi} {table.insert != nil} \
+                 {getmetatable(_G)} {package.loaded.string == string} {package.preload.planted}'";
+    let unchanged = "nil nil true A 3 1 3.1415926535897931 true nil true nil";
+    assert_eq!(other.load(check).eval(), Ok(unchanged.to_owned()));
+    changed
+        .load(
+            "global x, print
+             x = 1
+             string.upper = function() return 'changed' end
+             getmetatable('').__index = {len = function() return -1 end}
+             getmetatable([]).__index = {count = function() return -1 end}
+             math.pi = 3
+             table.insert = nil
+             package.loaded.string = 'replaced'
+             package.preload.planted = 'planted'
+             setmetatable(_G, {__index = function() return 'leaked' end})
+             print = nil",
+        )
+        .exec()
+        .expect("the changes run");
+    assert_eq!(
+        changed.load(check).eval(),
+        Ok("1 leaked false changed -1 -1 3 false table: #1 false planted".to_owned())
+    );
+    assert_eq!(other.load(check).eval(), Ok(unchanged.to_owned()));
+}
+
+/// Returns the ranges of addresses the test process has mapped, each from its start up to its
+/// end, read from `/proc/self/maps`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn mapped() -> Vec<(u64, u64)> {
+    fs::read_to_string("/proc/self/maps")
+        .expect("the maps are read")
+        .lines()
+        .map(|line| {
+            let range = line.split(' ').next().expect("a range");
+            let (start, end) = range.split_once('-').expect("a start and an end");
+            let address = |text| u64::from_str_radix(text, 16).expect("an address");
+            (address(start), address(end))
+        })
+        .collect()
+}
+
+/// Returns each number `text` holds as an address could be written: each run of decimal digits
+/// read in decimal, and each run of hexadecimal digits read in hexadecimal, so `0x7f3a` and
+/// `table: #12` give 0, 32570, 12, and so on. A run too long for 64 bits is no address either.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn numbers(text: &str) -> Vec<u64> {
+    let decimal = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|run| run.parse().ok());
+    let hexadecimal = text
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter_map(|run| u64::from_str_radix(run, 16).ok());
+    decimal.chain(hexadecimal).collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn nothing_a_script_prints_or_computes_holds_an_address_of_the_process() {
+    let options = Options::default()
+        .hash_seed(SEED)
+        .libraries(Libraries::ALL)
+        .file_access(FileAccess::NoFiles);
+    let mut lua = Lua::new(options).expect("a state");
+    let output = printed(&mut lua);
+    let host_function = lua.create_function(|_, ()| Ok(())).expect("a function");
+    let userdata = lua.create_userdata(Plain).expect("a userdata");
+    let mut texts: Vec<String> = lua
+        .load(
+            "local host_function, userdata = ...
+             local up = 1
+             local function closure() return up end
+             local values = [nil, true, 42, 2.5, 'text', {}, print, closure,
+                 coroutine.running(), coroutine.create(closure), io.stdout, [1], (1, 2),
+                 set([1]), host_function, userdata, debug.getregistry()]
+             local texts = []
+             local function add(...)
+                 for _, text in ipairs([...]) do texts:append(tostring(text)) end
+             end
+             for i = 0, #values do
+                 local v = values[i]
+                 print(v)
+                 add(tostring(v), string.format('%p', v), string.format('%s', v), f'{v}')
+                 add((select(1, pcall(function() return v() end))))
+                 add((select(1, pcall(function() return v.field end))))
+                 add((select(1, pcall(function() return v + 1 end))))
+                 add((select(1, pcall(function() return #v end))))
+                 add((select(1, pcall(function() return v < v end))))
+                 add((select(1, pcall(error, v))))
+             end
+             add(debug.upvalueid(closure, 0), debug.traceback('here'))
+             add(debug.getinfo(closure, 'S').source, collectgarbage('count'))
+             return texts",
+        )
+        .name("=addresses")
+        .args([Value::Function(host_function), Value::UserData(userdata)])
+        .eval()
+        .expect("the script runs");
+    assert_eq!(texts.len(), 17 * 10 + 4);
+    texts.push(String::from_utf8(output.borrow().clone()).expect("the output is UTF-8"));
+    for source in ["error({})", "local t = {} t()", "local s = set() s[0] = 1"] {
+        let error = lua.load(source).exec().expect_err("the chunk fails");
+        texts.push(error.to_string());
+    }
+    let mapped = mapped();
+    let address = |number: u64| {
+        mapped
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&number))
+    };
+    // The check finds an address that Rust writes.
+    assert!(numbers(&format!("{:p}", &mapped)).into_iter().any(address));
+    for text in &texts {
+        for number in numbers(text) {
+            assert!(!address(number), "{text:?} holds {number:#x}, an address");
+        }
     }
 }

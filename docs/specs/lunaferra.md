@@ -42,10 +42,11 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
 - `Lua::new(Options)` makes a state and opens the base, string, table, `list`, `tuple`, `set`,
   `math`, `utf8`, and `coroutine` libraries, and since M3.9 the time functions of `os`, and `io`,
   `dofile`, `loadfile`, and the rest of `os` when the options grant them, and since M3.10
-  `package` and `require` when they grant a loader. `Options` is
-  `#[non_exhaustive]`, so a host starts from `Options::default()`; its first field, `hash_seed`, is
-  `None` for a random seed, and `Options::hash_seed(seed)` fixes it, which fixes `math.random`'s
-  sequence too (ADR-0064). M3.1 added `gc`, M3.2 `limits`, and M3.16 `clock`, after which
+  `package` and `require` when they grant a loader. Since M3.13 it opens the `Libraries` that
+  `Options::libraries` grants, `Libraries::SAFE` by default, and `require` in every state.
+  `Options` is `#[non_exhaustive]`, so a host starts from `Options::default()`; its first field,
+  `hash_seed`, is `None` for a random seed, and `Options::hash_seed(seed)` fixes it, which fixes
+  `math.random`'s sequence too (ADR-0064). M3.1 added `gc`, M3.2 `limits`, and M3.16 `clock`, after which
   `Options` is still `Clone` but no longer `Copy` or `Eq` (ADR-0067: the host's clock as a `Clock`
   trait).
 - `Lua::set_output_sink` and `Lua::set_warning_sink` take closures that get what `print` writes,
@@ -69,12 +70,12 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
   `attempt to load a binary chunk (mode is 't')` or `attempt to load a text chunk (mode is 'b')`,
   and a precompiled chunk that the reader or the verifier refuses fails with
   `<name>: bad binary format (<why>)`, each as a syntax error. A host's chunk reads as binary only
-  when the host asks, whatever `Options::binary_chunks` grants scripts (ADR-0073: precompiled
+  when the host asks, whatever `Libraries::BINARY_CHUNKS` grants scripts (ADR-0073: precompiled
   chunks only when the host grants them).
-- `Options::binary_chunks()`, which M3.12 added, sets the public field `binary_chunks`, which lets
-  the state's scripts load precompiled chunks with `load`, `loadfile`, `dofile`, and `require`, and
-  write them with `string.dump`; M3.13 moves it into `Libraries`. `lunaferra run` and the
-  conformance runner grant it.
+- `Options::binary_chunks()`, which M3.12 added, let the state's scripts load precompiled chunks
+  with `load`, `loadfile`, `dofile`, and `require`, and write them with `string.dump`, until M3.13
+  replaced it with `Libraries::BINARY_CHUNKS` (ADR-0074). `lunaferra run` and the conformance
+  runner grant it.
 - `Value` holds `nil`, a boolean, an integer, a float, or a copy of a string's bytes, so the
   minimal API has no handles; a result of any other type fails to convert. `FromLua` converts to
   `Value`, `bool`, `i64`, `f64`, `String`, `Vec<u8>`, and `Option<T>`, and converts nothing between
@@ -423,13 +424,15 @@ The sketch below shows the shape of the full API, with the names M3.1 settled; t
 documentation on docs.rs is the reference. The parts built so far run as written:
 
 ```rust
-use lunaferra::{Gc, Limits, Lua, Options};
+use lunaferra::{FileAccess, Gc, Libraries, Limits, Lua, Options};
 
 let options = Options::default()
     .gc(Gc { pause: 100, automatic: true })   // the loop collector's schedule
     .hash_seed(7)                             // a fixed seed makes runs repeat exactly
-    .limits(Limits::default().memory(64 << 20).instructions(10_000_000));
-// Planned, each a field of `Options`: the libraries (M3.13) and the JIT mode (M5.4).
+    .limits(Limits::default().memory(64 << 20).instructions(10_000_000))
+    .libraries(Libraries::SAFE | Libraries::IO)  // the libraries scripts reach
+    .file_access(FileAccess::ReadOnly("assets".into())); // the files they reach
+// Planned, a field of `Options`: the JIT mode (M5.4).
 let mut lua = Lua::new(options)?;
 
 let greet = lua.create_function(|_cx, name: String| Ok(format!("hello, {name}")))?;
@@ -482,30 +485,39 @@ assert_eq!(result, "hello, world");
   for a task made with `pause_on_limit`, `Poll::OutOfBudget` when a call's instruction budget runs
   out (ADR-0037: scripts that wait on the host). Dropping a task closes its coroutine, as
   [Tasks as M3.22 built them](#tasks-as-m322-built-them) describes.
+- Built in M3.13 (ADR-0074: libraries granted with a set of flags, beside one file access
+  policy and a loader): `Libraries`, a `Copy` set of 15 flags, one for each row of the sandbox
+  spec's table of libraries, which `|` and `union` combine, `-` and `difference` take apart, and
+  `contains` tests, with the sets `Libraries::NONE`, `SAFE`, and `ALL`, each a constant. Its
+  `Debug` writes the names of its flags, as `Libraries(MATH | UTF8)`. `Options::libraries` sets a
+  state's, `SAFE` by default, and `Lua::new` opens them in the order of the table, with `require`
+  in every state, as [`sandbox.md`](sandbox.md#libraries) describes. `Options::file_access` sets
+  the policy of every function that names a file, and `Options::loader` gives `package` a loader
+  other than that policy. The interim options of M3.9, M3.10, M3.11, and M3.12 are gone, and
+  `lunaferra` no longer re-exports `Os`.
 - Built in M3.9 (ADR-0068: interim options that grant `io` and the rest of `os`, the standard
-  streams through the host, and `os.exit` as an error): `Options::file_access(FileAccess)` grants
-  `io`, `dofile`, and `loadfile` under one of the file access policies of
-  [`sandbox.md`](sandbox.md#file-access), `FileAccess::NoFiles`, `ReadOnly(dir)`, `ReadWrite(dir)`,
-  or `Unrestricted`, and `Options::os(Os::All)` grants the rest of `os`, whose file functions follow
-  the same policy and reach no file without one. `FileAccess` and `Os` are re-exported from
-  `lunaferra-stdlib`, and `Zone` from `lunaferra-vm`. M3.13 moves both options into `Libraries`.
-  `os.exit` stops the script with `Error::Exit { status, close }`, which no protected call catches
-  and after which the state takes another call; the host decides whether to end its process and
-  whether to drop the state first, which runs its finalizers, as `lunaferra run` does when `close`
-  is true.
-- Built in M3.10 (ADR-0070: the host's loader, the default path, and two searchers):
-  `Options::package(loader)` grants `package` and `require`, with a loader of the `Loader` trait,
-  re-exported from `lunaferra-stdlib`, whose one method, `open(&self, path: &[u8])`, opens the file
-  a template of `package.path` names and returns a reader of it. A `FileAccess` policy is a loader,
-  and a host's own type can be one, such as one over sources compiled into its binary on the web.
-  M3.13 will move the option into `Libraries`. Since M3.23, a state without `package` has a
+  streams through the host, and `os.exit` as an error): `io`, `dofile`, and `loadfile` under one of
+  the file access policies of [`sandbox.md`](sandbox.md#file-access), `FileAccess::NoFiles`,
+  `ReadOnly(dir)`, `ReadWrite(dir)`, or `Unrestricted`, and the rest of `os`, whose file functions
+  follow the same policy and reach no file without one, each granted with an option of its own until
+  M3.13's `Libraries::IO` and `Libraries::OS_SYSTEM`. `FileAccess` is re-exported from
+  `lunaferra-stdlib`, and `Zone` from `lunaferra-vm`. `os.exit` stops the script with
+  `Error::Exit { status, close }`, which no protected call catches and after which the state takes
+  another call; the host decides whether to end its process and whether to drop the state first,
+  which runs its finalizers, as `lunaferra run` does when `close` is true.
+- Built in M3.10 (ADR-0070: the host's loader, the default path, and two searchers): `package`
+  and `require`, with a loader of the `Loader` trait, re-exported from `lunaferra-stdlib`, whose
+  one method, `open(&self, path: &[u8])`, opens the file a template of `package.path` names and
+  returns a reader of it. A `FileAccess` policy is a loader, and a host's own type can be one,
+  such as one over sources compiled into its binary on the web. Since M3.13,
+  `Libraries::PACKAGE` grants `package`, and `Options::loader` gives the loader, or else the
+  `Options::file_access` policy is the loader. Since M3.23, a state without `package` has a
   `require` that finds the host's modules alone.
-- Built in M3.11 (ADR-0072: the `debug` library, granted with `Options::debug`):
-  `Options::debug()` sets the public field `debug`, `false` by default, which grants the `debug`
-  library, every function of §6.10. It reads and changes any local, upvalue, and metatable, so a
-  host that runs untrusted scripts leaves it off ([`sandbox.md`](sandbox.md)). `lunaferra run`
-  and the conformance runner grant it, as `lua` has it. M3.13 will move the option into
-  `Libraries`.
+- Built in M3.11 (ADR-0072: the `debug` library, granted with `Options::debug`): the `debug`
+  library, every function of §6.10, which `Libraries::DEBUG` grants since M3.13. It reads and
+  changes any local, upvalue, and metatable, so a host that runs untrusted scripts leaves it off
+  ([`sandbox.md`](sandbox.md)). `lunaferra run` and the conformance runner grant it, as `lua` has
+  it.
 - `Lua::collect`, built in M3.1, runs the loop collector and the finalizers it queues, at a point
   the host chooses ([`memory.md`](memory.md#schedule)). It is a call like any other: since M3.2,
   its finalizers count against the instruction limit, and if the limit stops them, it returns the
@@ -658,7 +670,7 @@ assert_eq!(task.resume(&mut lua, ())?, Poll::Done(Value::String(b"later".to_vec(
 - Precompiled chunks, built in M3.12: `crates/lunaferra/tests/chunks.rs` checks that each
   `ChunkMode` reads the kinds of chunk it allows and refuses the other with its message, that a
   refused chunk's message names it as PUC-Rio's does, and that only a state with
-  `Options::binary_chunks` gives its scripts `string.dump` and binary `load`.
+  `Libraries::BINARY_CHUNKS` gives its scripts `string.dump` and binary `load`.
   `crates/lunaferra/tests/hostile_sandbox.rs` checks that a script in a state without the grant
   loads no binary chunk in any mode, and that a chunk whose code breaks a rule of the verifier
   never runs.
@@ -672,6 +684,11 @@ assert_eq!(task.resume(&mut lua, ())?, Poll::Done(Value::String(b"later".to_vec(
   can't run, M3.17's web runner will check that a state given no seed takes the seed 0 and one
   given no clock has none; until then a module built for the check runs in a headless browser by
   hand (ADR-0067).
+- The libraries, built in M3.13: `crates/lunaferra/tests/libraries.rs` checks that `SAFE` is the
+  default, that no two flags overlap, that `SAFE` and `ALL` hold the flags the sandbox spec lists,
+  and how sets combine, come apart, contain each other, and print.
+  `crates/lunaferra/tests/hostile_sandbox.rs` checks the names each set gives a state, as
+  [`sandbox.md`](sandbox.md#tests) describes for its invariant 1.
 - The host's modules, built in M3.23: `crates/lunaferra/tests/modules.rs` checks that `require`
   returns a module the host added, in a state without `package` and before `package.preload`,
   `package.loaded`, and files in one with it; that a source module runs once, gets its name and

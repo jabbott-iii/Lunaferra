@@ -614,8 +614,9 @@ impl Vm {
     }
 
     /// Lets the state's scripts load and dump precompiled chunks, or stops them, as a host grants
-    /// the libraries that do (ADR-0073: `Options::binary_chunks` of the `lunaferra` crate grants
-    /// them). A state starts without them. The standard library reads the switch through
+    /// the libraries that do (ADR-0073: precompiled chunks only when the host grants them, which
+    /// `Libraries::BINARY_CHUNKS` of the `lunaferra` crate does since ADR-0074). A state starts
+    /// without them. The standard library reads the switch through
     /// [`NativeCall::binary_chunks`]: `load`, `loadfile`, `dofile`, and `require` take a binary
     /// chunk only with it, and the string library has `string.dump` only when the switch is on as
     /// it is opened. [`Vm::load_binary`] and [`Vm::dump`], which only the host calls, don't read it.

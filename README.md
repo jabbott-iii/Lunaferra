@@ -146,11 +146,13 @@ locals and upvalues of functions, hooks, and metatables as PUC-Rio Lua 5.5.1 giv
 locals, upvalues, and user values numbered from 0 and an upvalue's ID an integer. Its hooks run on
 calls, returns, new lines, and counts of instructions, within the script's limits, and the main
 thread's last level is the host's, which a traceback shows as `[C]: in ?`.
-The embedding crate, `lunaferra`, makes a state with the base, string, table, `list`, `tuple`,
-`set`, `math`, `utf8`, and `coroutine` libraries and the time functions of `os`, and `io`, the rest
-of `os`, `package`, and `debug` when the host grants them, runs chunks of source text with the arguments the
-host gives them, sends what `print` writes and each warning to closures the host sets, and gives the
-state's log of loop collections. A host holds a script's tables, functions, lists, tuples, sets, and
+The embedding crate, `lunaferra`, makes a state with the libraries its host grants from an
+allowlist, one flag for each: by default the base, string, table, `list`, `tuple`, `set`, `math`,
+`utf8`, and `coroutine` libraries and the time functions of `os`, and `io`, the rest of `os`,
+`package`, `debug`, and precompiled chunks when the host grants them, with the files a file access
+policy allows. Every state has `require`, and a script reaches no library its host didn't grant.
+It runs chunks of source text with the arguments the host gives them, sends what `print` writes and
+each warning to closures the host sets, and gives the state's log of loop collections. A host holds a script's tables, functions, lists, tuples, sets, and
 threads through handles that keep them alive, with no lifetime, and that return an error when used
 after their state is gone or with another state. Values convert between Rust and Lua types, a `Vec`
 to and from a list, a `HashSet` to and from a set, and a `HashMap` to and from a table among them.
@@ -209,8 +211,8 @@ conformance runner runs each of the 22 conformance scripts, `hello.lua`, `lexer.
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.13 in the [roadmap](docs/roadmap.md): the library
-allowlist.
+must pass before a merge. The next task is M3.20 in the [roadmap](docs/roadmap.md): finite limits
+by default.
 
 ## What is planned
 

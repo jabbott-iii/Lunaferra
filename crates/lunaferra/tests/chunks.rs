@@ -1,12 +1,13 @@
 //! Precompiled chunks through the embedding API (ADR-0073): `Chunk::mode` picks the kinds of chunk
-//! a host's chunk reads, text by default, whatever `Options::binary_chunks` says, and
-//! `Options::binary_chunks` grants `string.dump` and binary `load` to the state's scripts.
+//! a host's chunk reads, text by default, whatever `Libraries::BINARY_CHUNKS` grants, and
+//! `Libraries::BINARY_CHUNKS` grants `string.dump` and binary `load` to the state's scripts.
 
-use lunaferra::{ChunkMode, Error, Function, Lua, Options};
+use lunaferra::{ChunkMode, Error, Function, Libraries, Lua, Options};
 
 /// Returns a state whose scripts may load and dump precompiled chunks.
 fn granted() -> Lua {
-    Lua::new(Options::default().binary_chunks()).expect("a state")
+    Lua::new(Options::default().libraries(Libraries::SAFE | Libraries::BINARY_CHUNKS))
+        .expect("a state")
 }
 
 /// Returns the chunk that `string.dump` writes of the function `function`, in a state of its own.

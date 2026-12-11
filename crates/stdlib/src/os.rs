@@ -34,7 +34,8 @@ use crate::io::open_files;
 use crate::string::{push_bytes, text};
 
 /// Which part of the `os` library a state gets, as the sandbox spec's table of libraries splits
-/// it: the time functions, on by default, and the rest, which a host grants (ADR-0068).
+/// it: the time functions, on by default, the rest, which a host grants (ADR-0068), or both
+/// (ADR-0074: a host grants each part with a flag of its own).
 ///
 /// # Example
 ///
@@ -49,8 +50,10 @@ pub enum Os {
     /// `os.clock`, `os.date`, `os.difftime`, and `os.time`, which only read the state's clock.
     #[default]
     Time,
-    /// Every function of §6.9: the time functions, and `os.execute`, `exit`, `getenv`, `remove`,
-    /// `rename`, `setlocale`, and `tmpname`.
+    /// The functions that reach outside the state: `os.execute`, `exit`, `getenv`, `remove`,
+    /// `rename`, `setlocale`, and `tmpname`, without the time functions.
+    System,
+    /// Every function of §6.9: the time functions and the rest.
     All,
 }
 
@@ -141,6 +144,7 @@ pub fn open_os(vm: &mut Vm, os: Os, files: FileAccess) -> Result<(), Error> {
     let clocked: &[(&[u8], NativeFunction)] = if vm.clock().is_some() { &CLOCKED } else { &[] };
     let functions: Vec<(&[u8], NativeFunction)> = match os {
         Os::Time => [clocked, &UNCLOCKED].concat(),
+        Os::System => REST.to_vec(),
         Os::All => [clocked, &UNCLOCKED, &REST].concat(),
     };
     let files = Rc::new(files);

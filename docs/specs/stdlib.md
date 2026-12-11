@@ -200,7 +200,8 @@ converts to a number (ADR-0023). The code settled what the design left open:
   upvalues' values, as PUC-Rio's does. It makes room under the memory limit for three times what
   the function's prototypes take, before it copies them and writes the chunk, and counts a work
   unit for each byte of the chunk. A state has `dump` only when its host grants precompiled
-  chunks with `Vm::set_binary_chunks`, which M3.13 moves into the library allowlist (ADR-0073).
+  chunks with `Vm::set_binary_chunks`, which `lunaferra`'s `Libraries::BINARY_CHUNKS` sets since
+  M3.13 (ADR-0073, ADR-0074).
 - `gmatch`'s iteration function is a native function that keeps the subject, the pattern, where
   the next search starts, and where the last match ended in its values (ADR-0060). A `^` at the
   start of its pattern is a byte to match, as in PUC-Rio.
@@ -378,11 +379,13 @@ which it sets in the table of globals and in the registry's `_LOADED`, as PUC-Ri
 does. A file handle is a userdata whose metatable, `FILE*` in the registry, gives the methods
 `read`, `write`, `lines`, `flush`, `seek`, `close`, and `setvbuf`, and `__gc`, `__close`, and
 `__tostring`. `open_io` also sets the base functions `dofile` and `loadfile`, under the same
-policy. `open_os` takes an `Os`, `Os::Time` for `clock`, `date`, `difftime`, and `time` or
-`Os::All` for every function of §6.9, and the policy that `remove`, `rename`, `tmpname`, and
-`execute` follow. Each function is a port of PUC-Rio Lua 5.5.1's `liolib.c`, `loslib.c`, or
-`luaL_loadfilex`, and returns what PUC-Rio's returns, on x86-64 Linux with glibc, apart from the
-differences below. The code settled what the design left open:
+policy. `open_os` takes an `Os`, `Os::Time` for `clock`, `date`, `difftime`, and `time`,
+`Os::System` for `execute`, `exit`, `getenv`, `remove`, `rename`, `setlocale`, and `tmpname`, which
+M3.13 added so that a host grants each part with a flag of its own (ADR-0074), or `Os::All` for
+every function of §6.9, and the policy that `remove`, `rename`, `tmpname`, and `execute` follow.
+Each function is a port of PUC-Rio Lua 5.5.1's `liolib.c`, `loslib.c`, or `luaL_loadfilex`, and
+returns what PUC-Rio's returns, on x86-64 Linux with glibc, apart from the differences below. The
+code settled what the design left open:
 
 - Every path goes through the policy before it reaches the system, as
   [`sandbox.md`](sandbox.md#file-access) says: a refusal raises argument 1's error, or argument

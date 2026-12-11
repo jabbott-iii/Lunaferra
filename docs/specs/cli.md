@@ -174,13 +174,13 @@ every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
 - A script that doesn't compile, or raises an error that nothing catches, writes `lunaferra:` and
   the message to standard error, after its output, and exits with 1. `lua` adds a stack traceback,
   which `run` doesn't print.
-- Built in M3.9 (ADR-0068: `lunaferra run` grants every file and the rest of `os`, and exits
-  with the status of `os.exit`): the state gets `FileAccess::Unrestricted` and `Os::All`, so the
+- Built in M3.9 (ADR-0068: `lunaferra run` grants every file and the rest of `os`, and exits with
+  the status of `os.exit`): the state gets `FileAccess::Unrestricted` and the rest of `os`, so the
   script reaches every file, command, and temporary file the process may, as under `lua`. What it
   writes to `io.stdout` or with `io.write` goes to standard output in order with what it prints,
   what it writes to `io.stderr` goes to standard error, and `io.stdin`, `io.read`, and `dofile` or
-  `loadfile` without a name read standard input. `os.exit(n)` ends the binary with the status n,
-  of which Unix keeps the low 8 bits. With `os.exit(n, true)` the state is dropped first, which runs
+  `loadfile` without a name read standard input. `os.exit(n)` ends the binary with the status n, of
+  which Unix keeps the low 8 bits. With `os.exit(n, true)` the state is dropped first, which runs
   the finalizers still waiting, as `lua_close` runs them; without it, none runs, as C's `exit` ends
   `lua`. Either way, `os.exit` writes what the open files' buffers hold first.
 - Built in M3.10 (ADR-0070: the host's loader, the default path, and two searchers): the state gets
@@ -192,11 +192,14 @@ every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
   prompt and errors to standard error, and a traceback of the script's main thread ends with
   `[C]: in ?`, as under `lua`.
 - Built in M3.12 (ADR-0073: precompiled chunks only when the host grants them): the state gets
-  `Options::binary_chunks`, so the script may load and dump precompiled chunks, and the script
+  precompiled chunks, so the script may load and dump precompiled chunks, and the script
   itself may be one, as `string.dump` writes it, read with `ChunkMode::TextOrBinary`. As
   `luaL_loadfilex` does, `run` drops the line feed of a first line that starts with `#` when a
   precompiled chunk follows it, so `#!` and a chunk make a script that runs. A precompiled script
   holds no source, so its errors show their message and hint without a source line.
+- Built in M3.13 (ADR-0074: libraries granted with a set of flags): the state gets
+  `Libraries::ALL`, every library, with `FileAccess::Unrestricted` as the policy of every
+  function that names a file, which grants what the four items above describe.
 - Built in M2.21, in `failure` in `crates/cli/src/run.rs`: after a runtime error's message come
   where it points in the script and its hint, in the text format of
   [`diagnostics.md`](diagnostics.md#the-text-format) (ADR-0029: runtime errors with their source

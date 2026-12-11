@@ -9,9 +9,9 @@
 //! `<name>.out` beside it, written from the specs. A script without its expected output, a twin
 //! without a script, and an output without a script each fail the runner.
 //!
-//! Each script runs twice, each time in a fresh state with hash seed 0, the libraries every state
-//! gets, the whole `os` library, `io` under `FileAccess::ReadWrite` of an empty folder of its own,
-//! and `package` and `require` with a loader of `FileAccess::ReadOnly` of the script's folder,
+//! Each script runs twice, each time in a fresh state with hash seed 0, `Libraries::ALL`, every
+//! file of an empty folder of its own under `FileAccess::ReadWrite`, and `package`'s loader
+//! `FileAccess::ReadOnly` of the script's folder,
 //! under the chunk name `@` and its file name alone, as `lua` names a script it runs from the
 //! script's folder. A script names the files it makes by names alone, which reach that folder here
 //! and the twin's own folder under `lua`, and removes them before it ends. The modules it requires
@@ -42,7 +42,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use lunaferra::{Collection, FileAccess, Lua, Options, Os};
+use lunaferra::{Collection, FileAccess, Libraries, Lua, Options};
 
 /// A script and the files the runner compares its run with.
 #[derive(Debug, PartialEq, Eq)]
@@ -225,16 +225,14 @@ fn run(script: &Path) -> Result<Run, String> {
     }));
     let options = Options::default()
         .hash_seed(0)
+        .libraries(Libraries::ALL)
         .file_access(FileAccess::ReadWrite(files_folder(script)))
-        .os(Os::All)
-        .package(FileAccess::ReadOnly(
+        .loader(FileAccess::ReadOnly(
             script
                 .parent()
                 .expect("a script has a folder")
                 .to_path_buf(),
-        ))
-        .debug()
-        .binary_chunks();
+        ));
     let mut lua = Lua::new(options).map_err(|error| error.to_string())?;
     lua.record_collections();
     let sink = Rc::clone(&printed);

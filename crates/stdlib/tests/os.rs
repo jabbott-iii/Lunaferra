@@ -1,9 +1,10 @@
 //! Tests of the os library that its conformance script can't make: the clock a host gives, with a
 //! time zone of its own, takes away, or that gives the time -1 (ADR-0067, ADR-0068); the work
 //! units and the memory `os.date` counts under the limits a host sets (ADR-0059, ADR-0060); and
-//! `os.remove` on folders, which the conformance runner's scripts can't make. Each runs Lunaferra
-//! source through `Vm::load_text` in a state with the base, string, and os libraries, under
-//! `FileAccess::ReadWrite` of a folder of the test's own.
+//! `os.remove` on folders, which the conformance runner's scripts can't make; and the functions
+//! each part of the library holds (ADR-0074). Each runs Lunaferra source through `Vm::load_text` in
+//! a state with the base, string, and os libraries, under `FileAccess::ReadWrite` of a folder of
+//! the test's own.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -11,8 +12,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use lunaferra_stdlib::{FileAccess, Os, open_base, open_os, open_string};
-use lunaferra_vm::{Arenas, Clock, Error, Limits, Vm, Zone};
+use lunaferra_stdlib::{FileAccess, Os, open_base, open_os, open_string, open_table};
+use lunaferra_vm::{Arenas, Clock, Error, Limits, Value, Vm, Zone};
 
 /// 2026-03-08 09:00:00 UTC, when daylight saving time starts in [`Mountain`].
 const SUMMER_STARTS: i64 = 1_772_960_400;
@@ -116,6 +117,42 @@ impl State {
                 String::from_utf8_lossy(&self.vm.heap().error_text(&error)).into_owned()
             })
     }
+}
+
+/// Returns the names in the table `os` of a state with a clock, the base and table libraries, and
+/// the part `os` of the os library, sorted and joined with spaces.
+fn names_of(os: Os) -> String {
+    let mut vm = Vm::with_seed(0).expect("a state");
+    vm.set_clock(Some(Rc::new(Mountain { time: Cell::new(0) })));
+    open_base(&mut vm).expect("the base library opens");
+    open_table(&mut vm).expect("the table library opens");
+    open_os(&mut vm, os, FileAccess::NoFiles).expect("the os library opens");
+    let chunk = vm
+        .load_text(
+            b"local names = {} for name in pairs(os) do names[#names] = name end \
+              table.sort(names) return table.concat(names, ' ')",
+            b"=names",
+            None,
+        )
+        .expect("the source compiles");
+    let results = vm.call(chunk, &[]).expect("the chunk runs");
+    let Value::String(names) = results[0] else {
+        panic!("the chunk returns a string, not {:?}", results[0]);
+    };
+    String::from_utf8_lossy(vm.heap().string_bytes(names).expect("a string")).into_owned()
+}
+
+#[test]
+fn each_part_of_the_library_holds_exactly_its_own_functions() {
+    assert_eq!(names_of(Os::Time), "clock date difftime time");
+    assert_eq!(
+        names_of(Os::System),
+        "execute exit getenv remove rename setlocale tmpname"
+    );
+    assert_eq!(
+        names_of(Os::All),
+        "clock date difftime execute exit getenv remove rename setlocale time tmpname"
+    );
 }
 
 #[test]

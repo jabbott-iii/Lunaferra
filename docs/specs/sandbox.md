@@ -4,7 +4,7 @@ This spec is the contract between a host and the scripts it runs: which librarie
 reach, which limits stop it, and what a hostile script can and can't do. The VM is the sandbox
 (ADR-0014: hosts allowlist libraries, and the VM enforces limits that `pcall` can't catch).
 `lunaferra-vm` enforces the limits, `lunaferra-stdlib` honors the library choices, and `lunaferra`
-exposes both to hosts. M3.2 built the limits, and M3.13 builds the library allowlist.
+exposes both to hosts. M3.2 built the limits, and M3.13 the library allowlist.
 
 ## Why the VM is the sandbox
 
@@ -23,7 +23,7 @@ a state unless the host registers it.
 
 | Library | Default | Notes |
 | :- | :- | :- |
-| Base | On | `load` reads text only; `dofile` and `loadfile` exist only when file access is granted; `print` writes to the host's output, which defaults to discarding it |
+| Base | On | `load` reads text only; `dofile` and `loadfile` exist only when `io` is granted; `print` writes to the host's output, which defaults to discarding it |
 | `string` | On | `string.dump` exists only when precompiled chunks are allowed |
 | `table`, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine` | On | Pure computation |
 | `os` time functions | On | `os.time`, `os.clock`, `os.date`, and `os.difftime` |
@@ -34,10 +34,10 @@ a state unless the host registers it.
 | `debug` | Off | Can read and change any local and upvalue, so it breaks every other boundary |
 | Precompiled chunks | Off | `load` with mode `"b"` and `string.dump` (ADR-0010) |
 
-Built in M3.12 as `Options::binary_chunks`, which M3.13 moves into `Libraries` (ADR-0073:
-precompiled chunks only when the host grants them). With it, `load`, `loadfile`, `dofile`, and
-`require` read a precompiled chunk when their mode allows `b`, and the string library has `dump`.
-Without it, each reads text only, whatever its mode, and a precompiled chunk gives
+Built in M3.12, as `Libraries::BINARY_CHUNKS` since M3.13 (ADR-0073: precompiled chunks only when
+the host grants them). With it, `load`, `loadfile`, `dofile`, and `require` read a precompiled
+chunk when their mode allows `b`, and the string library has `dump`. Without it, each reads text
+only, whatever its mode, and a precompiled chunk gives
 `attempt to load a binary chunk (mode is 't')`. A host's own `Lua::load` reads text unless the host
 asks for another mode with `Chunk::mode`, whatever the grant, so a host that passes a script's
 bytes on never runs a binary chunk it didn't ask for. Every chunk is verified before any of it
@@ -49,6 +49,27 @@ no protected call catches, `InvalidCode` (ADR-0051).
 Two presets cover common cases: `Libraries::SAFE`, the defaults above, and `Libraries::ALL`,
 everything, which the `lunaferra run` command uses because its user runs their own script.
 
+Built in M3.13 as `lunaferra::Libraries`, a set of flags that `|` combines and `-` takes apart,
+which `Options::libraries` sets, `SAFE` by default (ADR-0074: libraries granted with a set of
+flags, beside one file access policy and a loader). Each row of the table above has a flag, so a
+host can turn off a library that is on by default too, and no two flags grant the same function:
+
+| Flag | Grants |
+| :- | :- |
+| `BASE` | The base library, without `dofile` and `loadfile` |
+| `STRING`, `TABLE`, `LIST`, `TUPLE`, `SET`, `MATH`, `UTF8`, `COROUTINE` | Each library, with the metatable that gives its type methods, for `string`, `list`, `tuple`, and `set` |
+| `OS_TIME` | `os.clock`, `os.date`, `os.difftime`, and `os.time` |
+| `OS_SYSTEM` | The rest of `os` |
+| `IO` | `io`, `dofile`, and `loadfile` |
+| `PACKAGE` | `package`, and the searchers `require` tries after the host's modules |
+| `DEBUG` | `debug` |
+| `BINARY_CHUNKS` | Precompiled chunks: `string.dump` with `STRING`, and binary chunks for `load` with `BASE`, for `dofile` and `loadfile` with `IO`, and for `require` with `PACKAGE` |
+
+`SAFE` holds the flags from `BASE` to `OS_TIME`, `ALL` all 15, and `NONE` none, which leaves a
+state `require` alone. A state has the `os` table when it has either `os` flag. What `IO`,
+`OS_SYSTEM`, and `PACKAGE` reach is set apart from the flags, below, so `ALL` alone reaches no
+file.
+
 ### File access
 
 A host that grants `io` also picks a policy: no files, read-only under one directory, read-write
@@ -59,8 +80,10 @@ process could replace a directory with a symbolic link; Lunaferra documents this
 claim to close it. On the web the standard library has no file system, so a host that grants `io`
 there supplies its own loader.
 
-Built in M3.9 as `lunaferra_stdlib::FileAccess`, which `Options::file_access` takes until M3.13
-moves it into `Libraries` (ADR-0068: the paths a directory policy allows):
+Built in M3.9 as `lunaferra_stdlib::FileAccess` (ADR-0068: the paths a directory policy allows),
+which `Options::file_access` takes, `NoFiles` by default. Since M3.13 it grants no library: it
+sets the files that every function that names one reaches, those of `io`, `dofile`, `loadfile`,
+and `os`, and the modules of `package` unless the host gives a loader of its own (ADR-0074):
 
 - `NoFiles` raises `no file access` for every path, though `io.stdin`, `io.stdout`, and
   `io.stderr`, which go through the host, still work. `ReadOnly(dir)` raises `path is read-only`
@@ -79,9 +102,10 @@ moves it into `Libraries` (ADR-0068: the paths a directory policy allows):
 ### Modules
 
 A host that grants `package` gives it a loader, which opens the files that `require` and
-`package.searchpath` look for. Built in M3.10 as `lunaferra_stdlib::Loader`, which
-`Options::package` takes until M3.13 moves it into `Libraries`, and which `FileAccess` implements
-(ADR-0070: the host's loader, the default path, and two searchers):
+`package.searchpath` look for. Built in M3.10 as `lunaferra_stdlib::Loader`, which `FileAccess`
+implements (ADR-0070: the host's loader, the default path, and two searchers). Since M3.13,
+`Libraries::PACKAGE` grants `package`, and its loader is the one `Options::loader` gives, or else
+the `Options::file_access` policy (ADR-0074):
 
 - A file the loader can't open is a file that isn't there, so a module outside a directory policy's
   directory, whatever form its path takes, is not found, and under `NoFiles` no file is, though the
@@ -260,7 +284,14 @@ memory is.
 - Invariant 1: for every function in the full standard library, a script in a `SAFE` state checks
   that it is absent unless the table above lists it. Built in M3.12 for precompiled chunks: a
   state without the grant has no `string.dump` and reads no binary chunk with `load` in any mode,
-  and a chunk whose code breaks a rule of the verifier never runs.
+  and a chunk whose code breaks a rule of the verifier never runs. Built in M3.13 for every
+  library: the host lists every global of a `SAFE` state and every field of its libraries'
+  tables, and they are exactly the names written in the test from this spec and
+  [`stdlib.md`](stdlib.md#libraries); a script finds each of the 48 other names of the full
+  library absent; each flag alone, `NONE`, and `ALL` give exactly their names; a string, a list, a
+  tuple, or a set has methods only with its library; and a script reaches no withheld library
+  through `require`, `_ENV`, `rawget`, the string metatable, `load`, or a coroutine.
+  `crates/lunaferra/tests/libraries.rs` checks how the sets combine and print.
 - Invariant 2: for each limit, scripts at the limit and one past it; for instructions, an infinite
   loop, deep recursion, and a backtracking pattern in each pattern function.
 - Invariant 3: limits reached inside `pcall`, inside `xpcall` with a handler that loops, inside a
@@ -281,10 +312,15 @@ memory is.
   returns the error of the Lua function it called.
 - Invariant 6: two states in one test, one changing shared names, the other checking them. Built
   in M3.23 for the host's modules: in `crates/lunaferra/tests/modules.rs`, a module one state adds
-  and loads is not found in another.
+  and loads is not found in another. Built in M3.13 for the rest: one state changes globals, the
+  string library, the metatables of strings, lists, and the globals, `package.loaded`, and
+  `package.preload`, and another sees none of it.
 - Invariant 7: scripts pass every kind of object to `tostring`, `print`, `string.format` with
   `%p` and `%s`, `debug.upvalueid`, and error messages, and check that no result contains an
-  address of the test process, read from `/proc/self/maps`.
+  address of the test process, read from `/proc/self/maps`. Built in M3.13 as described, with
+  f-string fields, `error`'s value, `debug.traceback`, and the host's error messages too, on
+  Linux and Android, which have `/proc/self/maps`: each run of decimal or hexadecimal digits in a
+  result is read as a number, and none lies in a mapped range.
 - Invariant 8: a script that runs just under the limit in each of several calls; and a
   `Lua::collect` whose finalizers pass its limit, one of them looping forever, which stops at the
   limit, after which the host's next call runs none of the rest and the next `Lua::collect` runs

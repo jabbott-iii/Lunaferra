@@ -136,6 +136,7 @@ policies of `FileAccess`, with the standard files through the host's sinks and i
 handles shown by their IDs, and `dofile` and `loadfile`, and the `os` library, with its time
 functions for `Os::Time`, local time from the clock's zone, and the rest of §6.9 for `Os::All`,
 whose files follow the same policy and whose `os.exit` raises the VM's exit error (M3.9), and
+`Os::System`, the rest of §6.9 without the time functions (M3.13), and
 the `package` library and `require`, with the preload searcher and a Lua searcher that opens files
 through the host's `Loader`, which `FileAccess` implements under its policy, the path
 `./?.lua;./?/init.lua`, `package.searchpath`, and `package.loadlib`, which loads no library
@@ -170,15 +171,18 @@ or fails, each resume ending with a `Poll`, and that `Task::pause_on_limit` make
 instruction budget and go on in the next resume, and closes when it is dropped (M3.22), and
 `Options::clock` and `Lua::clock`, with a `SystemClock`, made as the state is, for a state whose
 host gives no clock, except on `wasm32-unknown-unknown`, where it has none (M3.16), and
-`Options::file_access` and `Options::os`, which grant `io`, `dofile`, `loadfile`, and the rest of
-`os`, `Lua::set_error_sink` and `Lua::set_input_source`, `Error::Exit`, and the hostile tests of
-paths that leave a directory and of `os.exit` (M3.9), and `Options::package` and `Loader`, which
-grant `package` and `require`, with the hostile tests of modules outside a directory (M3.10),
+`Options::file_access`, the policy of every function that names a file,
+`Lua::set_error_sink` and `Lua::set_input_source`, `Error::Exit`, and the hostile tests of
+paths that leave a directory and of `os.exit` (M3.9), and `Loader`, which opens the files of
+`package` and `require`, with the hostile tests of modules outside a directory (M3.10),
 and `Lua::add_module` and `Lua::add_source_module`, which add modules that the `require` of every
 state finds, and whose `module 'x' not found` reaches the host with the kind `ModuleNotFound` and
-a hint (M3.23), and `Options::debug`, which grants the `debug` library (M3.11), and
-`Options::binary_chunks`, which grants scripts precompiled chunks, and `ChunkMode`, which lets
-`Chunk::mode` read a host's chunk as binary (M3.12);
+a hint (M3.23), and the `debug` library a host grants (M3.11), and `ChunkMode`, which lets
+`Chunk::mode` read a host's chunk as binary (M3.12), and `Libraries`, the set of flags with which a
+host grants each library, `SAFE` by default and `ALL` for every library, `Options::libraries`, and
+`Options::loader`, which gives `package` a loader of its own, with the hostile tests of the names a
+`SAFE` state and each flag give, of two states that share nothing, and of output that holds no
+address (M3.13);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -227,8 +231,8 @@ and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.13, the
-library allowlist.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.20, finite
+limits by default.
 
 ## Read before working
 

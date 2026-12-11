@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Cursor, ErrorKind as IoErrorKind, Read};
 
 use lunaferra::{
-    Error, ErrorKind, Gc, Limit, Limits, Loader, Lua, Options, Poll, RuntimeError, Table, Value,
+    Error, ErrorKind, Gc, Libraries, Limit, Limits, Loader, Lua, Options, Poll, RuntimeError,
+    Table, Value,
 };
 
 /// The hash seed of every state here, so that runs repeat.
@@ -45,7 +46,11 @@ fn state() -> Lua {
 /// Returns a new state with `package`, whose loader opens `files`, each a path and its source.
 fn with_package(files: &[(&'static str, &'static str)]) -> Lua {
     let loader = Bundled(files.iter().copied().collect());
-    Lua::new(Options::default().hash_seed(SEED).package(loader)).expect("a state")
+    let options = Options::default()
+        .hash_seed(SEED)
+        .libraries(Libraries::SAFE | Libraries::PACKAGE)
+        .loader(loader);
+    Lua::new(options).expect("a state")
 }
 
 /// Returns the runtime error that running `source`, as the chunk `=main`, raises in `lua`.

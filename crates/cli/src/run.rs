@@ -18,7 +18,7 @@ use std::mem;
 use std::path::Path;
 use std::process;
 
-use lunaferra::{ChunkMode, Error, FileAccess, Lua, Options, Os, Value};
+use lunaferra::{ChunkMode, Error, FileAccess, Libraries, Lua, Options, Value};
 use lunaferra_syntax::Limits;
 
 use crate::args::Script;
@@ -118,11 +118,8 @@ fn offset(offset: usize) -> u32 {
 /// ends with no finalizer run, as `exit` ends `lua`.
 fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
     let options = Options::default()
-        .file_access(FileAccess::Unrestricted)
-        .os(Os::All)
-        .package(FileAccess::Unrestricted)
-        .debug()
-        .binary_chunks();
+        .libraries(Libraries::ALL)
+        .file_access(FileAccess::Unrestricted);
     Lua::new(options).and_then(|mut lua| {
         lua.set_output_sink(write_output);
         // Standard error is the last place to report anything, so what can't be written there is

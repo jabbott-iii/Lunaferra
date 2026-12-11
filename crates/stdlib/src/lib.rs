@@ -63,9 +63,10 @@
 //!   that leaves the directory raises `path outside the allowed directory`.
 //! - [`open_os`] puts the `os` library in a [`Vm`](lunaferra_vm::Vm): its time functions, `clock`,
 //!   `date`, `difftime`, and `time`, which read the state's clock and its local time zone, for
-//!   [`Os::Time`], and also `execute`, `exit`, `getenv`, `remove`, `rename`, `setlocale`, and
-//!   `tmpname` for [`Os::All`], whose files follow the [`FileAccess`] it gets. `os.exit` raises
-//!   [`Error::Exit`](lunaferra_vm::Error::Exit), which ends no process (ADR-0068).
+//!   [`Os::Time`]; `execute`, `exit`, `getenv`, `remove`, `rename`, `setlocale`, and `tmpname`,
+//!   whose files follow the [`FileAccess`] it gets, for [`Os::System`]; and both for [`Os::All`].
+//!   `os.exit` raises [`Error::Exit`](lunaferra_vm::Error::Exit), which ends no process
+//!   (ADR-0068).
 //! - [`open_package`] puts the `package` library and the global `require` in a
 //!   [`Vm`](lunaferra_vm::Vm): the table `package`, with `loaded`, `preload`, `path`, `cpath`,
 //!   `config`, `searchers`, `searchpath`, and `loadlib`. Its Lua searcher and `searchpath` open

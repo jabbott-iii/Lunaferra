@@ -4221,7 +4221,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0068 — Grant `io` and the rest of `os` with interim options, route the standard streams through the host, give local time from the clock, and stop a script with `os.exit`
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0074 replaces `Options::file_access`'s `Option` and `Options::os` with
+  `Libraries`, and keeps `FileAccess` as the policy of every function that names a file
 - **Date:** 2026-12-08
 - **Context:**
   - M3.9 (stdlib: `io` and `os`, under the file access policy) builds §6.8 and §6.9 of the Lua 5.5
@@ -4379,7 +4380,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0070 — Grant `package` with a `Loader` the host gives, search `./?.lua;./?/init.lua` by default, and keep two searchers
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0074 replaces `Options::package` with `Libraries::PACKAGE` and
+  `Options::loader`
 - **Date:** 2026-12-09
 - **Context:**
   - M3.10 (stdlib: `package` and `require`) builds `require` with the preload and Lua searchers
@@ -4538,7 +4540,7 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0072 — Build `debug` on a list of native calls in progress, run hooks as plain calls, grant `debug` with `Options::debug`, and show the host as the main thread's last level
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0074 replaces `Options::debug` with `Libraries::DEBUG`
 - **Date:** 2026-12-10
 - **Context:**
   - M3.11 (stdlib: the `debug` library) builds §6.10 of the Lua 5.5 manual on Lunaferra's frames,
@@ -4650,7 +4652,7 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0073 — Grant precompiled chunks with `Options::binary_chunks`, read a host's chunk as text unless it asks, strip what PUC-Rio strips, share a chunk's name, and verify every chunk as it is read
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0074 replaces `Options::binary_chunks` with `Libraries::BINARY_CHUNKS`
 - **Date:** 2026-12-10
 - **Context:**
   - M3.12 (bytecode: precompiled chunks and the verifier) builds the chunk format of
@@ -4767,3 +4769,87 @@ it is `Proposed`, and no code may depend on it.
     checks, but a chunk's counts could still ask for memory ahead of the bytes that justify it.
 - **Revisit when:** a host needs to load a chunk written by another version of the format, or the
   JIT needs a fact about the code that the verifier doesn't check.
+
+## ADR-0074 — Grant libraries with a set of flags, keep one file access policy and a loader beside it, and let every library be off
+
+- **Status:** Accepted
+- **Date:** 2026-12-11
+- **Context:**
+  - M3.13 (lunaferra: the library allowlist) builds the library selection of
+    [`specs/sandbox.md`](specs/sandbox.md#libraries), with `Libraries::SAFE`, the libraries on by
+    default, and `Libraries::ALL`, every library, which `lunaferra run` uses. ADR-0014 (the VM is
+    the sandbox) has a host pick each state's libraries from an allowlist, and no document said
+    what type `Libraries` is.
+  - Five interim options grant the libraries that are off by default: `Options::file_access` and
+    `Options::os` (ADR-0068), `Options::package` (ADR-0070), `Options::debug` (ADR-0072), and
+    `Options::binary_chunks` (ADR-0073). Each record says M3.13 moves its switch into `Libraries`,
+    and ADR-0068 says it keeps `FileAccess`.
+  - `io` needs a file access policy, and `package` a `Loader`, which a host gives as an
+    `Rc<dyn Loader>`. The conformance runner gives them different folders: `io` reads and writes
+    an empty folder of its own, and `package` reads the script's folder.
+  - PUC-Rio Lua 5.5.1's `luaL_openselectedlibs(L, load, preload)` picks libraries with a bit mask,
+    one bit for each library, base included, so a C host can open any set of them.
+  - On 2026-12-11 the agent asked the owner two questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for both questions on 2026-12-11):
+  - **A set of flags.** `lunaferra::Libraries` is a set of flags that `|` combines and `-` takes
+    apart, with a constant for each library and three sets: `Libraries::NONE`, `SAFE`, and `ALL`.
+    Each is a constant, so a host can name its own set in a `const`. `Options::libraries` sets a
+    state's, `SAFE` by default.
+  - **The policy and the loader stay apart.** `Options::file_access(FileAccess)` sets the files
+    that every function that names one reaches, `NoFiles` by default: `io`, `dofile`, `loadfile`,
+    `os.remove`, `os.rename`, `os.tmpname`, `os.execute`, and `package`'s loader unless the host
+    gives another. `Options::loader(loader)` gives `package` a loader of its own. Granting `IO` or
+    `PACKAGE` and choosing what it reaches are two settings, so `Libraries::ALL` alone reaches no
+    file.
+  - **Every library can be off.** The libraries on by default each have a flag too, so a host can
+    make a state with `math` alone, as `luaL_openselectedlibs` allows. `require` stays in every
+    state, as ADR-0036 (modules a host adds for `require`) and ADR-0071 (the host's modules in a
+    cache of their own) have it: `PACKAGE` grants `package` and `require`'s searchers, and without
+    it `require` finds the host's modules alone.
+  - The agent chose the rest the same day:
+    - **The flags**, in the sandbox spec's order: `BASE`, the base library without `dofile` and
+      `loadfile`; `STRING`; `TABLE`; `LIST`; `TUPLE`; `SET`; `MATH`; `UTF8`; `COROUTINE`;
+      `OS_TIME`, `os.clock`, `os.date`, `os.difftime`, and `os.time`; `OS_SYSTEM`, the rest of
+      `os`: `os.execute`, `os.exit`, `os.getenv`, `os.remove`, `os.rename`, `os.setlocale`, and
+      `os.tmpname`; `IO`, the `io` library, `dofile`, and `loadfile`; `PACKAGE`; `DEBUG`; and
+      `BINARY_CHUNKS`. `SAFE` holds `BASE` to `OS_TIME`, and `ALL` all 15. No two flags grant the
+      same function, so the set a host names is the set it gets; a state has the `os` table when
+      either `os` flag is granted, and `string.dump` when `STRING` and `BINARY_CHUNKS` are.
+    - **`lunaferra_stdlib::Os` gains `System`**, the rest of `os` without its time functions, so
+      `open_os` opens what each pair of `os` flags grants. `lunaferra` no longer re-exports `Os`,
+      since a host names the flags instead.
+    - **The interim options go.** `Options` loses `os`, `package`, `debug`, and `binary_chunks`,
+      `Options::file_access` takes a `FileAccess` where it took an `Option<FileAccess>`, and
+      `Chunk::mode` stays the host's own (ADR-0073). Version 0.1.x doesn't count these as breaks
+      (ADR-0052).
+    - **The libraries open in the order they did:** base, `string`, `table`, `list`, `tuple`,
+      `set`, `math`, `utf8`, `coroutine`, `os`, `io`, `package` or `require` alone, and `debug`, so
+      a state that `lunaferra run` or the conformance runner makes holds the same objects as
+      before.
+- **Consequences:**
+  - Good: a host names a state's libraries in one value, such as `Libraries::SAFE | Libraries::IO`,
+    and reads the sets in one place.
+  - Good: one policy governs every function that names a file, so no flag reaches a file the
+    policy refuses.
+  - Good: the conformance runner's states open the same objects in the same order, so no stored
+    collection log changes.
+  - Bad: a host that grants `IO` and forgets the policy gets `no file access` for every file.
+  - Bad: a state without `BASE` has no `print` or `pcall`, and one without `STRING` has strings
+    without methods; the host chooses that.
+  - Bad: `Options` changes for every host that used an interim option.
+  - Follow-up: M3.14's `lunaferra run --sandbox` gives `Libraries::SAFE`; M3.20's
+    `Options::trusted()` grants `Libraries::ALL` and decides which files it reaches; M14.5's
+    package tests run in a `SAFE` state.
+- **Alternatives considered:**
+  - A struct with a field for each library, `io` holding an `Option<FileAccess>` and `package` an
+    `Option<Rc<dyn Loader>>`: a library and what it reaches in one value, but the loader's `Rc`
+    keeps `ALL` from being a constant, so the spec's `Libraries::ALL` would become a function. The
+    owner chose the flags.
+  - `SAFE` as the floor, with switches only for the libraries off by default: a smaller type, but
+    no host could drop `coroutine` or the time functions. The owner chose a flag for each.
+  - One `OS` flag for the whole library beside `OS_TIME`: a familiar name, but `ALL - OS_TIME`
+    would keep the time functions.
+  - `Libraries` in `lunaferra-stdlib`, beside `open_os`: the fuzz targets could use it, but they
+    open each library themselves, and hosts reach it through `lunaferra`.
+- **Revisit when:** a host needs two policies for two libraries, such as `io` in one folder and
+  `os.remove` in another, or a library is split into parts a host grants apart.
