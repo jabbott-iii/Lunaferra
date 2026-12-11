@@ -370,9 +370,9 @@ settled what the design left open:
   `luaO_chunkid` writes it, or `C stack overflow` alone for nesting too deep. The VM depends on the
   two crates for this; base `load` and the embedding API's `Lua::load` use it (ADR-0054). Since
   M3.2 it reads a source under the state's limits: no longer than the source length, whose refusal
-  is `Error::Syntax` with the syntax crate's message, such as
-  `source of 17 bytes is longer than the limit of 16 bytes`, and with the bytes the memory limit
-  leaves as the budget for the memory of reading it
+  is `Error::Syntax` with the syntax crate's message and, since M3.20, the setting that raises it,
+  such as `source of 17 bytes is longer than the limit of 16 bytes (Limits::source_len)`, and with
+  the bytes the memory limit leaves as the budget for the memory of reading it
   ([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)). A refusal of that
   budget runs a loop collection, and reads the source once more under the bytes then left; a
   second refusal is `Error::MemoryLimit`.
@@ -593,7 +593,13 @@ each f-string field is written when it is evaluated):
 The interpreter enforces the memory and instruction limits of
 [`sandbox.md`](sandbox.md#limits), which `lunaferra_vm::Limits` holds with the source length, and
 `Heap::set_limits` sets. Built in M3.2 (ADR-0014: the VM is the sandbox; ADR-0021: instructions
-are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
+are limited per call; ADR-0059: no Lua code runs after a limit stops a call), with finite defaults
+since M3.20 (ADR-0030: finite limits by default; ADR-0075: every heap starts at them):
+
+- **The defaults.** A new heap starts with `Limits::default()`: 268,435,456 bytes of memory,
+  1,000,000,000 instructions and work units for each call, and sources of 16,777,216 bytes.
+  `Limits::none()` holds no memory or instruction limit, and sources of up to 4,294,967,294 bytes,
+  `lunaferra_syntax::MAX_SOURCE_LEN`.
 
 - **The instruction budget.** The heap counts every instruction the interpreter runs and every work
   unit. `Vm::call`, `Vm::collect`, `Vm::resume_coroutine`, `Vm::close_coroutine`, and dropping the
@@ -622,7 +628,11 @@ are limited per call; ADR-0059: no Lua code runs after a limit stops a call):
   `resume`, and finalizer to the host, as `StaleHandle` does; `Error::is_limit` names them, and
   `NativeCall::error_value` returns them as errors instead of values. They get no position and no
   hint. On their way out, no message handler and no `__close` runs. The frames they leave are
-  unwound and release what they held, and a coroutine they leave is dead. Since M3.9,
+  unwound and release what they held, and a coroutine they leave is dead. Since M3.20, each
+  message names the method of `Limits` that raises its limit, as
+  `memory limit of 4096 bytes reached (Limits::memory)` and
+  `instruction limit of 1000 reached in one call (Limits::instructions)`, and a source past the
+  source length gives the lexer's message and `(Limits::source_len)`. Since M3.9,
   `Error::Exit`, which `os.exit` raises with its status and whether to close the state, does the
   same, and `Error::is_stop` names it and the limits' errors (ADR-0068).
 - **Finalizers after a limit.** `Vm::call` holds every finalizer still waiting for the next

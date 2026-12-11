@@ -451,7 +451,8 @@ fn reading_a_source_module_counts_against_the_instruction_limit_and_the_source_l
         Ok((
             false,
             "error loading module 'long' from the host:\n\t\
-             source of 10008 bytes is longer than the limit of 10007 bytes"
+             source of 10008 bytes is longer than the limit of 10007 bytes \
+             (Limits::source_len)"
                 .to_owned()
         ))
     );

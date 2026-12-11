@@ -95,7 +95,7 @@ pub(crate) fn interpreter(input: &[u8]) {
 
 /// Returns a new state, made from seed 0, with the base, string, table, list, tuple, set, math,
 /// utf8, coroutine, and `debug` libraries, `os`'s time functions, and `io` and `package` with no
-/// file access, and no limits yet.
+/// file access, under a new heap's default limits until the caller sets the target's own.
 ///
 /// # Errors
 ///

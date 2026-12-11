@@ -47,7 +47,9 @@ register holds, which the verifier can't check, ends the host's call with an int
 no protected call catches, `InvalidCode` (ADR-0051).
 
 Two presets cover common cases: `Libraries::SAFE`, the defaults above, and `Libraries::ALL`,
-everything, which the `lunaferra run` command uses because its user runs their own script.
+everything, which the `lunaferra run` command uses because its user runs their own script. Since
+M3.20, `Options::trusted()` grants `Libraries::ALL` with `FileAccess::Unrestricted` and no limits,
+as [Limits](#limits) describes (ADR-0075: a trusted state reaches every file).
 
 Built in M3.13 as `lunaferra::Libraries`, a set of flags that `|` combines and `-` takes apart,
 which `Options::libraries` sets, `SAFE` by default (ADR-0074: libraries granted with a set of
@@ -154,9 +156,9 @@ it ends.
 | Nesting depth | Nested blocks and expressions in the parser | 197 levels, PUC-Rio Lua 5.5.1's limit for `load` called from a script, which no host can raise |
 
 These defaults come from ADR-0030 (finite limits by default), so a host that sets no limits still
-bounds every script. `Options::trusted()` sets no memory, instruction, or source-size limit and
-grants every library, for a host that runs only its own scripts, and each limit error names the
-setting that raises it (M3.20). With no source-size limit, a chunk may still be at most
+bounds every script. `Options::trusted()` sets no memory, instruction, or source-size limit, grants
+every library, and reaches every file, for a host that runs only its own scripts, and each limit
+error names the setting that raises it. With no source-size limit, a chunk may still be at most
 4,294,967,294 bytes, the most `lunaferra-syntax` reads. The nesting depth has no setting, because
 the parser calls itself for each level, and a call stack that overflows would end the host's
 process (ADR-0041: 197 levels of nesting everywhere, and a host's limit on a source's length;
@@ -205,11 +207,17 @@ are ordinary errors that `pcall` catches, and the memory and instruction limits 
 recursion for a host. A string is limited by the memory limit alone, and the nesting depth by the
 parser.
 
-Built in M3.2 as described here, apart from the defaults in the table: until M3.20 gives every limit
-a finite default (ADR-0030), `Options::default()` sets no memory or instruction limit, and sources
-of up to 16 MB. `lunaferra::Limits`, which re-exports `lunaferra_vm::Limits`, holds the memory limit
-in bytes, the instruction limit, and the source size; `Options::limits` sets them when a state is
-made, and `Lua::set_limits` between calls ([`lunaferra.md`](lunaferra.md)). The memory limit is
+Built in M3.2 as described here, and the defaults in the table in M3.20 (ADR-0075: a trusted state
+reaches every file, every heap starts at the finite defaults, and a limit's error names its
+setting). `lunaferra::Limits`, which re-exports `lunaferra_vm::Limits`, holds the memory limit in
+bytes, the instruction limit, and the source size; `Options::limits` sets them when a state is made,
+and `Lua::set_limits` between calls ([`lunaferra.md`](lunaferra.md)). `Limits::default()` holds the
+defaults, 268,435,456 bytes of memory, 1,000,000,000 instructions, and 16,777,216 bytes of source,
+and a new heap starts with them, so a `lunaferra_vm::Vm` is bounded as a `Lua` is. `Limits::none()`
+holds no memory or instruction limit and a source size of 4,294,967,294 bytes; `Options::trusted()`
+sets it, with `Libraries::ALL` and `FileAccess::Unrestricted`, as PUC-Rio's `lua` gives a script
+every library and file. A host that only wants the limits off sets `Limits::none()` on
+`Options::default()`, which keeps `Libraries::SAFE` and `FileAccess::NoFiles`. The memory limit is
 checked before each allocation, against the charges of [`memory.md`](memory.md#charges-and-growth),
 so the count never passes it. The instruction limit counts each instruction the interpreter runs,
 and each work unit that a table, the intern table, or an operator on lists, tuples, and sets counts.
@@ -229,7 +237,14 @@ touch).
 Before the memory limit stops a script, the VM runs the loop collector once, so garbage loops
 never cause a limit error. The VM then stops the script and returns `Error::Limit` to the host,
 naming the limit. `pcall` and `xpcall` don't catch it, so a script can't catch the error and keep
-going.
+going. Since M3.20, each limit's message names the method of `Limits` that raises it (ADR-0075):
+
+- `memory limit of 268435456 bytes reached (Limits::memory)`;
+- `instruction limit of 1000000000 reached in one call (Limits::instructions)`;
+- `source of 16777217 bytes is longer than the limit of 16777216 bytes (Limits::source_len)`, for a
+  source that `Lua::load` refuses, as a syntax error, or that `load` refuses, as its message.
+
+The nesting depth has no setting, so its `C stack overflow` names none.
 
 No Lua code runs in a call after a limit stops it (ADR-0059):
 
@@ -325,8 +340,14 @@ memory is.
   `Lua::collect` whose finalizers pass its limit, one of them looping forever, which stops at the
   limit, after which the host's next call runs none of the rest and the next `Lua::collect` runs
   them first, in order.
-- Invariant 9: `hostile_sandbox.rs` runs both scripts in a state made with `Options::default()`,
-  and checks each error and the setting it names (M3.20).
+- Invariant 9: `hostile_sandbox.rs` runs both scripts in a state made with `Options::default()`, and
+  checks each error and the setting it names. Built in M3.20 as described: the endless loop is
+  `while true do end`, and the table stores a string of 1 MB in each pass. A test build runs about
+  2.7 million instructions a second on x86-64 Linux, so the loop alone would take about 6 minutes to
+  reach 1,000,000,000; `string.rep` of a 64 KB piece first counts 999,948,288 work units in about
+  0.7 s, a unit for each byte it makes, and the loop runs the rest (ADR-0075). The same file runs a
+  script past each default limit, memory, instructions, and source size, in a state made with
+  `Options::trusted()` to its end, after the same script stops at that limit in a default state.
 - Invariant 10: in a `SAFE` state, a module requires a private module of a dependency, a package
   its manifest doesn't list, and a module after changing `package.loaded`, and each fails or
   changes nothing (M14.5).

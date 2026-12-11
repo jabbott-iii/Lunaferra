@@ -485,7 +485,11 @@ fn load_gives_the_lexer_s_message_for_a_source_past_its_limit() {
     let source = state.vm.heap_mut().create_string(&long).expect("a string");
     assert_eq!(
         state.run_with("print(load(...))", &[source]),
-        Ok("nil\tsource of 16777217 bytes is longer than the limit of 16777216 bytes\n".to_owned())
+        Ok(
+            "nil\tsource of 16777217 bytes is longer than the limit of 16777216 bytes \
+            (Limits::source_len)\n"
+                .to_owned()
+        )
     );
 }
 

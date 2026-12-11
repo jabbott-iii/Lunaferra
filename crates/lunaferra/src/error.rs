@@ -209,7 +209,8 @@ impl std::error::Error for Error {
 
 /// A limit that stopped a script, with the value it was set to.
 ///
-/// Its text is the VM's message, such as `memory limit of 1048576 bytes reached`.
+/// Its text is the VM's message, which names the setting that raises the limit, such as
+/// `memory limit of 1048576 bytes reached (Limits::memory)` (ADR-0075).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Limit {

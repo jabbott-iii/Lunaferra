@@ -81,7 +81,7 @@ fn warned(lua: &mut Lua) -> Rc<RefCell<Vec<Vec<u8>>>> {
 
 /// Returns the global `name` of `lua`, read with no limits.
 fn global<T: lunaferra::FromLua>(lua: &mut Lua, name: &str) -> T {
-    lua.set_limits(Limits::default());
+    lua.set_limits(Limits::none());
     let globals = lua.globals().expect("the globals");
     globals.raw_get(lua, name).expect("the global converts")
 }
@@ -567,7 +567,11 @@ fn a_limit_that_stops_the_finalizers_of_a_dropped_state_becomes_a_warning() {
     assert_eq!(printed.borrow().as_slice(), b"");
     assert_eq!(
         warned.borrow().as_slice(),
-        [b"error in __gc (instruction limit of 1000 reached in one call)".to_vec()]
+        [
+            b"error in __gc (instruction limit of 1000 reached in one call \
+              (Limits::instructions))"
+                .to_vec()
+        ]
     );
 }
 
@@ -588,7 +592,8 @@ fn the_source_length_limits_the_chunks_of_the_host_and_of_load() {
     assert_eq!(
         lua.load("return 1 + 2 + 34").exec(),
         Err(Error::Syntax(
-            b"source of 17 bytes is longer than the limit of 16 bytes".to_vec()
+            b"source of 17 bytes is longer than the limit of 16 bytes (Limits::source_len)"
+                .to_vec()
         ))
     );
     // `load` returns `nil` and the message, and stops reading a reader that never ends.
@@ -597,8 +602,10 @@ fn the_source_length_limits_the_chunks_of_the_host_and_of_load() {
         Ok((
             6,
             true,
-            "source of 17 bytes is longer than the limit of 16 bytes".to_owned(),
-            "source of 18 bytes is longer than the limit of 16 bytes".to_owned(),
+            "source of 17 bytes is longer than the limit of 16 bytes (Limits::source_len)"
+                .to_owned(),
+            "source of 18 bytes is longer than the limit of 16 bytes (Limits::source_len)"
+                .to_owned(),
         ))
     );
 }
@@ -788,11 +795,11 @@ fn a_limits_error_from_a_rust_function_passes_every_protected_call() {
     );
     assert_eq!(
         Error::Limit(Limit::Instructions(5)).to_string(),
-        "instruction limit of 5 reached in one call"
+        "instruction limit of 5 reached in one call (Limits::instructions)"
     );
     assert_eq!(
         Error::Limit(Limit::Memory(100)).to_string(),
-        "memory limit of 100 bytes reached"
+        "memory limit of 100 bytes reached (Limits::memory)"
     );
 }
 
@@ -812,6 +819,132 @@ fn the_limits_a_state_is_made_with_hold_from_its_first_call() {
             .eval(),
         Ok(2000)
     );
+}
+
+/// Returns the memory limit, the instruction limit, and the source length of `limits`.
+fn values(limits: Limits) -> (Option<u64>, Option<u64>, u32) {
+    (limits.memory, limits.instructions, limits.source_len)
+}
+
+/// A chunk that counts 999,948,288 work units, a little under a default state's instruction limit,
+/// before the code after it runs: `string.rep` counts a unit for each byte it makes, and makes
+/// them as copies of a 64 KB piece, which takes about 0.7 s in a test build. A test build runs
+/// about 2.7 million instructions a second on x86-64 Linux, so `while true do end` alone would
+/// take about 6 minutes to reach 1,000,000,000 (ADR-0075).
+const MOST_OF_THE_BUDGET: &str = "local piece = string.rep('x', 1 << 16)\n\
+                                  for _ = 0, 59 do local _ = string.rep(piece, 1 << 8) end\n\
+                                  local _ = string.rep(piece, 153)\n";
+
+#[test]
+fn a_default_state_has_the_finite_limits_of_adr_0030() {
+    let lua = Lua::new(Options::default()).expect("a state");
+    assert_eq!(
+        values(lua.limits()),
+        (Some(268_435_456), Some(1_000_000_000), 16_777_216)
+    );
+    assert_eq!(lua.limits(), Limits::default());
+    assert_eq!(Options::default().limits, Limits::default());
+}
+
+#[test]
+fn a_default_state_stops_an_endless_loop_at_the_instruction_limit_and_names_its_setting() {
+    let mut lua = Lua::new(Options::default()).expect("a state");
+    let printed = printed(&mut lua);
+    let stopped = lua
+        .load(&format!(
+            "{MOST_OF_THE_BUDGET}print('looping')\nwhile true do end"
+        ))
+        .exec();
+    // The loop ran, and the limit stopped it.
+    assert_eq!(printed.borrow().as_slice(), b"looping\n");
+    assert_eq!(
+        stopped,
+        Err(Error::Limit(Limit::Instructions(1_000_000_000)))
+    );
+    assert_eq!(
+        stopped.map_err(|error| error.to_string()),
+        Err(
+            "instruction limit of 1000000000 reached in one call (Limits::instructions)".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_default_state_stops_an_endlessly_growing_table_at_the_memory_limit_and_names_its_setting() {
+    let mut lua = Lua::new(Options::default()).expect("a state");
+    // Each pass stores a string of 1 MB in the table, so it holds a megabyte more each time.
+    let stopped = lua
+        .load(
+            "local piece = string.rep('x', 1 << 16)\n\
+             local t = {}\n\
+             while true do t[#t] = string.rep(piece, 16) end",
+        )
+        .exec();
+    assert_eq!(stopped, Err(Error::Limit(Limit::Memory(268_435_456))));
+    assert_eq!(
+        stopped.map_err(|error| error.to_string()),
+        Err("memory limit of 268435456 bytes reached (Limits::memory)".to_owned())
+    );
+}
+
+#[test]
+fn a_trusted_state_has_every_library_every_file_and_no_limits() {
+    let options = Options::trusted();
+    assert_eq!(options.libraries, Libraries::ALL);
+    assert_eq!(options.file_access, FileAccess::Unrestricted);
+    assert_eq!(options.limits, Limits::none());
+    assert_eq!(values(Limits::none()), (None, None, 4_294_967_294));
+    let lua = Lua::new(options).expect("a state");
+    assert_eq!(lua.limits(), Limits::none());
+}
+
+#[test]
+fn a_trusted_state_runs_scripts_past_each_default_limit_to_their_end() {
+    // Each script needs more than one of the default limits, which stops it in a default state.
+    let scripts = [
+        // 270 strings of 1 MB at once: more than 256 MB.
+        (
+            "local piece = string.rep('x', 1 << 16)\n\
+             local t = {}\n\
+             for i = 0, 270 do t[i] = string.rep(piece, 16) end\n\
+             return #t, collectgarbage('count') > 256 * 1024",
+            (270, true),
+            Limit::Memory(268_435_456),
+        ),
+        // 61 strings of 16 MB, one at a time: 1,023,475,712 work units in one call.
+        (
+            "local piece = string.rep('x', 1 << 16)\n\
+             local n = 0\n\
+             for _ = 0, 61 do n = n + #string.rep(piece, 1 << 8) end\n\
+             return n, n > 1000000000",
+            (1_023_410_176, true),
+            Limit::Instructions(1_000_000_000),
+        ),
+    ];
+    for (script, results, limit) in scripts {
+        let mut default = Lua::new(Options::default()).expect("a state");
+        assert_eq!(
+            default.load(script).eval::<(i64, bool)>(),
+            Err(Error::Limit(limit))
+        );
+        drop(default);
+        let mut trusted = Lua::new(Options::trusted()).expect("a state");
+        assert_eq!(trusted.load(script).eval::<(i64, bool)>(), Ok(results));
+    }
+    // A chunk of 16 MB and one byte: one byte past the default source length.
+    let long = format!("return 7 --{}", "x".repeat((16 << 20) - 10));
+    assert_eq!(long.len(), 16_777_217);
+    let mut default = Lua::new(Options::default()).expect("a state");
+    assert_eq!(
+        default.load(&long).exec(),
+        Err(Error::Syntax(
+            b"source of 16777217 bytes is longer than the limit of 16777216 bytes \
+              (Limits::source_len)"
+                .to_vec()
+        ))
+    );
+    let mut trusted = Lua::new(Options::trusted()).expect("a state");
+    assert_eq!(trusted.load(&long).eval::<i64>(), Ok(7));
 }
 
 /// Returns a new state with [`SEED`], the file access policy `files`, `io`, and every function of

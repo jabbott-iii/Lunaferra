@@ -229,14 +229,18 @@ pub enum Error {
     /// The state's memory limit stopped the script: an allocation would have made the heap count
     /// more than `limit` bytes, even after a loop collection, or reading a source would have taken
     /// more than the bytes left. No protected call catches it, and no Lua code runs after it in
-    /// the call it stopped (ADR-0014: the VM is the sandbox; ADR-0059).
+    /// the call it stopped (ADR-0014: the VM is the sandbox; ADR-0059). Its message names the
+    /// setting that raises the limit, as `memory limit of 1024 bytes reached (Limits::memory)`
+    /// (ADR-0075).
     MemoryLimit {
         /// The limit, in bytes.
         limit: u64,
     },
     /// The state's instruction limit stopped the script: one call from the host would have run
     /// more than `limit` instructions and work units. No protected call catches it, and no Lua
-    /// code runs after it in the call it stopped (ADR-0014, ADR-0021, ADR-0059).
+    /// code runs after it in the call it stopped (ADR-0014, ADR-0021, ADR-0059). Its message names
+    /// the setting that raises the limit, as
+    /// `instruction limit of 1000 reached in one call (Limits::instructions)` (ADR-0075).
     InstructionLimit {
         /// The limit, in instructions and work units.
         limit: u64,
@@ -703,10 +707,13 @@ impl fmt::Display for Error {
                 String::from_utf8_lossy(tried.as_deref().unwrap_or_default())
             ),
             Self::Syntax(message) => f.write_str(&String::from_utf8_lossy(message)),
-            Self::MemoryLimit { limit } => write!(f, "memory limit of {limit} bytes reached"),
-            Self::InstructionLimit { limit } => {
-                write!(f, "instruction limit of {limit} reached in one call")
+            Self::MemoryLimit { limit } => {
+                write!(f, "memory limit of {limit} bytes reached (Limits::memory)")
             }
+            Self::InstructionLimit { limit } => write!(
+                f,
+                "instruction limit of {limit} reached in one call (Limits::instructions)"
+            ),
             Self::Exit { status, .. } => write!(f, "the script exited with status {status}"),
         }
     }
@@ -1138,10 +1145,13 @@ mod tests {
     fn a_limit_s_error_names_the_limit_and_passes_every_protected_call() {
         let memory = Error::MemoryLimit { limit: 4096 };
         let instructions = Error::InstructionLimit { limit: 1000 };
-        assert_eq!(memory.to_string(), "memory limit of 4096 bytes reached");
+        assert_eq!(
+            memory.to_string(),
+            "memory limit of 4096 bytes reached (Limits::memory)"
+        );
         assert_eq!(
             instructions.to_string(),
-            "instruction limit of 1000 reached in one call"
+            "instruction limit of 1000 reached in one call (Limits::instructions)"
         );
         for limit in [&memory, &instructions] {
             assert!(limit.is_limit() && limit.is_uncatchable() && !limit.is_internal());

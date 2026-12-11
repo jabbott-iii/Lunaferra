@@ -64,6 +64,8 @@ impl State {
         }
         fs::create_dir_all(&folder).expect("the folder is made");
         let mut vm = Vm::with_seed(0).expect("a state");
+        // The tests set the limits they check, and run everything else with none (ADR-0075).
+        vm.heap_mut().set_limits(Limits::none());
         let clock = Rc::new(Mountain {
             time: Cell::new(time),
         });
@@ -100,7 +102,7 @@ impl State {
         heap.set_limits(limits(heap.bytes()));
         let results = self.vm.call(chunk, &[]);
         let heap = self.vm.heap_mut();
-        heap.set_limits(Limits::default());
+        heap.set_limits(Limits::none());
         heap.release(chunk).expect("a release");
         results.map(|values| {
             for value in values {
@@ -112,10 +114,9 @@ impl State {
 
     /// Runs `source` with no limits, and returns what it printed, or the text of its error.
     fn run(&mut self, source: &str) -> Result<String, String> {
-        self.run_under(source, |_| Limits::default())
-            .map_err(|error| {
-                String::from_utf8_lossy(&self.vm.heap().error_text(&error)).into_owned()
-            })
+        self.run_under(source, |_| Limits::none()).map_err(|error| {
+            String::from_utf8_lossy(&self.vm.heap().error_text(&error)).into_owned()
+        })
     }
 }
 

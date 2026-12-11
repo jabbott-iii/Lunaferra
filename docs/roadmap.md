@@ -3386,7 +3386,7 @@ scripts within limits, and gets every standard library it grants.
     - A `SAFE` state has exactly the functions the sandbox spec lists.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
 
-- [ ] **M3.20 — lunaferra: finite limits by default**
+- [x] **M3.20 — lunaferra: finite limits by default**
   - Note (from M3.2): `Limits::DEFAULT` in `crates/vm/src/limits.rs` is what a new heap and
     `Limits::default()` start from: no memory or instruction limit, and sources of 16 MB.
     `lunaferra::Limit`'s text, from the VM's `Error::MemoryLimit` and `Error::InstructionLimit`,
@@ -3402,6 +3402,24 @@ scripts within limits, and gets every standard library it grants.
   - Note (from M3.13): libraries and the files they reach are two settings (ADR-0074), so
     `Options::trusted()` grants `Libraries::ALL`, and this task decides whether it also sets
     `FileAccess::Unrestricted`, as `execute` in `crates/cli/src/run.rs` does now.
+  - Note: 2026-12-11, the owner's choice (ADR-0075: a trusted state reaches every file):
+    `Options::trusted()` is `Options::default()` with `Libraries::ALL`, `Limits::none()`, and
+    `FileAccess::Unrestricted`. The agent chose the rest the same day: `Limits::default()` holds the
+    defaults of ADR-0030, 268,435,456 bytes, 1,000,000,000 instructions, and 16,777,216 bytes of
+    source, and a new heap starts with them; `Limits::none()` reads sources of up to
+    `lunaferra_syntax::MAX_SOURCE_LEN`; and each limit's message ends with the method of `Limits`
+    that raises it, `(Limits::memory)`, `(Limits::instructions)`, or `(Limits::source_len)`.
+  - Note: On the development machine, with other builds running, a test build ran about 2.7 million
+    instructions a second and a release build about 35 million, so `while true do end` alone would
+    take about 6 minutes to reach the default instruction limit under `cargo test`.
+    `hostile_sandbox.rs` first counts 999,948,288 work units with `string.rep` of a 64 KB piece, in
+    about 0.7 s, and the loop runs the rest.
+  - Note: The tests that need no limit set `Limits::none()`: the conformance runner, as PUC-Rio's
+    `lua` has none; the `State` of `crates/stdlib/tests/` `string.rs`, `table.rs`, `collections.rs`,
+    `chunks.rs`, `io.rs`, `os.rs`, and `package.rs`, whose helpers say they run with no limits;
+    `format_refuses_a_text_longer_than_memory_can_hold` in `crates/vm/tests/library.rs`; and
+    `work_left_counts_down_from_the_instruction_limit_and_spend_stops_at_it` in
+    `crates/vm/tests/natives.rs`, which now checks a new heap's budget of 1,000,000,000 first.
   - Depends: M3.2, M3.13
   - Do:
     - Set the default limits of ADR-0030, add `Options::trusted()` and `Limits::none()`, and name
@@ -3429,6 +3447,11 @@ scripts within limits, and gets every standard library it grants.
     `os.exit(n, true)` (ADR-0068). `--sandbox` gives neither option, so `io` is absent.
   - Note (from M3.13): `execute` gives `Libraries::ALL` and `FileAccess::Unrestricted`, and
     `--sandbox` gives the default `Libraries::SAFE`, whose state has no `io` (ADR-0074).
+  - Note (from M3.20): `execute` makes the state with `Options::trusted()`, which holds
+    `Libraries::ALL`, `FileAccess::Unrestricted`, and `Limits::none()` (ADR-0075), so `--sandbox`
+    gives `Options::default()`, whose limits are finite, and keeps the process's streams. `run`
+    still reads the script's own file under `lunaferra_syntax::Limits::default()`, at most 16 MB,
+    as `parse` reads one.
   - Depends: M3.13
   - Do:
     - Add `-e`, `-l`, and `--sandbox`, as PUC-Rio's `lua` handles them, and `LUNAFERRA_INIT` where
@@ -3856,6 +3879,11 @@ output with the JIT on or forced, and the agreed budgets are checked.
     recorded at each decrement that leaves a count above 0 on an object not yet in the list, and the
     interpreter counts each instruction and checks the schedule after it.
   - ⏳ needs PUC-Rio Lua 5.5.1: running the comparison
+  - Note (from M3.20): a release build of `lunaferra run` took 2.3 s for the 80 million instructions
+    of `local n = 0 while n < 20000000 do n = n + 1 end`, 4 a pass by a count hook, on the
+    development machine with other builds running: about 35 million instructions a second, so the
+    default instruction limit of 1,000,000,000 is about 30 s of one call there. ADR-0030 asks this
+    task to check that no benchmark script reaches a default limit.
   - Note (from M2.19): `lunaferra-math`'s functions take about 2–6 times as long as glibc's on the
     development machine. Its trigonometric functions reduce even small arguments with 192-bit
     integer products; a cheaper reduction for arguments below about 2^20, such as Cody and Waite's

@@ -65,6 +65,8 @@ impl State {
     /// Returns a state whose `require` loads modules through `loader`.
     fn new(loader: impl Loader + 'static) -> Self {
         let mut vm = Vm::with_seed(0).expect("a state");
+        // The tests set the limits they check, and run everything else with none (ADR-0075).
+        vm.heap_mut().set_limits(Limits::none());
         open_base(&mut vm).expect("the base library opens");
         open_string(&mut vm).expect("the string library opens");
         open_table(&mut vm).expect("the table library opens");
@@ -92,7 +94,7 @@ impl State {
         heap.set_limits(limits(heap.bytes()));
         let results = self.vm.call(chunk, &[]);
         let heap = self.vm.heap_mut();
-        heap.set_limits(Limits::default());
+        heap.set_limits(Limits::none());
         heap.release(chunk).expect("a release");
         results.map(|values| {
             for value in values {
@@ -104,7 +106,7 @@ impl State {
 
     /// Runs `source` with no limits, and returns what it printed.
     fn run(&mut self, source: &str) -> String {
-        self.run_under(source, |_| Limits::default())
+        self.run_under(source, |_| Limits::none())
             .expect("the source runs")
     }
 }
@@ -320,7 +322,7 @@ fn compiling_a_module_raises_the_memory_limit_and_reads_the_source_length() {
             .source_len(1000)),
         Ok(
             "false\terror loading module 'sum' from file './sum.lua':\n\t\
-            source of 1001 bytes is longer than the limit of 1000 bytes\n"
+            source of 1001 bytes is longer than the limit of 1000 bytes (Limits::source_len)\n"
                 .to_owned()
         )
     );

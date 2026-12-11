@@ -1412,7 +1412,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0030 — Give every state finite limits by default
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0075 adds the files `Options::trusted()` reaches, a new heap's limits,
+  and the form of a limit's error
 - **Date:** 2026-11-24
 - **Context:**
   - Without a host limit, a state has no memory, instruction, or source-size limit
@@ -4772,7 +4773,7 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0074 — Grant libraries with a set of flags, keep one file access policy and a loader beside it, and let every library be off
 
-- **Status:** Accepted
+- **Status:** Accepted; ADR-0075 lets `Options::trusted()` reach every file
 - **Date:** 2026-12-11
 - **Context:**
   - M3.13 (lunaferra: the library allowlist) builds the library selection of
@@ -4853,3 +4854,84 @@ it is `Proposed`, and no code may depend on it.
     open each library themselves, and hosts reach it through `lunaferra`.
 - **Revisit when:** a host needs two policies for two libraries, such as `io` in one folder and
   `os.remove` in another, or a library is split into parts a host grants apart.
+
+## ADR-0075 — Let `Options::trusted()` reach every file, start every heap at the finite defaults, and name a limit's setting in its error
+
+- **Status:** Accepted
+- **Date:** 2026-12-11
+- **Context:**
+  - ADR-0030 (finite limits by default) gives `Options::default()` 256 MB of memory, 1,000,000,000
+    instructions for each call from the host, and 16 MB of source for one chunk. It adds
+    `Options::trusted()`, which grants every library and sets no limits, and `Limits::none()`, and
+    has each limit error name the setting that raises it. M3.20 (lunaferra: finite limits by
+    default) builds it.
+  - ADR-0074 (libraries granted with a set of flags, beside one file access policy and a loader)
+    made granting `IO`, `OS_SYSTEM`, and `PACKAGE` and choosing the files they reach two settings,
+    so `Libraries::ALL` alone reaches no file, and left M3.20 to decide which files
+    `Options::trusted()` reaches. `lunaferra run` grants `Libraries::ALL` with
+    `FileAccess::Unrestricted`, as PUC-Rio Lua 5.5.1's `lua` reaches every file.
+  - `lunaferra::Limits` is `lunaferra_vm::Limits`, re-exported. Its `Limits::default()` set no
+    memory or instruction limit, and a new heap started with the same limits, so every helper in
+    the VM's and the standard library's tests that resets a state's limits calls
+    `Limits::default()`.
+  - On the development machine, with other builds running, a test build ran about 2.7 million
+    instructions a second and a release build about 35 million, so `while true do end` alone takes
+    about 6 minutes to reach 1,000,000,000 instructions under `cargo test`. `string.rep` of a
+    64 KB piece counts a work unit for each byte it makes, and took 973 million units in 0.7 s in
+    a test build.
+  - On 2026-12-11 the agent asked the owner which file access policy `Options::trusted()` sets,
+    `FileAccess::Unrestricted` or `FileAccess::NoFiles`, and recommended the first.
+- **Decision** (the owner chose `FileAccess::Unrestricted` on 2026-12-11):
+  - **A trusted state reaches every file.** `Options::trusted()` is `Options::default()` with
+    `Libraries::ALL`, `Limits::none()`, and `FileAccess::Unrestricted`: every library, no memory or
+    instruction limit, sources up to the 4,294,967,294 bytes `lunaferra-syntax` reads, and every
+    file, command, and temporary file the process may reach, as `lua` has them. A host that only
+    wants the limits off sets `Limits::none()` and keeps `NoFiles`. `lunaferra run` uses
+    `Options::trusted()`.
+  - The agent chose the rest the same day:
+    - **`Limits::default()` holds the finite defaults**: 268,435,456 bytes of memory,
+      1,000,000,000 instructions and work units for each call from the host, and sources of
+      16,777,216 bytes. A new heap starts from them, so a `lunaferra_vm::Vm` is bounded as a `Lua`
+      is, and `Options::default()` holds them because its `limits` field is a `Limits::default()`.
+      `Limits::none()` holds no memory or instruction limit, and `lunaferra_syntax::MAX_SOURCE_LEN`
+      as its source length, the one `lunaferra_syntax::Limits::trusted()` has.
+    - **A limit's error names its setting** after its message, as the builder method of `Limits`
+      that raises it: `memory limit of 268435456 bytes reached (Limits::memory)`,
+      `instruction limit of 1000000000 reached in one call (Limits::instructions)`, and for a source
+      past the source length, the lexer's message and `(Limits::source_len)`, as in
+      `source of 16777217 bytes is longer than the limit of 16777216 bytes (Limits::source_len)`.
+      The nesting depth has no setting, so its `C stack overflow` names none.
+    - **Tests that need no limit say so.** The conformance runner, the tests of `not enough memory`,
+      and the test helpers that reset a state to no limits set `Limits::none()`, since PUC-Rio's
+      `lua` has no limits, and a script gets `not enough memory` only without a memory limit.
+    - **The test of invariant 9 of the sandbox spec** (a default state stops an endless loop and an
+      endlessly growing table) takes most of the instruction budget with `string.rep` before
+      `while true do end`, so that the loop reaches the default limit in a fraction of a second.
+- **Consequences:**
+  - Good: a host that sets nothing gets a bounded state, through `lunaferra` or `lunaferra-vm`, and
+    a limit's error tells it which setting to raise.
+  - Good: a host that runs only its own scripts makes its state with one call, and its scripts get
+    what `lua` gives them.
+  - Bad: a host that reaches for `Options::trusted()` only to lift the limits also gives its scripts
+    every file and the shell, through `os.execute` and `io.popen`. The docs of `Options::trusted()`
+    say so, and point to `Limits::none()`.
+  - Bad: the messages name a Rust method. A script sees the source length's, through the `nil` and
+    message that `load` returns, though the memory and instruction limits' errors reach only the
+    host, since no protected call catches them.
+  - Bad: the VM's and the standard library's test helpers change from `Limits::default()` to
+    `Limits::none()` wherever they mean no limit.
+  - Follow-up: M3.14's `lunaferra run --sandbox` uses the defaults with the standard streams, as
+    ADR-0030 has it; M5.1's benchmarks check that no benchmark script reaches a default limit.
+- **Alternatives considered:**
+  - `FileAccess::NoFiles` in `Options::trusted()`: keeps ADR-0074's two settings, but a host that
+    trusts its scripts gets `no file access` for every file until it sets a policy too. The owner
+    chose `Unrestricted`.
+  - A new heap with no limits, and only `Options::default()` finite: the VM's test helpers would
+    keep `Limits::default()`, but a heap would start from limits that `Limits::default()` doesn't
+    hold, and a host of `lunaferra-vm` alone would run unbounded.
+  - The setting in a field of `lunaferra::Limit` instead of the text: a host's code could read it,
+    but `Limit` already names the limit, and the text is what a person reads in a log.
+  - `while true do end` alone in the test of invariant 9: the plainest script, but about 6 minutes
+    of a test build's time.
+- **Revisit when:** a host reports that `Options::trusted()` gave its scripts files it meant to
+  withhold, or a script matches on the message of a source that is too long.

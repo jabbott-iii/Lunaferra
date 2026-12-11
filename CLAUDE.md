@@ -75,6 +75,9 @@ before each allocation, which runs one loop collection before it stops a script,
 instruction limit for each call from the host that counts work units and finalizers too, whose
 errors no protected call catches and after which no `__close`, message handler, or finalizer runs,
 the finalizers waiting then held for the next collection, and the source length (M3.2), and
+the finite limits a new heap starts with, 256 MB of memory, 1,000,000,000 instructions for each
+call, and 16 MB of source, `Limits::none()`, and errors that name the setting that raises each
+limit (M3.20), and
 native functions that hold Lua values, which the heap counts and the loop collector follows, and
 `Heap::spend`, `Heap::work_left`, and `Heap::make_room`, with which a native function counts its
 work and makes room for its memory before it starts (M3.3), and the text of a float as C's
@@ -182,7 +185,10 @@ a hint (M3.23), and the `debug` library a host grants (M3.11), and `ChunkMode`, 
 host grants each library, `SAFE` by default and `ALL` for every library, `Options::libraries`, and
 `Options::loader`, which gives `package` a loader of its own, with the hostile tests of the names a
 `SAFE` state and each flag give, of two states that share nothing, and of output that holds no
-address (M3.13);
+address (M3.13), and `Options::default()`'s finite limits, `Options::trusted()`, which grants
+every library and every file and sets no limits, and `Limits::none()`, with the hostile tests of a
+default state that stops an endless loop and a growing table and of a trusted state that runs past
+each default limit (M3.20);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -203,7 +209,7 @@ the same way and warnings on with `-W`, with the conformance runner's binary pas
 and its hint (M2.21), and gives a script every file, the whole `os` library, and the process's
 standard streams, and exits with the status of `os.exit` (M3.9), and gives it `package` and
 `require` with every file as its loader (M3.10), and `debug` (M3.11), and precompiled chunks,
-and runs a script that is one (M3.12);
+and runs a script that is one (M3.12), and makes its state with `Options::trusted()` (M3.20);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4), the `lexer` and `parser` targets, which also run generated programs (M1.9), of
@@ -231,8 +237,8 @@ and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.20, finite
-limits by default.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.14,
+options for `lunaferra run`.
 
 ## Read before working
 

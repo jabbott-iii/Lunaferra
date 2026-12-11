@@ -62,9 +62,10 @@ impl Vm {
     /// Returns [`Error::Syntax`] with PUC-Rio's message for the source's first lexical, syntax, or
     /// compile error, such as `input:1: unexpected symbol near '='`, or `C stack overflow` for
     /// nesting too deep, which PUC-Rio writes with no chunk name or line, and with the lexer's
-    /// message for a source longer than the state's source length, such as `source of 20 bytes is
-    /// longer than the limit of 16 bytes`; [`Error::MemoryLimit`] when reading the source, or the
-    /// function made of it, would pass the memory limit after a loop collection;
+    /// message for a source longer than the state's source length and the setting that raises it,
+    /// such as `source of 20 bytes is longer than the limit of 16 bytes (Limits::source_len)`;
+    /// [`Error::MemoryLimit`] when reading the source, or the function made of it, would pass the
+    /// memory limit after a loop collection;
     /// [`Error::StaleHandle`] when `env` refers to no live object; and [`Error::OutOfMemory`] when
     /// the system refuses an allocation.
     pub fn load_text(
@@ -124,8 +125,9 @@ impl Vm {
     /// for a chunk the reader or the verifier refuses, where `name` is `name` past a first `@` or
     /// `=`, or `binary string` when `name` starts with the byte 27, as a chunk does that `load`
     /// names after itself, such as `input: bad binary format (truncated chunk)`; and with the
-    /// lexer's message for a chunk longer than the state's source length, such as `source of 20
-    /// bytes is longer than the limit of 16 bytes`. Returns [`Error::MemoryLimit`] when reading the
+    /// lexer's message for a chunk longer than the state's source length and the setting that
+    /// raises it, such as `source of 20 bytes is longer than the limit of 16 bytes
+    /// (Limits::source_len)`. Returns [`Error::MemoryLimit`] when reading the
     /// chunk, or the function made of it, would pass the memory limit after a loop collection;
     /// [`Error::StaleHandle`] when `env` refers to no live object; and [`Error::OutOfMemory`] when
     /// the system refuses an allocation.
@@ -138,12 +140,12 @@ impl Vm {
         let env = env.unwrap_or_else(|| self.globals());
         let limit = self.heap.limits().source_len;
         if u32::try_from(chunk.len()).map_or(true, |len| len > limit) {
-            let error = lunaferra_syntax::Error::SourceTooLong {
-                len: chunk.len(),
-                limit,
-            };
-            return Err(Error::Syntax(
-                error.to_string().into_bytes().into_boxed_slice(),
+            return Err(syntax(
+                lunaferra_syntax::Error::SourceTooLong {
+                    len: chunk.len(),
+                    limit,
+                },
+                self.heap.meter.limit(),
             ));
         }
         self.heap
@@ -364,13 +366,21 @@ fn compile_text(
 
 /// Returns an error of the syntax crate as the VM's: a refusal of the budget for the memory of
 /// reading a source as the memory limit's error, naming `memory_limit`, and any other as
-/// [`Error::Syntax`], with its message.
+/// [`Error::Syntax`], with its message and the setting that raises the source length, as in
+/// `source of 20 bytes is longer than the limit of 16 bytes (Limits::source_len)` (ADR-0075).
+///
+/// The lexer's refusal of a source longer than the source length is the only other error that
+/// reaches here: a source with no syntax error builds a tree unless the budget refuses it.
 fn syntax(error: lunaferra_syntax::Error, memory_limit: u64) -> Error {
     match error {
         lunaferra_syntax::Error::OverBudget { .. } => Error::MemoryLimit {
             limit: memory_limit,
         },
-        other => Error::Syntax(other.to_string().into_bytes().into_boxed_slice()),
+        other => Error::Syntax(
+            format!("{other} (Limits::source_len)")
+                .into_bytes()
+                .into_boxed_slice(),
+        ),
     }
 }
 

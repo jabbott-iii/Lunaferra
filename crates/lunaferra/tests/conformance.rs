@@ -42,7 +42,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use lunaferra::{Collection, FileAccess, Libraries, Lua, Options};
+use lunaferra::{Collection, FileAccess, Libraries, Limits, Lua, Options};
 
 /// A script and the files the runner compares its run with.
 #[derive(Debug, PartialEq, Eq)]
@@ -212,7 +212,9 @@ fn extension_cases(folder: &Path) -> Result<Vec<Case>, String> {
 }
 
 /// Runs `script` in a fresh state, and returns what it printed, its warnings included, and its
-/// collection log, or the error that stopped it, with what it had printed.
+/// collection log, or the error that stopped it, with what it had printed. The state has every
+/// library and no limits, as PUC-Rio's `lua` has them (ADR-0075), and reaches the files of its own
+/// folder and the script's modules.
 fn run(script: &Path) -> Result<Run, String> {
     let source = fs::read(script).map_err(|error| format!("{}: {error}", script.display()))?;
     let file = script
@@ -225,6 +227,7 @@ fn run(script: &Path) -> Result<Run, String> {
     }));
     let options = Options::default()
         .hash_seed(0)
+        .limits(Limits::none())
         .libraries(Libraries::ALL)
         .file_access(FileAccess::ReadWrite(files_folder(script)))
         .loader(FileAccess::ReadOnly(

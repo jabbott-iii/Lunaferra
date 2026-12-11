@@ -532,12 +532,15 @@ assert_eq!(result, "hello, world");
   `eval`, a call of a `Function`, and `Lua::collect` ([`sandbox.md`](sandbox.md#limits)).
 - Built in M3.2: a limit that stops a script gives `Error::Limit`, with a `Limit` that names it:
   `Limit::Memory(bytes)` or `Limit::Instructions(count)`, the limit that was set. Its text is the
-  VM's, `memory limit of 1048576 bytes reached` or
-  `instruction limit of 1000 reached in one call`. Every operation that allocates can return it,
-  the host's own, such as `Lua::create_table`, included. A Rust function that returns
-  `Error::Limit` raises the limit's error, which no protected call catches. A source longer than
-  the source length gives `Error::Syntax` with the syntax crate's message, and one whose reading
-  would pass the memory limit gives `Error::Limit`.
+  VM's, which since M3.20 names the setting that raises the limit,
+  `memory limit of 1048576 bytes reached (Limits::memory)` or
+  `instruction limit of 1000 reached in one call (Limits::instructions)` (ADR-0075: a limit's error
+  names its setting). Every operation that allocates can return it, the host's own, such as
+  `Lua::create_table`, included. A Rust function that returns `Error::Limit` raises the limit's
+  error, which no protected call catches. A source longer than
+  the source length gives `Error::Syntax` with the syntax crate's message and, since M3.20, the
+  setting, as `source of 17 bytes is longer than the limit of 16 bytes (Limits::source_len)`, and
+  one whose reading would pass the memory limit gives `Error::Limit`.
 - `JitMode` and `Options::jit` exist in both builds, so turning the `jit` feature on changes no
   host's code. Without the feature, the default is `JitMode::Off`, and `Lua::new` refuses
   `JitMode::On` and `JitMode::Forced` with an error that names the feature
@@ -564,10 +567,13 @@ assert_eq!(result, "hello, world");
   browser's `crypto.getRandomValues`.
 - The crate builds for every target in [`03-platforms.md`](../03-platforms.md#targets) (ADR-0027:
   six platforms).
-- `Options::default()` sets 256 MB of memory, 1,000,000,000 instructions for each call, and 16 MB
-  of source for one chunk, and `Options::trusted()` gives every library and no limits, for a host
-  that runs only its own scripts (ADR-0030: finite limits by default; M3.20). `Limits::none()`
-  turns the limits off and leaves the libraries as they are.
+- Built in M3.20 (ADR-0030: finite limits by default): `Options::default()` sets 256 MB of memory,
+  1,000,000,000 instructions for each call, and 16 MB of source for one chunk, the limits that
+  `Limits::default()` holds and a new heap starts with. `Options::trusted()` gives every library,
+  no limits, and every file, `Libraries::ALL`, `Limits::none()`, and `FileAccess::Unrestricted`,
+  for a host that runs only its own scripts, as PUC-Rio's `lua` gives its scripts (ADR-0075: a
+  trusted state reaches every file). `Limits::none()` turns the limits off, with sources up to the
+  4,294,967,294 bytes `lunaferra-syntax` reads, and leaves the libraries and the files as they are.
 - A runtime error carries the failing expression's span and, where Lunaferra can work one out, a
   hint, beside its unchanged message (ADR-0029: runtime errors with their source line, a caret, and
   a hint), as [The minimal API](#the-minimal-api) describes.

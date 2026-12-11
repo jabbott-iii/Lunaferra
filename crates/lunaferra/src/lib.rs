@@ -9,8 +9,8 @@
 //! and the hash seed a host gives a state, M3.9 the `io` and `os` libraries and the exit of
 //! `os.exit`, M3.10 the `package` library and `require`, which load modules through a [`Loader`],
 //! M3.23 the modules a host adds for the `require` every state has, M3.11 the `debug` library,
-//! and M3.13 the [`Libraries`] a host grants. Later tasks add finite limits by default (M3.20) and
-//! the declaration file an [`Api`] writes (M6.12).
+//! M3.13 the [`Libraries`] a host grants, and M3.20 finite limits by default and
+//! [`Options::trusted`]. A later task adds the declaration file an [`Api`] writes (M6.12).
 //!
 //! # The parts
 //!
@@ -125,10 +125,13 @@
 //!   runs its pending `<close>` variables' `__close` metamethods then, and drops their errors.
 //! - A state's [`Limits`] bound the memory it holds and the instructions each call from the host
 //!   runs, and stop a script that passes one with [`Error::Limit`], which no `pcall` in the script
-//!   catches (ADR-0014: the VM is the sandbox). [`Options::default`] sets neither limit until
-//!   M3.20 gives them finite defaults (ADR-0030), so a host that runs scripts it didn't write sets
-//!   them. A source is read with at most 16 MB of text, which the limits change, and 197 levels
-//!   of nesting.
+//!   catches (ADR-0014: the VM is the sandbox). [`Options::default`] sets finite limits, 256 MB
+//!   of memory and 1,000,000,000 instructions and work units for each call, so a host that sets
+//!   none still bounds every script, and a limit's error names the setting that raises it, such as
+//!   `(Limits::instructions)` (ADR-0030: finite limits by default). [`Options::trusted`] sets no
+//!   limits, grants every library, and reaches every file, for a host that runs only its own
+//!   scripts, and [`Limits::none`] turns the limits off alone (ADR-0075). A source is read with
+//!   at most 16 MB of text, which the limits change, and 197 levels of nesting.
 //! - A state's scripts reach only the [`Libraries`] its host granted, and every state has
 //!   `require`, which finds the modules the host added (ADR-0074: libraries granted with a set of
 //!   flags). [`Libraries::DEBUG`] reads and changes every local and upvalue, and

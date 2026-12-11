@@ -21,6 +21,8 @@ impl State {
     /// Returns a state with seed 0 and the five libraries, whose output it keeps.
     fn new() -> Self {
         let mut vm = Vm::with_seed(0).expect("a state");
+        // The tests set the limits they check, and run everything else with none (ADR-0075).
+        vm.heap_mut().set_limits(Limits::none());
         open_base(&mut vm).expect("the base library opens");
         open_string(&mut vm).expect("the string library opens");
         open_list(&mut vm).expect("the list library opens");
@@ -51,7 +53,7 @@ impl State {
         self.vm.heap_mut().set_limits(limits);
         let results = self.vm.call(function, arguments);
         let heap = self.vm.heap_mut();
-        heap.set_limits(Limits::default());
+        heap.set_limits(Limits::none());
         results.map(|values| {
             let count = values.len();
             for value in values {
@@ -65,7 +67,7 @@ impl State {
     fn run(&mut self, source: &str) -> Result<String, String> {
         self.output.borrow_mut().clear();
         let chunk = self.load(source);
-        let results = self.call(chunk, &[], Limits::default());
+        let results = self.call(chunk, &[], Limits::none());
         self.vm.heap_mut().release(chunk).expect("a release");
         match results {
             Ok(_) => Ok(String::from_utf8_lossy(&self.output.borrow()).into_owned()),

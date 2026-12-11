@@ -725,6 +725,27 @@ fn loads_a_chunk_from_standard_input_with_dofile_and_loadfile() {
 }
 
 #[test]
+fn runs_a_script_past_every_default_limit_of_a_state() {
+    // 61 strings of 16 MB, one at a time, are 1,023,410,176 work units in one call, past the
+    // default limit of 1,000,000,000, and 270 strings of 1 MB at once are past the default memory
+    // limit of 256 MB, but `run` makes its state with `Options::trusted()` (ADR-0030, ADR-0075).
+    let folder = script(
+        "past_default_limits",
+        "local piece = string.rep('x', 1 << 16)\n\
+         local n = 0\n\
+         for _ = 0, 61 do n = n + #string.rep(piece, 1 << 8) end\n\
+         local t = {}\n\
+         for i = 0, 270 do t[i] = string.rep(piece, 16) end\n\
+         print(n, #t, collectgarbage('count') > 256 * 1024)\n",
+    );
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("1023410176\t270\ttrue\n", "", Some(0))
+    );
+}
+
+#[test]
 fn reaches_every_file_and_runs_commands() {
     let outer = folder("unrestricted");
     let folder = outer.join("inner");

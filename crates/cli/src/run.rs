@@ -1,13 +1,13 @@
 //! `lunaferra run [-W] <script> [args...]`: runs a script as PUC-Rio's `lua` runs one, as the
 //! [command-line spec] describes. It reads the file as `lua` reads a script, sets the global `arg`
-//! to the command line, and runs the script with the arguments after it as `...`, with every file,
-//! the whole `os` library, and the process's standard streams, as `lua` has them (ADR-0068). What
-//! the script prints or writes to `io.stdout` goes to standard output as it writes it, what it
-//! writes to `io.stderr` and its warnings, which `-W` turns on, to standard error, and `io.stdin`
-//! reads standard input. A runtime error that stops it shows its source line, with carets under
-//! the expression at fault, and its hint, in the text format of [`text`]. `os.exit` ends the
-//! binary with its status. The script may be a precompiled chunk, as `string.dump` writes one, and
-//! it may load and dump them itself (ADR-0073).
+//! to the command line, and runs the script with the arguments after it as `...`, with every
+//! library, every file, no limits, and the process's standard streams, as `lua` has them
+//! (ADR-0030, ADR-0068, ADR-0075). What the script prints or writes to `io.stdout` goes to
+//! standard output as it writes it, what it writes to `io.stderr` and its warnings, which `-W`
+//! turns on, to standard error, and `io.stdin` reads standard input. A runtime error that stops it
+//! shows its source line, with carets under the expression at fault, and its hint, in the text
+//! format of [`text`]. `os.exit` ends the binary with its status. The script may be a precompiled
+//! chunk, as `string.dump` writes one, and it may load and dump them itself (ADR-0073).
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md#lunaferra-run
 
@@ -18,7 +18,7 @@ use std::mem;
 use std::path::Path;
 use std::process;
 
-use lunaferra::{ChunkMode, Error, FileAccess, Libraries, Lua, Options, Value};
+use lunaferra::{ChunkMode, Error, Lua, Options, Value};
 use lunaferra_syntax::Limits;
 
 use crate::args::Script;
@@ -112,15 +112,14 @@ fn offset(offset: usize) -> u32 {
     u32::try_from(offset).unwrap_or(u32::MAX)
 }
 
-/// Makes a state, sets `arg` in it, and runs `code`, the script's code, with the arguments after
-/// the script. Dropping the state at the end runs the finalizers still waiting, which may print
-/// too, unless the script called `os.exit` without asking to close the state: the binary then
-/// ends with no finalizer run, as `exit` ends `lua`.
+/// Makes a state with [`Options::trusted`], every library, every file, and no limits, as `lua`
+/// has them, because a person runs their own script here (ADR-0030), sets `arg` in it, and runs
+/// `code`, the script's code, with the arguments after the script. Dropping the state at the end
+/// runs the finalizers still waiting, which may print too, unless the script called `os.exit`
+/// without asking to close the state: the binary then ends with no finalizer run, as `exit` ends
+/// `lua`.
 fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
-    let options = Options::default()
-        .libraries(Libraries::ALL)
-        .file_access(FileAccess::Unrestricted);
-    Lua::new(options).and_then(|mut lua| {
+    Lua::new(Options::trusted()).and_then(|mut lua| {
         lua.set_output_sink(write_output);
         // Standard error is the last place to report anything, so what can't be written there is
         // lost, as C's `stderr` loses it.

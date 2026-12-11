@@ -794,8 +794,11 @@ fn format_refuses_a_text_longer_than_memory_can_hold() {
         "return format(1, '>9223372036854775807')",
         "return format('a', '★<9223372036854775807')",
     ] {
+        // Without a memory limit, the system's refusal is what stops it.
+        let mut vm = state();
+        vm.heap_mut().set_limits(Limits::none());
         assert_eq!(
-            run(source).map_err(|error| error.kind().clone()),
+            run_in(&mut vm, source).map_err(|error| error.kind().clone()),
             Err(Error::OutOfMemory),
             "{source}"
         );
@@ -846,7 +849,8 @@ fn load_text_names_its_chunk_and_sets_its_env() {
     assert_eq!(
         vm.load_text(&long, b"=long", None),
         Err(Error::Syntax(Box::from(
-            &b"source of 16777217 bytes is longer than the limit of 16777216 bytes"[..]
+            &b"source of 16777217 bytes is longer than the limit of 16777216 bytes \
+               (Limits::source_len)"[..]
         )))
     );
     // A native function loads text through its call.

@@ -461,6 +461,8 @@ impl Heap {
     /// use lunaferra_vm::{Error, Heap, Limits};
     ///
     /// let mut heap = Heap::with_seed(1);
+    /// assert_eq!(heap.work_left(), Some(1_000_000_000));
+    /// heap.set_limits(Limits::none());
     /// assert_eq!(heap.work_left(), None);
     /// heap.set_limits(Limits::default().instructions(100));
     /// heap.spend(30)?;

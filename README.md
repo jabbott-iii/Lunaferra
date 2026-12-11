@@ -27,7 +27,8 @@ and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
 binary. Its `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set the
 same way and warnings on with `-W`, with every file, the process's standard streams, the
-`debug` library, and precompiled chunks, and exits with the status the script gives `os.exit`. The
+`debug` library, precompiled chunks, and no limits, and exits with the status the script gives
+`os.exit`. The
 script may itself be a precompiled chunk. It shows a runtime error that stops the script with its
 source line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each
 syntax error of a file with its source line and a caret under the mistake, and prints the file's
@@ -172,9 +173,12 @@ the `Api` reads each function's parameter and result types from its Rust signatu
 and writes the globals and the registry, sets the loop collector's schedule, and runs a collection
 when it chooses. A host also sets a state's limits: the bytes it may hold, the instructions each
 call may run, counting the work inside table and collection operations, and the longest source it
-reads. A script that passes the memory or instruction limit stops with an error that no `pcall`
-catches. The memory limit runs one loop collection first, so garbage in loops alone never stops a
-script. A host can give a state a clock, which the `os` library's time functions read; without
+reads. A state has finite limits unless its host says otherwise: 256 MB of memory, 1,000,000,000
+instructions for each call, and sources of 16 MB, and a state made with `Options::trusted()` has
+every library, every file, and no limits, for a host that runs only its own scripts. A script that
+passes the memory or instruction limit stops with an error that no `pcall` catches and that names
+the setting that raises the limit. The memory limit runs one loop collection first, so garbage in
+loops alone never stops a script. A host can give a state a clock, which the `os` library's time functions read; without
 one, a state reads the system's time and counts the time since it was made as its processor time,
 except on the web, where it has no clock. The compiler's crate
 resolves names: it finds whether each name of a chunk is a local, a local of an enclosing function,
@@ -211,8 +215,8 @@ conformance runner runs each of the 22 conformance scripts, `hello.lua`, `lexer.
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.20 in the [roadmap](docs/roadmap.md): finite limits
-by default.
+must pass before a merge. The next task is M3.14 in the [roadmap](docs/roadmap.md): options for
+`lunaferra run`.
 
 ## What is planned
 

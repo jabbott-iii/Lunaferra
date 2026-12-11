@@ -22,6 +22,8 @@ impl State {
     /// Returns a state with seed 0 and the base and string libraries, whose output it keeps.
     fn new() -> Self {
         let mut vm = Vm::with_seed(0).expect("a state");
+        // The tests set the limits they check, and run everything else with none (ADR-0075).
+        vm.heap_mut().set_limits(Limits::none());
         open_base(&mut vm).expect("the base library opens");
         open_string(&mut vm).expect("the string library opens");
         let output: Rc<RefCell<Vec<u8>>> = Rc::default();
@@ -40,7 +42,7 @@ impl State {
         self.vm.heap_mut().set_limits(limits);
         let results = self.vm.call(chunk, arguments);
         let heap = self.vm.heap_mut();
-        heap.set_limits(Limits::default());
+        heap.set_limits(Limits::none());
         heap.release(chunk).expect("a release");
         results.map(|values| {
             let count = values.len();
@@ -54,7 +56,7 @@ impl State {
     /// Runs `source`, and returns what it printed, or the text of its error.
     fn run(&mut self, source: &str) -> Result<String, String> {
         self.output.borrow_mut().clear();
-        match self.call(source, &[], Limits::default()) {
+        match self.call(source, &[], Limits::none()) {
             Ok(_) => Ok(String::from_utf8_lossy(&self.output.borrow()).into_owned()),
             Err(error) => {
                 let text = String::from_utf8_lossy(&self.vm.heap().error_text(&error)).into_owned();
@@ -104,7 +106,7 @@ impl State {
         self.vm.heap_mut().set_limits(limits);
         let results = self.vm.call(function, arguments);
         let heap = self.vm.heap_mut();
-        heap.set_limits(Limits::default());
+        heap.set_limits(Limits::none());
         results.map(|values| {
             let count = values.len();
             for value in values {

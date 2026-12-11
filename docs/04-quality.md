@@ -59,7 +59,8 @@ what a script writes to `io.stderr` is dropped and `io.stdin` reads an empty fil
 it also has `package` and `require`, whose loader is a read-only file access policy on the
 script's folder, so a script finds its modules in a folder named after it beside it, such as
 `tests/conformance/require/`, and its twin finds copies of them in a folder beside the twin, such
-as `tests/conformance/reference/require/`, as `./require/counter.lua` under both. It names the
+as `tests/conformance/reference/require/`, as `./require/counter.lua` under both. Since M3.20, it has no limits, `Limits::none()`, as `lua`
+has none, so a script gets the `not enough memory` that its twin gets (ADR-0075). It names the
 chunk `@` and the script's file name,
 captures what the script prints, drops the state so that the finalizers that run then print too,
 and compares the bytes with the expected output. It writes each warning into the output as

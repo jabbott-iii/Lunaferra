@@ -83,8 +83,10 @@ pub struct Options {
     pub hash_seed: Option<u64>,
     /// The loop collector's schedule.
     pub gc: Gc,
-    /// The limits the state's scripts run under: none on memory and instructions by default, and
-    /// sources of up to 16 MB, until M3.20 gives every limit a finite default (ADR-0030).
+    /// The limits the state's scripts run under, [`Limits::default`] by default: 256 MB of memory,
+    /// 1,000,000,000 instructions and work units for each call from the host, and sources of up to
+    /// 16 MB, so a host that sets nothing still bounds every script (ADR-0030: finite limits by
+    /// default). [`Options::trusted`] sets [`Limits::none`].
     pub limits: Limits,
     /// The clock the state's time functions read, `os.time`, `os.clock`, and `os.date`, with its
     /// time zone, or `None` for the standard library's: a [`SystemClock`] that the state makes as
@@ -122,6 +124,41 @@ pub struct Options {
 }
 
 impl Options {
+    /// Returns the options of a state for a host that runs only its own scripts: every library,
+    /// [`Libraries::ALL`]; no limits, [`Limits::none`]; and every file,
+    /// [`FileAccess::Unrestricted`], as PUC-Rio Lua 5.5.1's `lua` gives its scripts (ADR-0030:
+    /// finite limits by default; ADR-0075: a trusted state reaches every file). The rest is as
+    /// [`Options::default`] has it, and each builder method changes it as it changes any options.
+    ///
+    /// A trusted state's scripts read and write every file the process may, run commands through
+    /// `os.execute` and `io.popen`, and run until they end, so a host never runs a script it
+    /// didn't write in one. A host that only wants the limits off sets [`Limits::none`] on
+    /// [`Options::default`] instead, which keeps [`Libraries::SAFE`] and
+    /// [`FileAccess::NoFiles`].
+    ///
+    /// ```
+    /// use lunaferra::{Error, FileAccess, Libraries, Limits, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let options = Options::trusted();
+    /// assert_eq!(options.libraries, Libraries::ALL);
+    /// assert_eq!(options.limits, Limits::none());
+    /// assert_eq!(options.file_access, FileAccess::Unrestricted);
+    ///
+    /// let mut lua = Lua::new(options)?;
+    /// let granted: (bool, bool) = lua.load("return io.popen != nil, debug != nil").eval()?;
+    /// assert_eq!(granted, (true, true));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn trusted() -> Self {
+        Self::default()
+            .libraries(Libraries::ALL)
+            .limits(Limits::none())
+            .file_access(FileAccess::Unrestricted)
+    }
+
     /// Returns these options with `seed` as the hash seed.
     #[must_use]
     pub fn hash_seed(self, seed: u64) -> Self {

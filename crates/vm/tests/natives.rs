@@ -265,6 +265,9 @@ fn a_native_function_with_upvalues_stops_at_the_memory_limit() {
 #[test]
 fn work_left_counts_down_from_the_instruction_limit_and_spend_stops_at_it() {
     let mut heap = Heap::with_seed(1);
+    // A new heap starts with the default limit of 1,000,000,000 (ADR-0030).
+    assert_eq!(heap.work_left(), Some(1_000_000_000));
+    heap.set_limits(Limits::none());
     assert_eq!(heap.work_left(), None);
     assert_eq!(heap.spend(usize::MAX), Ok(()), "no limit refuses nothing");
     let mut heap = Heap::with_seed(1);

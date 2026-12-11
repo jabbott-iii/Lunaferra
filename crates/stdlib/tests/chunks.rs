@@ -29,6 +29,8 @@ impl State {
         }
         fs::create_dir_all(&folder).expect("the folder is made");
         let mut vm = Vm::with_seed(0).expect("a state");
+        // The tests set the limits they check, and run everything else with none (ADR-0075).
+        vm.heap_mut().set_limits(Limits::none());
         vm.set_binary_chunks(binary);
         open_base(&mut vm).expect("the base library opens");
         open_string(&mut vm).expect("the string library opens");
@@ -57,7 +59,7 @@ impl State {
         self.vm.heap_mut().set_limits(limits);
         let results = self.vm.call(chunk, arguments);
         let heap = self.vm.heap_mut();
-        heap.set_limits(Limits::default());
+        heap.set_limits(Limits::none());
         heap.release(chunk).expect("a release");
         match results {
             Ok(values) => {
@@ -78,7 +80,7 @@ impl State {
 
     /// Runs `source`, and returns what it printed, or the text of its error.
     fn run(&mut self, source: &str) -> Result<String, String> {
-        self.call(source, &[], Limits::default())
+        self.call(source, &[], Limits::none())
     }
 
     /// Returns a Lua function of `source`, which the host compiles, so it counts no work units.
@@ -248,7 +250,9 @@ fn dump_raises_the_memory_limit_s_error_when_the_limit_leaves_no_room_for_the_ch
         state.call("local f = ...", &[big], Limits::default().memory(limit)),
         Ok(String::new())
     );
-    let reached = Err(format!("memory limit of {limit} bytes reached"));
+    let reached = Err(format!(
+        "memory limit of {limit} bytes reached (Limits::memory)"
+    ));
     assert_eq!(
         state.call("string.dump(...)", &[big], Limits::default().memory(limit)),
         reached
@@ -262,7 +266,7 @@ fn dump_raises_the_memory_limit_s_error_when_the_limit_leaves_no_room_for_the_ch
         reached
     );
     assert_eq!(
-        state.call("string.dump(...)", &[big], Limits::default()),
+        state.call("string.dump(...)", &[big], Limits::none()),
         Ok(String::new())
     );
 }

@@ -337,7 +337,7 @@ fn a_chunk_longer_than_the_source_length_is_refused() {
     vm.heap_mut()
         .set_limits(Limits::default().source_len(length - 1));
     let message = format!(
-        "source of {} bytes is longer than the limit of {} bytes",
+        "source of {} bytes is longer than the limit of {} bytes (Limits::source_len)",
         chunk.len(),
         length - 1
     );
