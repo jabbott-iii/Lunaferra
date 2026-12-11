@@ -263,6 +263,34 @@ fn skips_a_byte_order_mark() {
 }
 
 #[test]
+fn runs_a_precompiled_script_with_no_source_line_in_its_errors() {
+    // The script writes two precompiled chunks: one named as the command line names it, which
+    // fails on its third line, and one after a first line that starts with `#`.
+    let folder = script(
+        "precompiled",
+        "local function save(name, ...) \
+           local file = io.open(name, 'wb') file:write(...) file:close() \
+         end \
+         save('compiled.luac', string.dump(load(\"print('compiled', ...)\\nlocal t = nil\\n\
+         print(t.x)\", '@compiled.luac'))) \
+         save('hashed.luac', '#!/usr/bin/env lunaferra run\\n', \
+           string.dump(load(\"print('hashed', ...)\", '=hashed')))",
+    );
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(stderr(&output), "");
+    let output = run_in(&folder, &["compiled.luac", "a", "b"]);
+    assert_eq!(stdout(&output), "compiled\ta\tb\n");
+    assert_eq!(
+        stderr(&output),
+        "lunaferra: compiled.luac:3: attempt to index a nil value (local 't')\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let output = run_in(&folder, &["hashed.luac", "c"]);
+    assert_eq!(stdout(&output), "hashed\tc\n");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn reads_a_hash_after_the_first_byte_as_code() {
     let folder = script("hash-later", " # x\n");
     let output = run_in(&folder, &["script.lua"]);

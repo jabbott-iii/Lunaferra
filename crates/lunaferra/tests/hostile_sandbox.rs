@@ -21,6 +21,10 @@
 //! `package.searchpath` read as a file that isn't there (ADR-0070). `os.exit` stops a script with
 //! its status inside every protected call, coroutine, metamethod, and finalizer, with no message
 //! handler or `__close` run, and leaves the state ready for another call.
+//!
+//! A script loads no precompiled chunk and has no `string.dump` unless the host grants binary
+//! chunks, and a host's own chunk is text unless it asks for a binary one. A granted chunk whose
+//! code breaks a rule of the verifier is refused before any of it runs (ADR-0073).
 
 use std::cell::RefCell;
 use std::fs;
@@ -28,8 +32,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use lunaferra::{
-    Collectable, Error, FileAccess, Function, Gc, Limit, Limits, Lua, Options, Os, Table, Thread,
-    UserData, UserDataMethods, Value,
+    ChunkMode, Collectable, Error, FileAccess, Function, Gc, Limit, Limits, Lua, Options, Os,
+    Table, Thread, UserData, UserDataMethods, Value,
 };
 use lunaferra_vm::{Arenas, Heap};
 
@@ -585,6 +589,65 @@ fn the_source_length_limits_the_chunks_of_the_host_and_of_load() {
             true,
             "source of 17 bytes is longer than the limit of 16 bytes".to_owned(),
             "source of 18 bytes is longer than the limit of 16 bytes".to_owned(),
+        ))
+    );
+}
+
+#[test]
+fn a_script_loads_no_binary_chunk_unless_the_host_grants_binary_chunks() {
+    let mut granted =
+        Lua::new(Options::default().hash_seed(SEED).binary_chunks()).expect("a state");
+    let chunk: Vec<u8> = granted
+        .load("return string.dump(function() return 'ran' end)")
+        .eval()
+        .expect("a chunk");
+    let mut lua = state();
+    let script = function(
+        &mut lua,
+        "local chunk = ... return string.dump, load(chunk)",
+    );
+    assert_eq!(
+        script.call(&mut lua, Value::String(chunk.clone())),
+        Ok((
+            Value::Nil,
+            Value::Nil,
+            "attempt to load a binary chunk (mode is 't')".to_owned()
+        ))
+    );
+    // The host's own chunks are text unless the host asks for a binary one.
+    assert_eq!(
+        lua.load(&chunk).exec(),
+        Err(Error::Syntax(
+            b"attempt to load a binary chunk (mode is 't')".to_vec()
+        ))
+    );
+    assert_eq!(
+        lua.load(&chunk).mode(ChunkMode::Binary).eval(),
+        Ok("ran".to_owned())
+    );
+}
+
+#[test]
+fn a_chunk_whose_code_breaks_a_verifier_rule_never_runs() {
+    let mut lua = Lua::new(Options::default().hash_seed(SEED).binary_chunks()).expect("a state");
+    // The first word of the function's code starts at byte 23: after the signature and the
+    // version, its chunk's name, `=test`, and its length, its two lines, its parameters, flags,
+    // and frame, and the count of its code. Its first byte is the opcode, and 93 names none.
+    let script: Function = lua
+        .load(
+            "local c = string.dump(function() return 1 end) \
+             return load(c:sub(0, 23) + '\\x5d' + c:sub(24), '=hostile')",
+        )
+        .name("=test")
+        .into_function()
+        .expect("the chunk compiles");
+    assert_eq!(
+        script.call(&mut lua, ()),
+        Ok((
+            Value::Nil,
+            "hostile: bad binary format (invalid code in the main function: word 0 is no \
+             instruction: byte 93 names no opcode)"
+                .to_owned()
         ))
     );
 }

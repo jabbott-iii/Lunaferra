@@ -233,7 +233,8 @@ fn run(script: &Path) -> Result<Run, String> {
                 .expect("a script has a folder")
                 .to_path_buf(),
         ))
-        .debug();
+        .debug()
+        .binary_chunks();
     let mut lua = Lua::new(options).map_err(|error| error.to_string())?;
     lua.record_collections();
     let sink = Rc::clone(&printed);
@@ -369,7 +370,7 @@ fn every_conformance_script_prints_what_puc_rio_printed_for_its_twin() {
 #[test]
 fn every_extension_script_prints_its_written_output() {
     let cases = extension_cases(&tests_folder().join("extensions")).expect("every script pairs");
-    assert_eq!(cases.len(), 14);
+    assert_eq!(cases.len(), 15);
     check_all(&cases);
 }
 

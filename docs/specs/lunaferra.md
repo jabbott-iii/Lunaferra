@@ -63,6 +63,18 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
 - `Chunk::args(values)`, which M2.15 added for `lunaferra run` (ADR-0057: a chunk's arguments),
   gives the chunk the `Value`s it gets as `...`, in place of any given before; without it, a chunk
   gets none. The API releases each string it made for them once the call ends.
+- `Chunk::mode(ChunkMode)`, which M3.12 added, says which kinds of chunk the source may be:
+  `ChunkMode::Text`, the default, `ChunkMode::Binary`, or `ChunkMode::TextOrBinary`, as
+  `lua_load`'s mode `t`, `b`, or `bt`. A source of the wrong kind fails with PUC-Rio's
+  `attempt to load a binary chunk (mode is 't')` or `attempt to load a text chunk (mode is 'b')`,
+  and a precompiled chunk that the reader or the verifier refuses fails with
+  `<name>: bad binary format (<why>)`, each as a syntax error. A host's chunk reads as binary only
+  when the host asks, whatever `Options::binary_chunks` grants scripts (ADR-0073: precompiled
+  chunks only when the host grants them).
+- `Options::binary_chunks()`, which M3.12 added, sets the public field `binary_chunks`, which lets
+  the state's scripts load precompiled chunks with `load`, `loadfile`, `dofile`, and `require`, and
+  write them with `string.dump`; M3.13 moves it into `Libraries`. `lunaferra run` and the
+  conformance runner grant it.
 - `Value` holds `nil`, a boolean, an integer, a float, or a copy of a string's bytes, so the
   minimal API has no handles; a result of any other type fails to convert. `FromLua` converts to
   `Value`, `bool`, `i64`, `f64`, `String`, `Vec<u8>`, and `Option<T>`, and converts nothing between
@@ -427,9 +439,9 @@ let result: String = lua.load("return greet('world')").name("example").eval()?;
 assert_eq!(result, "hello, world");
 ```
 
-- `Lua::load` returns a chunk builder with `name` and `args`, then `exec`, `eval`, or
-  `into_function`, as built. `mode` (text or binary) comes with M3.12's precompiled chunks, and
-  `strict` with M4.6's strict mode; no task builds `env` yet.
+- `Lua::load` returns a chunk builder with `name`, `args`, and `mode`, then `exec`, `eval`, or
+  `into_function`, as built; `mode` came with M3.12's precompiled chunks. `strict` comes with
+  M4.6's strict mode; no task builds `env` yet.
 - `Value` and typed handles such as `Table`, `Function`, `List`, and `Thread` count their
   references, and release them at the state's next operation once dropped; dropping one after its
   state is gone does nothing. Built in M3.1.
@@ -643,6 +655,13 @@ assert_eq!(task.resume(&mut lua, ())?, Poll::Done(Value::String(b"later".to_vec(
   `crates/vm/tests/coroutines.rs` checks `Vm::resume_coroutine` and `Vm::close_coroutine`: each end
   of a resume, each refusal, an internal error, pauses and the statuses scripts see meanwhile, the
   close of a paused coroutine, and a coroutine the host resumed that closes itself.
+- Precompiled chunks, built in M3.12: `crates/lunaferra/tests/chunks.rs` checks that each
+  `ChunkMode` reads the kinds of chunk it allows and refuses the other with its message, that a
+  refused chunk's message names it as PUC-Rio's does, and that only a state with
+  `Options::binary_chunks` gives its scripts `string.dump` and binary `load`.
+  `crates/lunaferra/tests/hostile_sandbox.rs` checks that a script in a state without the grant
+  loads no binary chunk in any mode, and that a chunk whose code breaks a rule of the verifier
+  never runs.
 - The clock and the hash seed, built in M3.16: `crates/lunaferra/tests/clock.rs` checks that
   `Options` start with no clock, that a state reads the clock its host gave, that states made from
   clones of one `Options` share its clock, and that a state given no clock reads the system's time

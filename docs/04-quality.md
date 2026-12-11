@@ -203,13 +203,20 @@ counters while a program runs. It makes up for that in three ways:
   each level, of a coroutine, and of functions, locals and upvalues read, set, and joined, hooks
   of each event that raise errors and set other hooks, metatables past `__metatable`, and the
   errors of bad levels, options, and upvalues. The sixteenth runs to the memory limit, with loops
-  of garbage for the collector on the way.
-- **Generation:** a target with a generator, which the `lexer`, `parser`, `compiler`, and
-  `interpreter` targets have, makes each run's input in one of three ways, each about as likely: a
-  valid program that `generate_program` writes, such a program changed by one to eight edits, or a
-  mutated corpus input, as above. A valid program reaches what only valid input reaches, such as
-  the compact tree that the compiler reads, and an edited one reaches the parser's recovery from
-  each error.
+  of garbage for the collector on the way. The `chunk` target's corpus holds the precompiled
+  chunks of the `compiler` target's programs, each function named `=fuzz`, as `string.dump`
+  writes the function that `load` gives for the program named `=fuzz`. `fuzz/tests/corpus.rs`
+  checks that each chunk is the one its program compiles to, so a change to the chunk format fails
+  it; running that test with `LUNAFERRA_RECORD_CORPUS=1` writes the chunks again instead, and the
+  difference needs reading before it is committed.
+- **Generation:** a target with a generator, which every target that checks Lunaferra's code has,
+  makes each run's input in one of three ways, each about as likely: a valid input, such a valid
+  input changed by one to eight edits, or a mutated corpus input, as above. For the `lexer`,
+  `parser`, `compiler`, and `interpreter` targets, a valid input is a program that
+  `generate_program` writes; for `chunk`, it is the precompiled chunk of the first of up to 16 such
+  programs that compiles, stripped one time in four. A valid input reaches what only valid input
+  reaches, such as the compact tree that the compiler reads, and an edited one reaches the parser's
+  recovery from each error, or each refusal of the chunk reader and the verifier.
 - **Differential checks:** from M5.8, it will run each program interpreted and with the JIT forced
   on, and report any difference.
 
@@ -236,9 +243,9 @@ so a long gap while the parent itself was held up counts as no more than that. O
 limits count wall-clock time, because `std` can't read another process's CPU time or state there.
 
 The targets that check Lunaferra's code today are in `fuzz/src/syntax.rs` (M1.9),
-`fuzz/src/compiler.rs` (M2.16), and `fuzz/src/interpreter.rs` (M3.25), and each reads each input
-under the default limits of a sandbox, except that `interpreter` counts the memory of reading it
-against its own memory limit:
+`fuzz/src/compiler.rs` (M2.16), `fuzz/src/interpreter.rs` (M3.25), and `fuzz/src/chunk.rs`
+(M3.12), and each reads each input under the default limits of a sandbox, except that
+`interpreter` and `chunk` count the memory of reading it against their own memory limit:
 
 - `lexer` lexes the input both as a string and as a file, and checks that the spans of its tokens
   and trivia cover it in order, with no gap and no overlap, so that writing them out gives back
@@ -251,8 +258,9 @@ against its own memory limit:
   names of each compact tree it builds the same way twice (M2.5), and compiles it the same way
   twice (M2.6).
 - `compiler` lexes and parses the input as `parser` does, and compiles each input with no error.
-  It checks every prototype of the code against the rules of the verifier that M3.12 builds, as
-  [`specs/bytecode.md`](specs/bytecode.md#verifier) lists them: each word an instruction; each
+  It checks every prototype of the code against the rules of the verifier, as
+  [`specs/bytecode.md`](specs/bytecode.md#verifier) lists them, both itself and by running the
+  verifier, so a rule the verifier misses still fails an input: each word an instruction; each
   register within the frame; each constant, upvalue, and child there, with a string constant for
   each field's or variable's name; each jump and skip inside the code and never onto an `EXTRA`
   word; an `EXTRA` word after exactly the instructions that take one; each test followed by its
@@ -279,6 +287,18 @@ against its own memory limit:
   up to the memory limit's bytes. Under the target's limits, 10,000 instructions of it take 0.14 s
   in a debug build on an Intel Core i7-11800H, a seventh of the time limit, which is why the
   instruction limit is that low.
+- `chunk` reads the input as a precompiled chunk, as `load` reads one in binary mode, with no
+  budget but the reader's own of 64 bytes for each byte of the chunk, which runs the verifier. For a
+  chunk it reads, it checks that the prototype written with all its debug information reads back
+  the same, and that a stripped chunk of it reads back and writes the same stripped chunk again.
+  It loads the input with `Vm::load_binary` in a state with the `interpreter` target's libraries
+  and limits, checks that the VM loads exactly the chunks the reader reads, or stops at the memory
+  limit, and runs the function as `interpreter` does. It checks that no step gives a stale handle,
+  which only a bug in Lunaferra raises. A step may give `InvalidCode`: the verifier checks the
+  code's structure, not what a register holds when it runs, so a verified chunk can still break a
+  rule about one, such as an `APPEND` to a register that holds a string, and the VM refuses that
+  code as it runs (ADR-0073). One million runs from seed 0 took about 30 minutes in a debug build
+  on an Intel Core i7-11800H.
 
 At the first input that fails, the fuzzer stops and shrinks the input. It runs each smaller
 candidate in a child process of its own: it deletes runs of bytes and lowers each byte toward 0,
@@ -415,8 +435,8 @@ failed:
 Each job installs the Rust version that `rust-toolchain.toml` pins, with its components, may only
 read the repository's contents, and fails if it runs longer than 30 minutes. Every action is pinned
 to a full commit hash. A target that checks Lunaferra's code joins the Fuzz job once it is in
-`TARGETS` in `fuzz/src/target.rs`; today those are the `lexer`, `parser`, `compiler`, and
-`interpreter` targets.
+`TARGETS` in `fuzz/src/target.rs`; today those are the `lexer`, `parser`, `compiler`,
+`interpreter`, and `chunk` targets.
 
 From M3.18 on, a job for each target in [`03-platforms.md`](03-platforms.md#targets) runs
 `cargo xtask test` there, and coverage runs on Linux, Windows, and macOS (ADR-0027: six platforms);

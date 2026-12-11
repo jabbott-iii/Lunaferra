@@ -9,6 +9,7 @@
 //! depends on this crate, so the tests define the functions they need.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
@@ -400,7 +401,7 @@ fn load(vm: &mut Vm, source: &str) -> Value {
     let mut prototype = compile(bytes, &lexed, &tree).expect("the source compiles");
     let mut pending = vec![&mut prototype];
     while let Some(prototype) = pending.pop() {
-        prototype.debug.source = Box::from(&b"@test.lua"[..]);
+        prototype.debug.source = Arc::from(&b"@test.lua"[..]);
         pending.extend(prototype.children.iter_mut());
     }
     vm.load(prototype).expect("the chunk loads")

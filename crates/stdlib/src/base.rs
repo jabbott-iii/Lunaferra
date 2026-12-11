@@ -443,7 +443,8 @@ fn ipairs_next(call: &mut NativeCall<'_>) -> Result<(), Error> {
 }
 
 /// `load(chunk [, chunkname [, mode [, env]]])`: compiles `chunk`, a string or a function that
-/// returns its pieces, and returns a function of it, or `nil` and the message of its first error.
+/// returns its pieces, or reads it as a precompiled chunk when the mode and the host allow it, and
+/// returns a function of it, or `nil` and the message of its first error.
 fn load(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let mode = opt_string(call, 3)?.map(|mode| bytes_of(call.heap(), Value::String(mode)));
     if mode.as_ref().is_some_and(|mode| mode.contains(&b'B')) {
@@ -469,9 +470,7 @@ fn load(call: &mut NativeCall<'_>) -> Result<(), Error> {
         }
         (read(call, chunk), name)
     };
-    let loaded = source.and_then(|source| {
-        check_mode(&source, mode.as_deref()).and_then(|()| call.load_text(&source, &name, env))
-    });
+    let loaded = source.and_then(|source| load_chunk(call, &source, &name, mode.as_deref(), env));
     push_loaded(call, loaded)
 }
 
@@ -499,18 +498,44 @@ pub(crate) fn failed(call: &mut NativeCall<'_>, message: Value) -> Result<(), Er
     call.push(Value::Nil).and_then(|()| call.push(message))
 }
 
-/// Returns [`Error::Syntax`] with the message `load` gives when `mode` doesn't allow `source`'s
-/// kind of chunk, as PUC-Rio's `checkmode` writes it. A chunk that starts with the byte 27 is a
-/// precompiled one, which no state reads until M3.12, so its check uses the mode without `b`
-/// (ADR-0054); a text chunk's uses the mode as given, and no mode allows text.
-pub(crate) fn check_mode(source: &[u8], mode: Option<&[u8]>) -> Result<(), Error> {
-    let (kind, mode): (&[u8], Option<Vec<u8>>) = if source.first() == Some(&27) {
-        let without_b = mode
+/// The byte every precompiled chunk starts with: 27, the escape character, which no source text
+/// starts with.
+const CHUNK_START: u8 = 27;
+
+/// Loads `source`, a chunk named `name`, with `env` as its `_ENV`, as `load` does under `mode`: a
+/// precompiled chunk, which starts with the byte 27, through [`NativeCall::load_binary`], and text
+/// through [`NativeCall::load_text`], each only when `mode` allows its kind, as PUC-Rio's
+/// `checkmode` checks it. A state whose host didn't grant binary chunks checks a precompiled chunk
+/// against the mode without `b` (ADR-0054, ADR-0073), so its scripts never load one.
+pub(crate) fn load_chunk(
+    call: &mut NativeCall<'_>,
+    source: &[u8],
+    name: &[u8],
+    mode: Option<&[u8]>,
+    env: Option<Value>,
+) -> Result<Value, Error> {
+    let binary = source.first() == Some(&CHUNK_START);
+    check_mode(binary, mode, call.binary_chunks()).and_then(|()| {
+        if binary {
+            call.load_binary(source, name, env)
+        } else {
+            call.load_text(source, name, env)
+        }
+    })
+}
+
+/// Returns [`Error::Syntax`] with the message `load` gives when `mode` doesn't allow a chunk of
+/// its kind, `binary` or text, as PUC-Rio's `checkmode` writes it. A binary chunk's check uses
+/// the mode without `b` unless the host `granted` binary chunks; a text chunk's uses the mode as
+/// given; and no mode allows either.
+fn check_mode(binary: bool, mode: Option<&[u8]>, granted: bool) -> Result<(), Error> {
+    let (kind, mode): (&[u8], Option<Vec<u8>>) = if binary {
+        let allowed = mode
             .unwrap_or(b"bt")
             .iter()
             .copied()
-            .filter(|&byte| byte != b'b');
-        (b"binary", Some(without_b.collect()))
+            .filter(|&byte| granted || byte != b'b');
+        (b"binary", Some(allowed.collect()))
     } else {
         (b"text", mode.map(<[u8]>::to_vec))
     };

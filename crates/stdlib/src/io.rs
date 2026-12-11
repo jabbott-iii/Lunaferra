@@ -32,7 +32,7 @@ use crate::arguments::{
     argument, argument_error, check_any, check_option, check_string, get, has_integer_value,
     opt_integer, opt_string, raise, table_handle, type_error, type_name, userdata_at, value,
 };
-use crate::base::{bytes_of, check_mode, open_library, push_copy, push_loaded, set};
+use crate::base::{self, bytes_of, open_library, push_copy, push_loaded, set};
 use crate::files::{Access, FileAccess, c_string, system_error};
 use crate::os::{add, exec_result, file_result, refused, shell, temporary};
 use crate::stream::{Buffering, Closed, Device, Failure, FileHandle, Stream};
@@ -1190,8 +1190,7 @@ fn load_chunk(
     env: Option<Value>,
 ) -> Result<Result<Value, Error>, Error> {
     read_chunk(call, files, stdin, name).map(|read| match read {
-        Ok(chunk) => check_mode(&chunk.source, mode)
-            .and_then(|()| call.load_text(&chunk.source, &chunk.name, env)),
+        Ok(chunk) => base::load_chunk(call, &chunk.source, &chunk.name, mode, env),
         Err(message) => Err(Error::Syntax(message.into_boxed_slice())),
     })
 }

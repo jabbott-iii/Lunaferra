@@ -1,14 +1,15 @@
 //! Generation: how a run makes its input when its target has a generator, such as the parser,
-//! whose generator writes valid Lunaferra programs.
+//! whose generator writes valid Lunaferra programs, or the `chunk` target, whose generator writes
+//! the precompiled chunks of valid programs.
 //!
 //! A target without a generator mutates its corpus on every run, in [`mutate`]. A target with
 //! one makes each run's input in one of three ways, each about as likely as the others:
 //!
-//! - **A program:** the generator writes a valid program, which reaches deep into the code that
-//!   reads it, such as the compact tree that only a source with no error gets.
-//! - **A mutated program:** the generator writes a program, and one to eight edits change it, as
-//!   [`mutate`] changes a corpus input, so the input is nearly valid and reaches the parser's
-//!   recovery from each error.
+//! - **A program:** the generator writes a valid program, or a valid chunk, which reaches deep
+//!   into the code that reads it, such as the compact tree that only a source with no error gets.
+//! - **A mutated program:** the generator writes a program or a chunk, and one to eight edits
+//!   change it, as [`mutate`] changes a corpus input, so the input is nearly valid and reaches the
+//!   parser's recovery from each error, or each refusal of the chunk reader and the verifier.
 //! - **A mutated corpus input**, as for a target without a generator.
 //!
 //! Run `n` of a campaign from seed `s` draws every choice from an [`Xoshiro256StarStar`] seeded
@@ -31,7 +32,7 @@ pub(crate) fn input(target: &Target, corpus: &[Vec<u8>], seed: u64) -> Vec<u8> {
 
 /// Makes the input of the run whose seed is `seed` in one of the three ways, with `generator`
 /// writing the programs.
-fn generate(generator: fn(&mut Source) -> String, corpus: &[Vec<u8>], seed: u64) -> Vec<u8> {
+fn generate(generator: fn(&mut Source) -> Vec<u8>, corpus: &[Vec<u8>], seed: u64) -> Vec<u8> {
     let mut random = Xoshiro256StarStar::from_seed(seed);
     match random.below(3) {
         0 => program(generator, &mut random),
@@ -47,8 +48,8 @@ fn generate(generator: fn(&mut Source) -> String, corpus: &[Vec<u8>], seed: u64)
 }
 
 /// Writes a program with `generator`, from a seed drawn from `random`.
-fn program(generator: fn(&mut Source) -> String, random: &mut Xoshiro256StarStar) -> Vec<u8> {
-    generator(&mut Source::from_seed(random.next_u64())).into_bytes()
+fn program(generator: fn(&mut Source) -> Vec<u8>, random: &mut Xoshiro256StarStar) -> Vec<u8> {
+    generator(&mut Source::from_seed(random.next_u64()))
 }
 
 #[cfg(test)]
@@ -62,13 +63,13 @@ mod tests {
     use crate::target::{self, Target};
 
     /// A generator that writes 100 `P`s, whatever its choices.
-    fn hundred(_: &mut Source) -> String {
-        "P".repeat(100)
+    fn hundred(_: &mut Source) -> Vec<u8> {
+        b"P".repeat(100)
     }
 
     /// A generator that writes one choice of up to 10 digits, so each seed writes its own.
-    fn number(source: &mut Source) -> String {
-        source.below(1 << 32).to_string()
+    fn number(source: &mut Source) -> Vec<u8> {
+        source.below(1 << 32).to_string().into_bytes()
     }
 
     /// The way that the run whose seed is `seed` makes its input: its first choice.
@@ -76,7 +77,7 @@ mod tests {
         Xoshiro256StarStar::from_seed(seed).below(3)
     }
 
-    fn with_generator(generator: fn(&mut Source) -> String) -> Target {
+    fn with_generator(generator: fn(&mut Source) -> Vec<u8>) -> Target {
         Target {
             name: "generated",
             about: "",

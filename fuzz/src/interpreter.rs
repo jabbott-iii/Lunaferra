@@ -83,7 +83,9 @@ pub(crate) fn interpreter(input: &[u8]) {
             loads(&loaded),
             format_args!("`Vm::load_text` gives {loaded:?}"),
         );
-        loaded.map_or(Ok(()), |function| run(&mut vm, function))
+        loaded.map_or(Ok(()), |function| {
+            run(&mut vm, function, Error::is_internal)
+        })
     });
     check(
         no_internal_error(&ran),
@@ -98,7 +100,7 @@ pub(crate) fn interpreter(input: &[u8]) {
 /// # Errors
 ///
 /// Returns [`Error::OutOfMemory`] when the system refuses an allocation.
-fn state() -> Result<Vm, Error> {
+pub(crate) fn state() -> Result<Vm, Error> {
     Vm::with_seed(0).and_then(|mut vm| {
         open_base(&mut vm)
             .and_then(|()| open_string(&mut vm))
@@ -118,7 +120,7 @@ fn state() -> Result<Vm, Error> {
 }
 
 /// The limits the target runs each input under.
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits::default().memory(MEMORY).instructions(INSTRUCTIONS)
 }
 
@@ -132,24 +134,25 @@ fn loads(loaded: &Result<Value, Error>) -> bool {
 }
 
 /// Whether `outcome` is no internal error: `Ok`, or an error that isn't internal.
-fn no_internal_error<T>(outcome: &Result<T, Error>) -> bool {
+pub(crate) fn no_internal_error<T>(outcome: &Result<T, Error>) -> bool {
     !outcome.as_ref().is_err_and(Error::is_internal)
 }
 
 /// Calls `function`, a counted reference that `vm` loaded, [`CALLS`] times, releases it, and runs
-/// a collection. Checks that no call gives an internal error, and that the heap stays within the
-/// memory limit after each call and after the collection.
+/// a collection. Checks that no call gives an error that `bug` holds to be one, such as an
+/// internal error, and that the heap stays within the memory limit after each call and after the
+/// collection.
 ///
 /// # Errors
 ///
 /// Returns the error of a release or of the collection, such as a limit's error when a finalizer
 /// runs past the instruction limit.
-fn run(vm: &mut Vm, function: Value) -> Result<(), Error> {
+pub(crate) fn run(vm: &mut Vm, function: Value, bug: fn(&Error) -> bool) -> Result<(), Error> {
     (0..CALLS)
         .try_for_each(|_| {
             let outcome = vm.call(function, &[]);
             check(
-                no_internal_error(&outcome),
+                !outcome.as_ref().is_err_and(bug),
                 format_args!("the call gives the internal error {outcome:?}"),
             );
             release(vm.heap_mut(), outcome).map(|()| within_limit(vm.heap()))

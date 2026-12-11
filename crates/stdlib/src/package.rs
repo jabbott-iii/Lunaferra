@@ -38,7 +38,7 @@ use lunaferra_vm::{
 };
 
 use crate::arguments::{LOADED, check_string, get, opt_string, raise, table_handle, userdata_at};
-use crate::base::{check_mode, first, open_library, set, subtable};
+use crate::base::{first, load_chunk, open_library, set, subtable};
 use crate::collection::release_all;
 use crate::files::{Access, FileAccess, c_string};
 use crate::io::{cannot, skip_comment};
@@ -644,7 +644,8 @@ fn longest_source(call: &mut NativeCall<'_>) -> u64 {
 
 /// Compiles `bytes`, the source of the module `name` that `from` names, as the chunk `chunk`, past
 /// a byte order mark and a first line that starts with `#`, with mode `bt`, as `loadfile` reads a
-/// file, and returns its function. A syntax error raises
+/// file, and returns its function. A precompiled module loads only in a state whose host granted
+/// binary chunks (ADR-0073). A syntax error raises
 /// `error loading module 'name' from <from>:`, a line feed, a tab, and its message, as PUC-Rio's
 /// `checkload` raises it.
 fn compile(
@@ -655,7 +656,7 @@ fn compile(
     bytes: &[u8],
 ) -> Result<Value, Error> {
     let source = skip_comment(bytes);
-    match check_mode(&source, Some(b"bt")).and_then(|()| call.load_text(&source, chunk, None)) {
+    match load_chunk(call, &source, chunk, Some(b"bt"), None) {
         Err(Error::Syntax(message)) => Err(loading_error(call, name, from, &message)),
         loaded => loaded,
     }

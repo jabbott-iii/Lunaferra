@@ -4,6 +4,8 @@
 //! its stack for the arguments and the results, its frames for positions, and its loop for plain
 //! calls (ADR-0051, ADR-0053).
 
+use lunaferra_bytecode::Detail;
+
 use super::compare::Question;
 use super::metamethods::MAX_NESTED;
 use super::{
@@ -136,6 +138,13 @@ impl NativeCall<'_> {
         self.vm.clock()
     }
 
+    /// Returns whether the state's scripts may load and dump precompiled chunks, as
+    /// [`Vm::set_binary_chunks`] set it (ADR-0073).
+    #[must_use]
+    pub const fn binary_chunks(&self) -> bool {
+        self.vm.binary_chunks()
+    }
+
     /// Leaves the frames of a plain call that failed, whose error the native function dropped,
     /// without calling the `__close` metamethods of their `<close>` variables, so that the values
     /// it pushes next follow those it pushed before.
@@ -246,6 +255,33 @@ impl NativeCall<'_> {
         env: Option<Value>,
     ) -> Result<Value, Error> {
         self.vm.load_text(source, chunk, env)
+    }
+
+    /// Reads `chunk`, a precompiled chunk named `name`, and returns a Lua function of it, with `env`
+    /// as its `_ENV`, or the table of globals for `None`, as [`Vm::load_binary`] does, whatever
+    /// [`NativeCall::binary_chunks`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Vm::load_binary`], [`Error::Syntax`] among them.
+    pub fn load_binary(
+        &mut self,
+        chunk: &[u8],
+        name: &[u8],
+        env: Option<Value>,
+    ) -> Result<Value, Error> {
+        self.vm.load_binary(chunk, name, env)
+    }
+
+    /// Returns `function` as a precompiled chunk with the debug information `detail` asks for, or
+    /// `None` for any value but a Lua function, as [`Vm::dump`] does, whatever
+    /// [`NativeCall::binary_chunks`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Vm::dump`].
+    pub fn dump(&mut self, function: Value, detail: Detail) -> Result<Option<Vec<u8>>, Error> {
+        self.vm.dump(function, detail)
     }
 
     /// Returns the Lua value of `error`, a counted reference that the native function owns, as a

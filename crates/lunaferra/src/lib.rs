@@ -20,16 +20,18 @@
 //!   [`Gc`] schedule, its [`Limits`], which [`Lua::set_limits`] changes between calls, and its
 //!   [`Clock`], the host's or else a [`SystemClock`] made with the state, which [`Lua::clock`]
 //!   returns, and grant `io`, `dofile`, and `loadfile` under a [`FileAccess`] policy, the rest of
-//!   `os` with [`Os::All`], `package` with a [`Loader`], which opens the files of modules, such
-//!   as a [`FileAccess`] policy, and `debug` with [`Options::debug`]. [`Lua::add_module`] and
-//!   [`Lua::add_source_module`] add modules that `require` finds in every state, before any of
+//!   `os` with [`Os::All`], `package` with a [`Loader`], which opens the files of modules, such as
+//!   a [`FileAccess`] policy, `debug` with [`Options::debug`], and precompiled chunks, which
+//!   `string.dump` writes and `load` reads, with [`Options::binary_chunks`]. [`Lua::add_module`]
+//!   and [`Lua::add_source_module`] add modules that `require` finds in every state, before any of
 //!   `package`'s, and a name no module answers raises a [`RuntimeError`] whose [`ErrorKind`] is
 //!   `ModuleNotFound`, with a hint that names the closest module the host added. Its output sink
 //!   takes what `print` and `io.write` write, its error sink what `io.stderr` writes, its input
 //!   source what `io.stdin` reads and `debug.debug` reads its commands from, and its warning sink
 //!   each warning.
 //!   [`Lua::collect`] runs the loop collector at a point the host chooses.
-//! - [`Lua::load`] gives a [`Chunk`] of source text, which [`Chunk::name`] names,
+//! - [`Lua::load`] gives a [`Chunk`] of source text, or of a precompiled chunk when
+//!   [`Chunk::mode`] allows one with a [`ChunkMode`], which [`Chunk::name`] names,
 //!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or
 //!   [`Chunk::into_function`] runs or compiles.
 //! - [`Value`] is a value the host gets or gives: `nil`, a boolean, a number, a copy of a string's
@@ -127,6 +129,10 @@
 //!   M3.20 gives them finite defaults (ADR-0030), so a host that runs scripts it didn't write sets
 //!   them. A source is read with at most 16 MB of text, which the limits change, and 197 levels
 //!   of nesting.
+//! - A precompiled chunk is verified before any of it runs, and a host's [`Chunk`] reads one only
+//!   when [`Chunk::mode`] asks, whatever [`Options::binary_chunks`] grants scripts (ADR-0073). A
+//!   verified chunk whose code breaks a rule about what a register holds, which the compiler never
+//!   does, ends the call with an internal error that no `pcall` catches.
 //! - A state reaches no file until [`Options::file_access`] grants a policy, and then only the
 //!   files it allows: under a directory's policy, a path that leaves the directory raises an
 //!   error. `os.exit` ends no process: it stops the script with [`Error::Exit`], which no `pcall`
@@ -157,7 +163,7 @@ mod value;
 pub use api::{Api, Item, ItemKind, Signature};
 pub use error::{Error, Limit, Location, RuntimeError};
 pub use handle::{Function, List, Set, Table, Thread, Tuple};
-pub use lua::{Chunk, Gc, Lua, Options};
+pub use lua::{Chunk, ChunkMode, Gc, Lua, Options};
 pub use lunaferra_stdlib::{FileAccess, Loader, Os};
 pub use lunaferra_vm::Error as ErrorKind;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]

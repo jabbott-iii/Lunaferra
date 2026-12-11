@@ -1,11 +1,12 @@
 //! `lunaferra-bytecode` defines Lunaferra's register bytecode: the instructions the compiler emits
-//! and the VM runs, and the function prototypes that hold them, as the [bytecode spec] describes.
-//! Task M3.12 of the [roadmap] adds the format of precompiled chunks and the verifier that checks a
-//! chunk before it runs.
+//! and the VM runs, the function prototypes that hold them, the binary format of precompiled
+//! chunks, and the verifier that checks a chunk before it runs, as the [bytecode spec] describes.
 //!
-//! It depends on nothing but the standard library. The compiler will build [`Prototype`]s, the VM
-//! will run them, and the JIT will compile them, so all three agree on one format. The format is
-//! Lunaferra's own, and chunks compiled by PUC-Rio's `luac` don't load (ADR-0010).
+//! It depends on nothing but the standard library. The compiler builds [`Prototype`]s, the VM runs
+//! them and reads and writes them as chunks for `load` and `string.dump`, and the JIT will compile
+//! them, so all three agree on one format. The format is Lunaferra's own, and chunks compiled by
+//! PUC-Rio's `luac` don't load (ADR-0010: Lunaferra's own register bytecode, with every precompiled
+//! chunk verified).
 //!
 //! # The parts
 //!
@@ -18,6 +19,12 @@
 //!   the prototypes nested in it, where each upvalue comes from ([`UpvalueDesc`]), its
 //!   [`DebugInfo`], with [`ByteRange`]s and [`LocalVar`]s, and its [`TypeHint`]s, each of a
 //!   [`HintType`].
+//! - Chunks: [`write_chunk`] writes a prototype as a precompiled chunk, with the debug information
+//!   a [`Detail`] asks for, and [`read_chunk`] reads one back and verifies it, or returns a
+//!   [`ChunkError`], which a [`Malformed`] byte may explain. [`SIGNATURE`], [`FORMAT_VERSION`],
+//!   [`MAX_NESTING`], and [`MEMORY_PER_BYTE`] are the format's constants and its reader's limits.
+//! - The verifier: [`verify`] checks a prototype against the rules the VM and the JIT rely on, and
+//!   returns a [`VerifyError`] that names the [`Rule`] broken.
 //! - [`Error`] is the error that decoding a word returns.
 //!
 //! # Example
@@ -52,23 +59,37 @@
 //! damaged or hostile chunk, is an [`Error`], never a panic, so the verifier can decode a chunk's
 //! code without checking its bits first.
 //!
-//! # What isn't checked here
+//! # What is checked where
 //!
 //! A [`Prototype`] can hold code whose registers, constants, upvalues, children, or jumps are out
-//! of range, or an `EXTRA` word in the wrong place. The compiler emits none, and the verifier
-//! (M3.12) refuses a precompiled chunk that holds any, before the VM or the JIT runs it.
+//! of range, or an `EXTRA` word in the wrong place. The compiler emits none, and [`read_chunk`]
+//! refuses a precompiled chunk that holds any, through [`verify`], before the VM or the JIT runs
+//! it. Reading a chunk takes at most [`MEMORY_PER_BYTE`] bytes of memory for each of its bytes,
+//! and at most the memory its caller gives it, so a hostile chunk can't make it allocate without
+//! bound.
+//!
+//! The verifier checks the code's structure, not what a register holds when the code runs, which
+//! only the compiler guarantees: that `APPEND` finds a list, for example. The VM checks those
+//! rules as it runs, and the JIT must too.
 //!
 //! [bytecode spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/bytecode.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
 
+mod chunk;
 mod error;
 mod instruction;
 mod opcode;
 mod prototype;
+mod verify;
 
+pub use chunk::{
+    ChunkError, Detail, FORMAT_VERSION, MAX_NESTING, MEMORY_PER_BYTE, Malformed, SIGNATURE,
+    read_chunk, write_chunk,
+};
 pub use error::Error;
 pub use instruction::{I24, Instruction, U24};
 pub use opcode::{Form, Opcode};
 pub use prototype::{
     ByteRange, Constant, DebugInfo, HintType, LocalVar, Prototype, TypeHint, UpvalueDesc,
 };
+pub use verify::{Rule, VerifyError, verify};

@@ -388,7 +388,8 @@ impl RuntimeError {
 /// Its `Display` is `chunk:line`, with the chunk's name shown as PUC-Rio Lua 5.5.1's
 /// `luaO_chunkid` shows it: a name that starts with `=` or `@` without that character, and any
 /// other as `[string "..."]`, each cut to fit 60 bytes. A line the debug information doesn't
-/// give shows as `?`.
+/// give, as in a function from a stripped chunk, shows as `-1`, as PUC-Rio's `luaG_addinfo` writes
+/// it (ADR-0073).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Position {
@@ -433,7 +434,7 @@ impl fmt::Display for Position {
         let chunk = String::from_utf8_lossy(&self.chunk()).into_owned();
         match self.line {
             Some(line) => write!(f, "{chunk}:{line}"),
-            None => write!(f, "{chunk}:?"),
+            None => write!(f, "{chunk}:-1"),
         }
     }
 }
@@ -1012,7 +1013,7 @@ mod tests {
                 Some(Position::new(b"=stdin", None)),
                 None
             ),
-            "stdin:?: 'for' step is zero"
+            "stdin:-1: 'for' step is zero"
         );
     }
 

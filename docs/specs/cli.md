@@ -191,6 +191,12 @@ every limit a finite default; M3.20 also gives `run` `Options::trusted()`.
   `debug`, as `lua` has it. `debug.debug` reads its commands from standard input and writes its
   prompt and errors to standard error, and a traceback of the script's main thread ends with
   `[C]: in ?`, as under `lua`.
+- Built in M3.12 (ADR-0073: precompiled chunks only when the host grants them): the state gets
+  `Options::binary_chunks`, so the script may load and dump precompiled chunks, and the script
+  itself may be one, as `string.dump` writes it, read with `ChunkMode::TextOrBinary`. As
+  `luaL_loadfilex` does, `run` drops the line feed of a first line that starts with `#` when a
+  precompiled chunk follows it, so `#!` and a chunk make a script that runs. A precompiled script
+  holds no source, so its errors show their message and hint without a source line.
 - Built in M2.21, in `failure` in `crates/cli/src/run.rs`: after a runtime error's message come
   where it points in the script and its hint, in the text format of
   [`diagnostics.md`](diagnostics.md#the-text-format) (ADR-0029: runtime errors with their source
@@ -266,7 +272,8 @@ They start `git` from the `PATH`. `lunaferra` reads no other environment variabl
   line of 20,000 errors, whose text stays within a few hundred bytes for each. `tests/run.rs` runs
   `run` on scripts that read `arg` and `...`, with an argument that isn't valid UTF-8, that warn
   with and without `-W`, that raise an error or don't compile, that start with a `#` line or a byte
-  order mark, and that leave finalizers for the end; on runtime errors with and without a hint, on
+  order mark, that are precompiled chunks, alone or after a `#` line, and that leave finalizers for
+  the end; on runtime errors with and without a hint, on
   an operand's line after the message's, in a chunk the script loaded, under a path the message
   cuts, and on a line that is 20,000 bytes long and holds an escape sequence; on a missing file, a
   folder, and a file of exactly 16 MB and one a byte longer; and with a standard output that is a

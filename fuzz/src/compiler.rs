@@ -1,17 +1,18 @@
 //! The `compiler` target, which checks the code that `lunaferra-compiler` emits for each input
 //! with no syntax error: that every prototype follows the rules of the verifier in the [bytecode
-//! spec], and that the VM loads exactly the inputs that compile.
+//! spec], and that the verifier accepts it, and that the VM loads exactly the inputs that compile.
 //!
-//! The rules are the ones the verifier of M3.12 will check, so that a fuzzed input fails on code
-//! the VM couldn't run safely: each word decodes to an instruction; each register an instruction
-//! reads or writes is within the frame; each constant, upvalue, and child it names is there, and a
-//! constant that names a field or a variable is a string; an `EXTRA` word follows exactly the
-//! instructions that take one; each jump lands inside the code and never on an `EXTRA` word; each
-//! loop's instructions jump to each other; each test is followed by the `JMP` it skips, and no skip
-//! leaves the code; the code ends with a return; each upvalue has a name; each upvalue of a child
-//! comes from a register or an upvalue its parent has; and each word has a line, and a span inside
-//! the input. Until M3.12, `check` in `crates/compiler/tests/generate.rs` checks most of the same
-//! rules on the prototypes that the compiler's tests build, and the verifier will replace both.
+//! The target checks the rules itself, as well as through the verifier, so that a fuzzed input
+//! fails on code the VM couldn't run safely even where the verifier would miss it: each word
+//! decodes to an instruction; each register an instruction reads or writes is within the frame;
+//! each constant, upvalue, and child it names is there, and a constant that names a field or a
+//! variable is a string; an `EXTRA` word follows exactly the instructions that take one; each jump
+//! lands inside the code and never on an `EXTRA` word; each loop's instructions jump to each other;
+//! each test is followed by the `JMP` it skips, and no skip leaves the code; the code ends with a
+//! return; each upvalue has a name; each upvalue of a child comes from a register or an upvalue its
+//! parent has; and each word has a line, and a span inside the input. `check` in
+//! `crates/compiler/tests/generate.rs` checks most of the same rules on the prototypes that the
+//! compiler's tests build, which the verifier checks too (ADR-0073).
 //!
 //! Like the targets in [`syntax`](crate::syntax), this one reads each input under
 //! [`Limits::default`](lunaferra_syntax::Limits::default) and fails it through [`check`], so it
@@ -19,7 +20,7 @@
 //!
 //! [bytecode spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/bytecode.md#verifier
 
-use lunaferra_bytecode::{Constant, Instruction, Prototype, UpvalueDesc};
+use lunaferra_bytecode::{self as bytecode, Constant, Instruction, Prototype, UpvalueDesc};
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{CompactTree, Origin};
 use lunaferra_vm::{Error, Value, Vm};
@@ -31,7 +32,8 @@ const CHUNK: &[u8] = b"=fuzz";
 
 /// Lexes `input` as a string, as `load` reads one, parses it, and compiles it when it has no
 /// lexical or syntax error. Checks that each prototype of the code it compiles to follows the
-/// verifier's rules, with each word's span inside the input; that a compile error's span lies
+/// verifier's rules, with each word's span inside the input, and that the verifier accepts it;
+/// that a compile error's span lies
 /// inside the input; and that `Vm::load_text` gives a function for an input that compiles and a
 /// syntax error for any other.
 pub(crate) fn compiler(input: &[u8]) {
@@ -44,7 +46,14 @@ pub(crate) fn compiler(input: &[u8]) {
         .ok()
         .map(|tree| compile(input, &lexed, &tree));
     match &compiled {
-        Some(Ok(main)) => verify(main, len),
+        Some(Ok(main)) => {
+            verify(main, len);
+            let verified = bytecode::verify(main);
+            check(
+                verified.is_ok(),
+                format_args!("the verifier refuses the code: {verified:?}"),
+            );
+        }
         Some(Err(error)) => check(
             error.span.start <= error.span.end && error.span.end <= len,
             format_args!("the span of {error:?} lies outside the input of {len} bytes"),

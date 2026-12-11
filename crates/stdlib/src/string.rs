@@ -1,6 +1,7 @@
 //! The string library, §6.4 of the Lua 5.5 manual: `string.byte` through `string.upper`, as the
-//! [standard library spec] describes them, apart from `dump`, which M3.12 builds, and `join`,
-//! which Lunaferra adds (ADR-0063); `format` is in the [`format`](crate::format) module, and
+//! [standard library spec] describes them, with `dump` only in a state whose host granted binary
+//! chunks (ADR-0073), and `join`, which Lunaferra adds (ADR-0063); `format` is in the
+//! [`format`](crate::format) module, and
 //! `pack`, `packsize`, and `unpack` in the [`pack`](crate::pack) module. Each returns what
 //! PUC-Rio Lua 5.5.1's returns and raises the errors it raises, apart from the positions that count
 //! from 0, the ranges that stop before their end, as Python's slices do, and the arguments that
@@ -9,14 +10,15 @@
 //! Each function counts its work against the instruction limit before it does it (ADR-0060): a
 //! unit for each byte that `sub`, `lower`, `upper`, `reverse`, `rep`, `char`, and `gsub` add to
 //! their results, one for each value `byte` returns, and the steps of the pattern matcher, which
-//! the [`pattern`](crate::pattern) module counts. A result built in a buffer of the library's own
-//! makes room for the buffer under the memory limit first.
+//! the [`pattern`](crate::pattern) module counts. `dump` counts a unit for each byte of its chunk
+//! once it has written it, since the chunk's length isn't known before. A result built in a buffer
+//! of the library's own makes room for the buffer under the memory limit first.
 //!
 //! [standard library spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/stdlib.md#libraries
 
 use std::ops::Range;
 
-use lunaferra_vm::{Arenas, Error, Handle, Heap, NativeCall, NativeFunction, Value, Vm};
+use lunaferra_vm::{Arenas, Detail, Error, Handle, Heap, NativeCall, NativeFunction, Value, Vm};
 
 use crate::arguments::{
     argument_error, check_integer, check_string, opt_integer, opt_string, raise, table_handle,
@@ -29,7 +31,7 @@ use crate::pack;
 use crate::pattern::{Captures, Match, Matcher, Piece, Stop};
 
 /// The string functions, by name, in the order of PUC-Rio Lua 5.5.1's `strlib`, without `dump`,
-/// which a later task builds, then the one Lunaferra adds.
+/// which [`DUMP`] holds, then the one Lunaferra adds.
 const FUNCTIONS: [(&[u8], NativeFunction); 17] = [
     (b"byte", byte),
     (b"char", char_of),
@@ -50,12 +52,17 @@ const FUNCTIONS: [(&[u8], NativeFunction); 17] = [
     (b"join", join),
 ];
 
+/// `string.dump`, which a state has only when its host granted binary chunks (ADR-0073).
+const DUMP: [(&[u8], NativeFunction); 1] = [(b"dump", dump)];
+
 /// The largest size of a string: the largest integer, PUC-Rio's `MAX_SIZE` on a 64-bit target.
 const MAX_SIZE: u128 = 9_223_372_036_854_775_807;
 
 /// Puts the string library in `vm`: the table `string`, with each string function, in the table
 /// of globals and in the registry's `_LOADED`, and a metatable for strings whose `__index` is the
 /// table, so that `s:upper()` calls `string.upper(s)`, as PUC-Rio's `luaopen_string` leaves them.
+/// The table has `string.dump` only when [`Vm::binary_chunks`] is on as the library is opened
+/// (ADR-0073).
 /// The metatable has no arithmetic metamethods, because no string converts to a number
 /// (ADR-0023).
 ///
@@ -84,27 +91,55 @@ const MAX_SIZE: u128 = 9_223_372_036_854_775_807;
 /// ```
 pub fn open_string(vm: &mut Vm) -> Result<(), Error> {
     let globals = vm.globals();
+    let binary = vm.binary_chunks();
     vm.registry().and_then(|registry| {
         let heap = vm.heap_mut();
-        heap.create_table(0, FUNCTIONS.len()).and_then(|library| {
-            let opened = FUNCTIONS
-                .iter()
-                .try_for_each(|&(name, function)| {
-                    heap.create_native(function).and_then(|native| {
-                        let set = set(heap, library, name, native);
-                        heap.release(native).and(set)
+        heap.create_table(0, FUNCTIONS.len() + 1)
+            .and_then(|library| {
+                let opened = FUNCTIONS
+                    .iter()
+                    .chain(DUMP.iter().filter(|_| binary))
+                    .try_for_each(|&(name, function)| {
+                        heap.create_native(function).and_then(|native| {
+                            let set = set(heap, library, name, native);
+                            heap.release(native).and(set)
+                        })
                     })
-                })
-                .and_then(|()| set(heap, globals, b"string", library))
-                .and_then(|()| loaded(heap, registry))
-                .and_then(|loaded| {
-                    let set = set(heap, loaded, b"string", library);
-                    heap.release(loaded).and(set)
-                })
-                .and_then(|()| set_string_metatable(heap, library));
-            heap.release(library).and(opened)
-        })
+                    .and_then(|()| set(heap, globals, b"string", library))
+                    .and_then(|()| loaded(heap, registry))
+                    .and_then(|loaded| {
+                        let set = set(heap, loaded, b"string", library);
+                        heap.release(loaded).and(set)
+                    })
+                    .and_then(|()| set_string_metatable(heap, library));
+                heap.release(library).and(opened)
+            })
     })
+}
+
+/// `string.dump(function [, strip])`: returns `function`, a Lua function, as a precompiled chunk
+/// that `load` reads back, with no debug information but the lines the function starts and ends on
+/// when `strip` is true, as an `if` tests it (ADR-0025), as PUC-Rio's `str_dump` does. A native
+/// function raises `unable to dump given function`. It counts a work unit for each byte of the
+/// chunk.
+fn dump(call: &mut NativeCall<'_>) -> Result<(), Error> {
+    let function = value(call, 1);
+    if !matches!(function, Value::Function(_) | Value::Native(_)) {
+        return Err(type_error(call, 1, "function"));
+    }
+    let detail = if call.truth(value(call, 2))? {
+        Detail::Stripped
+    } else {
+        Detail::Full
+    };
+    match call.dump(function, detail)? {
+        Some(chunk) => call
+            .heap()
+            .spend(chunk.len())
+            .and_then(|()| call.heap().create_string(&chunk))
+            .and_then(|chunk| call.push(chunk)),
+        None => Err(raise(call, b"unable to dump given function")),
+    }
 }
 
 /// Gives strings a metatable whose `__index` is `library`, as PUC-Rio's `createmetatable` does.

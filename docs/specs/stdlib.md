@@ -16,7 +16,8 @@ can run long counts its work against the instruction limit. M2.13 built the base
 M3.5 the string library apart from `dump` and `join`, M3.6 the table library, M3.7 the `math` and
 `utf8` libraries, M3.8 the `coroutine` library, and M3.15 the `list`, `tuple`, and `set` libraries
 and `string.join`, M3.9 the `io` and `os` libraries, `dofile`, and `loadfile`, M3.10 the
-`package` library and `require`, and M3.11 the `debug` library; `string.dump` lands in M3.12.
+`package` library and `require`, M3.11 the `debug` library, and M3.12 `string.dump` and the
+reading of precompiled chunks.
 
 ## Why port behavior and never code
 
@@ -127,10 +128,18 @@ in it ahead of M3.15 (ADR-0055: `set` built for the scripts that need it), and M
 the `set` library, as [Lists, tuples, and sets](#lists-tuples-and-sets) says (ADR-0063: callable
 collection libraries). The code settled what the design left open:
 
-- `load` compiles text with the VM's `Vm::load_text`. It reads no precompiled chunk until M3.12,
-  which builds the chunk format: a chunk that starts with the byte 27, as a precompiled one does,
-  gives `attempt to load a binary chunk (mode is 't')`, naming the mode it was given, `bt` by
-  default, without its `b`. A reader's error, and `reader function must return a string` for a
+- `load` compiles text with the VM's `Vm::load_text`, and reads a precompiled chunk, one that
+  starts with the byte 27, with `Vm::load_binary`, as [`bytecode.md`](bytecode.md#chunk-format)
+  describes, when its mode allows `b` and the host grants precompiled chunks with
+  `Vm::set_binary_chunks` (ADR-0073: precompiled chunks only when the host grants them). Without
+  the grant, `load` reads text only, whatever its mode: a precompiled chunk gives
+  `attempt to load a binary chunk (mode is 't')`, naming the mode it was given, `bt` by default,
+  without its `b`, as M2.13 built it (ADR-0054). A chunk the reader or the verifier refuses gives
+  `nil` and `<name>: bad binary format (<why>)`, the name without its first `@` or `=`, or
+  `binary string` for a name that starts with the byte 27, as PUC-Rio's `luaU_undump` names it,
+  so `load(c)` of a damaged chunk `c` names the chunk `binary string`. A function loaded from a
+  chunk gets fresh upvalues, the first the globals or `env`, whatever its name, and the others
+  `nil`, as in PUC-Rio. A reader's error, and `reader function must return a string` for a
   piece that isn't a string, a number included, become `load`'s `nil` and message, as in PUC-Rio.
   Since M3.2, `load` stops calling a reader once its pieces pass the state's source length, so a
   reader that never ends gives `nil` and `source of 18 bytes is longer than the limit of 16 bytes`
@@ -154,10 +163,11 @@ collection libraries). The code settled what the design left open:
   [Lists, tuples, and sets](#lists-tuples-and-sets) says.
 
 Built in M3.3 as `lunaferra_stdlib::open_string`, which puts the string library in a state with
-`string.byte` through `string.upper`, apart from `dump`, which M3.12 builds, and `join`. M3.4 added
-`format` in its place in PUC-Rio's order, as [Number formatting](#number-formatting) says, M3.5
-added `pack`, `packsize`, and `unpack` after `upper`, as [Packing binary data](#packing-binary-data)
-says, and M3.15 added `join` after them, as [Lists, tuples, and sets](#lists-tuples-and-sets) says.
+`string.byte` through `string.upper`, apart from `dump` and `join`. M3.4 added `format` in its
+place in PUC-Rio's order, as [Number formatting](#number-formatting) says, M3.5 added `pack`,
+`packsize`, and `unpack` after `upper`, as [Packing binary data](#packing-binary-data) says, M3.15
+added `join` after them, as [Lists, tuples, and sets](#lists-tuples-and-sets) says, and M3.12
+added `dump` last, in a state whose host grants precompiled chunks.
 It sets the table `string` in the table of globals and in the registry's `_LOADED`, and gives
 strings a metatable whose `__index` is that table, so `s:upper()` calls `string.upper(s)`, as
 PUC-Rio's `luaopen_string` does. The metatable has no arithmetic metamethods, because no string
@@ -180,6 +190,17 @@ converts to a number (ADR-0023). The code settled what the design left open:
   locale, so `%a` and the others name ASCII bytes only. Where PUC-Rio's C reads the terminator
   after a string, the matcher reads a byte 0, so a `%` at the end of a replacement string raises
   `invalid use of '%' in replacement string`, as it does in PUC-Rio.
+- `string.dump(f, strip)` writes a Lua function as a precompiled chunk, with all its debug
+  information, or stripped when `strip` is true by Python's truth, as
+  [`bytecode.md`](bytecode.md#chunk-format) describes; a stripped function's errors read `?:-1:`,
+  and `error` adds no position in it, as in PUC-Rio. It raises
+  `bad argument #1 to 'string.dump' (function expected, got no value)` for a value that isn't a
+  function, naming `string.dump` as PUC-Rio does, and `unable to dump given function` for a native
+  function. The chunk drops the function's type hints, which a state doesn't keep, and its
+  upvalues' values, as PUC-Rio's does. It makes room under the memory limit for three times what
+  the function's prototypes take, before it copies them and writes the chunk, and counts a work
+  unit for each byte of the chunk. A state has `dump` only when its host grants precompiled
+  chunks with `Vm::set_binary_chunks`, which M3.13 moves into the library allowlist (ADR-0073).
 - `gmatch`'s iteration function is a native function that keeps the subject, the pattern, where
   the next search starts, and where the last match ended in its values (ADR-0060). A `^` at the
   start of its pattern is a byte to match, as in PUC-Rio.
@@ -408,8 +429,10 @@ differences below. The code settled what the design left open:
   `io.tmpfile` removes its name at once, and `os.tmpname` raises
   `unable to generate a unique filename` after 100 names that files already have.
 - `loadfile` and `dofile` read a chunk as `luaL_loadfilex` does: past a byte order mark and a first
-  line that starts with `#`, which keeps the lines' numbers, at most the state's source length,
-  and named after the file, or `stdin` from the input source without a name. `loadfile` returns
+  line that starts with `#`, which keeps the lines' numbers, and past that line's line feed when a
+  precompiled chunk follows it, at most the state's source length, and named after the file, or
+  `stdin` from the input source without a name. They read a precompiled chunk as `load` does, only
+  when the host grants them. `loadfile` returns
   `nil` and `cannot open` or `cannot read` and the name and message, or the chunk's syntax error,
   and `dofile` raises them. `dofile` runs the chunk with a plain call, so a yield inside it raises
   `attempt to yield across a C-call boundary`, an intended difference (ADR-0068).
@@ -990,6 +1013,16 @@ The `#` keeps an ID from reading as a number or as an address.
   upvalues, and hooks that the VM gives for values a script can't reach: the host's native call, a
   freed thread, freed values set as a hook or a local, an upvalue with no name, and values that
   aren't live functions.
+  Since M3.12, `string.dump` and the precompiled chunks of `load`, `loadfile`, `dofile`, and
+  `require` have `tests/extensions/chunks.lua`, which prints a chunk's start, functions loaded back
+  with fresh upvalues, each mode, a stripped function's errors and `debug.getinfo`, each refusal of
+  the reader, a refusal of the verifier, and a native function that can't be dumped, against
+  output written from this spec and [`bytecode.md`](bytecode.md#chunk-format), since Lua 5.5
+  writes chunks of its own format; and `crates/stdlib/tests/chunks.rs`, which checks a state
+  without the grant, each mode with strings and readers, each refusal's message, `dump`'s argument
+  errors, `strip` by Python's truth and the error of its `__bool`, the memory limit's error when
+  it leaves no room for the chunk, the work units `dump` counts, and `loadfile`, `dofile` past a
+  `#!` line, and `require` of a precompiled module.
 - Invariant 2: the limit tests in [`sandbox.md`](sandbox.md#tests), and for the string library,
   `crates/stdlib/tests/string.rs`, which finds the least instruction limit each function runs
   within, by bisection, checks the units it counts for each byte, and checks that it stops at the

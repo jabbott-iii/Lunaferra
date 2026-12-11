@@ -453,7 +453,7 @@ fn ipairs_stops_at_an_index_chain_that_loops() {
 }
 
 #[test]
-fn load_reads_text_only_until_precompiled_chunks_come() {
+fn load_reads_text_only_unless_the_host_grants_binary_chunks() {
     prints(
         "print(load('\\27Lua')) print(load('\\27Lua', '=b', 'bt')) print(load('\\27Lua', '=b', 'b')) \
          print(load('return 1', '=t', 'bt') != nil)",

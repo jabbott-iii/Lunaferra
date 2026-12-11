@@ -28,7 +28,9 @@ reading a source takes (M1.11), and the count of that memory against a budget of
 compact tree's builder fill, which refuses a source with `Error::OverBudget` before a charge would
 pass it (M3.24);
 `lunaferra-bytecode`, which holds the instruction set, each instruction packed in a 32-bit word,
-and the function prototypes that hold the code (M2.1);
+and the function prototypes that hold the code (M2.1), and precompiled chunks in Lunaferra's own
+format, whose reader counts what it allocates against 64 bytes for each byte of the chunk, and the
+verifier, which the reader runs on every chunk (M3.12);
 `lunaferra-math`, which holds sine, cosine, tangent, their inverses, the exponential, the
 logarithms in every base, and float powers, each within one unit in the last place of the exact
 value and with the same bits on every target, from IEEE 754's exact operations only (M2.19);
@@ -100,7 +102,10 @@ calls in progress, `NativeCall::stack_levels`, which reads a thread's levels as 
 `lua_getstack` numbers them, with the host as the main thread's last level, a level's `Info`, its
 locals from 0 and its name, the upvalues of a function, from 0, `Heap::upvalue_id`, an integer ID
 from the object IDs' counter, `Heap::join_upvalues`, and hooks on calls, returns, lines, and
-counts, which belong to a thread and run as plain calls within the call's limits (M3.11);
+counts, which belong to a thread and run as plain calls within the call's limits (M3.11), and
+`Vm::load_binary` and `Vm::dump`, which read and write precompiled chunks, and
+`Vm::set_binary_chunks`, which lets the standard library use them, with a missing line shown as
+`-1` (M3.12);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 built with `io`, with PUC-Rio's results and argument errors, `select` and
 `ipairs` counting from 0, and no argument converted between strings and numbers (M2.13), and `set`,
@@ -139,7 +144,9 @@ finds first, in a cache no script reaches, and `open_require`, which gives a sta
 `package` a `require` that finds them alone (M3.23), and the `debug` library: every function of
 §6.10, with locals, upvalues, and user values from 0, `debug.upvalueid`'s integer IDs,
 `debug.debug`'s commands read from the input source, PUC-Rio's `getinfo` tables, and PUC-Rio's
-tracebacks, which count a work unit for each level they read and each byte they write (M3.11);
+tracebacks, which count a work unit for each level they read and each byte they write (M3.11),
+and `string.dump`, and the precompiled chunks that `load`, `loadfile`, `dofile`, and `require`
+read, only when the host grants them (M3.12);
 `lunaferra`, which holds the embedding API: the minimal API, `Lua`, whose states have the base,
 string, table, `list`, `tuple`, `set`, `math`, `utf8`, and `coroutine` libraries and the time
 functions of `os`, its options,
@@ -169,7 +176,9 @@ paths that leave a directory and of `os.exit` (M3.9), and `Options::package` and
 grant `package` and `require`, with the hostile tests of modules outside a directory (M3.10),
 and `Lua::add_module` and `Lua::add_source_module`, which add modules that the `require` of every
 state finds, and whose `module 'x' not found` reaches the host with the kind `ModuleNotFound` and
-a hint (M3.23), and `Options::debug`, which grants the `debug` library (M3.11);
+a hint (M3.23), and `Options::debug`, which grants the `debug` library (M3.11), and
+`Options::binary_chunks`, which grants scripts precompiled chunks, and `ChunkMode`, which lets
+`Chunk::mode` read a host's chunk as binary (M3.12);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -189,17 +198,19 @@ the same way and warnings on with `-W`, with the conformance runner's binary pas
 (M2.15), and prints a runtime error with its source line, carets under the expression at fault,
 and its hint (M2.21), and gives a script every file, the whole `os` library, and the process's
 standard streams, and exits with the status of `os.exit` (M3.9), and gives it `package` and
-`require` with every file as its loader (M3.10), and `debug` (M3.11);
+`require` with every file as its loader (M3.10), and `debug` (M3.11), and precompiled chunks,
+and runs a script that is one (M3.12);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4), the `lexer` and `parser` targets, which also run generated programs (M1.9), of
 which `parser` also resolves the names of each valid input (M2.5) and compiles it (M2.6), and the
 `compiler` target, which checks the code of each input that compiles by the verifier's rules, and
-that the VM loads exactly the inputs that compile (M2.16), and the `interpreter` target, which
+that the VM loads exactly the inputs that compile (M2.16), and runs the verifier on it (M3.12), and the `interpreter` target, which
 runs each input with the base, string, table, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine`,
 and `debug` libraries, the time functions of `os`, and `io` and `package` with no file access,
 under a memory limit and an instruction limit (M3.25, M3.3, M3.6, M3.15, M3.7, M3.8, M3.9,
-M3.10, M3.11); and
+M3.10, M3.11), and the `chunk` target, which reads mutated precompiled chunks, checks their round
+trip, and runs each that the verifier accepts (M3.12); and
 `xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
 `cargo xtask record` (M0.5).
 `tests/conformance/` holds 22 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
@@ -210,14 +221,14 @@ of `require.lua` in `require/`, and their Lua 5.5 twins with the twins' recorded
 copy of `require/`, and the stored collection logs of all 22 in `tests/conformance/logs/`,
 and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `collections.lua`,
 `object_ids.lua`, `positions.lua`, `format.lua`, `files.lua`, `package.lua`, `debug.lua`,
-`gc/finalizers.lua`,
+`chunks.lua`, `gc/finalizers.lua`,
 `gc/weak.lua`, `gc/order.lua`, and `gc/resurrected.lua` with their written `.out` files.
 `.github/workflows/ci.yml` runs a CI job
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.12,
-precompiled chunks and the verifier.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.13, the
+library allowlist.
 
 ## Read before working
 

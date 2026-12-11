@@ -244,7 +244,8 @@ messages inside the VM's debug hook instead of on a thread of its own.
 | What | Where | Who sets it |
 | :- | :- | :- |
 | Libraries, limits, JIT mode, and strict-mode defaults for a state | `lunaferra::Options` | The host |
-| Chunk name, text or binary mode, and strict mode for one chunk | `lunaferra::ChunkOptions` | The host |
+| Chunk name, and text or binary mode, for one chunk | `Chunk::name` and `Chunk::mode` on the `lunaferra::Chunk` that `Lua::load` gives | The host |
+| Strict mode for one chunk | `lunaferra::ChunkOptions` | The host |
 | Strict mode for one file | A first line of `--!strict` (ADR-0008) | The script's author |
 | A package's name, version, exports, and dependencies | `Lunaferra.toml` (ADR-0038) | The package's author |
 | The exact version and commit of every dependency | `Lunaferra.lock` (ADR-0039), committed with the project | `lunaferra fetch` and `lunaferra update` |

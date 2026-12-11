@@ -60,7 +60,8 @@ const ID_SIZE: usize = 60;
 ///     .file_access(FileAccess::NoFiles)
 ///     .os(Os::All)
 ///     .package(FileAccess::ReadOnly("scripts".into()))
-///     .debug();
+///     .debug()
+///     .binary_chunks();
 /// assert_eq!(options.hash_seed, Some(7));
 /// assert_eq!(options.gc.pause, 200);
 /// assert_eq!(options.limits.memory, Some(1 << 20));
@@ -72,6 +73,7 @@ const ID_SIZE: usize = 60;
 ///     r#"Some(ReadOnly("scripts"))"#
 /// );
 /// assert!(options.debug);
+/// assert!(options.binary_chunks);
 /// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -127,6 +129,15 @@ pub struct Options {
     /// didn't write leaves it out (ADR-0072: `debug` granted with `Options::debug`). M3.13 moves
     /// this switch into the allowlist of libraries.
     pub debug: bool,
+    /// Whether the state's scripts may load and dump precompiled chunks, `false` by default: with
+    /// it, `load`, `loadfile`, and `dofile` read a binary chunk when their mode allows `b`,
+    /// `require` loads a precompiled module, and the string library has `string.dump`; without
+    /// it, `load` gives `attempt to load a binary chunk (mode is 't')`, and `string.dump` is `nil`.
+    /// The verifier checks every chunk before it runs, but a chunk can hold any code the format
+    /// allows, so a host that runs scripts it didn't write leaves it out (ADR-0073: binary chunks
+    /// granted with `Options::binary_chunks`). It doesn't change [`Chunk::mode`], which the host
+    /// sets for its own chunks. M3.13 moves this switch into the allowlist of libraries.
+    pub binary_chunks: bool,
 }
 
 impl Options {
@@ -191,6 +202,15 @@ impl Options {
     pub fn debug(self) -> Self {
         Self {
             debug: true,
+            ..self
+        }
+    }
+
+    /// Returns these options with precompiled chunks granted to the state's scripts.
+    #[must_use]
+    pub fn binary_chunks(self) -> Self {
+        Self {
+            binary_chunks: true,
             ..self
         }
     }
@@ -305,12 +325,15 @@ impl Lua {
             os,
             package,
             debug,
+            binary_chunks,
         } = options;
         hash_seed
             .map_or_else(Vm::new, Vm::with_seed)
             .and_then(|mut vm| {
                 // The clock comes first, since `os` has `os.time` and `os.clock` only with one.
                 vm.set_clock(clock.or_else(standard_clock));
+                // The switch comes before the string library, which has `dump` only with it.
+                vm.set_binary_chunks(binary_chunks);
                 open_base(&mut vm)
                     .and_then(|()| open_string(&mut vm))
                     .and_then(|()| open_table(&mut vm))
@@ -455,15 +478,17 @@ impl Lua {
         self.vm.heap().collections()
     }
 
-    /// Returns a chunk of `source`, Lunaferra source text, ready to run in this state with
-    /// [`Chunk::exec`] or [`Chunk::eval`], or to make a function of with [`Chunk::into_function`].
-    /// Nothing is compiled until then.
+    /// Returns a chunk of `source`, Lunaferra source text, or a precompiled chunk once
+    /// [`Chunk::mode`] allows one, ready to run in this state with [`Chunk::exec`] or
+    /// [`Chunk::eval`], or to make a function of with [`Chunk::into_function`]. Nothing is
+    /// compiled until then.
     pub fn load<'lua, S: AsRef<[u8]> + ?Sized>(&'lua mut self, source: &'lua S) -> Chunk<'lua> {
         Chunk {
             lua: self,
             source: source.as_ref(),
             name: None,
             args: Vec::new(),
+            mode: ChunkMode::Text,
         }
     }
 
@@ -826,8 +851,38 @@ fn held(shared: &Rc<Shared>, heap: &mut Heap, table: lunaferra_vm::Value) -> Res
         .and_then(|table| Table::of(table).map_err(Fault::Api))
 }
 
-/// A chunk of source text that [`Lua::load`] gives, to name, give arguments, and then run or make
-/// a function of.
+/// Which kinds of chunk a [`Chunk`] reads: source text, a precompiled chunk, which starts with the
+/// byte 27, or either, as the mode `t`, `b`, or `bt` of PUC-Rio Lua 5.5.1's `luaL_loadbufferx`
+/// says (ADR-0073).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChunkMode {
+    /// Source text only, the default, so that a host that passes bytes it didn't write never
+    /// loads a precompiled chunk by accident.
+    #[default]
+    Text,
+    /// Precompiled chunks only, such as one that `string.dump` wrote.
+    Binary,
+    /// Either, by the chunk's first byte.
+    TextOrBinary,
+}
+
+impl ChunkMode {
+    /// Returns the error PUC-Rio's `checkmode` gives for a chunk of the kind that `binary` says,
+    /// or `None` when the mode allows that kind.
+    const fn refusal(self, binary: bool) -> Option<&'static str> {
+        match (self, binary) {
+            (Self::Text, true) => Some("attempt to load a binary chunk (mode is 't')"),
+            (Self::Binary, false) => Some("attempt to load a text chunk (mode is 'b')"),
+            (Self::Text, false) | (Self::Binary, true) | (Self::TextOrBinary, _) => None,
+        }
+    }
+}
+
+/// The byte every precompiled chunk starts with: 27, the escape character.
+const CHUNK_START: u8 = 27;
+
+/// A chunk of source text, or a precompiled chunk, that [`Lua::load`] gives, to name, give
+/// arguments, and then run or make a function of.
 #[derive(Debug)]
 #[must_use = "a chunk does nothing until `exec`, `eval`, or `into_function` runs it"]
 pub struct Chunk<'lua> {
@@ -835,6 +890,7 @@ pub struct Chunk<'lua> {
     source: &'lua [u8],
     name: Option<Vec<u8>>,
     args: Vec<Value>,
+    mode: ChunkMode,
 }
 
 impl<'lua> Chunk<'lua> {
@@ -871,6 +927,36 @@ impl<'lua> Chunk<'lua> {
             args: args.into_iter().collect(),
             ..self
         }
+    }
+
+    /// Returns the chunk with `mode` as the kinds of chunk it reads, in place of
+    /// [`ChunkMode::Text`], whatever [`Options::binary_chunks`] says, since the host asks for it.
+    /// A chunk of a kind the mode doesn't allow gives PUC-Rio's [`Error::Syntax`],
+    /// `attempt to load a binary chunk (mode is 't')` or
+    /// `attempt to load a text chunk (mode is 'b')`, and a precompiled chunk that the reader or the
+    /// verifier refuses gives `name: bad binary format (why)`.
+    ///
+    /// ```
+    /// use lunaferra::{ChunkMode, Error, Function, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default().binary_chunks())?;
+    /// let chunk: Vec<u8> = lua
+    ///     .load("return string.dump(function(n) return n * 2 end)")
+    ///     .eval()?;
+    /// let double: Function = lua.load(&chunk).mode(ChunkMode::Binary).into_function()?;
+    /// assert_eq!(double.call::<_, _, i64>(&mut lua, 21)?, 42);
+    ///
+    /// let refused = lua.load(&chunk).name("=compiled").exec();
+    /// assert_eq!(
+    ///     refused.unwrap_err().to_string(),
+    ///     "attempt to load a binary chunk (mode is 't')"
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn mode(self, mode: ChunkMode) -> Self {
+        Self { mode, ..self }
     }
 
     /// Compiles the chunk and runs it, dropping its results at once.
@@ -924,7 +1010,7 @@ impl<'lua> Chunk<'lua> {
         let name = self.chunk_name();
         let Lua { vm, shared } = self.lua;
         enter(shared, vm, |shared, vm| {
-            vm.load_text(self.source, &name, None)
+            load(vm, self.source, &name, self.mode)
                 .and_then(|function| Value::from_owned(shared, vm.heap_mut(), function))
                 .map_err(Fault::Vm)
                 .and_then(|function| Function::of(function).map_err(Fault::Api))
@@ -933,9 +1019,9 @@ impl<'lua> Chunk<'lua> {
 
     /// Returns the chunk's name: the one [`Chunk::name`] gave, or else its source, as
     /// `luaL_loadstring` names one, cut to its first [`ID_SIZE`] bytes, which messages show alike,
-    /// so that each prototype's copy of the name stays short. A source that starts with `@` keeps
-    /// every byte, because a message shows the end of such a name; it doesn't compile, so no
-    /// prototype copies it.
+    /// so that the copy of the name that the chunk's prototypes share stays short. A source that
+    /// starts with `@` keeps every byte, because a message shows the end of such a name; it
+    /// doesn't compile, so no prototype holds it.
     fn chunk_name(&self) -> Vec<u8> {
         self.name.clone().unwrap_or_else(|| {
             let kept = if self.source.first() == Some(&b'@') {
@@ -955,10 +1041,10 @@ impl<'lua> Chunk<'lua> {
         keep: impl FnOnce(&Rc<Shared>, &mut Heap, Vec<lunaferra_vm::Value>) -> Result<T, Fault>,
     ) -> (&'lua mut Lua, Result<T, Error>) {
         let name = self.chunk_name();
-        let (source, args) = (self.source, self.args);
+        let (source, args, mode) = (self.source, self.args, self.mode);
         let Lua { vm, shared } = &mut *self.lua;
         let kept = enter(shared, vm, |shared, vm| {
-            vm.load_text(source, &name, None)
+            load(vm, source, &name, mode)
                 .map_err(Fault::Vm)
                 .and_then(|function| {
                     let results = counted_all(shared, vm.heap_mut(), &args).and_then(|args| {
@@ -975,5 +1061,25 @@ impl<'lua> Chunk<'lua> {
                 .and_then(|results| keep(shared, vm.heap_mut(), results))
         });
         (self.lua, kept)
+    }
+}
+
+/// Reads `source`, a chunk named `name`, in `vm` as text or as a precompiled chunk, by its first
+/// byte, when `mode` allows that kind, and returns a function of it, or the error PUC-Rio's
+/// `checkmode` gives when `mode` doesn't.
+fn load(
+    vm: &mut Vm,
+    source: &[u8],
+    name: &[u8],
+    mode: ChunkMode,
+) -> Result<lunaferra_vm::Value, lunaferra_vm::Error> {
+    let binary = source.first() == Some(&CHUNK_START);
+    if let Some(refusal) = mode.refusal(binary) {
+        return Err(lunaferra_vm::Error::Syntax(Box::from(refusal.as_bytes())));
+    }
+    if binary {
+        vm.load_binary(source, name, None)
+    } else {
+        vm.load_text(source, name, None)
     }
 }

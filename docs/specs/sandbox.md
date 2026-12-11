@@ -34,6 +34,18 @@ a state unless the host registers it.
 | `debug` | Off | Can read and change any local and upvalue, so it breaks every other boundary |
 | Precompiled chunks | Off | `load` with mode `"b"` and `string.dump` (ADR-0010) |
 
+Built in M3.12 as `Options::binary_chunks`, which M3.13 moves into `Libraries` (ADR-0073:
+precompiled chunks only when the host grants them). With it, `load`, `loadfile`, `dofile`, and
+`require` read a precompiled chunk when their mode allows `b`, and the string library has `dump`.
+Without it, each reads text only, whatever its mode, and a precompiled chunk gives
+`attempt to load a binary chunk (mode is 't')`. A host's own `Lua::load` reads text unless the host
+asks for another mode with `Chunk::mode`, whatever the grant, so a host that passes a script's
+bytes on never runs a binary chunk it didn't ask for. Every chunk is verified before any of it
+runs, and reading one takes at most 64 bytes of memory for each byte, within the memory limit
+([`bytecode.md`](bytecode.md#chunk-format)). A verified chunk whose code breaks a rule about what a
+register holds, which the verifier can't check, ends the host's call with an internal error that
+no protected call catches, `InvalidCode` (ADR-0051).
+
 Two presets cover common cases: `Libraries::SAFE`, the defaults above, and `Libraries::ALL`,
 everything, which the `lunaferra run` command uses because its user runs their own script.
 
@@ -246,7 +258,9 @@ memory is.
 `crates/lunaferra/tests/hostile_sandbox.rs` holds the escape attempts, each with its exact error:
 
 - Invariant 1: for every function in the full standard library, a script in a `SAFE` state checks
-  that it is absent unless the table above lists it.
+  that it is absent unless the table above lists it. Built in M3.12 for precompiled chunks: a
+  state without the grant has no `string.dump` and reads no binary chunk with `load` in any mode,
+  and a chunk whose code breaks a rule of the verifier never runs.
 - Invariant 2: for each limit, scripts at the limit and one past it; for instructions, an infinite
   loop, deep recursion, and a backtracking pattern in each pattern function.
 - Invariant 3: limits reached inside `pcall`, inside `xpcall` with a handler that loops, inside a

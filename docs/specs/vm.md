@@ -376,6 +376,21 @@ settled what the design left open:
   ([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)). A refusal of that
   budget runs a loop collection, and reads the source once more under the bytes then left; a
   second refusal is `Error::MemoryLimit`.
+- **Loading and dumping chunks.** Since M3.12, `Vm::load_binary` reads a precompiled chunk with
+  `lunaferra-bytecode`'s `read_chunk`, which runs the verifier
+  ([`bytecode.md`](bytecode.md#chunk-format)), and loads it as `Vm::load_text` loads a source,
+  with the first upvalue set to `_ENV`, whatever its name, and the others `nil`. It refuses a chunk
+  longer than the source length, as `load_text` does, and reads it with the bytes the memory limit
+  leaves as the reader's budget, running a loop collection and reading it once more after a
+  refusal, as `load_text` does; a second refusal is `Error::MemoryLimit`. Any other refusal is
+  `Error::Syntax` with PUC-Rio's `name: bad binary format (why)`, the name without its first `@`
+  or `=`, or `binary string` for a name that starts with the byte 27. `Vm::dump` writes a Lua
+  function's prototypes as a chunk, with all their debug information or stripped, after making
+  room under the memory limit for three times the bytes they take, and gives `None` for any other
+  value. Each prototype of a chunk shares one copy of its name. The host calls both, and
+  `Vm::set_binary_chunks` decides whether the standard library may: `NativeCall::binary_chunks`
+  reads the switch, and `NativeCall::load_binary` and `NativeCall::dump` call the two (ADR-0073).
+  A chunk keeps no type hints, which a state doesn't keep either.
 - **The registry and the sinks.** `Vm::registry` makes a table the first time it is asked for and
   holds it until the state is dropped, as PUC-Rio's registry holds the standard library's own
   values. `Vm::set_output_sink` sets where `print` writes, in the pieces it writes, and a state
@@ -808,7 +823,9 @@ left open:
 - **Positions.** A position shows the chunk's name as PUC-Rio's `luaO_chunkid` does: a name that
   starts with `=` or `@` without that character, cut to fit 60 bytes, a longer `@` name keeping its
   end after `...`, and any other name as `[string "..."]` with its first line, cut to 45 bytes. A
-  line the debug information doesn't give shows as `?`. An error a native function returns gets
+  line the debug information doesn't give, as in a function from a stripped chunk, shows as `-1`,
+  as PUC-Rio's `luaG_addinfo` writes it (ADR-0073), and `NativeCall::position` gives no position
+  for it, as `luaL_where` gives none. An error a native function returns gets
   no position, as an error a C function raises gets none in PUC-Rio, such as
   `invalid key to 'next'`; a native function that wants one, as `error` and the library's argument
   errors do, writes it from `NativeCall::position(level)`, which walks the levels as PUC-Rio's
@@ -1123,7 +1140,10 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   limit, twice in each state, and fails on a panic, a crash, a hang, or an internal error (M3.25).
   Since M3.3 it opens the string library too (ADR-0060), since M3.6 the table library
   (ADR-0062), and since M3.11 the `debug` library, so its programs can set hooks, which the loop
-  runs within the call's limits (ADR-0072).
+  runs within the call's limits (ADR-0072). Since M3.12 the `chunk` fuzz target, in
+  `fuzz/src/chunk.rs`, runs every chunk the reader and the verifier accept in the same state, and
+  fails on a panic, a crash, a hang, or a stale handle; the VM refuses a verified chunk that breaks
+  a rule about what a register holds with `Error::InvalidCode` (ADR-0073).
   `crates/vm/tests/hostile_code.rs` runs
   prototypes built by hand that break each rule of the verifier that the interpreter meets, and
   checks that each raises `Error::InvalidCode` or reads `nil`.
@@ -1258,6 +1278,12 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   mini-language and each of its errors with the results CPython 3.12 gives, and those in
   `crates/vm/src/float.rs` check each notation of `format_float`, the choice between fixed and
   scientific notation, every digit of the subnormal numbers, and precisions past the exact digits.
+- Precompiled chunks, since M3.12: `crates/vm/tests/chunks.rs` dumps functions and loads them
+  back with `Vm::load_binary`, and checks that they run as before, with fresh upvalues and the
+  `_ENV` given; that a full chunk keeps the chunk's name and lines in errors, and a stripped one
+  gives `?:-1:`; that every kind of constant survives and type hints don't; each refusal's message
+  for each form of name; a verifier refusal; the source length; the memory limit for loading and
+  for dumping; the switch; and that a chunk's prototypes share one name.
 - Invariant 12: `crates/vm/tests/tables.rs` and `crates/vm/tests/strings.rs` craft strings whose
   hashes collide under a known seed and check the exact units each store, lookup, and interning
   counts, and those of keys that don't collide; unit tests in `crates/vm/src/table.rs` and

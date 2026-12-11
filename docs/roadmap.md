@@ -3260,7 +3260,38 @@ scripts within limits, and gets every standard library it grants.
     - `debug.traceback` and `debug.getinfo` print PUC-Rio's output for the script's twin.
   - Verify: `cargo test -p lunaferra --test conformance --locked`
 
-- [ ] **M3.12 — bytecode: precompiled chunks and the verifier**
+- [x] **M3.12 — bytecode: precompiled chunks and the verifier**
+  - Note: 2026-12-10, the owner's choices (ADR-0073): `Options::binary_chunks()` grants scripts
+    precompiled chunks until M3.13 moves the switch into `Libraries`, and without it `load` reads
+    text only and `string` has no `dump`; `Chunk::mode(ChunkMode)` reads a host's chunk as text
+    unless the host asks for binary, whatever the grant; a stripped chunk keeps what PUC-Rio's
+    keeps, `line_defined` and `last_line_defined`, and a missing line shows as `-1`; and
+    `DebugInfo::source` is an `Arc<[u8]>` that a chunk's prototypes share.
+  - Note: the format is version 1, in `crates/bytecode/src/chunk.rs`, with numbers in LEB128 and
+    the differences of lines and spans zigzag. The reader counts each buffer it allocates against
+    64 bytes for each byte of the chunk, `MEMORY_PER_BYTE`, and against the caller's memory, and
+    nests prototypes at most 200 levels, `MAX_NESTING`; a counting allocator would need `unsafe`.
+    `Vm::dump` makes room for three times what a function's prototypes take before it writes,
+    and drops type hints, which a state's prototypes don't keep.
+  - Note: the `chunk` fuzz target found, at run 43,049 from seed 0, a verified chunk whose
+    `APPEND` adds to a register that holds a string, which the VM refused with `InvalidCode`. The
+    verifier checks the code's structure, not what a register holds when it runs, so the target
+    fails a stale handle, a panic, a crash, or a hang, and not `InvalidCode` (ADR-0073). The input
+    is saved in `fuzz/regressions/chunk/` and replays as passed. After that change, one million
+    runs from seed 0 failed none, on 2026-12-11, in about 30 minutes of a debug build. Two changes
+    came after that run and change no behavior: the reader's upvalues read in one closure, and
+    `VerifyError`'s text written at once, each for coverage of a path no input takes.
+  - Note: the conformance runner grants binary chunks, which adds 108 bytes to its states, so
+    every stored collection log was recorded again, and each difference was read: each line 108
+    bytes higher, and six collections 1 to 10 instructions later. `tests/extensions/chunks.lua`
+    prints 17 lines written from the specs.
+  - Note: `check` in `crates/compiler/tests/generate.rs` and `verify` in `fuzz/src/compiler.rs`
+    still check the verifier's rules themselves, beside calls to the verifier, as ADR-0073 leaves
+    for a later change.
+  - Note: ADR-0029's trigger fired: the full chunks of the 22 conformance scripts, each named
+    `@<file>`, take 178,449 bytes, and 137,268 without their spans, so the spans make them 30%
+    larger, past the quarter the record names; stripped, they take 106,184 bytes. Measured on
+    2026-12-10; whether to store the spans more compactly is the owner's decision.
   - Note (from M2.16): `verify` in `fuzz/src/compiler.rs` checks the verifier's rules on every
     prototype the `compiler` fuzz target compiles, and more than `check` in
     `crates/compiler/tests/generate.rs` does: every constant an instruction names, a string where
@@ -3303,6 +3334,12 @@ scripts within limits, and gets every standard library it grants.
     `cargo xtask fuzz chunk --seed 0 --runs 1000000`
 
 - [ ] **M3.13 — lunaferra: the library allowlist**
+  - Note (from M3.12): until this task, `Options::binary_chunks()` sets the public field
+    `binary_chunks`, which lets scripts load precompiled chunks with `load`, `loadfile`, `dofile`,
+    and `require`, and write them with `string.dump`, through `Vm::set_binary_chunks` (ADR-0073).
+    This task moves the switch into `Libraries`, as the sandbox spec's row "Precompiled chunks"
+    lists it, off in `SAFE`; `Chunk::mode` stays the host's own. `lunaferra run` and the
+    conformance runner grant it, and `hostile_sandbox.rs` checks a state without it.
   - Note (from M3.15): `list`, `tuple`, and `set` are libraries of their own, which `open_list`,
     `open_tuple`, and `open_set` put in a state, and `open_base` no longer holds `set` (ADR-0063:
     callable collection libraries). Each library also gives its type a shared metatable, so a state
@@ -3819,6 +3856,10 @@ output with the JIT on or forced, and the agreed budgets are checked.
   - Note: 2026-11-24, the owner accepted ADR-0031 (instructions specialized in place).
   - Note (from M2.1): Bytes 128 to 255 are kept for the specialized opcodes, and
     `Instruction::decode` refuses them, so a loaded chunk can't hold one.
+  - Note (from M3.12): the verifier already refuses a specialized opcode as `Rule::Specialized`,
+    which `crates/bytecode/tests/verifier.rs` checks. `Vm::dump` copies a function's code from the
+    state as it is, in `crates/vm/src/vm/load.rs`, so once code specializes in place it must
+    write the generic forms.
   - Depends: M5.1
   - Do:
     - Build specialized forms of the instructions M5.1's benchmarks spend the most time in, with the
@@ -3881,6 +3922,12 @@ output with the JIT on or forced, and the agreed budgets are checked.
     `cargo test -p lunaferra --features jit --locked`
 
 - [ ] **M5.5 — jit: baseline tier for arithmetic, tables, and control flow**
+  - Note (from M3.12): the verifier checks the code's structure, not what a register holds when the
+    code runs: that `APPEND` and `TUPLE` find a list, `SETLIST` a table, and `FORMAT` a string
+    spec, that a numeric loop's registers keep what its `FORPREP` put there, and that no
+    `TAILCALL` leaves a `<close>` variable open. A verified chunk can break those rules, and the VM
+    refuses such code with `InvalidCode` as it runs (ADR-0073), so the templates must guard them
+    too.
   - Depends: M5.4
   - Do:
     - Emit templates with type guards for every instruction outside calls, as

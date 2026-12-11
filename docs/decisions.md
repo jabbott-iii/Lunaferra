@@ -4647,3 +4647,122 @@ it is `Proposed`, and no code may depend on it.
   - The hook function in the registry's `_HOOKKEY`, as PUC-Rio keeps it: true to `getregistry`,
     but the VM would look up a table of the standard library's on each event.
 - **Revisit when:** a host asks to set a hook in Rust, or a script needs a hook that yields.
+
+## ADR-0073 — Grant precompiled chunks with `Options::binary_chunks`, read a host's chunk as text unless it asks, strip what PUC-Rio strips, share a chunk's name, and verify every chunk as it is read
+
+- **Status:** Accepted
+- **Date:** 2026-12-10
+- **Context:**
+  - M3.12 (bytecode: precompiled chunks and the verifier) builds the chunk format of
+    [`specs/bytecode.md`](specs/bytecode.md#chunk-format), `string.dump`, binary `load`, the
+    verifier, and the `chunk` fuzz target. ADR-0010 (Lunaferra's own register bytecode, with every
+    precompiled chunk verified) and ADR-0014 (the VM is the sandbox) keep precompiled chunks off
+    unless the host turns them on, and M3.13, which builds the allowlist of libraries, depends on
+    this task, so a host needs a switch before the allowlist exists.
+  - The task reaches the bytecode, VM, standard library, `lunaferra`, cli, compiler, and fuzz
+    crates, because the `Do` line names `string.dump`, binary `load`, and a fuzz target.
+  - `DebugInfo::source` held each prototype's copy of the chunk's name as a `Box<[u8]>`. A chunk
+    that writes the name once would make its reader copy the name into every prototype, and
+    `load` names a string chunk after its whole text when it is given no name, so a chunk of many
+    small functions could ask the reader for far more memory than its own length, against
+    invariant 4 of the bytecode spec: reading a chunk never allocates more than a fixed multiple of
+    its length.
+  - PUC-Rio Lua 5.5.1's `string.dump(f, true)` drops the source's name, the lines, the locals, and
+    the upvalues' names, and keeps `linedefined` and `lastlinedefined`, so an error in a stripped
+    function reads `?:-1: message`. The VM wrote a missing line as `?`, as in `stdin:?:`.
+  - The bytecode spec's tests check invariant 4 with a counting allocator, which in Rust is an
+    `unsafe impl` of `GlobalAlloc`; the workspace forbids `unsafe` outside the JIT's modules
+    (ADR-0013).
+  - On 2026-12-10 the agent asked the owner four questions, each with a recommended option.
+- **Decision** (the owner chose the recommended option for all four on 2026-12-10):
+  - **`Options::binary_chunks()`** grants precompiled chunks to a state's scripts until M3.13 moves
+    the switch into `Libraries`: `load`, `loadfile`, and `dofile` with a mode that allows `b`, a
+    binary module file that `require`'s Lua searcher finds, and `string.dump`, which a state
+    without the switch doesn't have. Without it, `load` keeps giving
+    `attempt to load a binary chunk (mode is 't')`, its mode without `b` (ADR-0054). `lunaferra run`
+    and the conformance runner grant it, as `lua` has it.
+  - **A host's chunk is text unless the host asks.** `Chunk::mode` takes a `ChunkMode`: `Text`, the
+    default, `Binary`, or `TextOrBinary`. A host that asks for a binary chunk gets one whatever
+    `Options::binary_chunks` says, because the host asked for it by name, and a host that passes
+    untrusted bytes as text never loads a binary chunk by accident.
+  - **A stripped chunk drops what PUC-Rio's drops:** the chunk's name, which reads as `=?`, the
+    lines, the spans, the locals, the upvalues' names, and the name of the running closure; it
+    keeps `line_defined` and `last_line_defined`. The VM writes a line it doesn't know as `-1`, as
+    PUC-Rio does, so an error in a stripped function reads `?:-1: message`, and the test in
+    `crates/vm/src/error.rs` that expected `stdin:?:` expects `stdin:-1:`.
+  - **A chunk's name is shared.** `DebugInfo::source` becomes an `Arc<[u8]>`, so a chunk writes the
+    name once, its reader shares it with each prototype that has it, and `Vm::load_text` shares one
+    copy among a chunk's prototypes instead of copying it into each. The memory charges stay as
+    they are, one byte for each byte of the name in each prototype, so no collection log changes.
+  - The agent chose the rest the same day:
+    - **The format.** After `\x1bLunaferra` and the format version, 1, each prototype is written
+      depth first: whether its name is its parent's or its own, then its lines, parameters, flags,
+      frame, code, constants, upvalues, debug information, and hints, and last its children. Each
+      count and length is an unsigned LEB128 number (seven bits a byte, lowest first), each word of
+      code and each number constant 4 or 8 bytes, little-endian, and the lines and spans are
+      differences from the one before, so a chunk carries its spans in about two bytes each. The
+      bytecode spec gives every field.
+    - **The reader counts what it allocates.** It counts each buffer it asks for, by its length
+      and its elements' size, against 64 bytes for each byte of the chunk and against the memory the
+      caller gives it, which the VM sets to what the memory limit leaves. A chunk whose counts would
+      pass 64 bytes per byte is truncated, since a chunk whose counts are true needs at most 24
+      bytes per byte; one that would pass the memory given is over budget, which the VM reports as
+      the memory limit's error after a loop collection. The fuzz target and the tests check the
+      bound through this count, as M3.24 checks the parser's memory, in place of a counting
+      allocator.
+    - **Prototypes nest at most 200 levels** in a chunk, as many as PUC-Rio's C calls, more than
+      the 197 that `load` parses.
+    - **`read_chunk` verifies what it reads,** so no caller runs an unverified chunk. The verifier
+      checks the spec's rules and the ones the compiler already keeps, which `check` in
+      `crates/compiler/tests/generate.rs` and the `compiler` fuzz target checked: a string where an
+      instruction names a field or a variable, a `JMP` after each test, each loop's instructions
+      jumping to each other, no skip past the end, each child's upvalues from its parent, a frame
+      that holds the parameters, and debug information whose locals, spans, and hints lie inside
+      the code and the frame. The lines, the spans, and the upvalues' names are each empty, in a
+      stripped chunk, or one per word or upvalue.
+    - **Errors read as PUC-Rio's do:** `name: bad binary format (why)`, where the name is the
+      chunk's name past its `@` or `=`, or `binary string` for a name that starts with the byte 27,
+      and `why` is `not a binary chunk`, `version mismatch`, `truncated chunk`, or, for what is
+      Lunaferra's own, the byte and what is wrong there, or the function, the instruction, and the
+      rule the verifier found broken. `string.dump` of a native function raises
+      `unable to dump given function`, and counts a work unit for each byte it writes.
+- **Consequences:**
+  - Good: a host can ship compiled scripts, a hostile chunk is refused before any of it runs, and
+    reading one takes at most 64 bytes of memory per byte, within the state's memory limit.
+  - Good: a long chunk name is stored once per chunk in memory and in a dump.
+  - Good: a stripped function's errors and `debug.getinfo` read as PUC-Rio's.
+  - Bad: `DebugInfo::source` changes type, a change to `lunaferra-bytecode`'s public API, which
+    version 0.1.x doesn't count as a break (ADR-0052), and `Prototype` stays `Send` and `Sync`
+    only because the name is in an `Arc`, not an `Rc`.
+  - Bad: the verifier repeats checks that the compiler's tests and the `compiler` fuzz target also
+    make, until a later change has them call the verifier alone.
+  - Bad: the conformance runner grants binary chunks, so its states hold `string.dump`, and every
+    stored collection log in `tests/conformance/logs/` starts 108 bytes higher. Six collections
+    run 1 to 10 instructions later, because a collection runs once the bytes allocated since the
+    last one pass `pause` percent of the bytes in use, which are 108 more.
+  - Bad: the verifier checks the code's structure, not what a register holds when the code runs,
+    which only the compiler guarantees. The `chunk` fuzz target found a verified chunk whose
+    `APPEND` adds to a register that holds a string, at run 43,049 from seed 0. The VM checks
+    those rules as it runs, as it did before, and refuses such code with `InvalidCode`, which ends
+    the host's call and which no protected call catches (ADR-0051), so the `chunk` target fails
+    only a stale handle, a panic, a crash, or a hang. The other rules of this kind are that `TUPLE`
+    reads a list, `SETLIST` a table, and `FORMAT` a string spec, that a numeric loop's registers
+    keep what its `FORPREP` put there, and that no `TAILCALL` leaves a `<close>` variable open.
+  - Follow-up: M3.13 moves `Options::binary_chunks` into `Libraries`; M4.3's hints and M4.7's
+    arity checks add their fields to the format, under a new format version; M5's JIT relies on
+    the verifier's rules (ADR-0013), so it must check what a register holds where the VM does.
+- **Alternatives considered:**
+  - Scripts without binary chunks until M3.13: no interim option, but the task's `string.dump` and
+    binary `load` would move to M3.13.
+  - One switch for the host's chunks and the scripts', with text or binary by default, as
+    `luaL_loadbuffer` reads: closer to PUC-Rio, but a host that passes a script's bytes would load
+    a binary chunk once the switch is on.
+  - Keeping the lines in a stripped chunk: errors keep their lines, but a stripped chunk would be
+    larger than PUC-Rio's and its errors unlike PUC-Rio's.
+  - Each prototype writing the name in full: no API change, but a chunk grows by the name for each
+    function.
+  - A counting allocator: it would count every allocation, but needs `unsafe`.
+  - Reading children one at a time into a growing list, with no limit of 64 bytes per byte: fewer
+    checks, but a chunk's counts could still ask for memory ahead of the bytes that justify it.
+- **Revisit when:** a host needs to load a chunk written by another version of the format, or the
+  JIT needs a fact about the code that the verifier doesn't check.

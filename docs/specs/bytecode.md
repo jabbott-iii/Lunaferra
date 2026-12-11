@@ -423,37 +423,119 @@ The code settled what the sketch left open:
   ends on, as PUC-Rio Lua 5.5.1's parser counts them, which `debug.getinfo` gives as `linedefined`
   and `lastlinedefined`, 0 for a main chunk; and, for a function whose code has a `SELF`, the name
   of the local function its running closure is, which error messages and `debug.getinfo` give as
-  an upvalue's, as PUC-Rio names the upvalue it reads in its place (M3.11). M3.12 settles which
-  parts a chunk that `string.dump` strips keeps.
+  an upvalue's, as PUC-Rio names the upvalue it reads in its place (M3.11). A chunk that
+  `string.dump` strips keeps only `line_defined` and `last_line_defined`, as
+  [Chunk format](#chunk-format) says. The chunk's name is an `Arc<[u8]>`, which every prototype of
+  a chunk shares, so a chunk of many functions holds its name once (ADR-0073).
 - A `TypeHint` gives a register a `HintType` over a range of code. M4.3, which has the compiler
   record hints, settles which annotations become hints.
 - A prototype holds its children, so cloning, comparing, and dropping one recurse once for each
   level of nesting. The parser's limit of 197 levels bounds that for compiled code, and the chunk
-  reader of M3.12 must bound it for a loaded chunk.
+  reader's limit of 200 levels, `MAX_NESTING`, for a loaded chunk.
 
 ## Chunk format
 
-A precompiled chunk starts with the bytes `\x1bLunaferra`, then a format version, then the main
-prototype, written depth first. Every integer is little-endian on every platform; every count is
-checked against the bytes left before anything is allocated, so a chunk can't ask for more memory
-than its own length justifies.
+Built in M3.12 (ADR-0073: precompiled chunks in Lunaferra's own format). `write_chunk` writes a
+prototype and every prototype nested in it as a precompiled chunk, and `read_chunk` reads one back
+and runs the verifier on it. `string.dump` and a binary `load` go through them, as
+[`stdlib.md`](stdlib.md) and [`vm.md`](vm.md) describe. The format is Lunaferra's own, not PUC-Rio
+Lua 5.5.1's, because the instruction set is (ADR-0010: Lunaferra's own register bytecode, with
+precompiled chunks verified), so neither reads the other's chunks.
+
+A chunk starts with the bytes `\x1bLunaferra`, then the format version, 1 today, then the main
+prototype. Each prototype is written depth first, its children after everything else it holds:
+
+| Field | Encoding |
+| :- | :- |
+| Its chunk's name | 0 for its parent's, or for an empty name in the main prototype; else the name's length plus 1, then its bytes |
+| `line_defined`, `last_line_defined` | a number each |
+| `params`, flags, `max_registers` | a byte each; the flags' bit 0 is `is_vararg`, and the others are 0 |
+| Code | the count of words, then each word in 4 bytes |
+| Constants | the count, then each: a byte for its kind, `nil` 0, `false` 1, `true` 2, an integer 3 with its 8 bytes, a float 4 with the 8 bytes of its bits, a string 5 with its length and its bytes |
+| Upvalues | the count, then each in two bytes: 0 for a register or 1 for an upvalue, then its index |
+| Lines | the count, 0 or one for each word, then each line's difference from the one before, from 0 |
+| Spans | the count, 0 or one for each word, then each start's difference from the one before, from 0, and its end's from its start |
+| Locals | the count, then each: its name's length and bytes, its register in a byte, its start and its end |
+| Upvalue names | the count, then each name's length and bytes |
+| Running name | 0 for none, or its length plus 1, then its bytes |
+| Hints | the count, then each: its register in a byte, its start, its end, and its type in a byte, in the order of `HintType`'s variants |
+| Children | the count, then each child |
+
+A count, a length, a line, and a code index is an unsigned LEB128 number (seven bits a byte,
+lowest first, with the top bit set on every byte but the last), so a small number takes one byte.
+A difference is a signed number written zigzag (0, -1, 1, -2, ... as 0, 1, 2, 3, ...), so the
+lines and spans of nearby code take a byte or two each. Every number of a fixed width is
+little-endian on every platform.
+
+A stripped chunk, which `string.dump(f, true)` writes, keeps what PUC-Rio Lua 5.5.1's stripped
+chunk keeps: its name is `=?`, and it holds no lines, spans, locals, upvalue names, or running
+name, but it keeps `line_defined` and `last_line_defined`. Each word of a stripped function's code
+then has no line, which an error message and `debug.getinfo` give as `-1`, as PUC-Rio's do, and
+`currentline` as `-1` too. Type hints are written in both kinds of chunk.
+
+The reader treats every byte as hostile:
+
+- It checks each count against the bytes left before it allocates anything: a count that claims
+  more elements than the bytes left could hold is `Truncated`.
+- It counts each buffer it allocates, at the size the allocator is asked for, against 64 bytes for
+  each byte of the chunk, `MEMORY_PER_BYTE`, and stops with `Truncated` past it, which bounds what
+  any chunk can make it allocate (invariant 4). It counts against the memory its caller gives too,
+  and stops with `OverBudget` past that, which the VM turns into its memory limit's error.
+- Prototypes nest at most 200 levels, `MAX_NESTING`, past which a chunk is `TooDeep`, because the
+  reader, and cloning, comparing, and dropping a prototype, recurse once for each level.
+- A number that doesn't fit in 64 bits, a value too large for its field, a flag, a kind of
+  constant or upvalue, or a hint type the format doesn't define, a line or a span past `u32::MAX`,
+  and bytes after the main prototype are each `Malformed`, with the offset of the byte at fault.
+- A chunk that starts otherwise is `NotAChunk`, and one of another version is `Version`.
+
+Then the verifier runs, and a rule it finds broken is `Invalid`. `load` reports each refusal in
+PUC-Rio's form, `<name>: bad binary format (<why>)`, with Lunaferra's own reason, such as
+`x: bad binary format (truncated chunk)` for a chunk named `=x`.
 
 ## Verifier
 
-The verifier runs on every chunk `load` reads in binary mode, before any of it runs. It checks:
+Built in M3.12. `verify` checks a prototype and every prototype nested in it, working from a list
+of its own instead of recursing, and `read_chunk` runs it on every chunk it reads, before any of
+it can run. It checks that:
 
-- every register operand is below the prototype's `max_registers`;
-- every constant, upvalue, and child index exists;
-- every jump lands on an instruction inside the function, and never in the middle of an
-  instruction and its `EXTRA` word;
-- every opcode is defined, and an `EXTRA` word follows only instructions that take one;
-- no opcode is one of the specialized forms that exist only inside a state (ADR-0031: instructions
-  specialized in place);
-- the code ends with a return on every path;
-- the debug information has one line entry per instruction.
+- the frame holds the parameters;
+- every word decodes to an instruction, and none is one of the specialized forms that exist only
+  inside a state (ADR-0031: instructions specialized in place);
+- an `EXTRA` word follows exactly the instructions that take one, `LOADKX` and `SETLIST`, and
+  never starts the code;
+- every register an instruction reads or writes is below `max_registers`;
+- every constant, upvalue, and child an instruction names exists, and a constant that names a
+  field or a variable is a string;
+- every jump, and every skip of a test or an `LFALSESKIP`, lands on an instruction inside the
+  code, never on an `EXTRA` word;
+- every test is followed by the `JMP` it skips;
+- each loop's instructions jump to each other: a `FORPREP` skips to its `FORLOOP`, which jumps
+  back to the instruction after the `FORPREP`, and a `TFORPREP` jumps to its `TFORCALL`, whose
+  `TFORLOOP` jumps back the same way, each with the same base;
+- the code ends with a `RETURN`, a `RETURN0`, or a `RETURN1`, so no path runs past its end;
+- the debug information has as many lines and as many spans as words of code, or none, as a
+  stripped chunk has; each span starts at or before its end; each local's and each hint's register
+  is inside the frame and its range inside the code; and there are as many upvalue names as
+  upvalues, or none;
+- each child's upvalues come from a register inside its parent's frame or from an upvalue its
+  parent has.
+
+A path that no jump reaches is allowed, such as the `CLOSE 0` after a `goto`'s `JMP`, which the
+compiler leaves as PUC-Rio's does. A `VerifyError` names the prototype by the child indexes that
+lead to it, and the rule, with the index of the word of code where it is broken, so `load` gives,
+for example, `invalid code in function 0.1: instruction 3 names constant 9, which doesn't exist`
+for the second child of the main function's first.
 
 The JIT relies on these facts instead of checking them again (ADR-0013), so a hole in the verifier
 is a memory-safety bug.
+
+The verifier checks the code's structure, not what a register holds when the code runs, which
+only the compiler guarantees: that `APPEND` and `TUPLE` find a list, `SETLIST` a table, and
+`FORMAT` a string spec, that a numeric loop's registers keep what its `FORPREP` put there, and that
+no `TAILCALL` leaves a `<close>` variable open. A verified chunk can break those rules, as the
+`chunk` fuzz target found with an `APPEND` to a string, so the VM checks them as it runs and
+refuses such code with `InvalidCode`, which ends the host's call and which no protected call
+catches (ADR-0051, ADR-0073). The JIT must check them where the VM does.
 
 ## Invariants
 
@@ -466,13 +548,30 @@ is a memory-safety bug.
 
 ## Tests
 
-- Invariant 1: in debug builds, the compiler's tests run the verifier on every prototype they
-  build, and so does the conformance runner.
-- Invariant 2: a property test on prototypes compiled from generated programs.
-- Invariant 3: hostile-input tests with one test per rule, each breaking exactly that rule, and the
-  `chunk` fuzz target, which mutates valid chunks.
-- Invariant 4: the `chunk` fuzz target runs under a counting allocator with a limit of 64 times the
-  input's length.
+- Invariant 1: the compiler's tests run the verifier on every prototype they build, in `prototype`
+  in `crates/compiler/tests/generate.rs`, and `crates/compiler/tests/chunks.rs` runs it on the
+  code of 1,000 programs from the generator of valid programs, from seed 0, of which 582 compile.
+  The `compiler` fuzz target runs it on the code of every input that compiles.
+- Invariant 2: `crates/compiler/tests/chunks.rs` writes the code of the same 1,000 programs as a
+  chunk with all its debug information, which reads back equal, and as a stripped chunk, which
+  reads back as the prototype with the debug information that stripping drops removed;
+  `prototype` in `crates/compiler/tests/generate.rs` checks the first on every prototype the
+  compiler's tests build, and `crates/bytecode/tests/chunk.rs` on a prototype that uses every
+  field. The `chunk` fuzz target checks both round trips on every chunk it reads.
+- Invariant 3: `crates/bytecode/tests/verifier.rs` breaks each rule alone, in a prototype that
+  passes otherwise, and checks that `verify` and `read_chunk` refuse it for that rule, with the
+  message a user sees. `crates/bytecode/tests/chunk.rs` checks each refusal of the reader at the
+  offset it names, a chunk cut short at every byte, and a list whose numbers, padded with bytes
+  that add nothing, pass its count's check and then end in each field of its last element. The
+  `chunk` fuzz target mutates valid chunks, and one million runs from seed 0
+  crash nothing.
+- Invariant 4: the reader counts its own allocations, because a counting allocator needs
+  `unsafe`, which the fuzz crate doesn't allow. A unit test in `crates/bytecode/src/chunk.rs`
+  checks that the count matches the capacity of every buffer the reader holds after reading a
+  chunk that uses every field, and that counts claiming far more than a chunk holds stop at its
+  64 bytes for each byte; `crates/bytecode/tests/chunk.rs` checks that 24 bytes for each byte read
+  a chunk of 10,000 `nil` constants, the densest a chunk holds, and the `OverBudget` refusal at
+  every budget under what a chunk that uses every field needs.
 - Invariant 5: `crates/bytecode/tests/instruction.rs` pins the word of one instruction of each
   opcode, and a property test decodes 20,000 words generated from seed 0, each to an instruction
   that encodes back to it or to the error its bytes call for. `crates/bytecode/tests/spec.rs` reads

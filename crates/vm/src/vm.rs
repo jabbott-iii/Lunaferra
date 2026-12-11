@@ -231,6 +231,8 @@ pub struct Vm {
     /// The clock the host gave the state, which the time functions read, or `None` when it gave
     /// none (ADR-0067).
     clock: Option<Rc<dyn Clock>>,
+    /// Whether the state's scripts may load and dump precompiled chunks (ADR-0073).
+    binary_chunks: bool,
     /// The registry, a table the state makes the first time something asks for it, which holds
     /// the standard library's own values (ADR-0054).
     registry: Option<Handle>,
@@ -549,6 +551,7 @@ impl Vm {
                 errors: Sink::default(),
                 input: Source::default(),
                 clock: None,
+                binary_chunks: false,
                 registry: None,
                 running: None,
                 main_thread: None,
@@ -608,6 +611,23 @@ impl Vm {
     #[must_use]
     pub fn clock(&self) -> Option<&dyn Clock> {
         self.clock.as_deref()
+    }
+
+    /// Lets the state's scripts load and dump precompiled chunks, or stops them, as a host grants
+    /// the libraries that do (ADR-0073: `Options::binary_chunks` of the `lunaferra` crate grants
+    /// them). A state starts without them. The standard library reads the switch through
+    /// [`NativeCall::binary_chunks`]: `load`, `loadfile`, `dofile`, and `require` take a binary
+    /// chunk only with it, and the string library has `string.dump` only when the switch is on as
+    /// it is opened. [`Vm::load_binary`] and [`Vm::dump`], which only the host calls, don't read it.
+    pub const fn set_binary_chunks(&mut self, on: bool) {
+        self.binary_chunks = on;
+    }
+
+    /// Returns whether the state's scripts may load and dump precompiled chunks, as
+    /// [`Vm::set_binary_chunks`] set it.
+    #[must_use]
+    pub const fn binary_chunks(&self) -> bool {
+        self.binary_chunks
     }
 
     /// Returns the registry, a table that the state makes the first time it is asked for, and

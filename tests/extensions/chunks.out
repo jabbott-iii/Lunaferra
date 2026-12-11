@@ -1,0 +1,17 @@
+true	1	5
+1	false	chunks.lua:17: attempt to perform arithmetic on a table value (upvalue 'count')
+9	13
+nil	attempt to load a binary chunk (mode is 't')
+nil	attempt to load a text chunk (mode is 'b')
+true
+false	?:-1: attempt to index a nil value
+false	chunks.lua:29: attempt to index a nil value (local 't')
+=?	?	27	30
+false	boom
+nil	cut: bad binary format (truncated chunk)
+nil	binary string: bad binary format (truncated chunk)
+nil	long.luac: bad binary format (malformed chunk at byte 70: bytes after the main function)
+nil	new: bad binary format (version mismatch: the chunk's format is version 2, not 1)
+nil	puc: bad binary format (not a binary chunk)
+nil	hostile: bad binary format (invalid code in the main function: word 0 is no instruction: byte 93 names no opcode)
+false	unable to dump given function

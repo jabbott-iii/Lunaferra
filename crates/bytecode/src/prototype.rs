@@ -7,6 +7,7 @@
 //! types.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// One function's compiled code, and everything its instructions refer to by index.
 ///
@@ -123,8 +124,9 @@ pub enum UpvalueDesc {
 
 /// The names and positions that error messages, tracebacks, and the debug library read.
 ///
-/// `string.dump(f, true)` strips this information from the chunk it writes; M3.12 settles which
-/// parts a stripped chunk keeps.
+/// A chunk that [`write_chunk`](crate::write_chunk) strips, as `string.dump(f, true)` asks, drops
+/// all of it but `line_defined` and `last_line_defined`, and names its chunk `=?`, as PUC-Rio Lua
+/// 5.5.1's stripped chunk does (ADR-0073).
 ///
 /// The struct may gain fields, so another crate builds one from [`DebugInfo::default`] and sets
 /// each field.
@@ -132,8 +134,10 @@ pub enum UpvalueDesc {
 #[non_exhaustive]
 pub struct DebugInfo {
     /// The chunk's name, as `load` was given it, such as `@main.lua` or `=stdin`. It is any
-    /// bytes, as a Lua string is.
-    pub source: Box<[u8]>,
+    /// bytes, as a Lua string is. The prototypes of one chunk share one copy of it, so that a
+    /// long name, such as the whole text of a string chunk that `load` names after itself, is
+    /// stored once (ADR-0073: a chunk's name is shared).
+    pub source: Arc<[u8]>,
     /// The source line of each word of code, by index, so it is as long as the code, or empty.
     pub lines: Vec<u32>,
     /// The bytes of the source that each word of code comes from, by index, so it is as long as

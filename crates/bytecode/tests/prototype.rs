@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::sync::Arc;
 
 use lunaferra_bytecode::{
     ByteRange, Constant, DebugInfo, HintType, Instruction, LocalVar, Prototype, TypeHint,
@@ -134,7 +135,7 @@ fn prototypes_with_the_same_parts_are_equal() {
         ];
         main.children = vec![child];
         main.max_registers = 2;
-        main.debug.source = Box::from(&b"=test"[..]);
+        main.debug.source = Arc::from(&b"=test"[..]);
         main.debug.lines = vec![1, 2, 2];
         main.debug.spans = vec![ByteRange { start: 0, end: 3 }; 3];
         main.debug.locals = vec![LocalVar {

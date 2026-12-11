@@ -5,16 +5,17 @@
 //! limit. It must keep no state from one input to the next, because a child process runs many
 //! inputs one after another, and the fuzzer runs a failing input again alone to shrink it.
 //!
-//! The targets that check Lunaferra's own code arrive with the code they check: today the lexer
-//! and the parser, in [`syntax`], the compiler, in [`compiler`], and the interpreter, in
-//! [`interpreter`]. The two fixtures fail on purpose, so the fuzzer's own tests can check that it
-//! finds, shrinks, saves, and replays a failure.
+//! The targets that check Lunaferra's own code arrive with the code they check: today the lexer and
+//! the parser, in [`syntax`], the compiler, in [`compiler`], the interpreter, in [`interpreter`],
+//! and the reader of precompiled chunks with the verifier, in [`chunk`]. The two fixtures fail on
+//! purpose, so the fuzzer's own tests can check that it finds, shrinks, saves, and replays a
+//! failure.
 
 use std::fmt;
 
 use lunaferra_testkit::{Source, generate_program};
 
-use crate::{compiler, interpreter, syntax};
+use crate::{chunk, compiler, interpreter, syntax};
 
 /// A function the fuzzer feeds inputs to.
 #[derive(Debug)]
@@ -30,10 +31,10 @@ pub(crate) struct Target {
     pub(crate) replays_as: Kind,
     /// Runs the target on one input.
     pub(crate) run: fn(&[u8]),
-    /// The generator that writes valid programs for a third of the target's runs, and the start
-    /// of another third, as [`generate`](crate::generate) describes, or `None` for a target whose
-    /// every input is mutated from its corpus.
-    pub(crate) generate: Option<fn(&mut Source) -> String>,
+    /// The generator that writes valid inputs, such as programs, for a third of the target's runs,
+    /// and the start of another third, as [`generate`](crate::generate) describes, or `None` for a
+    /// target whose every input is mutated from its corpus.
+    pub(crate) generate: Option<fn(&mut Source) -> Vec<u8>>,
 }
 
 /// Targets are equal when their names are, because a name picks out one target.
@@ -78,28 +79,35 @@ pub(crate) const TARGETS: &[Target] = &[
         about: "lexes the input both ways and checks that its tokens and trivia give it back",
         replays_as: Kind::Passed,
         run: syntax::lexer,
-        generate: Some(generate_program),
+        generate: Some(program),
     },
     Target {
         name: "parser",
         about: "parses the input and checks its tree's round trip and its compact tree",
         replays_as: Kind::Passed,
         run: syntax::parser,
-        generate: Some(generate_program),
+        generate: Some(program),
     },
     Target {
         name: "compiler",
         about: "compiles the input, checks its code by the verifier's rules, and loads it",
         replays_as: Kind::Passed,
         run: compiler::compiler,
-        generate: Some(generate_program),
+        generate: Some(program),
     },
     Target {
         name: "interpreter",
         about: "runs the input with the base, string, table, and collection libraries under memory and instruction limits",
         replays_as: Kind::Passed,
         run: interpreter::interpreter,
-        generate: Some(generate_program),
+        generate: Some(program),
+    },
+    Target {
+        name: "chunk",
+        about: "reads the input as a precompiled chunk, checks its round trip, and loads and runs it",
+        replays_as: Kind::Passed,
+        run: chunk::chunk,
+        generate: Some(chunk::generate),
     },
     Target {
         name: "fixture-panic",
@@ -116,6 +124,11 @@ pub(crate) const TARGETS: &[Target] = &[
         generate: None,
     },
 ];
+
+/// Writes a valid program with `generate_program`, as bytes.
+fn program(source: &mut Source) -> Vec<u8> {
+    generate_program(source).into_bytes()
+}
 
 /// Returns the target named `name`.
 pub(crate) fn find(name: &str) -> Option<&'static Target> {
@@ -153,6 +166,9 @@ fn fixture_hang(input: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use lunaferra_bytecode::SIGNATURE;
+    use lunaferra_testkit::{Source, generate_program};
+
     use super::{Kind, TARGETS, Target, find, list};
 
     #[test]
@@ -163,8 +179,27 @@ mod tests {
     }
 
     #[test]
-    fn lists_the_lexer_the_parser_the_compiler_and_the_interpreter() {
-        assert_eq!(list(TARGETS), "lexer\nparser\ncompiler\ninterpreter\n");
+    fn lists_the_lexer_the_parser_the_compiler_the_interpreter_and_the_chunk_reader() {
+        assert_eq!(
+            list(TARGETS),
+            "lexer\nparser\ncompiler\ninterpreter\nchunk\n"
+        );
+    }
+
+    #[test]
+    fn generates_programs_or_chunks_for_each_target_but_the_fixtures() {
+        for name in ["lexer", "parser", "compiler", "interpreter"] {
+            let generate = find(name).and_then(|target| target.generate).unwrap();
+            assert_eq!(
+                generate(&mut Source::from_seed(3)),
+                generate_program(&mut Source::from_seed(3)).into_bytes()
+            );
+        }
+        let generate = find("chunk").and_then(|target| target.generate).unwrap();
+        assert!(generate(&mut Source::from_seed(3)).starts_with(SIGNATURE));
+        for name in ["fixture-panic", "fixture-hang"] {
+            assert!(find(name).unwrap().generate.is_none());
+        }
     }
 
     #[test]

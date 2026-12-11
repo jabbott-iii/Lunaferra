@@ -41,6 +41,7 @@
 mod batch;
 mod campaign;
 mod child;
+mod chunk;
 mod cli;
 mod compiler;
 mod error;

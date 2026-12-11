@@ -29,8 +29,10 @@
 //!   with `byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`,
 //!   `reverse`, `sub`, `upper`, `pack`, `packsize`, `unpack`, and `join`, which Lunaferra adds, and
 //!   a metatable for strings whose `__index` is that table, so that `s:upper()` calls
-//!   `string.upper(s)` and `(", "):join(xs)` joins the strings of a collection. `dump` comes in
-//!   M3.12.
+//!   `string.upper(s)` and `(", "):join(xs)` joins the strings of a collection. It has `dump`
+//!   only when the host granted binary chunks with
+//!   [`Vm::set_binary_chunks`](lunaferra_vm::Vm::set_binary_chunks) before opening it; only then do
+//!   `load`, `loadfile`, `dofile`, and `require` read a precompiled chunk (ADR-0073).
 //! - [`open_table`] puts the table library in a [`Vm`](lunaferra_vm::Vm): the table `table`, with
 //!   `concat`, `create`, `insert`, `pack`, `unpack`, `remove`, `move`, and `sort`, whose positions
 //!   are PUC-Rio's minus 1, so that a negative one names a negative key, and whose `sort` is

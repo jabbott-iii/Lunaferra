@@ -608,6 +608,7 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use std::mem::size_of;
+    use std::sync::Arc;
 
     use lunaferra_bytecode::{ByteRange, LocalVar};
 
@@ -632,7 +633,7 @@ mod tests {
     #[test]
     fn a_prototype_counts_each_of_its_parts() {
         let mut debug = DebugInfo::default();
-        debug.source = Box::from(&b"=test"[..]);
+        debug.source = Arc::from(&b"=test"[..]);
         debug.lines = vec![1, 1];
         debug.spans = vec![ByteRange::default()];
         debug.locals = vec![LocalVar {

@@ -1,12 +1,18 @@
-//! Loading a chunk of source text: [`Vm::load_text`] reads it with `lunaferra-syntax`'s lexer and
-//! parser, compiles it with `lunaferra-compiler`, and puts it in the heap as a function, or gives
-//! PUC-Rio Lua 5.5.1's message for its first error, as `load` returns it. It is a module of its own
-//! because it is the one place where the VM uses the parser and the compiler (ADR-0054: the VM
-//! compiles `load`'s text).
+//! Loading a chunk and dumping a function: [`Vm::load_text`] reads source text with
+//! `lunaferra-syntax`'s lexer and parser, compiles it with `lunaferra-compiler`, and puts it in the
+//! heap as a function, or gives PUC-Rio Lua 5.5.1's message for its first error, as `load` returns
+//! it; [`Vm::load_binary`] does the same for a precompiled chunk, which `lunaferra-bytecode` reads
+//! and verifies; and [`Vm::dump`] writes a Lua function as a precompiled chunk, as `string.dump`
+//! does. It is a module of its own because it is the one place where the VM uses the parser, the
+//! compiler, and the chunk format (ADR-0054: the VM compiles `load`'s text; ADR-0073: it reads and
+//! writes precompiled chunks).
 
 use std::iter;
+use std::sync::Arc;
 
-use lunaferra_bytecode::Prototype;
+use lunaferra_bytecode::{
+    ChunkError, Constant, Detail, Prototype, SIGNATURE, read_chunk, write_chunk,
+};
 use lunaferra_compiler::compile;
 use lunaferra_syntax::{
     CompactTree, Limits, Origin, ParseErrorKind, SourceError, SourceId, lex, parse, source_errors,
@@ -14,9 +20,9 @@ use lunaferra_syntax::{
 
 use super::Vm;
 use crate::error::chunk_id;
-use crate::function::{Cell, closure_charge};
+use crate::function::{Cell, Proto, closure_charge};
 use crate::meter::charge;
-use crate::{Error, Object, Value};
+use crate::{Error, Handle, Heap, Object, Value};
 
 impl Vm {
     /// Compiles `source`, a chunk of source text named `chunk`, and returns a Lua function of it,
@@ -78,6 +84,104 @@ impl Vm {
             .and_then(|prototype| self.load_with(prototype, env))
     }
 
+    /// Reads `chunk`, a precompiled chunk named `name`, and returns a Lua function of it, as a
+    /// counted reference that the caller owns, as PUC-Rio Lua 5.5.1's `load` does for a binary
+    /// chunk. `lunaferra-bytecode`'s `read_chunk` reads it and checks it with the verifier, so no
+    /// code that breaks one of the verifier's rules ever runs (ADR-0010, ADR-0073).
+    ///
+    /// The chunk's prototypes keep the chunk name it holds, not `name`, which names the chunk only
+    /// in its errors, as PUC-Rio's `luaU_undump` does. The function's first upvalue is `env`, or
+    /// the table of globals for `None`, as [`Vm::load_text`] sets it. The chunk is read under the
+    /// state's [`Limits`](crate::Limits): its length under the source length, and the memory
+    /// reading it takes, at most 64 bytes per byte, under the bytes the memory limit leaves, with
+    /// a loop collection and a second try when it is more. It reads whatever
+    /// [`Vm::binary_chunks`] says, since only the host calls it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lunaferra_vm::{Detail, Error, Value, Vm};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut vm = Vm::with_seed(1)?;
+    /// let function = vm.load_text(b"return 6 * 7", b"=answer", None)?;
+    /// let chunk = vm.dump(function, Detail::Full)?.unwrap_or_default();
+    /// let loaded = vm.load_binary(&chunk, b"=answer", None)?;
+    /// assert_eq!(vm.call(loaded, &[])?, [Value::Integer(42)]);
+    ///
+    /// let broken = vm.load_binary(&chunk[..20], b"=answer", None);
+    /// assert_eq!(
+    ///     broken,
+    ///     Err(Error::Syntax(Box::from(&b"answer: bad binary format (truncated chunk)"[..])))
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Syntax`] with PUC-Rio's form of message, `name: bad binary format (why)`,
+    /// for a chunk the reader or the verifier refuses, where `name` is `name` past a first `@` or
+    /// `=`, or `binary string` when `name` starts with the byte 27, as a chunk does that `load`
+    /// names after itself, such as `input: bad binary format (truncated chunk)`; and with the
+    /// lexer's message for a chunk longer than the state's source length, such as `source of 20
+    /// bytes is longer than the limit of 16 bytes`. Returns [`Error::MemoryLimit`] when reading the
+    /// chunk, or the function made of it, would pass the memory limit after a loop collection;
+    /// [`Error::StaleHandle`] when `env` refers to no live object; and [`Error::OutOfMemory`] when
+    /// the system refuses an allocation.
+    pub fn load_binary(
+        &mut self,
+        chunk: &[u8],
+        name: &[u8],
+        env: Option<Value>,
+    ) -> Result<Value, Error> {
+        let env = env.unwrap_or_else(|| self.globals());
+        let limit = self.heap.limits().source_len;
+        if u32::try_from(chunk.len()).map_or(true, |len| len > limit) {
+            let error = lunaferra_syntax::Error::SourceTooLong {
+                len: chunk.len(),
+                limit,
+            };
+            return Err(Error::Syntax(
+                error.to_string().into_bytes().into_boxed_slice(),
+            ));
+        }
+        self.heap
+            .with_room(|heap| {
+                read_chunk(chunk, heap.meter.left())
+                    .map_err(|error| binary_error(&error, name, heap.meter.limit()))
+            })
+            .and_then(|prototype| self.load_with(prototype, env))
+    }
+
+    /// Returns `function` as a precompiled chunk, with the debug information `detail` asks for, as
+    /// PUC-Rio Lua 5.5.1's `lua_dump` writes one, or `None` for any value but a Lua function, which
+    /// has no code to write. [`Vm::load_binary`] reads the chunk back as a function of the same
+    /// code, with fresh upvalues. It writes whatever [`Vm::binary_chunks`] says, since only the
+    /// host calls it.
+    ///
+    /// Before it writes, it makes room under the memory limit for its copy of the prototypes and
+    /// for the chunk, which it bounds as three times the bytes the prototypes and their string
+    /// constants count, so neither passes the limit, though neither is counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleHandle`] when `function` refers to no live object, and
+    /// [`Error::MemoryLimit`] when the room for the dump would pass the memory limit after a loop
+    /// collection.
+    pub fn dump(&mut self, function: Value, detail: Detail) -> Result<Option<Vec<u8>>, Error> {
+        let Value::Function(handle) = function else {
+            return Ok(None);
+        };
+        let main = self
+            .heap
+            .closures
+            .get(handle)
+            .map(|closure| closure.proto)?;
+        self.heap.make_room(self.heap.dump_room(main))?;
+        Ok(Some(write_chunk(&self.heap.prototype(main), detail)))
+    }
+
     /// Puts `prototype`, a chunk's main prototype, and every prototype nested in it in the heap,
     /// and returns a Lua function of it, as a counted reference that the caller owns, whose first
     /// upvalue is `env` and whose other upvalues are `nil`, as [`Vm::load`] describes.
@@ -103,6 +207,126 @@ impl Vm {
             })
             .map(Value::Function)
     }
+}
+
+impl Heap {
+    /// Returns three times the bytes that the prototype `main` and every prototype nested in it
+    /// count, with the bytes of their string constants: more than [`Heap::prototype`]'s copy of
+    /// them and the chunk [`write_chunk`] writes of it take together. The copy takes at most 1.5
+    /// times what a prototype counts, since a constant takes 24 bytes for the 16 it counts, and
+    /// the chunk at most 1.25 times, since a line takes at most 5 bytes for the 4 it counts and a
+    /// span 10 for 8, each besides the bytes of the string constants.
+    fn dump_room(&self, main: Handle) -> u64 {
+        let mut room: u64 = 0;
+        let mut pending = vec![main];
+        while let Some(handle) = pending.pop() {
+            let proto = self.prototypes.get(handle).ok();
+            let strings = proto.map_or(0, |proto| {
+                proto.constants.iter().fold(0, |bytes: u64, &constant| {
+                    bytes.saturating_add(self.constant_bytes(constant))
+                })
+            });
+            room = room
+                .saturating_add(Proto::CHARGE)
+                .saturating_add(proto.map_or(0, Proto::parts_charge))
+                .saturating_add(strings);
+            pending.extend(proto.map_or(&[][..], |proto| &proto.children));
+        }
+        room.saturating_mul(3)
+    }
+
+    /// Returns the bytes of `constant` when it is a string, and else 0.
+    fn constant_bytes(&self, constant: Value) -> u64 {
+        let bytes = match constant {
+            Value::String(handle) => self.string_bytes(handle).map_or(0, <[u8]>::len),
+            _ => 0,
+        };
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+
+    /// Returns the prototype `main`, and every prototype nested in it, as a [`Prototype`] that
+    /// [`write_chunk`] can write, with no hints, which the heap doesn't keep. It works from a list
+    /// of its own instead of recursing.
+    fn prototype(&self, main: Handle) -> Prototype {
+        // Each entry is a prototype copied but for the children still to copy, and their handles.
+        let mut parents: Vec<(Prototype, &[Handle])> = Vec::new();
+        let (mut current, mut children) = self.copy(main);
+        loop {
+            if let Some((&child, rest)) = children.split_first() {
+                let (copy, its_children) = self.copy(child);
+                parents.push((std::mem::replace(&mut current, copy), rest));
+                children = its_children;
+                continue;
+            }
+            match parents.pop() {
+                Some((mut parent, rest)) => {
+                    parent.children.push(current);
+                    current = parent;
+                    children = rest;
+                }
+                None => return current,
+            }
+        }
+    }
+
+    /// Returns a copy of the prototype `handle` names with no children yet, and its children's
+    /// handles.
+    fn copy(&self, handle: Handle) -> (Prototype, &[Handle]) {
+        self.prototypes
+            .get(handle)
+            .ok()
+            .map(|proto| {
+                let mut copy = Prototype::default();
+                copy.code.clone_from(&proto.code);
+                copy.constants = proto
+                    .constants
+                    .iter()
+                    .map(|&value| self.chunk_constant(value))
+                    .collect();
+                copy.children = Vec::with_capacity(proto.children.len());
+                copy.upvalues.clone_from(&proto.upvalues);
+                copy.params = proto.params;
+                copy.is_vararg = proto.is_vararg;
+                copy.max_registers = proto.max_registers;
+                copy.debug.clone_from(&proto.debug);
+                (copy, proto.children.as_slice())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns a prototype's constant `value` as the chunk format holds it: `nil`, a boolean, a
+    /// number, or a string, the only values a constant holds.
+    fn chunk_constant(&self, value: Value) -> Constant {
+        match value {
+            Value::Boolean(boolean) => Constant::Boolean(boolean),
+            Value::Integer(integer) => Constant::Integer(integer),
+            Value::Float(float) => Constant::Float(float),
+            Value::String(handle) => {
+                Constant::String(Box::from(self.string_bytes(handle).unwrap_or_default()))
+            }
+            _ => Constant::Nil,
+        }
+    }
+}
+
+/// Returns the error of [`Vm::load_binary`] for `error`, which `read_chunk` gave for the chunk
+/// named `name`: the memory limit's, naming `memory_limit`, for a chunk over the budget, and
+/// [`Error::Syntax`] with PUC-Rio's `name: bad binary format (why)` for any other.
+fn binary_error(error: &ChunkError, name: &[u8], memory_limit: u64) -> Error {
+    if let ChunkError::OverBudget { .. } = error {
+        return Error::MemoryLimit {
+            limit: memory_limit,
+        };
+    }
+    // PUC-Rio's `luaU_undump` names the chunk past its `@` or `=`, and a chunk that `load` named
+    // after itself, which starts with the signature's escape, `binary string`.
+    let name: &[u8] = match name.split_first() {
+        Some((b'@' | b'=', rest)) => rest,
+        Some((&first, _)) if first == SIGNATURE[0] => b"binary string",
+        _ => name,
+    };
+    let message = [name, format!(": bad binary format ({error})").as_bytes()].concat();
+    Error::Syntax(message.into_boxed_slice())
 }
 
 /// Returns the main prototype of `source`, a chunk named `chunk`, read under `limits`, with the name
@@ -174,11 +398,13 @@ fn located(chunk: &[u8], line: u32, message: &[u8]) -> Error {
 }
 
 /// Names the chunk of `prototype` `chunk` in its debug information and in that of every prototype
-/// nested in it, working from a list of its own instead of recursing.
+/// nested in it, which share one copy of the name (ADR-0073), working from a list of its own
+/// instead of recursing.
 fn name_chunk(prototype: &mut Prototype, chunk: &[u8]) {
+    let name: Arc<[u8]> = Arc::from(chunk);
     let mut pending = vec![prototype];
     while let Some(prototype) = pending.pop() {
-        prototype.debug.source = Box::from(chunk);
+        prototype.debug.source = Arc::clone(&name);
         pending.extend(prototype.children.iter_mut());
     }
 }

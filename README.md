@@ -26,13 +26,17 @@ by a fixed charge for each element of each list they fill, refusing a source tha
 and the diagnostic type that every tool reports,
 with a stable code for each kind of syntax error. The command-line crate builds the `lunaferra`
 binary. Its `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set the
-same way and warnings on with `-W`, with every file, the process's standard streams, and the
-`debug` library, and exits with the status the script gives `os.exit`. It shows a runtime error that stops the script with its
+same way and warnings on with `-W`, with every file, the process's standard streams, the
+`debug` library, and precompiled chunks, and exits with the status the script gives `os.exit`. The
+script may itself be a precompiled chunk. It shows a runtime error that stops the script with its
 source line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each
 syntax error of a file with its source line and a caret under the mistake, and prints the file's
 lossless syntax tree with `--tree`. The bytecode crate defines the instructions that the compiler
-will emit and the VM will run, each packed in a 32-bit word, and the prototypes that hold a compiled
-function's code. The math crate computes sine, cosine, tangent, their inverses, the exponential, the
+emits and the VM runs, each packed in a 32-bit word, and the prototypes that hold a compiled
+function's code. It writes a function as a precompiled chunk in Lunaferra's own binary format and
+reads one back, treating each byte as hostile: it allocates at most 64 bytes for each byte of the
+chunk, and refuses a chunk unless its verifier finds that the code keeps each register inside the
+function's frame, each jump inside its code, and every other rule the VM relies on. The math crate computes sine, cosine, tangent, their inverses, the exponential, the
 logarithms in every base, and float powers with only the operations that IEEE 754, the
 floating-point standard, defines exactly, so each result is within one unit in the last place of the
 exact value and has the same bits on every target. The VM's crate has its heap: arenas that keep
@@ -83,7 +87,8 @@ the same loop of the interpreter: a Rust function resumes, yields, or closes one
 with PUC-Rio Lua 5.5.1's error for a yield where Lua 5.5 forbids one. A Rust function can also call
 a Lua function and go on with its results, and keep Lua values between its calls, which the VM
 counts and the loop collector follows. The VM compiles source text, as `load` needs, with
-PUC-Rio Lua 5.5.1's message for its first syntax error. The standard library's crate holds the base
+PUC-Rio Lua 5.5.1's message for its first syntax error, and loads and writes precompiled chunks,
+which `load` and `string.dump` use only when the host grants them. The standard library's crate holds the base
 library: Lua 5.5's base functions but `dofile` and `loadfile`, such as `print`, `pcall`, `error`,
 `assert`, `load`, `tonumber`, and `tostring`, with PUC-Rio Lua 5.5.1's results and argument errors,
 word for word, apart from `select` and `ipairs`, which count positions from 0, arguments that never
@@ -185,12 +190,13 @@ generator, a property-test runner, and a generator of valid Lunaferra programs; 
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and
 `xtask`, whose `cargo xtask coverage` measures which lines and regions of code the tests run, whose
 `cargo xtask fuzz` runs the fuzzer, and whose `cargo xtask record` saves what PUC-Rio Lua 5.5.1
-prints for the Lua 5.5 twin of each conformance script. Four of the fuzzer's targets check
+prints for the Lua 5.5 twin of each conformance script. Five of the fuzzer's targets check
 Lunaferra's code: the lexer, the parser, whose target also resolves and compiles each valid input,
-the compiler, and the interpreter. The compiler's target checks the bytecode of each input that
-compiles against the rules that the VM's verifier will enforce before it runs code, such as every
-register inside the function's frame and every jump inside its code. It also checks that the VM
-loads exactly the inputs that compile. The interpreter's target runs each input with the base,
+the compiler, the interpreter, and the chunk reader. The compiler's target checks the bytecode of
+each input that compiles against the rules of the verifier, both itself and through the verifier,
+and that the VM loads exactly the inputs that compile. The chunk reader's target reads mutated
+precompiled chunks, checks that each one it reads writes back the same, and runs each in the
+interpreter's state, reporting each that makes the VM panic, crash, or hang. The interpreter's target runs each input with the base,
 string, table, `list`, `tuple`, `set`, `math`, `utf8`, `coroutine`, and `debug` libraries, the time
 functions of `os`, and `io` and `package` with no file access, under a memory limit and an
 instruction limit, so that a program that loops forever stops, and reports each input that makes the
@@ -199,12 +205,12 @@ conformance runner runs each of the 22 conformance scripts, `hello.lua`, `lexer.
 `syntax_errors.lua`, `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`,
 `errors.lua`, `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`,
 `table.lua`, `math.lua`, `utf8.lua`, `coroutine.lua`, `io.lua`, `os.lua`, `require.lua`, and
-`debug.lua`, and the 14 extension scripts through the embedding API, twice, compares what each prints with its twin's
+`debug.lua`, and the 15 extension scripts through the embedding API, twice, compares what each prints with its twin's
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.12 in the [roadmap](docs/roadmap.md): precompiled
-chunks and the verifier.
+must pass before a merge. The next task is M3.13 in the [roadmap](docs/roadmap.md): the library
+allowlist.
 
 ## What is planned
 

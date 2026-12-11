@@ -476,11 +476,10 @@ Hints never change what the bytecode does.
 
 ## Tests
 
-- Invariants 1 and 2: once M3.12 builds the verifier, the conformance runner, which runs each
-  script twice since M2.14, verifies each script too. Until then,
-  `crates/compiler/tests/generate.rs` compiles each of its sources, and each script in
-  `tests/conformance/`, twice, compares the prototypes,
-  and checks each against the verifier's rules: every register within the frame, every `LOADK`
+- Invariants 1 and 2: `crates/compiler/tests/generate.rs` compiles each of its sources, and each
+  script in `tests/conformance/`, twice, compares the prototypes, runs the verifier on each, and
+  checks that a precompiled chunk carries each unchanged, which M3.12 added. It also checks each
+  against the verifier's rules itself: every register within the frame, every `LOADK`
   constant, upvalue, and child there, every `EXTRA` word after the instruction that takes it,
   every jump within the code and never onto an `EXTRA` word, each loop's instructions jumping to
   each other, a return at the end, and one line for each word. `crates/compiler/tests/resolve.rs`
@@ -489,7 +488,10 @@ Hints never change what the bytecode does.
   `fuzz/src/compiler.rs`, checks the prototypes of each input that compiles against the same rules
   and a few more of the verifier's: every constant an instruction names, which is a string where it
   names a field or a variable; a `JMP` after each test; no skip past the end of the code; and the
-  upvalues of each child, each from a register or an upvalue of its parent (M2.16).
+  upvalues of each child, each from a register or an upvalue of its parent (M2.16), and since M3.12
+  runs the verifier on them too. `crates/compiler/tests/chunks.rs` runs the verifier on the code
+  of 1,000 programs that the generator of valid programs writes from seed 0, of which 582 compile,
+  and checks that a chunk of each, full or stripped, reads back as it should.
 - Invariant 3: `crates/compiler/tests/resolve.rs` inspects the upvalues of recursive, reassigned,
   and mutually recursive functions, and `crates/compiler/tests/generate.rs` the `SELF` and the
   upvalues of the prototypes compiled from them.

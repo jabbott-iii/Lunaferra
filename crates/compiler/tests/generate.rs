@@ -13,7 +13,10 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Instant;
 
-use lunaferra_bytecode::{ByteRange, Constant, Instruction, Prototype, UpvalueDesc};
+use lunaferra_bytecode::{
+    ByteRange, Constant, Detail, Instruction, Prototype, UpvalueDesc, read_chunk, verify,
+    write_chunk,
+};
 use lunaferra_compiler::{Error, ErrorKind, Limit, compile};
 use lunaferra_syntax::{CompactTree, Event, Limits, Origin, SourceId, lex, parse};
 
@@ -33,11 +36,17 @@ fn compiled(source: &str) -> Result<Prototype, Error> {
     compile(bytes, &lexed, &tree)
 }
 
-/// Compiles `source`, checks the prototype and its children, and returns it.
+/// Compiles `source`, checks the prototype and its children, with the verifier too, and that a
+/// precompiled chunk carries it unchanged, and returns it.
 fn prototype(source: &str) -> Prototype {
     let prototype = compiled(source).expect("the source compiles");
     check(&prototype);
     check_spans(&prototype, source.len());
+    assert_eq!(verify(&prototype), Ok(()));
+    assert_eq!(
+        read_chunk(&write_chunk(&prototype, Detail::Full), u64::MAX).as_ref(),
+        Ok(&prototype)
+    );
     // Compiling the same source twice gives the same prototype.
     assert_eq!(compiled(source).expect("the source compiles"), prototype);
     prototype
@@ -198,8 +207,8 @@ fn target(pc: usize, offset: i64) -> usize {
     usize::try_from(target).expect("a jump lands in the code")
 }
 
-/// Checks the facts about a prototype and its children that the verifier of task M3.12 will
-/// check, so that a test fails on code the VM couldn't run: each register within the frame, each
+/// Checks the facts about a prototype and its children that the verifier checks too, each on its
+/// own, so that a test fails on code the VM couldn't run: each register within the frame, each
 /// constant, upvalue, and child there, each `EXTRA` word after the instruction that takes it, each
 /// jump within the code and never onto an `EXTRA` word, each loop's instructions jumping to each
 /// other, the code ending with a return, and one line for each word.
@@ -2579,8 +2588,8 @@ fn labels_and_gotos_give_puc_rio_s_errors_on_its_lines() {
 
 #[test]
 fn every_conformance_script_compiles_to_prototypes_that_pass_the_checks() {
-    // The task's acceptance: each prototype compiled from the conformance scripts passes the
-    // checks that the verifier of M3.12 will make.
+    // Each prototype compiled from the conformance scripts passes the checks and the verifier,
+    // and a precompiled chunk carries it unchanged.
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/conformance");
     let mut scripts: Vec<_> = std::fs::read_dir(folder)
         .expect("the conformance folder exists")

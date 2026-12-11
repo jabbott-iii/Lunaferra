@@ -6,7 +6,8 @@
 //! writes to `io.stderr` and its warnings, which `-W` turns on, to standard error, and `io.stdin`
 //! reads standard input. A runtime error that stops it shows its source line, with carets under
 //! the expression at fault, and its hint, in the text format of [`text`]. `os.exit` ends the
-//! binary with its status.
+//! binary with its status. The script may be a precompiled chunk, as `string.dump` writes one, and
+//! it may load and dump them itself (ADR-0073).
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md#lunaferra-run
 
@@ -17,11 +18,14 @@ use std::mem;
 use std::path::Path;
 use std::process;
 
-use lunaferra::{Error, FileAccess, Lua, Options, Os, Value};
+use lunaferra::{ChunkMode, Error, FileAccess, Lua, Options, Os, Value};
 use lunaferra_syntax::Limits;
 
 use crate::args::Script;
 use crate::{Report, Status, parse, text};
+
+/// The byte a precompiled chunk starts with: 27, the escape character.
+const CHUNK_START: u8 = 27;
 
 /// The chunk that sets the global `arg` as PUC-Rio's `lua` sets it. It gets the script's position
 /// among the command-line arguments, then each argument, the program's name first, and puts each
@@ -81,14 +85,16 @@ pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
 /// A location points into `code` only when its chunk is the script's own, so an error in a chunk
 /// that the script loaded with `load` shows its hint without a source line. A chunk loaded under
 /// the script's own name can't be told apart, so its error shows the script's line at its offsets.
+/// A precompiled script holds no source, so its errors show no source line either.
 fn failure(path: &Path, code: &[u8], error: &Error) -> String {
     let mut report = format!("lunaferra: {error}\n");
     if let Error::Runtime(error) = error {
         let chunk = chunk_name(path);
+        let binary = code.first() == Some(&CHUNK_START);
         let span = error
             .location
             .as_ref()
-            .filter(|location| location.chunk == chunk)
+            .filter(|location| !binary && location.chunk == chunk)
             .map(|location| offset(location.start)..offset(location.end));
         report.push_str(&text::render_runtime(
             path,
@@ -115,7 +121,8 @@ fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
         .file_access(FileAccess::Unrestricted)
         .os(Os::All)
         .package(FileAccess::Unrestricted)
-        .debug();
+        .debug()
+        .binary_chunks();
     Lua::new(options).and_then(|mut lua| {
         lua.set_output_sink(write_output);
         // Standard error is the last place to report anything, so what can't be written there is
@@ -140,6 +147,7 @@ fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
             .and_then(|()| {
                 lua.load(code)
                     .name(chunk_name(&script.path))
+                    .mode(ChunkMode::TextOrBinary)
                     .args(script.args.iter().map(string))
                     .exec()
             });
@@ -154,8 +162,9 @@ fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
 
 /// Returns the part of `source`, a script's file, that is code, as PUC-Rio's `luaL_loadfilex`
 /// reads a file: after a UTF-8 byte order mark, and after a first line that starts with `#`, such
-/// as a `#!` line. The code starts at the line feed that ends that line, which keeps each line's
-/// number, as the lexer's `Origin::File` reads a file for `parse`.
+/// as a `#!` line. Source text starts at the line feed that ends that line, which keeps each line's
+/// number, as the lexer's `Origin::File` reads a file for `parse`, and a precompiled chunk after
+/// it, which starts with the byte 27.
 fn code(source: &[u8]) -> &[u8] {
     let code = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
     if code.first() == Some(&b'#') {
@@ -163,7 +172,11 @@ fn code(source: &[u8]) -> &[u8] {
             .iter()
             .position(|&byte| byte == b'\n')
             .unwrap_or(code.len());
-        &code[end..]
+        let rest = &code[end..];
+        match rest.get(1) {
+            Some(&CHUNK_START) => &rest[1..],
+            _ => rest,
+        }
     } else {
         code
     }
@@ -263,6 +276,14 @@ mod tests {
         );
         assert_eq!(code(b"#\r\nprint(1)"), b"\nprint(1)");
         assert_eq!(code(b"# no line feed"), b"");
+    }
+
+    #[test]
+    fn skips_the_line_feed_of_a_first_line_that_a_precompiled_chunk_follows() {
+        assert_eq!(code(b"#!x\n\x1bLunaferra\x01"), b"\x1bLunaferra\x01");
+        assert_eq!(code(b"#!x\n\x1b"), b"\x1b");
+        assert_eq!(code(b"#!x\n"), b"\n");
+        assert_eq!(code(b"\x1bLunaferra"), b"\x1bLunaferra");
     }
 
     #[test]
