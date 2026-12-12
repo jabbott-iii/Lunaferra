@@ -3476,7 +3476,23 @@ scripts within limits, and gets every standard library it grants.
     - `lunaferra run --sandbox` refuses `io.open`, and `-e` and `-l` behave as in `lua`.
   - Verify: `cargo test -p lunaferra-cli --locked`
 
-- [ ] **M3.19 — cli: an interactive prompt**
+- [x] **M3.19 — cli: an interactive prompt**
+  - Note: 2026-12-11, the user chose a compiler option for the prompt's top level over `global *`
+    in each chunk, which would also make the names that a chunk's functions assign global:
+    `lunaferra-compiler`'s `TopLevel::Globals`, through `resolve_with` and `compile_with`, makes
+    the names that the main function assigns globals and leaves nested functions as they are.
+    `lunaferra-vm`'s `Vm::load_text_with` and the embedding API's `Chunk::top_level` pass it on,
+    and `Chunk::env` gives each chunk the session's table as its `_ENV`.
+  - Note: built in `crates/cli/src/prompt.rs`, with the state made by `execute` and `prepare` in
+    `crates/cli/src/run.rs`, which `run` shares. The prompt writes its banner, `>>> `, `... `, and
+    errors to standard error, as Python does, so piped output holds only the values; `lua` writes
+    them to standard output. It shows the banner with `-i` too, as `lua -i` and `python -i` do. Each
+    chunk is named `<stdin-N>`, and the prompt keeps the newest chunks' source, up to 16 MB in all,
+    so an error in a function an earlier chunk defined shows that chunk's line.
+  - Note: `io.stdin`'s buffer took every line waiting in a pipe, so a chunk that called `io.read`
+    took the prompt's next lines. At the prompt, `io.stdin` reads standard input a line at a time,
+    as from a terminal, and `lets_a_chunk_at_the_prompt_read_the_lines_after_it` in
+    `crates/cli/tests/prompt.rs` checks it.
   - Note: moved here from the backlog on 2026-11-24, when the owner asked for five improvements to
     draft (ADR-0033). The backlog row becomes one for line editing at the prompt.
   - Note: 2026-11-24, the owner accepted ADR-0033 (an interactive prompt in M3).

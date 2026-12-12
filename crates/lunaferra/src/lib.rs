@@ -32,7 +32,9 @@
 //!   [`Lua::collect`] runs the loop collector at a point the host chooses.
 //! - [`Lua::load`] gives a [`Chunk`] of source text, or of a precompiled chunk when
 //!   [`Chunk::mode`] allows one with a [`ChunkMode`], which [`Chunk::name`] names,
-//!   [`Chunk::args`] gives the values it gets as `...`, and [`Chunk::exec`], [`Chunk::eval`], or
+//!   [`Chunk::args`] gives the values it gets as `...`, [`Chunk::env`] gives a table of globals of
+//!   its own, [`Chunk::top_level`] with a [`TopLevel`] makes the names its main function assigns
+//!   globals, as the interactive prompt compiles a line, and [`Chunk::exec`], [`Chunk::eval`], or
 //!   [`Chunk::into_function`] runs or compiles.
 //! - [`Value`] is a value the host gets or gives: `nil`, a boolean, a number, a copy of a string's
 //!   bytes, or a handle: a [`Table`], a [`Function`], a [`List`], a [`Tuple`], a [`Set`], a
@@ -178,7 +180,7 @@ pub use lunaferra_stdlib::{FileAccess, Loader};
 pub use lunaferra_vm::Error as ErrorKind;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use lunaferra_vm::SystemClock;
-pub use lunaferra_vm::{Clock, Collectable, Collection, Limits, Zone};
+pub use lunaferra_vm::{Clock, Collectable, Collection, Limits, TopLevel, Zone};
 pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
 pub use state::{Context, State};
 pub use task::{Poll, Task, Yield};

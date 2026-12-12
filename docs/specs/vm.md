@@ -375,7 +375,11 @@ settled what the design left open:
   the bytes the memory limit leaves as the budget for the memory of reading it
   ([`syntax.md`](syntax.md#the-budget-for-the-memory-of-reading-a-source)). A refusal of that
   budget runs a loop collection, and reads the source once more under the bytes then left; a
-  second refusal is `Error::MemoryLimit`.
+  second refusal is `Error::MemoryLimit`. Since M3.19, `Vm::load_text_with` loads text as
+  `load_text` does, and compiles it with `lunaferra-compiler`'s `compile_with` and a `TopLevel`,
+  so that with `TopLevel::Globals` the names the chunk's main function assigns are globals, as the
+  interactive prompt compiles each chunk ([`cli.md`](cli.md#the-interactive-prompt-adr-0033));
+  `load_text` passes `TopLevel::Locals`. The VM re-exports `TopLevel`.
 - **Loading and dumping chunks.** Since M3.12, `Vm::load_binary` reads a precompiled chunk with
   `lunaferra-bytecode`'s `read_chunk`, which runs the verifier
   ([`bytecode.md`](bytecode.md#chunk-format)), and loads it as `Vm::load_text` loads a source,
@@ -1278,6 +1282,9 @@ calls `run` when a function has compiled code. `Exit` says where the interpreter
   `Vm::set_clock` replaces the clock or takes it away; and unit tests in `crates/vm/src/clock.rs`
   check `SystemClock`'s whole seconds on both sides of the epoch, its time against the system's,
   and its processor time against the time since it was made.
+- `Vm::load_text_with`, since M3.19: the example in its docs checks that a name a chunk compiled
+  with `TopLevel::Globals` assigns is a global the next chunk reads, and
+  `crates/lunaferra/tests/api.rs` checks it through `Chunk::top_level`.
 - Formatting, since M3.4: `crates/vm/tests/library.rs` also checks `FORMAT` and
   `NativeCall::format`: `__format` with its spec, empty for `{t:}`, and `tostring`'s text for a
   field and a `format` with no spec; each error with its position and variable; the order in

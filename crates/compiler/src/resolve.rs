@@ -31,6 +31,7 @@ use lunaferra_syntax::{CompactTree, Lexed, Near, Span, Token};
 
 use lunaferra_bytecode::Constant;
 
+use crate::TopLevel;
 use crate::error::{Error, ErrorKind};
 use crate::fold;
 use crate::resolution::{
@@ -45,13 +46,14 @@ use scan::{Decl, DeclKind};
 const MAX_UPVALUES: usize = 255;
 
 /// Resolves every name of the chunk whose source is `source`, whose tokens are `lexed`, and whose
-/// compact tree is `tree`.
+/// compact tree is `tree`, with `top_level` saying what the names its main function assigns become.
 pub(crate) fn resolve(
     source: &[u8],
     lexed: &Lexed,
     tree: &CompactTree,
+    top_level: TopLevel,
 ) -> Result<Resolution, Error> {
-    let mut resolver = Resolver::new(source, lexed, tree);
+    let mut resolver = Resolver::new(source, lexed, tree, top_level);
     let walked = resolver.walk();
     resolver.finish(walked)
 }
@@ -278,6 +280,8 @@ struct Resolver<'t> {
     source: &'t [u8],
     lexed: &'t Lexed,
     tree: &'t CompactTree,
+    /// What the names that the main function assigns become.
+    top_level: TopLevel,
     variables: Vec<Variable>,
     var_data: Vec<VarData>,
     /// Every function, the chunk first, in the order the walk enters them.
@@ -308,7 +312,7 @@ struct Resolver<'t> {
 }
 
 impl<'t> Resolver<'t> {
-    fn new(source: &'t [u8], lexed: &'t Lexed, tree: &'t CompactTree) -> Self {
+    fn new(source: &'t [u8], lexed: &'t Lexed, tree: &'t CompactTree, top_level: TopLevel) -> Self {
         let env = Variable {
             name: Box::from(&b"_ENV"[..]),
             kind: VariableKind::Environment,
@@ -338,6 +342,7 @@ impl<'t> Resolver<'t> {
             source,
             lexed,
             tree,
+            top_level,
             variables: vec![env],
             var_data: vec![VarData {
                 owner: None,
@@ -485,8 +490,9 @@ impl<'t> Resolver<'t> {
     }
 
     /// Begins a function's body in the frame set up for it: scans the body, makes the function's
-    /// function-wide locals, declares its parameters, with a method's `self` first, made at
-    /// `self_param`, and pushes the tasks that walk its statements.
+    /// function-wide locals, which the main function has none of under [`TopLevel::Globals`],
+    /// declares its parameters, with a method's `self` first, made at `self_param`, and pushes the
+    /// tasks that walk its statements.
     fn begin_body(
         &mut self,
         self_param: Option<Span>,
@@ -496,8 +502,11 @@ impl<'t> Resolver<'t> {
     ) {
         let scan = scan::scan(self.tree, self_param.is_some(), params, vararg, body);
         let function = self.frame.function;
+        // Only the main function has no function around it.
+        let globals = self.outer.is_empty() && self.top_level == TopLevel::Globals;
         for (name, span) in scan.assigned {
-            let covered = scan.declarations.contains_key(name)
+            let covered = globals
+                || scan.declarations.contains_key(name)
                 || scan.collective.is_some()
                 || self.outer.iter().any(|frame| {
                     frame.declarations.contains_key(name) || frame.collective.is_some()

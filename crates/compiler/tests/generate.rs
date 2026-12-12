@@ -17,7 +17,7 @@ use lunaferra_bytecode::{
     ByteRange, Constant, Detail, Instruction, Prototype, UpvalueDesc, read_chunk, verify,
     write_chunk,
 };
-use lunaferra_compiler::{Error, ErrorKind, Limit, compile};
+use lunaferra_compiler::{Error, ErrorKind, Limit, TopLevel, compile, compile_with};
 use lunaferra_syntax::{CompactTree, Event, Limits, Origin, SourceId, lex, parse};
 
 // Helpers.
@@ -3428,4 +3428,50 @@ fn a_break_in_a_tree_built_without_the_parser_s_error_is_an_error_at_the_end_of_
     assert_eq!(error.line, 3);
     assert_eq!(error.near, None);
     assert_eq!(error.to_string(), "break outside a loop at line 2");
+}
+
+#[test]
+fn the_prompt_s_top_level_stores_what_it_assigns_in_globals() {
+    // At the prompt, `x` is a field of `_ENV`, as if `global *` covered the main function, while
+    // `f` keeps `y` in a register of its own.
+    let source = "x = 1 function f() y = x return y end";
+    let lexed = lex(
+        source.as_bytes(),
+        SourceId::new(0),
+        Origin::String,
+        &Limits::default(),
+    )
+    .expect("the source lexes");
+    let events = parse(source.as_bytes(), &lexed).expect("the source reads within the budget");
+    let tree = CompactTree::build(source.as_bytes(), &lexed, &events).expect("the source parses");
+    let p = compile_with(source.as_bytes(), &lexed, &tree, TopLevel::Globals)
+        .expect("the source compiles");
+    check(&p);
+    check_spans(&p, source.len());
+    assert_eq!(verify(&p), Ok(()));
+    assert_eq!(
+        listing(&p),
+        [
+            "LoadI 0 1",
+            "SetTabUp 0 0 0",
+            "Closure 0 0",
+            "SetTabUp 0 1 0",
+            "Return0"
+        ]
+    );
+    assert_eq!(
+        listing(&p.children[0]),
+        ["Unassign 0 1", "GetTabUp 0 0 0", "Return1 0", "Return0"]
+    );
+    // In a file, the same source keeps `x` and `f` in registers of the main function.
+    assert_eq!(
+        code(source),
+        [
+            "Unassign 0 2",
+            "LoadI 0 1",
+            "Closure 2 0",
+            "Move 1 2",
+            "Return0"
+        ]
+    );
 }

@@ -1,6 +1,7 @@
 //! The command line: [`parse`] reads the arguments into the [`Command`] they ask for, or into the
 //! [`Usage`] error that says what is wrong with them, and [`USAGE`] is the help text. A command
-//! that runs a script reads it into a [`Script`].
+//! that runs a script reads it into a [`Script`], and `lunaferra` without a command reads its
+//! options into a [`Prompt`].
 //!
 //! Lunaferra uses no third-party argument parser (ADR-0002), so this module is the binary's
 //! own. It reads `OsString`s, because an argument, such as a file's name, need not be valid
@@ -12,20 +13,26 @@ use std::path::PathBuf;
 
 /// The help text, which `--help` prints, and a usage error prints after its message.
 pub(crate) const USAGE: &str = "\
-usage: lunaferra run [options] <script> [args...]
+usage: lunaferra [-i] [--sandbox]
+       lunaferra run [options] <script> [args...]
        lunaferra parse [--tree] <file>
        lunaferra --help
+
+Without a command, lunaferra starts a prompt when standard input is a terminal,
+and otherwise runs standard input as a script.
 
 commands:
   run <script>   run a Lunaferra script, which gets the arguments after it
   parse <file>   report the syntax errors in a Lunaferra file
 
 options:
+  -i             without a command, start the prompt whatever standard input is
   -e <code>      with run, run the code first; with -e, the script may be left out
   -l <mod>       with run, set the global mod to require('mod') first
   -l <g>=<mod>   with run, set the global g to require('mod') first
   -W             with run, turn warnings on
-  --sandbox      with run, give the script only the safe libraries, under limits
+  --sandbox      with run or no command, give the code only the safe libraries,
+                 under limits
   --tree         with parse, also print the file's lossless syntax tree
   -h, --help     print this help
 ";
@@ -35,6 +42,9 @@ options:
 pub(crate) enum Command {
     /// Print the help text.
     Help,
+    /// Start the interactive prompt, or run standard input as a script, as `lunaferra` without a
+    /// command does (ADR-0033: an interactive prompt in M3).
+    Prompt(Prompt),
     /// Run a script, as PUC-Rio's `lua` runs one.
     Run(Script),
     /// Report the syntax errors of a file, and print its lossless tree when asked.
@@ -64,6 +74,28 @@ pub(crate) struct Script {
     pub(crate) args: Vec<OsString>,
 }
 
+/// What `lunaferra` without a command runs, which its options `-i` and `--sandbox` choose.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Prompt {
+    /// When the prompt starts, which `-i` chooses.
+    pub(crate) start: Start,
+    /// The state the code runs in, which `--sandbox` chooses.
+    pub(crate) trust: Trust,
+    /// Every argument, which `arg` holds after the program's name, as `lua` puts them when it
+    /// runs no script.
+    pub(crate) args: Vec<OsString>,
+}
+
+/// When `lunaferra` without a command starts the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// When standard input is a terminal; otherwise it runs standard input as a script, as
+    /// PUC-Rio's `lua` does.
+    OnTerminal,
+    /// Whatever standard input is, as `-i` asks, as `lua -i` does.
+    Always,
+}
+
 /// An option of `run` that takes effect before the script.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -90,8 +122,6 @@ pub(crate) enum Trust {
 /// What is wrong with a command line.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Usage {
-    /// No argument names a command.
-    NoCommand,
     /// The first argument names no command.
     UnknownCommand(OsString),
     /// An argument that starts with `-` names no option of its command.
@@ -104,12 +134,13 @@ pub(crate) enum Usage {
     NoScript,
     /// An argument comes after the file that `parse` reads.
     ExtraArgument(OsString),
+    /// An argument that isn't an option comes among the options of the prompt.
+    PromptArgument(OsString),
 }
 
 impl fmt::Display for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoCommand => f.write_str("no command given"),
             Self::UnknownCommand(name) => write!(f, "unknown command '{}'", name.display()),
             Self::UnknownOption(name) => write!(f, "unknown option '{}'", name.display()),
             Self::MissingArgument(option) => write!(f, "option '{option}' needs an argument"),
@@ -118,6 +149,11 @@ impl fmt::Display for Usage {
             Self::ExtraArgument(argument) => write!(
                 f,
                 "unexpected argument '{}': parse reads one file",
+                argument.display()
+            ),
+            Self::PromptArgument(argument) => write!(
+                f,
+                "unexpected argument '{}': the prompt takes no file",
                 argument.display()
             ),
         }
@@ -132,15 +168,37 @@ impl fmt::Display for Usage {
 /// binary has.
 pub(crate) fn parse(args: &[OsString]) -> Result<Command, Usage> {
     let Some((first, rest)) = args.split_first() else {
-        return Err(Usage::NoCommand);
+        return prompt_command(args);
     };
     match first.to_str() {
         Some("run") => run_command(args),
         Some("parse") => parse_command(rest),
         Some("-h" | "--help") => Ok(Command::Help),
+        Some("-i" | "--sandbox") => prompt_command(args),
         _ if is_option(first) => Err(Usage::UnknownOption(first.clone())),
         _ => Err(Usage::UnknownCommand(first.clone())),
     }
+}
+
+/// Reads the arguments of `lunaferra` without a command, which are all options: `-i` and
+/// `--sandbox`, in any order, each as often as given, or `--help`.
+fn prompt_command(args: &[OsString]) -> Result<Command, Usage> {
+    let mut start = Start::OnTerminal;
+    let mut trust = Trust::Trusted;
+    for arg in args {
+        match arg.to_str() {
+            Some("-i") => start = Start::Always,
+            Some("--sandbox") => trust = Trust::Sandboxed,
+            Some("-h" | "--help") => return Ok(Command::Help),
+            _ if is_option(arg) => return Err(Usage::UnknownOption(arg.clone())),
+            _ => return Err(Usage::PromptArgument(arg.clone())),
+        }
+    }
+    Ok(Command::Prompt(Prompt {
+        start,
+        trust,
+        args: args.to_vec(),
+    }))
 }
 
 /// Reads the arguments of `parse`: `--tree` and the file, in either order. After `--`, every
@@ -243,7 +301,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{Command, Script, Step, Trust, Usage, parse};
+    use super::{Command, Prompt, Script, Start, Step, Trust, Usage, parse};
 
     fn parse_args(args: &[&str]) -> Result<Command, Usage> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -562,9 +620,58 @@ mod tests {
         );
     }
 
+    fn prompt(start: Start, trust: Trust, args: &[&str]) -> Result<Command, Usage> {
+        Ok(Command::Prompt(Prompt {
+            start,
+            trust,
+            args: os_strings(args),
+        }))
+    }
+
     #[test]
-    fn rejects_no_arguments() {
-        assert_eq!(parse_args(&[]), Err(Usage::NoCommand));
+    fn reads_no_arguments_as_the_prompt_when_input_is_a_terminal() {
+        assert_eq!(
+            parse_args(&[]),
+            prompt(Start::OnTerminal, Trust::Trusted, &[])
+        );
+    }
+
+    #[test]
+    fn reads_i_and_sandbox_as_options_of_the_prompt_in_any_order() {
+        assert_eq!(
+            parse_args(&["-i"]),
+            prompt(Start::Always, Trust::Trusted, &["-i"])
+        );
+        assert_eq!(
+            parse_args(&["--sandbox"]),
+            prompt(Start::OnTerminal, Trust::Sandboxed, &["--sandbox"])
+        );
+        assert_eq!(
+            parse_args(&["--sandbox", "-i", "-i"]),
+            prompt(Start::Always, Trust::Sandboxed, &["--sandbox", "-i", "-i"])
+        );
+    }
+
+    #[test]
+    fn reads_help_among_the_options_of_the_prompt() {
+        assert_eq!(parse_args(&["-i", "--help"]), Ok(Command::Help));
+        assert_eq!(parse_args(&["--sandbox", "-h", "-x"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn rejects_an_unknown_option_or_an_argument_among_the_options_of_the_prompt() {
+        assert_eq!(
+            parse_args(&["-i", "-W"]),
+            Err(Usage::UnknownOption(OsString::from("-W")))
+        );
+        assert_eq!(
+            parse_args(&["--sandbox", "run", "a.lua"]),
+            Err(Usage::PromptArgument(OsString::from("run")))
+        );
+        assert_eq!(
+            parse_args(&["-i", "-"]),
+            Err(Usage::PromptArgument(OsString::from("-")))
+        );
     }
 
     #[test]
@@ -621,7 +728,6 @@ mod tests {
     #[test]
     fn says_what_is_wrong_with_each_command_line() {
         let cases = [
-            (Usage::NoCommand, "no command given"),
             (
                 Usage::UnknownCommand(OsString::from("start")),
                 "unknown command 'start'",
@@ -639,6 +745,10 @@ mod tests {
             (
                 Usage::ExtraArgument(OsString::from("b.lua")),
                 "unexpected argument 'b.lua': parse reads one file",
+            ),
+            (
+                Usage::PromptArgument(OsString::from("a.lua")),
+                "unexpected argument 'a.lua': the prompt takes no file",
             ),
         ];
         for (usage, message) in cases {

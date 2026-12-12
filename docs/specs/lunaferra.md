@@ -72,6 +72,17 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
   `<name>: bad binary format (<why>)`, each as a syntax error. A host's chunk reads as binary only
   when the host asks, whatever `Libraries::BINARY_CHUNKS` grants scripts (ADR-0073: precompiled
   chunks only when the host grants them).
+- `Chunk::env(table)`, which M3.19 added for the interactive prompt
+  ([`cli.md`](cli.md#the-interactive-prompt-adr-0033)), gives the chunk `table` as its `_ENV`, in
+  place of the state's globals, for source text and precompiled chunks alike, as `load`'s fourth
+  argument does. A table of another state fails with `Error::WrongState`, and one of a state
+  dropped with `Error::StateDropped`, when the chunk loads.
+- `Chunk::top_level(TopLevel)`, which M3.19 added, says what the names that a chunk of source text
+  assigns in its main function become: `TopLevel::Locals`, the default, locals by default as in
+  any chunk (ADR-0025: locals by default, for the whole function), or `TopLevel::Globals`, globals,
+  as if `global *` covered the main function but not the functions in it. The prompt compiles each
+  chunk with `TopLevel::Globals` and the session's table as its `env`, so a name one chunk assigns
+  is there on the next (ADR-0033). The crate re-exports `TopLevel` from `lunaferra-compiler`.
 - `Options::binary_chunks()`, which M3.12 added, let the state's scripts load precompiled chunks
   with `load`, `loadfile`, `dofile`, and `require`, and write them with `string.dump`, until M3.13
   replaced it with `Libraries::BINARY_CHUNKS` (ADR-0074). `lunaferra run` and the conformance
@@ -623,7 +634,10 @@ assert_eq!(task.resume(&mut lua, ())?, Poll::Done(Value::String(b"later".to_vec(
 
 - The minimal API: `crates/lunaferra/tests/api.rs` checks each operation, output and warnings, the
   name a chunk gets, its arguments of each type and their release, each conversion of `FromLua` and
-  each it refuses, each error, a state's drop, and the collection log.
+  each it refuses, each error, a state's drop, and the collection log. Since M3.19, it checks
+  `Chunk::env` with source text and with a precompiled chunk, and with a table of another state and
+  of a state dropped, and `Chunk::top_level`, alone and with a session's table that falls back to
+  the globals, as the prompt uses them.
   `crates/lunaferra/tests/conformance.rs`, the conformance runner, runs every script in
   `tests/conformance/` and `tests/extensions/` through it, as
   [`04-quality.md`](../04-quality.md#conformance-scripts) describes, and

@@ -230,6 +230,7 @@ pub use function::{NativeClosure, NativeFunction};
 pub use heap::Heap;
 pub use limits::Limits;
 pub use lunaferra_bytecode::{ByteRange, Detail};
+pub use lunaferra_compiler::TopLevel;
 pub use meta::Event;
 pub use meter::Meter;
 pub use value::Value;

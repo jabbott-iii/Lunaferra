@@ -15,6 +15,7 @@
 
 use std::env;
 use std::ffi::OsStr;
+use std::fmt;
 use std::io::{self, Write};
 use std::iter;
 use std::mem;
@@ -33,7 +34,7 @@ const CHUNK_START: u8 = 27;
 /// The environment variable that holds code to run before the options and the script, or `@` and
 /// the name of a file that holds it, as `LUA_INIT` holds it for PUC-Rio's `lua` (ADR-0024: `run`
 /// reads `LUNAFERRA_INIT` instead of `LUA_INIT_5_5` and `LUA_INIT`).
-const INIT: &str = "LUNAFERRA_INIT";
+pub(crate) const INIT: &str = "LUNAFERRA_INIT";
 
 /// The most arguments a script gets: PUC-Rio Lua 5.5.1's `LUAI_MAXSTACK`, the most slots its stack
 /// holds, which `lua`'s `pushargs` checks before it pushes them.
@@ -56,8 +57,8 @@ global arg = t
 const SET_GLOBAL: &str = "local globals, name, value = ...; globals[name] = value";
 
 /// What stopped a run before its end.
-#[derive(Debug)]
-enum Stop {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Stop {
     /// A file that couldn't be read, with the text that says why, for standard error.
     Unreadable(String),
     /// An error that the state gave.
@@ -84,7 +85,33 @@ impl From<Error> for Stop {
 pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
     let init = env::var_os(INIT);
     let mut source = None;
-    match execute(program, script, init.as_deref(), &mut source) {
+    let ran = execute(script.trust, |lua| {
+        prepare(lua, program, script, init.as_deref()).and_then(|()| match &script.path {
+            Some(path) => run_script(lua, path, mode(script.trust), &mut source),
+            None => Ok(()),
+        })
+    });
+    report(ran, |error| {
+        let chunk = script.path.as_deref().map(chunk_name);
+        let shown = script
+            .path
+            .as_deref()
+            .zip(chunk.as_deref())
+            .zip(source.as_deref().map(code))
+            .map(|((name, chunk), code)| Source {
+                chunk,
+                name,
+                code,
+                skip: 0,
+            });
+        failure(shown, error)
+    })
+}
+
+/// Returns the report of a run that `ran` says how it ended, as [`run`] describes it, with the
+/// text that `failure` writes for an error that stopped it.
+pub(crate) fn report(ran: Result<(), Stop>, failure: impl FnOnce(&Error) -> String) -> Report {
+    match ran {
         Ok(()) => Report {
             status: Status::Success,
             errors: String::new(),
@@ -94,42 +121,66 @@ pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
             status: Status::Exit(status),
             errors: String::new(),
         },
-        Err(Stop::Error(error)) => {
-            let shown = script.path.as_deref().zip(source.as_deref().map(code));
-            Report {
-                status: Status::Failure,
-                errors: failure(shown, &error),
-            }
-        }
+        Err(Stop::Error(error)) => Report {
+            status: Status::Failure,
+            errors: failure(&error),
+        },
     }
 }
 
-/// Returns the text that reports `error`, which stopped the run: `lunaferra:` and the message, as
-/// `lua` writes it, and for a runtime error, where it points in the script and its hint, as
-/// [`text::render_runtime`] writes them. `script` is the script's path and code, once `run` has
-/// read them.
+/// The source of a chunk that a runtime error's location may point into, which [`describe`] shows
+/// the line of.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Source<'a> {
+    /// The chunk's name, as [`lunaferra::Chunk::name`] gave it, such as `@main.lua`.
+    pub(crate) chunk: &'a [u8],
+    /// The name that the line after the message shows, such as `main.lua`.
+    pub(crate) name: &'a Path,
+    /// The code to show.
+    pub(crate) code: &'a [u8],
+    /// How many bytes the chunk held before `code`, such as the `return ` the prompt adds before
+    /// an expression, which a location's offsets count.
+    pub(crate) skip: usize,
+}
+
+/// Returns the text that reports `error`, which stopped the run: `lunaferra:` and what
+/// [`describe`] writes, with `script` as the source it may point into once `run` has read it.
 ///
 /// A location points into the code only when its chunk is the script's own, so an error in a chunk
 /// that the script loaded with `load`, or in the code of `-e`, `-l`, or `LUNAFERRA_INIT`, shows its
 /// hint without a source line. A chunk loaded under the script's own name can't be told apart, so
 /// its error shows the script's line at its offsets. A precompiled script holds no source, so its
 /// errors show no source line either.
-fn failure(script: Option<(&Path, &[u8])>, error: &Error) -> String {
-    let mut report = format!("lunaferra: {error}\n");
+pub(crate) fn failure(script: Option<Source<'_>>, error: &Error) -> String {
+    format!("lunaferra: {}", describe(error, script))
+}
+
+/// Returns the text that reports `error`: its message, as `lua` writes it, and for a runtime error,
+/// where it points in its chunk and its hint, as [`text::render_runtime`] writes them, each line
+/// ending with a line break.
+///
+/// The error shows a source line only when its location's chunk is one of `sources`, and that
+/// source is text, not a precompiled chunk, which holds none.
+pub(crate) fn describe<'a>(error: &Error, sources: impl IntoIterator<Item = Source<'a>>) -> String {
+    let mut report = format!("{error}\n");
     if let Error::Runtime(error) = error {
-        let span = script
-            .filter(|(_, code)| code.first() != Some(&CHUNK_START))
-            .and_then(|(path, _)| {
-                error
-                    .location
-                    .as_ref()
-                    .filter(|location| location.chunk == chunk_name(path))
-            })
-            .map(|location| offset(location.start)..offset(location.end));
-        // Without a span, `render_runtime` reads neither the path nor the code.
-        let (path, code) = script.unwrap_or((Path::new(""), b""));
+        let found = error.location.as_ref().and_then(|location| {
+            sources
+                .into_iter()
+                .find(|source| source.chunk == location.chunk)
+                .filter(|source| source.code.first() != Some(&CHUNK_START))
+                .map(|source| (source, location))
+        });
+        let span = found.map(|(source, location)| {
+            offset(location.start.saturating_sub(source.skip))
+                ..offset(location.end.saturating_sub(source.skip))
+        });
+        // Without a span, `render_runtime` reads neither the name nor the code.
+        let (name, code) = found.map_or((Path::new(""), &b""[..]), |(source, _)| {
+            (source.name, source.code)
+        });
         report.push_str(&text::render_runtime(
-            path,
+            name,
             code,
             span,
             error.hint.as_deref(),
@@ -145,18 +196,17 @@ fn offset(offset: usize) -> u32 {
 }
 
 /// Makes the state, with [`Options::trusted`], every library, every file, and no limits, as `lua`
-/// has them, because a person runs their own script here (ADR-0030), or with [`Options::default`]
-/// for `--sandbox`, and runs the script in it as [`steps`] says, filling `source` with the
-/// script's file once it reads it. Dropping the state at the end runs the finalizers still
-/// waiting, which may print too, unless a chunk called `os.exit` without asking to close the
-/// state: the binary then ends with no finalizer run, as `exit` ends `lua`.
-fn execute(
-    program: &OsStr,
-    script: &Script,
-    init: Option<&OsStr>,
-    source: &mut Option<Vec<u8>>,
+/// has them, because a person runs their own code here (ADR-0030), or with [`Options::default`]
+/// for `--sandbox`, as `trust` says, and runs `body` in it, which [`run`] and the prompt give.
+/// What the state prints goes to standard output, what it writes to `io.stderr` and its warnings
+/// to standard error, and `io.stdin` reads standard input. Dropping the state at the end runs the
+/// finalizers still waiting, which may print too, unless a chunk called `os.exit` without asking
+/// to close the state: the binary then ends with no finalizer run, as `exit` ends `lua`.
+pub(crate) fn execute(
+    trust: Trust,
+    body: impl FnOnce(&mut Lua) -> Result<(), Stop>,
 ) -> Result<(), Stop> {
-    let options = match script.trust {
+    let options = match trust {
         Trust::Trusted => Options::trusted(),
         Trust::Sandboxed => Options::default(),
     };
@@ -169,7 +219,7 @@ fn execute(
         });
         lua.set_input_source(io::stdin());
         lua.set_warning_sink(warning_sink(false));
-        let ran = steps(&mut lua, program, script, init, source);
+        let ran = body(&mut lua);
         if let Err(Stop::Error(Error::Exit { close: false, .. })) = ran {
             // The binary ends next, and the process's end frees the state, so its finalizers
             // don't run. `os.exit` wrote what the open files' buffers held already.
@@ -179,36 +229,33 @@ fn execute(
     })
 }
 
-/// Runs the script in `lua` in the order of `lua`'s `pmain`: sets `arg`, runs `init`, the value of
-/// `LUNAFERRA_INIT`, takes the options as [`run_options`] says, and then runs the script, as
-/// [`run_script`] says, filling `source` with its file. The first that fails stops the rest.
-///
-/// A trusted state reads the script, and the file `LUNAFERRA_INIT` names, as text or as a
-/// precompiled chunk, as `lua` reads them, and a sandboxed one as text only, as a state made with
-/// [`Options::default`] reads every chunk. The code of `-e` and `LUNAFERRA_INIT` is always text, as
-/// `lua` reads it.
-fn steps(
+/// Does in `lua` what comes before the script, in the order of `lua`'s `pmain`: sets `arg`, runs
+/// `init`, the value of `LUNAFERRA_INIT`, and takes the options as [`run_options`] says. The first
+/// that fails stops the rest. [`run`] then runs the script, and the prompt reads standard input.
+pub(crate) fn prepare(
     lua: &mut Lua,
     program: &OsStr,
     script: &Script,
     init: Option<&OsStr>,
-    source: &mut Option<Vec<u8>>,
 ) -> Result<(), Stop> {
-    let mode = match script.trust {
-        Trust::Trusted => ChunkMode::TextOrBinary,
-        Trust::Sandboxed => ChunkMode::Text,
-    };
     lua.load(ARG)
         .name("=arg")
         .args(arg_values(program, script))
         .exec()
         .map_err(Stop::Error)
-        .and_then(|()| init.map_or(Ok(()), |init| run_init(lua, init, mode)))
+        .and_then(|()| init.map_or(Ok(()), |init| run_init(lua, init, mode(script.trust))))
         .and_then(|()| run_options(lua, &script.steps).map_err(Stop::Error))
-        .and_then(|()| match &script.path {
-            Some(path) => run_script(lua, path, mode, source),
-            None => Ok(()),
-        })
+}
+
+/// Returns the kinds of chunk that a state of `trust` reads from a file or standard input: as text
+/// or as a precompiled chunk in a trusted state, as `lua` reads them, and as text only in a
+/// sandboxed one, as a state made with [`Options::default`] reads every chunk. The code of `-e`
+/// and `LUNAFERRA_INIT` is always text, as `lua` reads it.
+pub(crate) const fn mode(trust: Trust) -> ChunkMode {
+    match trust {
+        Trust::Trusted => ChunkMode::TextOrBinary,
+        Trust::Sandboxed => ChunkMode::Text,
+    }
 }
 
 /// Takes the options `-e`, `-l`, and `-W` in turn, as `lua`'s `runargs` does, after it turns
@@ -317,15 +364,46 @@ fn path_of(name: &[u8]) -> PathBuf {
 /// is longer than the limit.
 fn read(path: &Path) -> Result<Vec<u8>, Stop> {
     let limit = Limits::default().source_len;
-    let name = path.display();
-    let source = parse::read(path, limit)
-        .map_err(|error| Stop::Unreadable(format!("lunaferra: cannot read '{name}': {error}\n")))?;
+    let name = format!("'{}'", path.display());
+    within(parse::read(path, limit), &name, "file", limit)
+}
+
+/// Reads standard input to its end, as [`read`] reads a file: at most 16 MB.
+///
+/// # Errors
+///
+/// Returns [`Stop::Unreadable`] with the text that says why standard input couldn't be read, or
+/// that it is longer than the limit.
+pub(crate) fn read_stdin() -> Result<Vec<u8>, Stop> {
+    let limit = Limits::default().source_len;
+    within(
+        parse::read_limited(io::stdin().lock(), limit),
+        "standard input",
+        "input",
+        limit,
+    )
+}
+
+/// Returns the bytes that `read` read from `name`, a file or standard input, which is a `kind`,
+/// when there are at most `limit` of them.
+///
+/// # Errors
+///
+/// Returns [`Stop::Unreadable`] with the text that says why `name` couldn't be read, or that it is
+/// longer than the limit.
+fn within(read: io::Result<Vec<u8>>, name: &str, kind: &str, limit: u32) -> Result<Vec<u8>, Stop> {
+    let source = read
+        .map_err(|error| Stop::Unreadable(format!("lunaferra: cannot read {name}: {error}\n")))?;
     if source.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
-        return Err(Stop::Unreadable(format!(
-            "lunaferra: cannot read '{name}': the file is longer than the limit of {limit} bytes\n"
-        )));
+        return Err(Stop::Unreadable(longer(name, kind, limit)));
     }
     Ok(source)
+}
+
+/// Returns the text that says that `name`, a file or standard input, which is a `kind`, is longer
+/// than `limit` bytes.
+pub(crate) fn longer(name: &str, kind: &str, limit: impl fmt::Display) -> String {
+    format!("lunaferra: cannot read {name}: the {kind} is longer than the limit of {limit} bytes\n")
 }
 
 /// Returns the arguments the script gets, read back from the global `arg` as `lua`'s `pushargs`
@@ -380,7 +458,7 @@ fn library_names(name: &[u8]) -> (&[u8], &[u8]) {
 /// as a `#!` line. Source text starts at the line feed that ends that line, which keeps each line's
 /// number, as the lexer's `Origin::File` reads a file for `parse`, and a precompiled chunk after
 /// it, which starts with the byte 27.
-fn code(source: &[u8]) -> &[u8] {
+pub(crate) fn code(source: &[u8]) -> &[u8] {
     let code = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
     if code.first() == Some(&b'#') {
         let end = code
@@ -433,7 +511,7 @@ fn chunk_name(path: &Path) -> Vec<u8> {
 /// Writes `text`, a piece of what `print` writes, to standard output. Standard output writes each
 /// line once it ends, and `print` ends each call with a line feed, so each `print` shows at once,
 /// as `lua` flushes after each.
-fn write_output(text: &[u8]) {
+pub(crate) fn write_output(text: &[u8]) {
     if let Err(error) = io::stdout().write_all(text) {
         stop(&error);
     }

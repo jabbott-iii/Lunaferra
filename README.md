@@ -32,7 +32,11 @@ same way and warnings on with `-W`, with every file, the process's standard stre
 the module of each `-l`, as `lua` runs `LUA_INIT`, `-e`, and `-l`, and with `--sandbox` it gives
 the script only the safe libraries and the default limits instead. The
 script may itself be a precompiled chunk. It shows a runtime error that stops the script with its
-source line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each
+source line, carets under the expression at fault, and its hint. Without a command, `lunaferra`
+starts an interactive prompt when standard input is a terminal or `-i` asks for it: it writes the
+value of each expression typed, continues a chunk that isn't finished after `...`, keeps the names
+each chunk assigns at its top level for the chunks after it, and shows each error with its source
+line and goes on. Otherwise it runs standard input as a script. Its `lunaferra parse` reports each
 syntax error of a file with its source line and a caret under the mistake, and prints the file's
 lossless syntax tree with `--tree`. The bytecode crate defines the instructions that the compiler
 emits and the VM runs, each packed in a 32-bit word, and the prototypes that hold a compiled
@@ -172,8 +176,8 @@ userdata types it gives scripts once, in an `Api`, with each one's doc comment a
 parameter names, and installs that description in any number of states. Each Rust type that
 converts to or from a Lua value has a Lunaferra type, such as `list<integer>` for a `Vec<i64>`, so
 the `Api` reads each function's parameter and result types from its Rust signature. The host reads
-and writes the globals and the registry, sets the loop collector's schedule, and runs a collection
-when it chooses. A host also sets a state's limits: the bytes it may hold, the instructions each
+and writes the globals and the registry, gives a chunk a table of its own as its globals, sets the
+loop collector's schedule, and runs a collection when it chooses. A host also sets a state's limits: the bytes it may hold, the instructions each
 call may run, counting the work inside table and collection operations, and the longest source it
 reads. A state has finite limits unless its host says otherwise: 256 MB of memory, 1,000,000,000
 instructions for each call, and sources of 16 MB, and a state made with `Options::trusted()` has
@@ -192,7 +196,8 @@ also turns every expression and statement into bytecode, `if`, the loops, `goto`
 `<close>` variables included, with registers allocated in PUC-Rio Lua 5.5.1's order and operations
 on constants worked out at compile time, records the bytes of the source that each instruction
 comes from, and reports a label defined twice or a `goto` with no label it may reach with PUC-Rio
-Lua 5.5.1's message. The other crates
+Lua 5.5.1's message. For the prompt, it can also make the names that a chunk's main function
+assigns globals. The other crates
 hold only their documentation, except the test tools: the test kit, which has a seeded random
 generator, a property-test runner, and a generator of valid Lunaferra programs; the fuzzer, which
 runs its targets on mutated and generated inputs and saves each input that makes one fail; and
@@ -217,8 +222,8 @@ conformance runner runs each of the 22 conformance scripts, `hello.lua`, `lexer.
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.19 in the [roadmap](docs/roadmap.md): an interactive
-prompt.
+must pass before a merge. The next task is M3.17 in the [roadmap](docs/roadmap.md): test runners
+for Android, iOS, and the web.
 
 ## What is planned
 

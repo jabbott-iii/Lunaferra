@@ -6,7 +6,8 @@ packages, and starts the editor servers, for Linux, Windows, and macOS on x86-64
 own arguments, with no third-party parser (ADR-0002). It is the only crate that reads environment
 variables, writes to standard output and standard error, or starts another program: `git`, to fetch
 packages (ADR-0039, proposed: dependencies from paths and Git, pinned in a lock file). The first
-command, `parse`, came in M1.10, and `run` in M2.15; each later command lands with its milestone.
+command, `parse`, came in M1.10, `run` in M2.15, and the interactive prompt, which `lunaferra`
+starts without a command, in M3.19; each later command lands with its milestone.
 
 ## Why one binary
 
@@ -35,7 +36,7 @@ the logic lives.
 | `lunaferra update [names...]` | Resolves again, ignoring the lock file's choices for the named packages, or for all | M14.7 |
 | `lunaferra tree` | Prints the dependency graph, with each package's version and source | M14.6 |
 | `lunaferra vendor` | Copies every locked package into `vendor/`, for builds with no network and for hosts that bundle their packages | M14.8 |
-| `lunaferra` | With no arguments, starts an interactive prompt when standard input is a terminal, and otherwise runs standard input as a script (ADR-0033) | M3.19 |
+| `lunaferra [-i] [--sandbox]` | Without a command, starts an interactive prompt when standard input is a terminal or `-i` asks for it, and otherwise runs standard input as a script (ADR-0033) | M3.19 |
 
 The checking commands share `--format text|json|sarif` and `--manifest <file>`. With no paths, they
 check the files that `include` in the manifest's `[tools]` names; in a package without it, its
@@ -55,8 +56,12 @@ command line that names no command `lunaferra` has, or gives a command an option
 an argument too many or too few, is a usage error: the binary prints `lunaferra:`, what is wrong,
 and the help on standard error, and exits with 2. So is an option of `run` that takes an argument,
 `-e` or `-l`, with none after it, or with one that starts with `-`, as in `lua`:
-`option '-e' needs an argument`. Until the prompt of M3.19, `lunaferra` with no
-arguments is the usage error `no command given`.
+`option '-e' needs an argument`. Since M3.19, a command line that is empty, or starts with `-i` or
+`--sandbox`, names no command: it starts the prompt or runs standard input, as
+["The interactive prompt"](#the-interactive-prompt-adr-0033) says. Among its options, `--help`
+prints the help, any other option is the usage error `unknown option`, and an argument that isn't
+an option is the usage error `unexpected argument 'x': the prompt takes no file`, since a script
+runs with `lunaferra run`.
 
 The arguments are `OsString`s, so a file's name need not be valid UTF-8; a message shows each run
 of bytes in a name that isn't valid UTF-8 as U+FFFD. An argument that starts with `-` and has more
@@ -280,17 +285,74 @@ limits, as the next points say.
 ## The interactive prompt (ADR-0033)
 
 ADR-0033 (an interactive prompt in M3) gives learners a place to try code before they write a file.
+Built in M3.19 as described here, in `crates/cli/src/prompt.rs`:
 
-- A line that parses as an expression prints its value, written as an f-string's `!r` writes it,
-  as Python's prompt does. A chunk that isn't finished continues after a `...` prompt.
-- Each line compiles as if `global *` covered its top level, into a table for the session that
-  falls back to the real globals, so a name one line assigns is there on the next.
-- Errors print with their source line, a caret, and a hint (ADR-0029).
-- `lunaferra -i` starts the prompt whatever standard input is, as `lua -i` does, so tests can pipe
-  lines into it.
+- `lunaferra` without a command starts the prompt when standard input is a terminal, which
+  `std::io::IsTerminal` tells, or when `-i` asks for it, as `lua -i` does, so tests can pipe lines
+  into it. Otherwise it runs standard input as a script, as the last point describes.
+- The state is made as `lunaferra run` makes it, with `Options::trusted()`, or with the defaults
+  under `--sandbox` (ADR-0030: finite limits by default, with `Options::trusted()` for `run`). Its
+  `arg` holds the program's name at 0 and the options after it, as `lua` sets it without a script,
+  and `LUNAFERRA_INIT` runs before the first prompt; an error in it ends the binary with status 1
+  before the prompt starts. Each chunk gets no arguments as `...`.
+- The prompt writes a banner, `Lunaferra` and the binary's version, then `>>> ` before each chunk
+  and `... ` before each line that continues one, as Python's prompt does. The banner, the prompts,
+  and the errors go to standard error, as Python writes them, and standard output holds only what
+  the code prints and the values the prompt writes, so piped output holds no prompt. `lua` writes
+  its prompts, `> ` and `>> `, and its banner to standard output; it writes its banner with `-i`
+  too, as the prompt here does.
+- The prompt reads a line at a time, without its line feed, or carriage return and line feed. It
+  tries the chunk first as an expression list after `return`, as `lua`'s `addreturn` does, and
+  then as statements. When that fails with a syntax error whose message ends with `<eof>`, the
+  chunk ended too soon, as `lua`'s `incomplete` decides, so the prompt reads another line after
+  `... ` and tries again, as `lua`'s `multiline` does. `1 +` alone is a syntax error, as in `lua`,
+  and `(1 +` continues. A chunk the input ends inside is reported with its error.
+- Each chunk compiles with `TopLevel::Globals`, the option of `lunaferra-compiler` that makes the
+  names its main function assigns globals, as if `global *` covered its top level but not the
+  functions in it, which keep local scoping inside. Its `_ENV` is the session's table, an empty
+  table whose `__index` is the state's globals, made before `LUNAFERRA_INIT` runs. So `x = 1` on
+  one line stores `x` in the session's table, and `x` on the next reads it there, while a name
+  the session hasn't assigned, such as `print`, comes from the state's globals. A `local` stays
+  local to its chunk, and `global` and `nonlocal` declarations work as in a file. The user chose
+  this compiler option on 2026-12-11, over `global *` in each chunk, which would also make the
+  names that the chunk's functions assign global.
+- The values of a chunk that returns some are written on one line, separated by tabs, each as an
+  f-string's `!r` writes it: a string quoted, as `string.format("%q")` writes it, and any other
+  value as `tostring` writes it, `__tostring` included. A chunk that returns nothing writes no
+  line. An error that writing a value raises is reported as a chunk's error is.
+- Each chunk is named `<stdin-N>`, where N counts the chunks from 1, and a chunk's error is
+  written without the program's name, as `lua`'s prompt writes it: its message, then where it
+  points, its source line with carets, and its hint (ADR-0029: runtime errors with their source
+  line, a caret, and a hint), as `run` writes a script's error. The prompt keeps the source of the
+  newest chunks, up to 16 MB in all, so an error in a function that an earlier chunk defined
+  shows that chunk's line. After an error, the prompt goes on with the next chunk.
+  `lua` names every chunk `stdin`, and shows no line.
+- A chunk holds at most 16 MB, `lunaferra-syntax`'s default source length, its continued lines
+  joined by line feeds. A longer one ends the binary with status 2 and
+  `lunaferra: cannot read standard input: the input is longer than the limit of 16777216 bytes`,
+  and standard input that can't be read ends it with status 2 and
+  `lunaferra: cannot read standard input:` and the system's error.
+- `os.exit` ends the binary with its status. The end of the input ends the prompt with status 0,
+  after a line feed on standard error, where `lua` writes one to standard output.
+- `io.stdin` reads the same standard input a line at a time, as it reads a terminal, so a chunk
+  that calls `io.read` reads the lines after it, and the prompt reads the lines after those. Part
+  of a line that `io.read` leaves stays in `io.stdin`'s buffer for the next read; `lua`'s prompt,
+  when it reads with `fgets` from C's `stdin`, which `io.read` reads too, reads it as its next line
+  instead.
 - Line editing is the terminal's own: arrow-key history needs raw mode, which takes `unsafe`
   system calls, and the backlog holds it.
-- The prompt and `lunaferra run` use `Options::trusted()`, and `--sandbox` the defaults (ADR-0030).
+- When the prompt doesn't start, `lunaferra` reads standard input to its end, as `lua` does with
+  no script and an input that isn't a terminal, and runs it as a chunk named `stdin`, with no
+  arguments, after `arg` and `LUNAFERRA_INIT`. It reads the input as `run` reads a script: at most
+  16 MB, a byte order mark and a first line that starts with `#` skipped, and a precompiled chunk
+  run, except under `--sandbox`, which reads text only. An error shows its source line, as a script's does:
+
+  ```text
+  lunaferra: stdin:3: attempt to index a nil value (local 't')
+   --> stdin:3:7
+  3 | print(t.x)
+    |       ^^^
+  ```
 
 ## Exit status
 
@@ -298,13 +360,13 @@ ADR-0033 (an interactive prompt in M3) gives learners a place to try code before
 | :- | :- |
 | 0 | Success, and no diagnostic at error severity |
 | 1 | A diagnostic at error severity, a script that raised an error, or a package command that failed: a version conflict, a lock file that `--locked` kept from changing, or a fetch that Git couldn't finish |
-| 2 | A usage error, a file that couldn't be read, or output that couldn't be written, such as to a pipe whose reader has closed |
-| n | `lunaferra run` passes on the status from `os.exit(n)` |
+| 2 | A usage error, a file or standard input that couldn't be read, or output that couldn't be written, such as to a pipe whose reader has closed |
+| n | `lunaferra run`, and `lunaferra` without a command, pass on the status from `os.exit(n)` |
 
 ## Environment
 
 `lunaferra` reads `NO_COLOR`, which turns off colored output, and, since M3.14, `LUNAFERRA_INIT`
-for `lunaferra run`, which works as `LUA_INIT` does for PUC-Rio's `lua`: a chunk of Lunaferra code,
+for `lunaferra run`, and since M3.19 for `lunaferra` without a command, which works as `LUA_INIT` does for PUC-Rio's `lua`: a chunk of Lunaferra code,
 or `@` followed by a file name, run before the options and the script. It doesn't read
 `LUA_INIT_5_5` or `LUA_INIT`, which hold Lua 5.5 code (ADR-0024: the details Python's operators and
 0-based indexes leave open). The package commands read `LUNAFERRA_HOME`, the folder of the package
@@ -356,23 +418,38 @@ folder. They start `git` from the `PATH`. `lunaferra` reads no other environment
   limit, `-l` that finds no file, and precompiled chunks refused. The binary pass runs
   each conformance script from a copy in a folder of its own, where the files it makes go, and since
   M3.10 beside a copy of the folder of the modules it requires, named after it. `tests/cli.rs`
-  checks the help, each usage error, `-e` and `-l` among them, and a standard output that is a
-  closed pipe, both when the buffer is flushed and while the tree is written. Unit tests beside the
-  code check the argument parser, the text format, the tree printer, the bounded read, and the
-  parts of `run`: where a script's code starts, what `arg` gets, with and without a script, the
-  chunk's name, the global and the module that `-l` names, and the warnings. Every test that runs
+  checks the help, each usage error, `-e` and `-l` among them, and those of the prompt's options
+  since M3.19, empty standard input without a command, and a standard output that is a closed pipe,
+  both when the buffer is flushed and while the tree is written. Since M3.19, `tests/prompt.rs`
+  pipes lines into `lunaferra -i`: a name one line assigns, a line that continues, an error and the
+  next line, `--sandbox`, `os.exit`, `LUNAFERRA_INIT` that runs and one that fails, `arg`, `io.read`
+  of the lines after a chunk, a chunk of exactly 16 MB and one a byte longer, standard input that
+  can't be read, and a standard output that is a closed pipe. It also pipes scripts into
+  `lunaferra`: one that runs, empty input, a runtime error with its line, a syntax error, a `#`
+  line, a precompiled chunk, refused under `--sandbox`, `os.exit`, and input of exactly 16 MB and a
+  byte longer. Unit tests beside the code check the argument parser, the text format, the tree
+  printer, the bounded read, and the parts of `run`: where a script's code starts, what `arg`
+  gets, with and without a script, the chunk's name, the global and the module that `-l` names,
+  and the warnings. Since M3.19, they also check the prompt's session on input of its own: the
+  choice to start it, values as `!r` writes them, chunks that continue or end inside a function,
+  runtime and syntax errors, errors in a function an earlier chunk defined, the chunks forgotten
+  past the limit, a hint from the state's globals, lines that end with a carriage return or with
+  nothing, a chunk of the limit and one a byte longer, `os.exit`, input that can't be read, and
+  the reads of `io.stdin` that stop at a line's end. Every test that runs
   the binary removes `LUNAFERRA_INIT` from its environment, so the tests don't depend on the
   environment they run in.
 - Invariants 1 and 2: the property test `exits_with_a_status_from_the_table_for_every_argument_list`
   in `crates/cli/tests/cli.rs` runs the binary on 256 generated lists of up to five arguments, built
-  from every command and option, `-e`, `-l`, and `--sandbox` among them, and from files of each kind
+  from every command and option, `-e`, `-l`, `--sandbox`, and `-i` among them, and from files of each kind
   `parse` and `run` meet, and checks that
   each exits with 0, 1, or 2, never with the 101 of a panic.
 - Invariant 3: the conformance runner's binary pass,
   `every_conformance_script_prints_what_puc_rio_printed_for_its_twin` in `crates/cli/tests/run.rs`,
   runs each conformance script through the binary from the script's folder, and checks that it
   prints its twin's `.out` file, writes nothing to standard error, and exits with 0.
-- Invariant 4: an end-to-end test pipes lines into `lunaferra -i`, assigning in one line and reading
-  in the next (M3.19).
+- Invariant 4: `keeps_a_name_one_line_assigns_for_the_next_with_i` in `crates/cli/tests/prompt.rs`
+  pipes `x = 1` and `x + 1` into `lunaferra -i` and checks that it prints `2`, and
+  `crates/compiler/tests/resolve.rs` checks that `TopLevel::Globals` makes what the main function
+  assigns global and leaves locals, nested functions, and declarations as they are.
 - Invariants 5 and 6: end-to-end tests run the package commands on local Git repositories that the
   tests create, as [`package.md`](package.md#tests) describes (M14.6, M14.7).

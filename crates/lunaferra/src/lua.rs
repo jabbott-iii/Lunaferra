@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::io::Read;
 
 use lunaferra_stdlib::{FileAccess, Loader, add_module, add_source_module};
-use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, Vm};
+use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, TopLevel, Vm};
 
 use crate::api;
 use crate::error::{Fault, bare};
@@ -469,6 +469,8 @@ impl Lua {
             name: None,
             args: Vec::new(),
             mode: ChunkMode::Text,
+            env: None,
+            top_level: TopLevel::Locals,
         }
     }
 
@@ -871,6 +873,8 @@ pub struct Chunk<'lua> {
     name: Option<Vec<u8>>,
     args: Vec<Value>,
     mode: ChunkMode,
+    env: Option<Table>,
+    top_level: TopLevel,
 }
 
 impl<'lua> Chunk<'lua> {
@@ -941,16 +945,68 @@ impl<'lua> Chunk<'lua> {
         Self { mode, ..self }
     }
 
+    /// Returns the chunk with `env` as its `_ENV`, the table it reads and writes its globals in, in
+    /// place of the table of globals, as the fourth argument of PUC-Rio's `load` gives a chunk
+    /// one. The functions the chunk makes find their globals there too.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let sandbox = lua.create_table()?;
+    /// sandbox.raw_set(&mut lua, "width", 640)?;
+    /// lua.load("global height = width / 2").env(sandbox.clone()).exec()?;
+    /// let height: f64 = sandbox.raw_get(&mut lua, "height")?;
+    /// assert_eq!(height, 320.0);
+    /// assert_eq!(lua.load("return height").eval::<Option<f64>>()?, None);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn env(self, env: Table) -> Self {
+        Self {
+            env: Some(env),
+            ..self
+        }
+    }
+
+    /// Returns the chunk with `top_level` saying what the names that its main function assigns,
+    /// where no local of its own is in scope and no declaration names them, become:
+    /// [`TopLevel::Locals`], the default, as in any function (ADR-0025: locals by default), or
+    /// [`TopLevel::Globals`], as if `global *` covered the main function's own body but not the
+    /// functions nested in it, as the interactive prompt compiles each line it reads (ADR-0033).
+    /// A precompiled chunk was compiled already, so it keeps what it was compiled with.
+    ///
+    /// ```
+    /// use lunaferra::{Error, Lua, Options, TopLevel};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// lua.load("count = 1").exec()?;
+    /// assert_eq!(lua.load("return count").eval::<Option<i64>>()?, None);
+    ///
+    /// lua.load("count = 2 function bump() count = 0 end")
+    ///     .top_level(TopLevel::Globals)
+    ///     .exec()?;
+    /// // `bump` assigns a local of its own, so the global keeps its value.
+    /// assert_eq!(lua.load("bump() return count").eval::<i64>()?, 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn top_level(self, top_level: TopLevel) -> Self {
+        Self { top_level, ..self }
+    }
+
     /// Compiles the chunk and runs it, dropping its results at once.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Syntax`] when the chunk doesn't compile, [`Error::Runtime`] for an error
     /// it raised that nothing caught, [`Error::StateDropped`] or [`Error::WrongState`] when an
-    /// argument isn't of the chunk's state, [`Error::Memory`] when the system refuses an
-    /// allocation, and [`Error::Limit`] when a limit of the state's stops the chunk, or reading it
-    /// would pass the memory limit. A source longer than the state's source length is an
-    /// [`Error::Syntax`].
+    /// argument or the [`Chunk::env`] isn't of the chunk's state, [`Error::Memory`] when the
+    /// system refuses an allocation, and [`Error::Limit`] when a limit of the state's stops the
+    /// chunk, or reading it would pass the memory limit. A source longer than the state's source
+    /// length is an [`Error::Syntax`].
     pub fn exec(self) -> Result<(), Error> {
         self.run(|_, heap, results| release_all(heap, results).map_err(Fault::Vm))
             .1
@@ -974,9 +1030,10 @@ impl<'lua> Chunk<'lua> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Syntax`] when the chunk doesn't compile, [`Error::Memory`] when the system
-    /// refuses an allocation, and [`Error::Limit`] when reading the chunk, or the function made of
-    /// it, would pass the memory limit.
+    /// Returns [`Error::Syntax`] when the chunk doesn't compile, [`Error::StateDropped`] or
+    /// [`Error::WrongState`] when the [`Chunk::env`] isn't of the chunk's state, [`Error::Memory`]
+    /// when the system refuses an allocation, and [`Error::Limit`] when reading the chunk, or the
+    /// function made of it, would pass the memory limit.
     ///
     /// ```
     /// use lunaferra::{Error, Function, Lua, Options};
@@ -990,11 +1047,17 @@ impl<'lua> Chunk<'lua> {
     /// ```
     pub fn into_function(self) -> Result<Function, Error> {
         let name = self.chunk_name();
+        let how = How {
+            mode: self.mode,
+            env: self.env.as_ref(),
+            top_level: self.top_level,
+        };
         let Lua { vm, shared } = self.lua;
         enter(shared, vm, |shared, vm| {
-            load(vm, self.source, &name, self.mode)
-                .and_then(|function| Value::from_owned(shared, vm.heap_mut(), function))
-                .map_err(Fault::Vm)
+            load(shared, vm, self.source, &name, &how)
+                .and_then(|function| {
+                    Value::from_owned(shared, vm.heap_mut(), function).map_err(Fault::Vm)
+                })
                 .and_then(|function| Function::of(function).map_err(Fault::Api))
         })
     }
@@ -1023,11 +1086,15 @@ impl<'lua> Chunk<'lua> {
         keep: impl FnOnce(&Rc<Shared>, &mut Heap, Vec<lunaferra_vm::Value>) -> Result<T, Fault>,
     ) -> (&'lua mut Lua, Result<T, Error>) {
         let name = self.chunk_name();
-        let (source, args, mode) = (self.source, self.args, self.mode);
+        let (source, args) = (self.source, self.args);
+        let how = How {
+            mode: self.mode,
+            env: self.env.as_ref(),
+            top_level: self.top_level,
+        };
         let Lua { vm, shared } = &mut *self.lua;
         let kept = enter(shared, vm, |shared, vm| {
-            load(vm, source, &name, mode)
-                .map_err(Fault::Vm)
+            load(shared, vm, source, &name, &how)
                 .and_then(|function| {
                     let results = counted_all(shared, vm.heap_mut(), &args).and_then(|args| {
                         let results = Access::call(vm, function, &args);
@@ -1046,22 +1113,36 @@ impl<'lua> Chunk<'lua> {
     }
 }
 
-/// Reads `source`, a chunk named `name`, in `vm` as text or as a precompiled chunk, by its first
-/// byte, when `mode` allows that kind, and returns a function of it, or the error PUC-Rio's
-/// `checkmode` gives when `mode` doesn't.
+/// How a [`Chunk`] loads: the kinds of chunk it reads, its `_ENV` if not the table of globals,
+/// and what the names its main function assigns become.
+struct How<'a> {
+    mode: ChunkMode,
+    env: Option<&'a Table>,
+    top_level: TopLevel,
+}
+
+/// Reads `source`, a chunk named `name`, in `vm`, the VM of the state that `shared` links to, as
+/// text or as a precompiled chunk, by its first byte, when `how.mode` allows that kind, and returns
+/// a function of it, as a counted reference that the caller owns, with `how.env` as its `_ENV`; or
+/// the error PUC-Rio's `checkmode` gives when the mode doesn't allow it.
 fn load(
+    shared: &Rc<Shared>,
     vm: &mut Vm,
     source: &[u8],
     name: &[u8],
-    mode: ChunkMode,
-) -> Result<lunaferra_vm::Value, lunaferra_vm::Error> {
+    how: &How<'_>,
+) -> Result<lunaferra_vm::Value, Fault> {
     let binary = source.first() == Some(&CHUNK_START);
-    if let Some(refusal) = mode.refusal(binary) {
-        return Err(lunaferra_vm::Error::Syntax(Box::from(refusal.as_bytes())));
+    if let Some(refusal) = how.mode.refusal(binary) {
+        return Err(Fault::Vm(lunaferra_vm::Error::Syntax(Box::from(
+            refusal.as_bytes(),
+        ))));
     }
+    let env = how.env.map(|env| env.0.value_in(shared)).transpose()?;
     if binary {
-        vm.load_binary(source, name, None)
+        vm.load_binary(source, name, env)
     } else {
-        vm.load_text(source, name, None)
+        vm.load_text_with(source, name, env, how.top_level)
     }
+    .map_err(Fault::Vm)
 }

@@ -15,6 +15,9 @@
 //!   its main [`Prototype`].
 //! - [`resolve`] resolves the names of a chunk from the same three inputs, and returns a
 //!   [`Resolution`].
+//! - [`compile_with`] and [`resolve_with`] do the same with a [`TopLevel`], which says whether
+//!   the names that the chunk's main function assigns are its locals, as in a file, or globals,
+//!   as at the interactive prompt.
 //! - A [`Resolution`] gives the [`Meaning`] of each name where it appears: a [`Binding`] of a
 //!   variable, which is a [`Place`] in a register or an upvalue ([`Slot`]), a constant, or the
 //!   running function; or a global, a field of `_ENV`. Indexing it with a [`VarId`] gives a
@@ -120,7 +123,47 @@ use lunaferra_syntax::{CompactTree, Lexed};
 ///   `_ENV` a global.
 /// - [`ErrorKind::TooManyUpvalues`] for a function that would need more than 255 upvalues.
 pub fn resolve(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Resolution, Error> {
-    resolve::resolve(source, lexed, tree)
+    resolve::resolve(source, lexed, tree, TopLevel::Locals)
+}
+
+/// Resolves every name of a chunk as [`resolve`] does, with `top_level` saying what the names the
+/// chunk's main function assigns become.
+///
+/// With [`TopLevel::Globals`], the names that the main function assigns where no local of its own
+/// is in scope, and that no declaration names, are globals instead of its function-wide locals, as
+/// if `global *` covered the main function's own body. The functions nested in it resolve as
+/// they do in any chunk, so a name one of them assigns is a function-wide local of its own:
+///
+/// ```
+/// use lunaferra_compiler::{Binding, Meaning, TopLevel, resolve_with};
+/// use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let source = b"x = 1 function f() y = 2 end";
+/// let lexed = lex(source, SourceId::new(0), Origin::String, &Limits::default())?;
+/// let tree = CompactTree::build(source, &lexed, &parse(source, &lexed)?)?;
+/// let resolution = resolve_with(source, &lexed, &tree, TopLevel::Globals)?;
+///
+/// // `x` and `f` are globals, and the chunk has no function-wide local.
+/// assert!(matches!(resolution.meaning(0), Some(Meaning::Global { .. })));
+/// assert!(matches!(resolution.meaning(15), Some(Meaning::Global { .. })));
+/// assert!(resolution.chunk().locals.is_empty());
+/// // `y` is a local of `f`.
+/// assert!(matches!(resolution.meaning(19), Some(Meaning::Bound(Binding::Variable(_)))));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns the errors of [`resolve`].
+pub fn resolve_with(
+    source: &[u8],
+    lexed: &Lexed,
+    tree: &CompactTree,
+    top_level: TopLevel,
+) -> Result<Resolution, Error> {
+    resolve::resolve(source, lexed, tree, top_level)
 }
 
 /// Compiles a chunk into its main prototype: resolves its names, then generates the code of each
@@ -176,6 +219,37 @@ pub fn resolve(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Resol
 ///
 /// [compiler spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/compiler.md
 pub fn compile(source: &[u8], lexed: &Lexed, tree: &CompactTree) -> Result<Prototype, Error> {
-    let resolution = resolve::resolve(source, lexed, tree)?;
+    compile_with(source, lexed, tree, TopLevel::Locals)
+}
+
+/// Compiles a chunk into its main prototype as [`compile`] does, with its names resolved as
+/// [`resolve_with`] resolves them under `top_level`.
+///
+/// # Errors
+///
+/// Returns the errors of [`compile`].
+pub fn compile_with(
+    source: &[u8],
+    lexed: &Lexed,
+    tree: &CompactTree,
+    top_level: TopLevel,
+) -> Result<Prototype, Error> {
+    let resolution = resolve::resolve(source, lexed, tree, top_level)?;
     generate::generate(source, lexed, tree, &resolution)
+}
+
+/// What a chunk's main function makes of the names it assigns where no local of its own is in
+/// scope and no `global` or `nonlocal` declaration names them, which [`resolve_with`] and
+/// [`compile_with`] take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TopLevel {
+    /// Function-wide locals of the main function, as in any function, by the language's rule
+    /// (ADR-0025: locals by default, for the whole function). This is how [`resolve`] and
+    /// [`compile`] resolve a chunk, such as a file's.
+    #[default]
+    Locals,
+    /// Globals, as if `global *` covered the main function's own body but not the functions nested
+    /// in it, which keep the language's rule. The interactive prompt compiles each line it reads
+    /// so, so that a name one line assigns is there on the next (ADR-0033).
+    Globals,
 }

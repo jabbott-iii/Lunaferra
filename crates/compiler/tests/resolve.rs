@@ -3,8 +3,8 @@
 //! functions that need no upvalue for their own names.
 
 use lunaferra_compiler::{
-    Binding, FunctionRef, FunctionScope, Meaning, Place, Resolution, Slot, Upvalue, UpvalueSource,
-    VarId, VariableKind, resolve,
+    Binding, Declaration, Error, ErrorKind, FunctionRef, FunctionScope, Meaning, Place, Resolution,
+    Slot, TopLevel, Upvalue, UpvalueSource, VarId, VariableKind, resolve, resolve_with,
 };
 use lunaferra_syntax::compact::Attrib;
 use lunaferra_syntax::{CompactTree, Limits, Origin, SourceId, lex, parse};
@@ -17,6 +17,20 @@ struct Chunk {
 
 /// Resolves `source`, which must have no syntax or compile error.
 fn chunk(source: &'static str) -> Chunk {
+    let resolution = resolved(source, None).expect("the names resolve");
+    Chunk { source, resolution }
+}
+
+/// Resolves `source`, which must have no syntax or compile error, as the interactive prompt
+/// resolves a line, with [`TopLevel::Globals`].
+fn prompt_chunk(source: &'static str) -> Chunk {
+    let resolution = resolved(source, Some(TopLevel::Globals)).expect("the names resolve");
+    Chunk { source, resolution }
+}
+
+/// Resolves `source`, which must have no syntax error, with [`resolve`] when `top_level` is
+/// `None`, and otherwise with [`resolve_with`] and `top_level`.
+fn resolved(source: &str, top_level: Option<TopLevel>) -> Result<Resolution, Error> {
     let bytes = source.as_bytes();
     let lexed =
         lex(bytes, SourceId::new(0), Origin::String, &Limits::default()).expect("the source lexes");
@@ -26,8 +40,10 @@ fn chunk(source: &'static str) -> Chunk {
         &parse(bytes, &lexed).expect("the source reads within the budget"),
     )
     .expect("the source has no syntax error");
-    let resolution = resolve(bytes, &lexed, &tree).expect("the names resolve");
-    Chunk { source, resolution }
+    match top_level {
+        Some(top_level) => resolve_with(bytes, &lexed, &tree, top_level),
+        None => resolve(bytes, &lexed, &tree),
+    }
 }
 
 impl Chunk {
@@ -409,6 +425,109 @@ fn global_star_leaves_an_enclosing_function_s_variable_to_the_name_that_names_it
     let x = chunk.var("x", 0);
     assert_eq!(chunk.meaning("x", 1), upvalue(x, 0, false));
     assert_eq!(chunk.meaning("x", 2), upvalue(x, 0, false));
+}
+
+// The top level of the interactive prompt.
+
+#[test]
+fn resolve_with_locals_resolves_as_resolve_does() {
+    let source = "x = 1 local y = 2 function f() z = x + y end global w w = 3";
+    assert_eq!(
+        resolved(source, Some(TopLevel::Locals)),
+        resolved(source, None)
+    );
+    assert_eq!(TopLevel::default(), TopLevel::Locals);
+}
+
+#[test]
+fn top_level_globals_make_what_the_main_function_assigns_global() {
+    let chunk = prompt_chunk(
+        "x = 1\n\
+         if x then y = 2 end\n\
+         function g() return x + y end\n\
+         print(x, y)",
+    );
+    assert!(chunk.resolution.chunk().locals.is_empty());
+    for (name, nth) in [("x", 0), ("x", 1), ("y", 0), ("g", 0), ("x", 3), ("y", 2)] {
+        assert_eq!(chunk.meaning(name, nth), chunk_global(), "{name} #{nth}");
+    }
+    // A function nested in the main function finds them as globals too, through its upvalue for
+    // the chunk's `_ENV`.
+    assert!(matches!(chunk.meaning("x", 2), Meaning::Global { .. }));
+    assert_eq!(
+        chunk.upvalues(chunk.scope(0)),
+        [("_ENV".to_owned(), UpvalueSource::Upvalue(0))]
+    );
+}
+
+#[test]
+fn top_level_globals_leave_a_local_in_scope_the_local() {
+    let chunk = prompt_chunk("local z = 1 z = 2 do local w w = 3 end w = 4");
+    let z = chunk.var("z", 0);
+    assert_eq!(chunk.meaning("z", 1), register(z, false));
+    let w = chunk.var("w", 0);
+    assert_eq!(chunk.meaning("w", 1), register(w, false));
+    assert_eq!(chunk.meaning("w", 2), chunk_global());
+    assert!(chunk.resolution.chunk().locals.is_empty());
+}
+
+#[test]
+fn top_level_globals_leave_nested_functions_their_own_locals() {
+    // Unlike `global *`, which covers the functions nested in its own, the prompt's top level
+    // leaves each function the language's rule, so `x` in `f` and in `h` is a local of each.
+    let chunk = prompt_chunk(
+        "x = 0\n\
+         function f()\n\
+           x = 1\n\
+           local function h() x = 2 return x end\n\
+           return x\n\
+         end",
+    );
+    assert_eq!(chunk.meaning("x", 0), chunk_global());
+    assert_eq!(chunk.meaning("f", 0), chunk_global());
+    assert_eq!(chunk.locals(chunk.scope(0)), ["x"]);
+    assert_eq!(chunk.locals(chunk.scope(1)), ["x"]);
+    let in_f = chunk.var("x", 1);
+    let in_h = chunk.var("x", 2);
+    assert_ne!(in_f, in_h);
+    assert_eq!(chunk.meaning("x", 3), register(in_h, false));
+    assert_eq!(chunk.meaning("x", 4), register(in_f, false));
+}
+
+#[test]
+fn top_level_globals_keep_the_declarations_of_the_line() {
+    // `global <const> *` still makes every global of the line read-only, and `nonlocal` in a
+    // nested function finds no variable of the main function, as Python finds none at a module's
+    // top level.
+    assert_eq!(
+        resolved("global <const> *\nx = 1", Some(TopLevel::Globals))
+            .expect_err("the line assigns a read-only global")
+            .kind,
+        ErrorKind::AssignToConst {
+            name: b"x".to_vec()
+        }
+    );
+    assert_eq!(
+        resolved(
+            "x = 1 function f() nonlocal x x = 2 end",
+            Some(TopLevel::Globals)
+        )
+        .expect_err("the main function has no variable `x`")
+        .kind,
+        ErrorKind::NoEnclosingVariable {
+            name: b"x".to_vec()
+        }
+    );
+    assert_eq!(
+        resolved("x = 1 global x", Some(TopLevel::Globals))
+            .expect_err("the declaration comes after the use")
+            .kind,
+        ErrorKind::DeclaredAfterUse {
+            declaration: Declaration::Global,
+            name: b"x".to_vec(),
+            line: 1,
+        }
+    );
 }
 
 #[test]

@@ -5,7 +5,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lunaferra::{Error, ErrorKind, FromLua, Lua, Options, Value};
+use lunaferra::{
+    ChunkMode, Error, ErrorKind, FromLua, FromLuaMulti, Function, Libraries, Lua, Options,
+    TopLevel, Value,
+};
 
 /// What a test compares of an error: a runtime error's message, its location as the chunk's name,
 /// the line, and the text of the source its span covers, and its hint, or any other error's text.
@@ -141,6 +144,137 @@ fn the_arguments_given_last_replace_the_ones_before() {
         .name("=input")
         .args([Value::Integer(7)]);
     assert_eq!(chunk.eval(), Ok(17_i64));
+}
+
+#[test]
+fn a_chunk_with_an_env_reads_and_writes_its_globals_there() {
+    let (mut lua, printed) = state();
+    let env = lua.create_table().expect("a table");
+    let globals = lua.globals().expect("the globals");
+    let print: Value = globals
+        .raw_get(&mut lua, "print")
+        .expect("the global `print`");
+    env.raw_set(&mut lua, "print", print).expect("a field");
+    env.raw_set(&mut lua, "x", 1).expect("a field");
+    assert_eq!(
+        lua.load("global x, y; y = x + 1; global function f() return x + y end")
+            .env(env.clone())
+            .exec(),
+        Ok(())
+    );
+    assert_eq!(env.raw_get(&mut lua, "y"), Ok(2_i64));
+    // A function the chunk made finds its globals in the same table.
+    let f: Function = env.raw_get(&mut lua, "f").expect("the function `f`");
+    assert_eq!(f.call(&mut lua, ()), Ok(3_i64));
+    // The state's own globals have none of them.
+    assert_eq!(eval_in::<Option<i64>>(&mut lua, "return x or y"), Ok(None));
+    let function = lua
+        .load("print(x)")
+        .env(env.clone())
+        .into_function()
+        .expect("a function");
+    assert_eq!(function.call(&mut lua, ()), Ok(()));
+    assert_eq!(*printed.borrow(), b"1\n");
+}
+
+/// Returns what `source`'s results convert into as `T`, in `lua`.
+fn eval_in<T: FromLuaMulti>(lua: &mut Lua, source: &str) -> Result<T, Error> {
+    lua.load(source).eval()
+}
+
+#[test]
+fn a_precompiled_chunk_takes_an_env_too() {
+    let options = Options::default().libraries(Libraries::SAFE | Libraries::BINARY_CHUNKS);
+    let mut lua = Lua::new(options).expect("a state");
+    let chunk: Vec<u8> = lua
+        .load("return string.dump(function() return answer end)")
+        .eval()
+        .expect("a chunk");
+    let env = lua.create_table().expect("a table");
+    env.raw_set(&mut lua, "answer", 42).expect("a field");
+    assert_eq!(
+        lua.load(&chunk).mode(ChunkMode::Binary).env(env).eval(),
+        Ok(42_i64)
+    );
+}
+
+#[test]
+fn an_env_of_another_state_or_of_one_dropped_is_refused() {
+    let (mut lua, _) = state();
+    let (mut other, _) = state();
+    let foreign = other.create_table().expect("a table");
+    assert_eq!(
+        lua.load("x = 1").env(foreign.clone()).exec(),
+        Err(Error::WrongState)
+    );
+    assert_eq!(
+        lua.load("x = 1")
+            .env(foreign.clone())
+            .into_function()
+            .map(drop),
+        Err(Error::WrongState)
+    );
+    drop(other);
+    assert_eq!(
+        lua.load("x = 1").env(foreign).exec(),
+        Err(Error::StateDropped)
+    );
+}
+
+#[test]
+fn top_level_globals_make_what_the_main_function_assigns_global() {
+    let (mut lua, _) = state();
+    assert_eq!(
+        lua.load("count = 1 function bump() count = 10 return count end")
+            .top_level(TopLevel::Globals)
+            .exec(),
+        Ok(())
+    );
+    // `bump` keeps the language's rule inside, so its `count` is a local of its own.
+    assert_eq!(
+        eval_in(&mut lua, "return bump(), count"),
+        Ok((10_i64, 1_i64))
+    );
+    // By default, the main function's names are its locals, gone once it returns.
+    assert_eq!(lua.load("gone = 1").exec(), Ok(()));
+    assert_eq!(
+        lua.load("gone = 1").top_level(TopLevel::Locals).exec(),
+        Ok(())
+    );
+    assert_eq!(eval_in::<Option<i64>>(&mut lua, "return gone"), Ok(None));
+}
+
+#[test]
+fn a_session_table_that_falls_back_to_the_globals_keeps_each_line_s_names() {
+    // The interactive prompt's way to run each line: its globals go to a table of the session,
+    // whose `__index` reads the state's globals for every name the session hasn't assigned.
+    let (mut lua, printed) = state();
+    let globals = lua.globals().expect("the globals");
+    let session: Value = lua
+        .load("return setmetatable({}, {__index = ...})")
+        .args([Value::Table(globals)])
+        .eval()
+        .expect("a table");
+    let Value::Table(session) = session else {
+        panic!("`setmetatable` returns its table");
+    };
+    for line in [
+        "x = 20",
+        "function double(n) return n * 2 end",
+        "print(double(x) + 2)",
+    ] {
+        assert_eq!(
+            lua.load(line)
+                .env(session.clone())
+                .top_level(TopLevel::Globals)
+                .exec(),
+            Ok(()),
+            "{line}"
+        );
+    }
+    assert_eq!(*printed.borrow(), b"42\n");
+    assert_eq!(session.raw_get(&mut lua, "x"), Ok(20_i64));
+    assert_eq!(eval_in::<Option<i64>>(&mut lua, "return x"), Ok(None));
 }
 
 #[test]

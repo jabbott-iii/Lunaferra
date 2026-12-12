@@ -13,7 +13,7 @@ use std::sync::Arc;
 use lunaferra_bytecode::{
     ChunkError, Constant, Detail, Prototype, SIGNATURE, read_chunk, write_chunk,
 };
-use lunaferra_compiler::compile;
+use lunaferra_compiler::{TopLevel, compile_with};
 use lunaferra_syntax::{
     CompactTree, Limits, Origin, ParseErrorKind, SourceError, SourceId, lex, parse, source_errors,
 };
@@ -74,13 +74,47 @@ impl Vm {
         chunk: &[u8],
         env: Option<Value>,
     ) -> Result<Value, Error> {
+        self.load_text_with(source, chunk, env, TopLevel::Locals)
+    }
+
+    /// Compiles `source` and returns a Lua function of it, as [`Vm::load_text`] does, with
+    /// `top_level` saying what the names that the chunk's main function assigns become:
+    /// [`TopLevel::Locals`], as `load_text` compiles every chunk, or [`TopLevel::Globals`], as if
+    /// `global *` covered the main function's own body, as the interactive prompt compiles each
+    /// line so that a name one line assigns is there on the next (ADR-0033).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lunaferra_vm::{Error, TopLevel, Value, Vm};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut vm = Vm::with_seed(1)?;
+    /// let line = vm.load_text_with(b"x = 6 * 7", b"=stdin", None, TopLevel::Globals)?;
+    /// vm.call(line, &[])?;
+    /// let next = vm.load_text(b"return x", b"=stdin", None)?;
+    /// assert_eq!(vm.call(next, &[])?, [Value::Integer(42)]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Vm::load_text`].
+    pub fn load_text_with(
+        &mut self,
+        source: &[u8],
+        chunk: &[u8],
+        env: Option<Value>,
+        top_level: TopLevel,
+    ) -> Result<Value, Error> {
         let env = env.unwrap_or_else(|| self.globals());
         self.heap
             .with_room(|heap| {
                 let mut limits = Limits::default();
                 limits.source_len = heap.limits().source_len;
                 limits.memory = heap.meter.left();
-                compile_text(source, chunk, &limits, heap.meter.limit())
+                compile_text(source, chunk, top_level, &limits, heap.meter.limit())
             })
             .and_then(|prototype| self.load_with(prototype, env))
     }
@@ -331,13 +365,15 @@ fn binary_error(error: &ChunkError, name: &[u8], memory_limit: u64) -> Error {
     Error::Syntax(message.into_boxed_slice())
 }
 
-/// Returns the main prototype of `source`, a chunk named `chunk`, read under `limits`, with the name
+/// Returns the main prototype of `source`, a chunk named `chunk`, read under `limits` and compiled
+/// with `top_level`, with the name
 /// in the debug information of each of its prototypes, or [`Error::Syntax`] with the message of its
 /// first error, or [`Error::MemoryLimit`] naming `memory_limit` when reading it would take more
 /// memory than the budget of `limits`.
 fn compile_text(
     source: &[u8],
     chunk: &[u8],
+    top_level: TopLevel,
     limits: &Limits,
     memory_limit: u64,
 ) -> Result<Prototype, Error> {
@@ -355,7 +391,7 @@ fn compile_text(
     CompactTree::build(source, &lexed, &events)
         .map_err(syntax)
         .and_then(|tree| {
-            compile(source, &lexed, &tree)
+            compile_with(source, &lexed, &tree, top_level)
                 .map_err(|error| located(chunk, error.line, &error.message()))
         })
         .map(|mut prototype| {

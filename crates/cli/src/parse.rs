@@ -91,7 +91,7 @@ pub(crate) fn read(path: &Path, limit: u32) -> io::Result<Vec<u8>> {
 /// Reads `input` to its end, or to one byte past `limit` bytes, whichever comes first, so an
 /// input far longer than the limit, or one that never ends, such as `/dev/zero`, takes no more
 /// memory than that.
-fn read_limited(input: impl Read, limit: u32) -> io::Result<Vec<u8>> {
+pub(crate) fn read_limited(input: impl Read, limit: u32) -> io::Result<Vec<u8>> {
     let mut source = Vec::new();
     input
         .take(u64::from(limit) + 1)

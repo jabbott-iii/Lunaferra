@@ -15,20 +15,26 @@ use lunaferra_testkit::{Config, Source};
 
 /// The help text the binary prints.
 const USAGE: &str = "\
-usage: lunaferra run [options] <script> [args...]
+usage: lunaferra [-i] [--sandbox]
+       lunaferra run [options] <script> [args...]
        lunaferra parse [--tree] <file>
        lunaferra --help
+
+Without a command, lunaferra starts a prompt when standard input is a terminal,
+and otherwise runs standard input as a script.
 
 commands:
   run <script>   run a Lunaferra script, which gets the arguments after it
   parse <file>   report the syntax errors in a Lunaferra file
 
 options:
+  -i             without a command, start the prompt whatever standard input is
   -e <code>      with run, run the code first; with -e, the script may be left out
   -l <mod>       with run, set the global mod to require('mod') first
   -l <g>=<mod>   with run, set the global g to require('mod') first
   -W             with run, turn warnings on
-  --sandbox      with run, give the script only the safe libraries, under limits
+  --sandbox      with run or no command, give the code only the safe libraries,
+                 under limits
   --tree         with parse, also print the file's lossless syntax tree
   -h, --help     print this help
 ";
@@ -134,14 +140,36 @@ fn closed_pipe_error() -> io::Error {
 }
 
 #[test]
-fn prints_a_usage_error_and_the_help_without_a_command() {
+fn runs_empty_standard_input_as_a_script_without_a_command() {
+    // The binary's standard input is empty and isn't a terminal, so it runs as a script, which
+    // does nothing; `tests/prompt.rs` tests the input that does something.
     let output = run(&mut lunaferra(&[]));
-    assert_eq!(stdout(&output), "");
     assert_eq!(
-        stderr(&output),
-        format!("lunaferra: no command given\n\n{USAGE}")
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("", "", Some(0))
     );
-    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn prints_a_usage_error_and_the_help_for_an_argument_or_unknown_option_without_a_command() {
+    for (args, error) in [
+        (
+            &["-i", "script.lua"][..],
+            "unexpected argument 'script.lua': the prompt takes no file",
+        ),
+        (&["--sandbox", "-W"][..], "unknown option '-W'"),
+    ] {
+        let output = run(&mut lunaferra(args));
+        assert_eq!(
+            (stdout(&output), stderr(&output), output.status.code()),
+            (
+                "",
+                format!("lunaferra: {error}\n\n{USAGE}").as_str(),
+                Some(2)
+            ),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
@@ -318,6 +346,7 @@ fn pieces(folder: &Path) -> Vec<String> {
         String::from("-e"),
         String::from("-l"),
         String::from("--sandbox"),
+        String::from("-i"),
         path(&valid),
         path(&broken),
         path(&raising),

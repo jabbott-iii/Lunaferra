@@ -108,7 +108,7 @@ from the object IDs' counter, `Heap::join_upvalues`, and hooks on calls, returns
 counts, which belong to a thread and run as plain calls within the call's limits (M3.11), and
 `Vm::load_binary` and `Vm::dump`, which read and write precompiled chunks, and
 `Vm::set_binary_chunks`, which lets the standard library use them, with a missing line shown as
-`-1` (M3.12);
+`-1` (M3.12), and `Vm::load_text_with`, which compiles source text with a `TopLevel` (M3.19);
 `lunaferra-stdlib`, which holds the base library: every base function of Lua 5.5 but `dofile` and
 `loadfile`, which M3.9 built with `io`, with PUC-Rio's results and argument errors, `select` and
 `ipairs` counting from 0, and no argument converted between strings and numbers (M2.13), and `set`,
@@ -188,7 +188,9 @@ host grants each library, `SAFE` by default and `ALL` for every library, `Option
 address (M3.13), and `Options::default()`'s finite limits, `Options::trusted()`, which grants
 every library and every file and sets no limits, and `Limits::none()`, with the hostile tests of a
 default state that stops an endless loop and a growing table and of a trusted state that runs past
-each default limit (M3.20);
+each default limit (M3.20), and `Chunk::env`, which gives a chunk a table of the host's as its
+`_ENV`, and `Chunk::top_level`, which makes the names a chunk's main function assigns globals
+(M3.19);
 `lunaferra-compiler`, which holds name resolution: each name as a local, an upvalue, a global, a
 constant, or the running function, function-wide locals with the reads that must check them,
 `global` and `nonlocal` declarations, upvalues in PUC-Rio's order, and self-recursion without an
@@ -200,7 +202,9 @@ results (M2.6), and the statements that control flow, `goto`, labels, `break`, a
 variables, with PUC-Rio's errors for labels and `goto` statements (M2.7), and the span of each
 instruction (M2.20), and a `JOIN` after each f-string field that another field follows, so that
 each field is written when it is evaluated (M3.4), and the lines each function starts and ends on
-and the name of a running closure that `SELF` loads, which `debug.getinfo` gives (M3.11);
+and the name of a running closure that `SELF` loads, which `debug.getinfo` gives (M3.11), and
+`resolve_with` and `compile_with`, whose `TopLevel::Globals` makes the names that a chunk's main
+function assigns globals, for the interactive prompt (M3.19);
 `lunaferra-cli`, which holds the `lunaferra` binary and its `parse` command, which reports a file's
 syntax errors with the source line and carets and prints its lossless tree with `--tree` (M1.10),
 and its `run` command, which runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set
@@ -212,7 +216,11 @@ standard streams, and exits with the status of `os.exit` (M3.9), and gives it `p
 and runs a script that is one (M3.12), and makes its state with `Options::trusted()` (M3.20),
 and runs the code of `LUNAFERRA_INIT`, `-e`, and the modules of `-l` before the script, in
 `lua`'s order, reads the script's `...` back from `arg`, and with `--sandbox` makes its state with
-`Options::default()` and reads every chunk as text (M3.14);
+`Options::default()` and reads every chunk as text (M3.14), and without a command, the interactive
+prompt, on a terminal or with `-i`, which writes the value of each expression as `!r` writes it,
+continues a chunk after `...`, keeps the names each chunk's top level assigns in a table of the
+session, and shows each error with the line of the chunk it points into, and otherwise standard
+input run as a script (M3.19);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4), the `lexer` and `parser` targets, which also run generated programs (M1.9), of
@@ -240,8 +248,8 @@ and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.19, an
-interactive prompt.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.17, test
+runners for Android, iOS, and the web.
 
 ## Read before working
 

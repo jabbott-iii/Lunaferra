@@ -422,6 +422,9 @@ the innermost scope out, to:
 - Reading a name that no scope declares reads a global, as in Lua and Python. Lua 5.5's implicit
   `global *` at the start of every chunk is gone (ADR-0026), and strict mode's
   [undeclared-variable errors](#undeclared-variable-errors) are the way to forbid such reads.
+- At the interactive prompt of [`cli.md`](cli.md#the-interactive-prompt-adr-0033), each chunk's
+  main function makes the names it assigns, and nothing declares, globals of the session, so a name
+  one line assigns is there on the next (ADR-0033). The functions in a chunk keep the rules above.
 
 ```text
 stat ::= 'nonlocal' Name {',' Name}   -- `nonlocal` is a name, a keyword only here, before a name

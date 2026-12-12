@@ -74,6 +74,26 @@ pub enum FunctionRef { Chunk, Body(FunctionId) }
 errors quote the token after the name at fault, which the tree doesn't keep (the owner's choice,
 2026-11-30, over keeping the token's offset in each assignment target of the tree).
 
+Built in M3.19 for the interactive prompt of [`cli.md`](cli.md#the-interactive-prompt-adr-0033)
+(ADR-0033: names a line assigns persist at the prompt): `resolve_with` and `compile_with` take a
+`TopLevel` as well, and `resolve` and `compile` call them with `TopLevel::Locals`.
+
+```rust
+pub enum TopLevel { Locals, Globals }   // `Locals` is the default
+pub fn resolve_with(source: &[u8], lexed: &Lexed, tree: &CompactTree, top_level: TopLevel)
+    -> Result<Resolution, Error>;
+pub fn compile_with(source: &[u8], lexed: &Lexed, tree: &CompactTree, top_level: TopLevel)
+    -> Result<Prototype, Error>;
+```
+
+With `TopLevel::Globals`, each name the main function assigns that no declaration covers is a
+global, as if `global *` covered the main function's top level, so `x = 1` stores `_ENV.x`. A
+`local` in scope still names the local, a `global` or `nonlocal` declaration in the chunk keeps its
+meaning and its errors, and every function inside the chunk keeps locals by default, so `y = 2` in
+a function's body makes `y` a local of that function. The user chose this option on 2026-12-11,
+over `global *` in each chunk the prompt compiles, which would also make the names its functions
+assign global.
+
 A method, such as `function t:m(a)`, has a parameter named `self` before its own, as PUC-Rio's
 `body` makes one. The resolver declares it where the method's `(` is; it has no token, so the
 resolution gives it no meaning of its own, but each use of `self` in the body names it.
@@ -514,6 +534,11 @@ Hints never change what the bytecode does.
   constructor, which no test source of a few megabytes reaches, and check each error.
 - Invariant 6: `crates/compiler/tests/resolve.rs` checks the reads after each kind of statement
   that `if`, loops, labels, `return`, and closures affect.
+- `TopLevel`: `crates/compiler/tests/resolve.rs` checks that `TopLevel::Locals` resolves as
+  `resolve` does, that `TopLevel::Globals` makes what the main function assigns global and leaves a
+  local in scope, a nested function's names, and each declaration's errors as they are, and
+  `crates/compiler/tests/generate.rs` lists the code the prompt's top level compiles to beside the
+  code of the same source as a file.
 - Invariant 7: `crates/compiler/tests/hostile_names.rs` resolves, and
   `crates/compiler/tests/generate.rs` compiles, each construct nested as deep as the parser
   accepts, statements that control flow included, on the test's own thread and on one with a

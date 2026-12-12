@@ -1,8 +1,9 @@
 //! `lunaferra-cli` builds `lunaferra`, the command that runs Lunaferra scripts, and will check,
 //! lint, format, and scan them and start the editor servers, as the [command-line spec] describes.
-//! Its commands so far are `lunaferra run`, which runs a script as PUC-Rio's `lua` runs one, and
-//! `lunaferra parse`, which reports the syntax errors of a file and prints its lossless tree; the
-//! [roadmap] adds each later command with its milestone.
+//! Its commands so far are `lunaferra run`, which runs a script as PUC-Rio's `lua` runs one,
+//! `lunaferra parse`, which reports the syntax errors of a file and prints its lossless tree, and
+//! `lunaferra` with no command, which starts an interactive prompt; the [roadmap] adds each later
+//! command with its milestone.
 //!
 //! It reads its own arguments, with no third-party parser (ADR-0002, which rules out third-party
 //! code), and it is the only Lunaferra crate that writes to standard output and standard error.
@@ -13,6 +14,8 @@
 //! - [`args`] reads the command line into a command, or into the usage error that says what is
 //!   wrong with it, and holds the help text.
 //! - [`run`] runs `lunaferra run`.
+//! - [`prompt`] runs `lunaferra` without a command: the interactive prompt, or standard input as a
+//!   script.
 //! - [`parse`] runs `lunaferra parse`.
 //! - [`text`] writes a diagnostic, and what follows a runtime error's message, in the text format,
 //!   for people.
@@ -32,13 +35,14 @@
 
 mod args;
 mod parse;
+mod prompt;
 mod run;
 mod text;
 mod tree;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::process;
 
 use crate::args::{Command, USAGE};
@@ -141,6 +145,7 @@ fn command(program: &OsStr, args: &[OsString], out: &mut impl Write) -> io::Resu
             })
         }
         Ok(Command::Run(script)) => Ok(run::run(program, &script)),
+        Ok(Command::Prompt(prompt)) => Ok(prompt::run(program, &prompt, io::stdin().is_terminal())),
         Ok(Command::Parse { path, tree }) => parse::run(&path, tree, out),
         Err(usage) => Ok(Report::trouble(format!("lunaferra: {usage}\n\n{USAGE}"))),
     }
@@ -217,7 +222,12 @@ mod tests {
         let mut out = Vec::new();
         let mut buffer = [0; 8];
         let mut err: &mut [u8] = &mut buffer;
-        let status = run(OsStr::new("lunaferra"), &[], &mut out, &mut err);
+        let status = run(
+            OsStr::new("lunaferra"),
+            &[OsString::from("start")],
+            &mut out,
+            &mut err,
+        );
         assert_eq!(status, Status::Trouble);
         assert_eq!(out, b"");
         // The usage error fills the buffer, and the report that the write failed finds no room.
