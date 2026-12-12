@@ -12,18 +12,22 @@ use std::path::PathBuf;
 
 /// The help text, which `--help` prints, and a usage error prints after its message.
 pub(crate) const USAGE: &str = "\
-usage: lunaferra run [-W] <script> [args...]
+usage: lunaferra run [options] <script> [args...]
        lunaferra parse [--tree] <file>
        lunaferra --help
 
 commands:
-  run <script>  run a Lunaferra script, which gets the arguments after it
-  parse <file>  report the syntax errors in a Lunaferra file
+  run <script>   run a Lunaferra script, which gets the arguments after it
+  parse <file>   report the syntax errors in a Lunaferra file
 
 options:
-  -W            with run, turn warnings on
-  --tree        with parse, also print the file's lossless syntax tree
-  -h, --help    print this help
+  -e <code>      with run, run the code first; with -e, the script may be left out
+  -l <mod>       with run, set the global mod to require('mod') first
+  -l <g>=<mod>   with run, set the global g to require('mod') first
+  -W             with run, turn warnings on
+  --sandbox      with run, give the script only the safe libraries, under limits
+  --tree         with parse, also print the file's lossless syntax tree
+  -h, --help     print this help
 ";
 
 /// What the command line asks for.
@@ -45,14 +49,42 @@ pub(crate) enum Command {
 /// A script to run, and the command line around it, which `arg` holds.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Script {
-    /// Whether `-W` turned warnings on.
-    pub(crate) warnings: bool,
-    /// The arguments before the script, from the command's name on, such as `run` and `-W`.
+    /// The options `-e`, `-l`, and `-W`, which take effect before the script, in the order the
+    /// command line gives them, as PUC-Rio's `lua` handles them.
+    pub(crate) steps: Vec<Step>,
+    /// The state the script runs in, which `--sandbox` chooses.
+    pub(crate) trust: Trust,
+    /// The arguments before the script, from the command's name on, such as `run` and `-W`, or
+    /// every argument when there is no script.
     pub(crate) before: Vec<OsString>,
-    /// The script, as the command line names it.
-    pub(crate) path: PathBuf,
+    /// The script, as the command line names it, or `None` when `-e` gives code to run without
+    /// one.
+    pub(crate) path: Option<PathBuf>,
     /// The arguments after the script, which the script gets.
     pub(crate) args: Vec<OsString>,
+}
+
+/// An option of `run` that takes effect before the script.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// `-e`: run this code, the bytes after `-e` or the next argument.
+    Execute(Vec<u8>),
+    /// `-l`: require a module into a global, as `mod` or `g=mod` names them.
+    Require(Vec<u8>),
+    /// `-W`: turn warnings on.
+    Warnings,
+}
+
+/// The state a script runs in (ADR-0030: finite limits by default, with `Options::trusted()` for
+/// `run`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trust {
+    /// A state made with `Options::trusted()`: every library, every file, and no limits, as `lua`
+    /// has them, because a person runs their own script.
+    Trusted,
+    /// A state made with `Options::default()`, which `--sandbox` asks for: the safe libraries, no
+    /// file, and finite limits.
+    Sandboxed,
 }
 
 /// What is wrong with a command line.
@@ -64,6 +96,8 @@ pub(crate) enum Usage {
     UnknownCommand(OsString),
     /// An argument that starts with `-` names no option of its command.
     UnknownOption(OsString),
+    /// `-e` or `-l`, which the enum holds, has no argument after it, or one that starts with `-`.
+    MissingArgument(&'static str),
     /// `parse` has no file to read.
     NoFile,
     /// `run` has no script to run.
@@ -78,6 +112,7 @@ impl fmt::Display for Usage {
             Self::NoCommand => f.write_str("no command given"),
             Self::UnknownCommand(name) => write!(f, "unknown command '{}'", name.display()),
             Self::UnknownOption(name) => write!(f, "unknown option '{}'", name.display()),
+            Self::MissingArgument(option) => write!(f, "option '{option}' needs an argument"),
             Self::NoFile => f.write_str("no file to parse"),
             Self::NoScript => f.write_str("no script to run"),
             Self::ExtraArgument(argument) => write!(
@@ -131,26 +166,70 @@ fn parse_command(args: &[OsString]) -> Result<Command, Usage> {
 /// Reads the arguments of `run`, which `args` starts with: its options, then the script, then the
 /// arguments the script gets, whatever they look like. After `--`, the next argument is the
 /// script, so `run -- -W` runs a script named `-W`.
+///
+/// `-e` and `-l` take the rest of their argument, as in `-eprint(1)`, or else the next argument,
+/// which must not start with `-`, as PUC-Rio's `lua` reads them. With an `-e`, the script may be
+/// left out.
 fn run_command(args: &[OsString]) -> Result<Command, Usage> {
-    let mut warnings = false;
-    let mut options = true;
-    for (position, arg) in args.iter().enumerate().skip(1) {
-        match arg.to_str() {
-            Some("--") if options => options = false,
-            Some("-W") if options => warnings = true,
-            Some("-h" | "--help") if options => return Ok(Command::Help),
-            _ if options && is_option(arg) => return Err(Usage::UnknownOption(arg.clone())),
-            _ => {
-                return Ok(Command::Run(Script {
-                    warnings,
-                    before: args[..position].to_vec(),
-                    path: PathBuf::from(arg),
-                    args: args[position + 1..].to_vec(),
-                }));
+    let mut steps = Vec::new();
+    let mut trust = Trust::Trusted;
+    let mut position = 1;
+    let script = loop {
+        let Some(arg) = args.get(position) else {
+            break None;
+        };
+        match arg.as_encoded_bytes() {
+            b"--" => break args.get(position + 1).map(|_| position + 1),
+            b"-W" => steps.push(Step::Warnings),
+            b"--sandbox" => trust = Trust::Sandboxed,
+            b"-h" | b"--help" => return Ok(Command::Help),
+            [b'-', b'e', rest @ ..] => {
+                let code = option_argument(args, &mut position, rest)
+                    .ok_or(Usage::MissingArgument("-e"))?;
+                steps.push(Step::Execute(code.to_vec()));
             }
+            [b'-', b'l', rest @ ..] => {
+                let name = option_argument(args, &mut position, rest)
+                    .ok_or(Usage::MissingArgument("-l"))?;
+                steps.push(Step::Require(name.to_vec()));
+            }
+            _ if is_option(arg) => return Err(Usage::UnknownOption(arg.clone())),
+            _ => break Some(position),
         }
+        position += 1;
+    };
+    if script.is_none() && !steps.iter().any(|step| matches!(step, Step::Execute(_))) {
+        return Err(Usage::NoScript);
     }
-    Err(Usage::NoScript)
+    let (before, rest) = args.split_at(script.unwrap_or(args.len()));
+    let (path, args) = match rest.split_first() {
+        Some((path, args)) => (Some(PathBuf::from(path)), args.to_vec()),
+        None => (None, Vec::new()),
+    };
+    Ok(Command::Run(Script {
+        steps,
+        trust,
+        before: before.to_vec(),
+        path,
+        args,
+    }))
+}
+
+/// Returns the argument of the option at `position` in `args`, `-e` or `-l`: `rest`, the bytes
+/// after the option's name, or when there are none, the next argument, at which it leaves
+/// `position`. It returns `None` when there is no next argument, or the next starts with `-`.
+fn option_argument<'a>(
+    args: &'a [OsString],
+    position: &mut usize,
+    rest: &'a [u8],
+) -> Option<&'a [u8]> {
+    if !rest.is_empty() {
+        return Some(rest);
+    }
+    *position += 1;
+    args.get(*position)
+        .map(|arg| arg.as_encoded_bytes())
+        .filter(|arg| arg.first() != Some(&b'-'))
 }
 
 /// Returns whether `arg` reads as an option: `-` and at least one more byte. A lone `-` is a
@@ -164,7 +243,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{Command, Script, Usage, parse};
+    use super::{Command, Script, Step, Trust, Usage, parse};
 
     fn parse_args(args: &[&str]) -> Result<Command, Usage> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -175,32 +254,51 @@ mod tests {
         args.iter().map(OsString::from).collect()
     }
 
-    fn run_script(warnings: bool, before: &[&str], path: &str, args: &[&str]) -> Command {
+    fn run_script(steps: Vec<Step>, before: &[&str], path: &str, args: &[&str]) -> Command {
         Command::Run(Script {
-            warnings,
+            steps,
+            trust: Trust::Trusted,
             before: os_strings(before),
-            path: PathBuf::from(path),
+            path: Some(PathBuf::from(path)),
             args: os_strings(args),
         })
+    }
+
+    fn execute(code: &str) -> Step {
+        Step::Execute(code.as_bytes().to_vec())
+    }
+
+    fn require(name: &str) -> Step {
+        Step::Require(name.as_bytes().to_vec())
     }
 
     #[test]
     fn reads_run_and_a_script() {
         assert_eq!(
             parse_args(&["run", "a.lua"]),
-            Ok(run_script(false, &["run"], "a.lua", &[]))
+            Ok(run_script(vec![], &["run"], "a.lua", &[]))
         );
     }
 
     #[test]
     fn gives_the_script_every_argument_after_it() {
         assert_eq!(
-            parse_args(&["run", "a.lua", "-W", "--help", "--", "x", ""]),
+            parse_args(&[
+                "run",
+                "a.lua",
+                "-W",
+                "--help",
+                "--",
+                "-e",
+                "x",
+                "--sandbox",
+                ""
+            ]),
             Ok(run_script(
-                false,
+                vec![],
                 &["run"],
                 "a.lua",
-                &["-W", "--help", "--", "x", ""]
+                &["-W", "--help", "--", "-e", "x", "--sandbox", ""]
             ))
         );
     }
@@ -209,11 +307,21 @@ mod tests {
     fn reads_w_before_the_script_once_or_more() {
         assert_eq!(
             parse_args(&["run", "-W", "a.lua", "b"]),
-            Ok(run_script(true, &["run", "-W"], "a.lua", &["b"]))
+            Ok(run_script(
+                vec![Step::Warnings],
+                &["run", "-W"],
+                "a.lua",
+                &["b"]
+            ))
         );
         assert_eq!(
             parse_args(&["run", "-W", "-W", "a.lua"]),
-            Ok(run_script(true, &["run", "-W", "-W"], "a.lua", &[]))
+            Ok(run_script(
+                vec![Step::Warnings, Step::Warnings],
+                &["run", "-W", "-W"],
+                "a.lua",
+                &[]
+            ))
         );
     }
 
@@ -221,11 +329,16 @@ mod tests {
     fn reads_the_argument_after_a_double_dash_as_the_script() {
         assert_eq!(
             parse_args(&["run", "--", "-W"]),
-            Ok(run_script(false, &["run", "--"], "-W", &[]))
+            Ok(run_script(vec![], &["run", "--"], "-W", &[]))
         );
         assert_eq!(
             parse_args(&["run", "-W", "--", "--", "x"]),
-            Ok(run_script(true, &["run", "-W", "--"], "--", &["x"]))
+            Ok(run_script(
+                vec![Step::Warnings],
+                &["run", "-W", "--"],
+                "--",
+                &["x"]
+            ))
         );
     }
 
@@ -233,13 +346,124 @@ mod tests {
     fn reads_a_lone_dash_as_a_script() {
         assert_eq!(
             parse_args(&["run", "-"]),
-            Ok(run_script(false, &["run"], "-", &[]))
+            Ok(run_script(vec![], &["run"], "-", &[]))
+        );
+    }
+
+    #[test]
+    fn reads_e_l_and_w_in_the_order_given() {
+        assert_eq!(
+            parse_args(&[
+                "run", "-e", "x = 1", "-l", "m", "-W", "-l", "g=m-1", "a.lua", "b"
+            ]),
+            Ok(run_script(
+                vec![
+                    execute("x = 1"),
+                    require("m"),
+                    Step::Warnings,
+                    require("g=m-1")
+                ],
+                &["run", "-e", "x = 1", "-l", "m", "-W", "-l", "g=m-1"],
+                "a.lua",
+                &["b"]
+            ))
+        );
+    }
+
+    #[test]
+    fn reads_the_argument_of_e_and_l_from_the_option_itself() {
+        assert_eq!(
+            parse_args(&["run", "-eprint(1)", "-lm", "-e-1", "-l=", "a.lua"]),
+            Ok(run_script(
+                vec![
+                    execute("print(1)"),
+                    require("m"),
+                    execute("-1"),
+                    require("=")
+                ],
+                &["run", "-eprint(1)", "-lm", "-e-1", "-l="],
+                "a.lua",
+                &[]
+            ))
+        );
+    }
+
+    #[test]
+    fn reads_an_empty_argument_of_e_or_l() {
+        assert_eq!(
+            parse_args(&["run", "-e", "", "-l", "", "a.lua"]),
+            Ok(run_script(
+                vec![execute(""), require("")],
+                &["run", "-e", "", "-l", ""],
+                "a.lua",
+                &[]
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_e_or_l_without_an_argument_or_before_an_option() {
+        for (args, option) in [
+            (&["run", "-e"][..], "-e"),
+            (&["run", "-l"], "-l"),
+            (&["run", "-e", "-W", "a.lua"], "-e"),
+            (&["run", "-l", "-", "a.lua"], "-l"),
+            (&["run", "-W", "-l", "--", "a.lua"], "-l"),
+        ] {
+            assert_eq!(
+                parse_args(args),
+                Err(Usage::MissingArgument(option)),
+                "{args:?}"
+            );
+        }
+    }
+
+    fn without_a_script(steps: Vec<Step>, before: &[&str]) -> Result<Command, Usage> {
+        Ok(Command::Run(Script {
+            steps,
+            trust: Trust::Trusted,
+            before: os_strings(before),
+            path: None,
+            args: vec![],
+        }))
+    }
+
+    #[test]
+    fn runs_e_without_a_script_with_every_argument_before_it() {
+        assert_eq!(
+            parse_args(&["run", "-e", "print(1)"]),
+            without_a_script(vec![execute("print(1)")], &["run", "-e", "print(1)"])
+        );
+        assert_eq!(
+            parse_args(&["run", "-W", "-eprint(1)", "--"]),
+            without_a_script(
+                vec![Step::Warnings, execute("print(1)")],
+                &["run", "-W", "-eprint(1)", "--"]
+            )
+        );
+    }
+
+    #[test]
+    fn reads_sandbox_before_the_script() {
+        assert_eq!(
+            parse_args(&["run", "--sandbox", "-W", "--sandbox", "a.lua", "b"]),
+            Ok(Command::Run(Script {
+                steps: vec![Step::Warnings],
+                trust: Trust::Sandboxed,
+                before: os_strings(&["run", "--sandbox", "-W", "--sandbox"]),
+                path: Some(PathBuf::from("a.lua")),
+                args: os_strings(&["b"]),
+            }))
         );
     }
 
     #[test]
     fn reads_help_among_the_options_of_run() {
-        for args in [&["run", "--help"][..], &["run", "-W", "-h", "a.lua"]] {
+        for args in [
+            &["run", "--help"][..],
+            &["run", "-W", "-h", "a.lua"],
+            &["run", "-e", "x", "--sandbox", "--help"],
+        ] {
             assert_eq!(parse_args(args), Ok(Command::Help), "{args:?}");
         }
     }
@@ -249,6 +473,10 @@ mod tests {
         assert_eq!(parse_args(&["run"]), Err(Usage::NoScript));
         assert_eq!(parse_args(&["run", "-W"]), Err(Usage::NoScript));
         assert_eq!(parse_args(&["run", "--"]), Err(Usage::NoScript));
+        assert_eq!(
+            parse_args(&["run", "-l", "m", "--sandbox"]),
+            Err(Usage::NoScript)
+        );
     }
 
     #[test]
@@ -402,6 +630,10 @@ mod tests {
                 Usage::UnknownOption(OsString::from("-t")),
                 "unknown option '-t'",
             ),
+            (
+                Usage::MissingArgument("-e"),
+                "option '-e' needs an argument",
+            ),
             (Usage::NoFile, "no file to parse"),
             (Usage::NoScript, "no script to run"),
             (
@@ -432,10 +664,32 @@ mod tests {
         assert_eq!(
             parse(&args),
             Ok(Command::Run(Script {
-                warnings: false,
+                steps: vec![],
+                trust: Trust::Trusted,
                 before: vec![OsString::from("run")],
-                path: PathBuf::from(name.clone()),
-                args: vec![name],
+                path: Some(PathBuf::from(name.clone())),
+                args: vec![name.clone()],
+            }))
+        );
+        let code = OsString::from_vec(b"-ex = '\xff'".to_vec());
+        let module = OsString::from_vec(b"caf\xe9".to_vec());
+        let args = [
+            OsString::from("run"),
+            code.clone(),
+            OsString::from("-l"),
+            module.clone(),
+        ];
+        assert_eq!(
+            parse(&args),
+            Ok(Command::Run(Script {
+                steps: vec![
+                    Step::Execute(b"x = '\xff'".to_vec()),
+                    Step::Require(b"caf\xe9".to_vec()),
+                ],
+                trust: Trust::Trusted,
+                before: args.to_vec(),
+                path: None,
+                args: vec![],
             }))
         );
         let option = OsString::from_vec(b"--\xff".to_vec());

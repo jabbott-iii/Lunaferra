@@ -1,101 +1,133 @@
-//! `lunaferra run [-W] <script> [args...]`: runs a script as PUC-Rio's `lua` runs one, as the
-//! [command-line spec] describes. It reads the file as `lua` reads a script, sets the global `arg`
-//! to the command line, and runs the script with the arguments after it as `...`, with every
-//! library, every file, no limits, and the process's standard streams, as `lua` has them
-//! (ADR-0030, ADR-0068, ADR-0075). What the script prints or writes to `io.stdout` goes to
-//! standard output as it writes it, what it writes to `io.stderr` and its warnings, which `-W`
-//! turns on, to standard error, and `io.stdin` reads standard input. A runtime error that stops it
-//! shows its source line, with carets under the expression at fault, and its hint, in the text
-//! format of [`text`]. `os.exit` ends the binary with its status. The script may be a precompiled
-//! chunk, as `string.dump` writes one, and it may load and dump them itself (ADR-0073).
+//! `lunaferra run [options] <script> [args...]`: runs a script as PUC-Rio's `lua` runs one, as the
+//! [command-line spec] describes. It sets the global `arg` to the command line, runs the code of
+//! `LUNAFERRA_INIT`, then the options `-e`, `-l`, and `-W` in the order given, and then reads the
+//! file as `lua` reads a script and runs it with the arguments that `arg` holds after it as `...`.
+//! The state has every library, every file, no limits, and the process's standard streams, as
+//! `lua` has them (ADR-0030, ADR-0068, ADR-0075), or with `--sandbox`, the default state's safe
+//! libraries and finite limits. What the script prints or writes to `io.stdout` goes to standard
+//! output as it writes it, what it writes to `io.stderr` and its warnings, which `-W` turns on, to
+//! standard error, and `io.stdin` reads standard input. A runtime error that stops it shows its
+//! source line, with carets under the expression at fault, and its hint, in the text format of
+//! [`text`]. `os.exit` ends the binary with its status. The script may be a precompiled chunk, as
+//! `string.dump` writes one, and it may load and dump them itself (ADR-0073).
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md#lunaferra-run
 
+use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::iter;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
-use lunaferra::{ChunkMode, Error, Lua, Options, Value};
+use lunaferra::{ChunkMode, Error, Lua, Options, Value, Variadic};
 use lunaferra_syntax::Limits;
 
-use crate::args::Script;
+use crate::args::{Script, Step, Trust};
 use crate::{Report, Status, parse, text};
 
 /// The byte a precompiled chunk starts with: 27, the escape character.
 const CHUNK_START: u8 = 27;
 
+/// The environment variable that holds code to run before the options and the script, or `@` and
+/// the name of a file that holds it, as `LUA_INIT` holds it for PUC-Rio's `lua` (ADR-0024: `run`
+/// reads `LUNAFERRA_INIT` instead of `LUA_INIT_5_5` and `LUA_INIT`).
+const INIT: &str = "LUNAFERRA_INIT";
+
+/// The most arguments a script gets: PUC-Rio Lua 5.5.1's `LUAI_MAXSTACK`, the most slots its stack
+/// holds, which `lua`'s `pushargs` checks before it pushes them.
+const MAX_ARGS: i64 = 1_000_000;
+
 /// The chunk that sets the global `arg` as PUC-Rio's `lua` sets it. It gets the script's position
 /// among the command-line arguments, then each argument, the program's name first, and puts each
 /// argument at its position less the script's: the script at 0, the arguments after it at 1 and
-/// up, and the program's name and the arguments before the script at -1 and down.
+/// up, and the program's name and the arguments before the script at -1 and down. Without a script,
+/// the program's name is at 0, as in `lua`.
 const ARG: &str = "\
 local script, args, t = ..., {...}, {}
 for i = 1, #args do t[i - 1 - script] = args[i] end
 global arg = t
 ";
 
+/// The chunk that stores the module `-l` required: it stores the value it gets in the global table
+/// it gets, under the name it gets, with metamethods, as `lua`'s `dolibrary` stores it with
+/// `lua_setglobal`.
+const SET_GLOBAL: &str = "local globals, name, value = ...; globals[name] = value";
+
+/// What stopped a run before its end.
+#[derive(Debug)]
+enum Stop {
+    /// A file that couldn't be read, with the text that says why, for standard error.
+    Unreadable(String),
+    /// An error that the state gave.
+    Error(Error),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
 /// Runs `script`, which the binary, named `program` on the command line, was asked to run.
 ///
 /// The report's status is [`Status::Success`] when the script ran to its end,
-/// [`Status::Failure`] when it didn't compile or raised an error, with the text that [`failure`]
-/// writes, [`Status::Exit`] with the status the script gave `os.exit`, and [`Status::Trouble`]
-/// when the file couldn't be read, with the reason. A file over the default [`Limits`], 16 MB, is
-/// one that couldn't be read, as `parse` reads it.
+/// [`Status::Failure`] when a chunk didn't compile or raised an error, with the text that
+/// [`failure`] writes, [`Status::Exit`] with the status a chunk gave `os.exit`, and
+/// [`Status::Trouble`] when the script's file, or the one `LUNAFERRA_INIT` names, couldn't be
+/// read, with the reason. A file over the default [`Limits`], 16 MB, is one that couldn't be read,
+/// as `parse` reads it.
 ///
 /// What the script prints goes to standard output as each `print` ends. A write there that fails,
 /// such as to a pipe whose reader has closed, ends the binary at once, as [`stop`] says.
 pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
-    let limit = Limits::default().source_len;
-    let path = script.path.display();
-    let source = match parse::read(&script.path, limit) {
-        Ok(source) => source,
-        Err(error) => {
-            return Report::trouble(format!("lunaferra: cannot read '{path}': {error}\n"));
-        }
-    };
-    if source.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
-        return Report::trouble(format!(
-            "lunaferra: cannot read '{path}': the file is longer than the limit of {limit} bytes\n"
-        ));
-    }
-    let code = code(&source);
-    match execute(program, script, code) {
+    let init = env::var_os(INIT);
+    let mut source = None;
+    match execute(program, script, init.as_deref(), &mut source) {
         Ok(()) => Report {
             status: Status::Success,
             errors: String::new(),
         },
-        Err(Error::Exit { status, .. }) => Report {
+        Err(Stop::Unreadable(errors)) => Report::trouble(errors),
+        Err(Stop::Error(Error::Exit { status, .. })) => Report {
             status: Status::Exit(status),
             errors: String::new(),
         },
-        Err(error) => Report {
-            status: Status::Failure,
-            errors: failure(&script.path, code, &error),
-        },
+        Err(Stop::Error(error)) => {
+            let shown = script.path.as_deref().zip(source.as_deref().map(code));
+            Report {
+                status: Status::Failure,
+                errors: failure(shown, &error),
+            }
+        }
     }
 }
 
-/// Returns the text that reports `error`, which stopped the script at `path`, whose code is
-/// `code`: `lunaferra:` and the message, as `lua` writes it, and for a runtime error, where it
-/// points in the script and its hint, as [`text::render_runtime`] writes them.
+/// Returns the text that reports `error`, which stopped the run: `lunaferra:` and the message, as
+/// `lua` writes it, and for a runtime error, where it points in the script and its hint, as
+/// [`text::render_runtime`] writes them. `script` is the script's path and code, once `run` has
+/// read them.
 ///
-/// A location points into `code` only when its chunk is the script's own, so an error in a chunk
-/// that the script loaded with `load` shows its hint without a source line. A chunk loaded under
-/// the script's own name can't be told apart, so its error shows the script's line at its offsets.
-/// A precompiled script holds no source, so its errors show no source line either.
-fn failure(path: &Path, code: &[u8], error: &Error) -> String {
+/// A location points into the code only when its chunk is the script's own, so an error in a chunk
+/// that the script loaded with `load`, or in the code of `-e`, `-l`, or `LUNAFERRA_INIT`, shows its
+/// hint without a source line. A chunk loaded under the script's own name can't be told apart, so
+/// its error shows the script's line at its offsets. A precompiled script holds no source, so its
+/// errors show no source line either.
+fn failure(script: Option<(&Path, &[u8])>, error: &Error) -> String {
     let mut report = format!("lunaferra: {error}\n");
     if let Error::Runtime(error) = error {
-        let chunk = chunk_name(path);
-        let binary = code.first() == Some(&CHUNK_START);
-        let span = error
-            .location
-            .as_ref()
-            .filter(|location| !binary && location.chunk == chunk)
+        let span = script
+            .filter(|(_, code)| code.first() != Some(&CHUNK_START))
+            .and_then(|(path, _)| {
+                error
+                    .location
+                    .as_ref()
+                    .filter(|location| location.chunk == chunk_name(path))
+            })
             .map(|location| offset(location.start)..offset(location.end));
+        // Without a span, `render_runtime` reads neither the path nor the code.
+        let (path, code) = script.unwrap_or((Path::new(""), b""));
         report.push_str(&text::render_runtime(
             path,
             code,
@@ -112,14 +144,23 @@ fn offset(offset: usize) -> u32 {
     u32::try_from(offset).unwrap_or(u32::MAX)
 }
 
-/// Makes a state with [`Options::trusted`], every library, every file, and no limits, as `lua`
-/// has them, because a person runs their own script here (ADR-0030), sets `arg` in it, and runs
-/// `code`, the script's code, with the arguments after the script. Dropping the state at the end
-/// runs the finalizers still waiting, which may print too, unless the script called `os.exit`
-/// without asking to close the state: the binary then ends with no finalizer run, as `exit` ends
-/// `lua`.
-fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
-    Lua::new(Options::trusted()).and_then(|mut lua| {
+/// Makes the state, with [`Options::trusted`], every library, every file, and no limits, as `lua`
+/// has them, because a person runs their own script here (ADR-0030), or with [`Options::default`]
+/// for `--sandbox`, and runs the script in it as [`steps`] says, filling `source` with the
+/// script's file once it reads it. Dropping the state at the end runs the finalizers still
+/// waiting, which may print too, unless a chunk called `os.exit` without asking to close the
+/// state: the binary then ends with no finalizer run, as `exit` ends `lua`.
+fn execute(
+    program: &OsStr,
+    script: &Script,
+    init: Option<&OsStr>,
+    source: &mut Option<Vec<u8>>,
+) -> Result<(), Stop> {
+    let options = match script.trust {
+        Trust::Trusted => Options::trusted(),
+        Trust::Sandboxed => Options::default(),
+    };
+    Lua::new(options).map_err(Stop::Error).and_then(|mut lua| {
         lua.set_output_sink(write_output);
         // Standard error is the last place to report anything, so what can't be written there is
         // lost, as C's `stderr` loses it.
@@ -127,33 +168,211 @@ fn execute(program: &OsStr, script: &Script, code: &[u8]) -> Result<(), Error> {
             let _ = io::stderr().write_all(text);
         });
         lua.set_input_source(io::stdin());
-        let mut warnings = Warnings {
-            on: script.warnings,
-        };
-        lua.set_warning_sink(move |warning| {
-            // Standard error is the last place to report anything, so a warning that can't be
-            // written there is lost, as `lua` loses one.
-            let _ = warnings.warn(warning, &mut io::stderr());
-        });
-        let ran = lua
-            .load(ARG)
-            .name("=arg")
-            .args(arg_values(program, script))
-            .exec()
-            .and_then(|()| {
-                lua.load(code)
-                    .name(chunk_name(&script.path))
-                    .mode(ChunkMode::TextOrBinary)
-                    .args(script.args.iter().map(string))
-                    .exec()
-            });
-        if let Err(Error::Exit { close: false, .. }) = ran {
+        lua.set_warning_sink(warning_sink(false));
+        let ran = steps(&mut lua, program, script, init, source);
+        if let Err(Stop::Error(Error::Exit { close: false, .. })) = ran {
             // The binary ends next, and the process's end frees the state, so its finalizers
             // don't run. `os.exit` wrote what the open files' buffers held already.
             mem::forget(lua);
         }
         ran
     })
+}
+
+/// Runs the script in `lua` in the order of `lua`'s `pmain`: sets `arg`, runs `init`, the value of
+/// `LUNAFERRA_INIT`, takes the options as [`run_options`] says, and then runs the script, as
+/// [`run_script`] says, filling `source` with its file. The first that fails stops the rest.
+///
+/// A trusted state reads the script, and the file `LUNAFERRA_INIT` names, as text or as a
+/// precompiled chunk, as `lua` reads them, and a sandboxed one as text only, as a state made with
+/// [`Options::default`] reads every chunk. The code of `-e` and `LUNAFERRA_INIT` is always text, as
+/// `lua` reads it.
+fn steps(
+    lua: &mut Lua,
+    program: &OsStr,
+    script: &Script,
+    init: Option<&OsStr>,
+    source: &mut Option<Vec<u8>>,
+) -> Result<(), Stop> {
+    let mode = match script.trust {
+        Trust::Trusted => ChunkMode::TextOrBinary,
+        Trust::Sandboxed => ChunkMode::Text,
+    };
+    lua.load(ARG)
+        .name("=arg")
+        .args(arg_values(program, script))
+        .exec()
+        .map_err(Stop::Error)
+        .and_then(|()| init.map_or(Ok(()), |init| run_init(lua, init, mode)))
+        .and_then(|()| run_options(lua, &script.steps).map_err(Stop::Error))
+        .and_then(|()| match &script.path {
+            Some(path) => run_script(lua, path, mode, source),
+            None => Ok(()),
+        })
+}
+
+/// Takes the options `-e`, `-l`, and `-W` in turn, as `lua`'s `runargs` does, after it turns
+/// warnings off, whatever `LUNAFERRA_INIT` did with them: `-e` runs its code in a chunk named
+/// `=(command line)`, `-l` requires its module as [`require`] says, and `-W` turns warnings on.
+fn run_options(lua: &mut Lua, steps: &[Step]) -> Result<(), Error> {
+    lua.set_warning_sink(warning_sink(false));
+    for step in steps {
+        match step {
+            Step::Execute(code) => lua.load(code).name("=(command line)").exec()?,
+            Step::Require(name) => require(lua, name)?,
+            Step::Warnings => lua.set_warning_sink(warning_sink(true)),
+        }
+    }
+    Ok(())
+}
+
+/// Reads the script at `path` into `source`, compiles it in `mode`, and only then reads its
+/// arguments from `arg`, as [`script_args`] says, and runs it with them, as `lua`'s
+/// `handle_script` does.
+fn run_script(
+    lua: &mut Lua,
+    path: &Path,
+    mode: ChunkMode,
+    source: &mut Option<Vec<u8>>,
+) -> Result<(), Stop> {
+    let file = source.insert(read(path)?);
+    let function = lua
+        .load(code(file))
+        .name(chunk_name(path))
+        .mode(mode)
+        .into_function()?;
+    let args = script_args(lua)?;
+    function
+        .call::<_, _, ()>(lua, Variadic(args))
+        .map_err(Stop::Error)
+}
+
+/// Runs `init`, the value of `LUNAFERRA_INIT`, in `lua`, as `lua`'s `handle_luainit` runs
+/// `LUA_INIT`: `@` and a file's name runs the file, read as `run` reads a script, in `mode`, and
+/// any other value is code, whose chunk is named `=LUNAFERRA_INIT`.
+fn run_init(lua: &mut Lua, init: &OsStr, mode: ChunkMode) -> Result<(), Stop> {
+    let init = init.as_encoded_bytes();
+    match init.strip_prefix(b"@") {
+        Some(name) => {
+            let path = path_of(name);
+            let file = read(&path)?;
+            lua.load(code(&file))
+                .name(chunk_name(&path))
+                .mode(mode)
+                .exec()?;
+        }
+        None => lua.load(init).name("=LUNAFERRA_INIT").exec()?,
+    }
+    Ok(())
+}
+
+/// Runs `-l name` in `lua`, as `lua`'s `dolibrary` does: reads the global `require`, calls it from
+/// the host with the module's name, so that an error it raises names no place in the code, and
+/// stores its first result in the global that [`library_names`] names.
+///
+/// # Errors
+///
+/// Returns `attempt to call a nil value`, or the type of whatever else `require` holds, when it
+/// holds no function, and the errors of `require` and of the metamethods of the global table.
+fn require(lua: &mut Lua, name: &[u8]) -> Result<(), Error> {
+    let (global, module) = library_names(name);
+    let require = lua.load("return require").name("=(command line)").eval()?;
+    let Value::Function(require) = require else {
+        return Err(Error::runtime(format!(
+            "attempt to call a {} value",
+            require.type_name()
+        )));
+    };
+    let value: Value = require.call(lua, bytes(module))?;
+    lua.globals().and_then(|globals| {
+        lua.load(SET_GLOBAL)
+            .name("=(command line)")
+            .args([Value::Table(globals), bytes(global), value])
+            .exec()
+    })
+}
+
+/// Returns the path that `name`, bytes of an environment variable's value, names: on Unix, the
+/// bytes as they are.
+#[cfg(unix)]
+fn path_of(name: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(name))
+}
+
+/// Returns the path that `name`, bytes of an environment variable's value, names: on the targets
+/// other than Unix, which give a value that isn't valid Unicode as WTF-8, the bytes read as UTF-8,
+/// each that isn't valid as U+FFFD, so that a name that isn't valid Unicode names no file.
+#[cfg(not(unix))]
+fn path_of(name: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(name).into_owned())
+}
+
+/// Reads the file at `path`, a script or the file `LUNAFERRA_INIT` names, as `parse` reads one: at
+/// most the default source length of `lunaferra_syntax`'s [`Limits`], 16 MB.
+///
+/// # Errors
+///
+/// Returns [`Stop::Unreadable`] with the text that says why the file couldn't be read, or that it
+/// is longer than the limit.
+fn read(path: &Path) -> Result<Vec<u8>, Stop> {
+    let limit = Limits::default().source_len;
+    let name = path.display();
+    let source = parse::read(path, limit)
+        .map_err(|error| Stop::Unreadable(format!("lunaferra: cannot read '{name}': {error}\n")))?;
+    if source.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
+        return Err(Stop::Unreadable(format!(
+            "lunaferra: cannot read '{name}': the file is longer than the limit of {limit} bytes\n"
+        )));
+    }
+    Ok(source)
+}
+
+/// Returns the arguments the script gets, read back from the global `arg` as `lua`'s `pushargs`
+/// reads them, since `LUNAFERRA_INIT`, `-e`, and `-l` may have changed it: the values at 1 up to
+/// `#arg`, without it, as `#` counts from 0 (ADR-0023), read raw.
+///
+/// # Errors
+///
+/// Returns `pushargs`'s errors, `'arg' is not a table` when `arg` isn't a table,
+/// `object length is not an integer` when its `__len` gives something else, and
+/// `stack overflow (too many arguments to script)` for more than [`MAX_ARGS`] arguments, and the
+/// error of a `__len` or a `__index` of the global table that fails.
+fn script_args(lua: &mut Lua) -> Result<Vec<Value>, Error> {
+    let Value::Table(arg) = lua.load("return arg").name("=arg").eval()? else {
+        return Err(Error::runtime("'arg' is not a table"));
+    };
+    let length = lua
+        .load("return #...")
+        .name("=arg")
+        .args([Value::Table(arg.clone())])
+        .eval()?;
+    let Value::Integer(length) = length else {
+        return Err(Error::runtime("object length is not an integer"));
+    };
+    if length.saturating_sub(1) > MAX_ARGS {
+        return Err(Error::runtime(
+            "stack overflow (too many arguments to script)",
+        ));
+    }
+    (1..length).map(|key| arg.raw_get(lua, key)).collect()
+}
+
+/// Returns the global and the module that `name`, the argument of `-l`, names, as `lua`'s
+/// `dolibrary` reads it: `g=mod` names the global `g` and the module `mod`, and `mod` names both,
+/// less a version after its first `-` in the global's name, so `-l mod-v1` stores
+/// `require("mod-v1")` in `mod`.
+fn library_names(name: &[u8]) -> (&[u8], &[u8]) {
+    match name.iter().position(|&byte| byte == b'=') {
+        Some(end) => (&name[..end], &name[end + 1..]),
+        None => {
+            let global = name
+                .iter()
+                .position(|&byte| byte == b'-')
+                .map_or(name, |end| &name[..end]);
+            (global, name)
+        }
+    }
 }
 
 /// Returns the part of `source`, a script's file, that is code, as PUC-Rio's `luaL_loadfilex`
@@ -179,13 +398,17 @@ fn code(source: &[u8]) -> &[u8] {
 }
 
 /// Returns what the chunk [`ARG`] gets: the script's position among the command-line arguments,
-/// counted from the program's name at 0, then each argument, the program's name first.
+/// counted from the program's name at 0, or 0 without a script, then each argument, the program's
+/// name first.
 fn arg_values(program: &OsStr, script: &Script) -> Vec<Value> {
-    let position = i64::try_from(script.before.len()).map_or(i64::MAX, |before| before + 1);
+    let position = match script.path {
+        Some(_) => i64::try_from(script.before.len()).map_or(i64::MAX, |before| before + 1),
+        None => 0,
+    };
     iter::once(Value::Integer(position))
         .chain(iter::once(string(program)))
         .chain(script.before.iter().map(string))
-        .chain(iter::once(string(&script.path)))
+        .chain(script.path.iter().map(string))
         .chain(script.args.iter().map(string))
         .collect()
 }
@@ -193,7 +416,12 @@ fn arg_values(program: &OsStr, script: &Script) -> Vec<Value> {
 /// Returns `arg` as a Lua string of its bytes as the operating system gives them: on Unix, the
 /// bytes themselves, and on Windows, WTF-8, which is UTF-8 for any name that is valid Unicode.
 fn string(arg: impl AsRef<OsStr>) -> Value {
-    Value::String(arg.as_ref().as_encoded_bytes().to_vec())
+    bytes(arg.as_ref().as_encoded_bytes())
+}
+
+/// Returns `bytes` as a Lua string.
+fn bytes(bytes: &[u8]) -> Value {
+    Value::String(bytes.to_vec())
 }
 
 /// Returns the chunk name of the script at `path`: `@` and the path, as `lua` names a script, so
@@ -220,6 +448,17 @@ fn stop(error: &io::Error) -> ! {
     // goes unreported, and the status alone tells of it.
     let _ = writeln!(io::stderr(), "lunaferra: cannot write the output: {error}");
     process::exit(Status::Trouble.code());
+}
+
+/// Returns a warning sink that writes to standard error as [`Warnings`] says, with warnings on
+/// when `on` says so. `-W` sets a new sink with warnings on, as `lua`'s `-W` warns `@on`.
+fn warning_sink(on: bool) -> impl FnMut(&[u8]) {
+    let mut warnings = Warnings { on };
+    move |warning| {
+        // Standard error is the last place to report anything, so a warning that can't be
+        // written there is lost, as `lua` loses one.
+        let _ = warnings.warn(warning, &mut io::stderr());
+    }
 }
 
 /// Whether warnings are on, which `-W` and the warnings `@on` and `@off` decide, as `lua` decides.
@@ -255,7 +494,7 @@ mod tests {
 
     use lunaferra::Value;
 
-    use super::{Script, Warnings, arg_values, chunk_name, code};
+    use super::{Script, Step, Trust, Warnings, arg_values, chunk_name, code, library_names};
 
     #[test]
     fn reads_a_file_without_a_first_line_or_mark_whole() {
@@ -289,15 +528,19 @@ mod tests {
         assert_eq!(code(b"\xEF\xBB#x\n"), b"\xEF\xBB#x\n");
     }
 
+    fn string(text: &str) -> Value {
+        Value::String(text.as_bytes().to_vec())
+    }
+
     #[test]
     fn gives_the_arg_chunk_the_script_s_position_and_every_argument() {
         let script = Script {
-            warnings: true,
+            steps: vec![Step::Warnings],
+            trust: Trust::Trusted,
             before: vec![OsString::from("run"), OsString::from("-W")],
-            path: PathBuf::from("main.lua"),
+            path: Some(PathBuf::from("main.lua")),
             args: vec![OsString::from("a"), OsString::from("")],
         };
-        let string = |text: &str| Value::String(text.as_bytes().to_vec());
         assert_eq!(
             arg_values(OsStr::new("lunaferra"), &script),
             [
@@ -310,6 +553,52 @@ mod tests {
                 string(""),
             ]
         );
+    }
+
+    #[test]
+    fn puts_the_program_s_name_at_0_without_a_script() {
+        let script = Script {
+            steps: vec![Step::Execute(b"print(1)".to_vec())],
+            trust: Trust::Sandboxed,
+            before: vec![
+                OsString::from("run"),
+                OsString::from("-e"),
+                OsString::from("print(1)"),
+            ],
+            path: None,
+            args: vec![],
+        };
+        assert_eq!(
+            arg_values(OsStr::new("lunaferra"), &script),
+            [
+                Value::Integer(0),
+                string("lunaferra"),
+                string("run"),
+                string("-e"),
+                string("print(1)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_global_and_the_module_of_l_as_lua_does() {
+        for (name, global, module) in [
+            ("m", "m", "m"),
+            ("g=m", "g", "m"),
+            ("m-v1.2", "m", "m-v1.2"),
+            ("m-a-b", "m", "m-a-b"),
+            ("g-1=m-2", "g-1", "m-2"),
+            ("g=m=n", "g", "m=n"),
+            ("=m", "", "m"),
+            ("-m", "", "-m"),
+            ("", "", ""),
+        ] {
+            assert_eq!(
+                library_names(name.as_bytes()),
+                (global.as_bytes(), module.as_bytes()),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

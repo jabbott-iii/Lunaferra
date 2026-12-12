@@ -48,13 +48,15 @@ fn lock_spawning() -> MutexGuard<'static, ()> {
     SPAWNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A command that runs the binary with `args` in `folder`, with no input.
+/// A command that runs the binary with `args` in `folder`, with no input, and without the
+/// `LUNAFERRA_INIT` of the environment the tests run in.
 fn lunaferra(folder: &Path, args: &[&OsStr]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lunaferra"));
     command
         .args(args)
         .current_dir(folder)
         .env_remove("RUST_BACKTRACE")
+        .env_remove("LUNAFERRA_INIT")
         .stdin(Stdio::null());
     command
 }
@@ -67,15 +69,21 @@ fn spawn(command: &mut Command) -> Child {
 
 /// Runs `lunaferra run` with `args` in `folder`, and returns what it printed and its status.
 fn run_in(folder: &Path, args: &[&str]) -> Output {
+    run_with_vars(folder, args, &[])
+}
+
+/// Runs `lunaferra run` with `args` in `folder`, with the environment variables `vars` set, and
+/// returns what it printed and its status.
+fn run_with_vars(folder: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
     let mut args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     args.insert(0, OsStr::new("run"));
-    spawn(
-        lunaferra(folder, &args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-    )
-    .wait_with_output()
-    .expect("the binary runs")
+    let mut command = lunaferra(folder, &args);
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+        .wait_with_output()
+        .expect("the binary runs")
 }
 
 fn stdout(output: &Output) -> &str {
@@ -802,4 +810,537 @@ fn reports_a_missing_folder_for_temporary_files_and_a_command_too_long_to_start(
             Some(0)
         )
     );
+}
+
+/// A module that says it loaded, with the arguments `require` gave it, and returns a table.
+const MODULE: &str = "print('loading', ...)\nreturn {name = 'module'}\n";
+
+#[test]
+fn runs_e_and_l_before_the_script_in_the_order_given() {
+    let folder = script(
+        "e-and-l",
+        "print('script', select('#', ...), ...)\nprint(a, mod.name)\n",
+    );
+    fs::write(folder.join("mod.lua"), MODULE).expect("the module can be written");
+    let output = run_in(
+        &folder,
+        &[
+            "-e",
+            "global a = 1 print('first', a, mod)",
+            "-l",
+            "mod",
+            "-e",
+            "print('third', mod.name)",
+            "script.lua",
+            "x",
+        ],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "first\t1\tnil\nloading\tmod\t./mod.lua\nthird\tmodule\nscript\t1\tx\n1\tmodule\n",
+            "",
+            Some(0)
+        )
+    );
+}
+
+#[test]
+fn reads_the_argument_of_e_and_l_from_the_option_itself() {
+    let folder = script("e-and-l-joined", "print(mod.name)\n");
+    fs::write(folder.join("mod.lua"), MODULE).expect("the module can be written");
+    let output = run_in(&folder, &["-eprint('joined')", "-lmod", "script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("joined\nloading\tmod\t./mod.lua\nmodule\n", "", Some(0))
+    );
+}
+
+#[test]
+fn runs_e_without_a_script_and_puts_the_program_s_name_at_arg_0() {
+    let folder = folder("e-alone");
+    let code = "for i = -1, #arg do print(i, arg[i]) end print(...)";
+    let output = run_in(&folder, &["-W", "-e", code, "--"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            format!(
+                "-1\tnil\n0\t{}\n1\trun\n2\t-W\n3\t-e\n4\t{code}\n5\t--\n\n",
+                env!("CARGO_BIN_EXE_lunaferra")
+            )
+            .as_str(),
+            "",
+            Some(0)
+        )
+    );
+}
+
+#[test]
+fn stores_the_module_of_l_in_the_global_it_names() {
+    let folder = script(
+        "l-globals",
+        "print(g.name, mod.name, rawget(_G, 'mod-v1'), rawget(_G, 'g=mod'))\n",
+    );
+    fs::write(folder.join("mod.lua"), MODULE).expect("the module can be written");
+    fs::write(folder.join("mod-v1.lua"), MODULE).expect("the module can be written");
+    let output = run_in(&folder, &["-l", "g=mod", "-l", "mod-v1", "script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "loading\tmod\t./mod.lua\nloading\tmod-v1\t./mod-v1.lua\nmodule\tmodule\tnil\tnil\n",
+            "",
+            Some(0)
+        )
+    );
+}
+
+#[test]
+fn reports_a_module_that_l_cannot_find_with_no_place_and_runs_no_script() {
+    let folder = script("l-missing", "print('not run')\n");
+    let output = run_in(&folder, &["-l", "missing", "script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "",
+            "lunaferra: module 'missing' not found:\n\tno field package.preload['missing']\n\t\
+             no file './missing.lua'\n\tno file './missing/init.lua'\n",
+            Some(1)
+        )
+    );
+}
+
+#[test]
+fn reports_a_require_that_holds_no_function_as_lua_does() {
+    let folder = script("l-no-require", "print('not run')\n");
+    let output = run_in(
+        &folder,
+        &[
+            "-e",
+            "global require; require = nil",
+            "-l",
+            "mod",
+            "script.lua",
+        ],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("", "lunaferra: attempt to call a nil value\n", Some(1))
+    );
+}
+
+#[test]
+fn stores_the_module_of_l_through_the_global_table_s_metamethods() {
+    let folder = script("l-newindex", "print('not run')\n");
+    fs::write(folder.join("mod.lua"), MODULE).expect("the module can be written");
+    let output = run_in(
+        &folder,
+        &[
+            "-e",
+            "setmetatable(_G, {__newindex = function(_, k) error(f'no global {k}', 0) end})",
+            "-l",
+            "mod",
+            "script.lua",
+        ],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "loading\tmod\t./mod.lua\n",
+            "lunaferra: no global mod\n",
+            Some(1)
+        )
+    );
+}
+
+#[test]
+fn reports_an_error_in_e_without_a_source_line_and_runs_no_script() {
+    let folder = script("e-error", "print('not run')\n");
+    let output = run_in(
+        &folder,
+        &["-e", "print('before')", "-e", "print(t.x)", "script.lua"],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "before\n",
+            "lunaferra: (command line):1: attempt to index a nil value (global 't')\n",
+            Some(1)
+        )
+    );
+    let output = run_in(&folder, &["-e", "x = = 1", "script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "",
+            "lunaferra: (command line):1: unexpected symbol near '='\n",
+            Some(1)
+        )
+    );
+}
+
+#[test]
+fn gives_the_script_the_arguments_that_arg_holds_after_the_options() {
+    let folder = script("arg-changed", "print(select('#', ...), ...)\n");
+    let output = run_in(
+        &folder,
+        &[
+            "-e",
+            "arg[1] = 'changed' arg[3] = 'added'",
+            "script.lua",
+            "a",
+            "b",
+        ],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("3\tchanged\tb\tadded\n", "", Some(0))
+    );
+    for length in ["0", "-5", "1"] {
+        let code = format!("setmetatable(arg, {{__len = function() return {length} end}})");
+        let output = run_in(&folder, &["-e", &code, "script.lua", "a", "b"]);
+        assert_eq!(
+            (stdout(&output), stderr(&output), output.status.code()),
+            ("0\n", "", Some(0)),
+            "{length}"
+        );
+    }
+}
+
+#[test]
+fn refuses_an_arg_that_is_not_a_table_or_whose_length_is_not_an_integer_in_range() {
+    let folder = script("arg-refused", "print('not run')\n");
+    for (code, message) in [
+        ("global arg; arg = nil", "'arg' is not a table"),
+        ("global arg; arg = 'text'", "'arg' is not a table"),
+        (
+            "setmetatable(arg, {__len = function() return 2.0 end})",
+            "object length is not an integer",
+        ),
+        (
+            "setmetatable(arg, {__len = function() return '2' end})",
+            "object length is not an integer",
+        ),
+        (
+            "setmetatable(arg, {__len = function() return 1000002 end})",
+            "stack overflow (too many arguments to script)",
+        ),
+        (
+            "setmetatable(arg, {__len = function() return 1 << 62 end})",
+            "stack overflow (too many arguments to script)",
+        ),
+    ] {
+        let output = run_in(&folder, &["-e", code, "script.lua"]);
+        assert_eq!(
+            (stdout(&output), stderr(&output), output.status.code()),
+            ("", format!("lunaferra: {message}\n").as_str(), Some(1)),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn gives_the_script_as_many_arguments_as_fit_the_stack_with_its_registers() {
+    // The script's chunk needs three registers, so the function, 999,996 arguments, and those
+    // registers fill the VM's stack of 1,000,000 slots, and one argument more overflows it. A
+    // length of 1,000,001 asks for 1,000,000 arguments, the most `run` reads from `arg`.
+    let folder = script("arg-most", "print('ran', (...))\n");
+    let length = |length: &str| {
+        let code = format!("setmetatable(arg, {{__len = function() return {length} end}})");
+        let output = run_in(&folder, &["-e", &code, "script.lua"]);
+        (
+            stdout(&output).to_owned(),
+            stderr(&output).to_owned(),
+            output.status.code(),
+        )
+    };
+    let overflow = || {
+        (
+            String::new(),
+            String::from("lunaferra: stack overflow\n"),
+            Some(1),
+        )
+    };
+    assert_eq!(
+        length("999997"),
+        (String::from("ran\tnil\n"), String::new(), Some(0))
+    );
+    assert_eq!(length("999998"), overflow());
+    assert_eq!(length("1000001"), overflow());
+}
+
+#[test]
+fn reads_the_script_once_e_and_l_have_run() {
+    let folder = folder("script-made");
+    let output = run_in(
+        &folder,
+        &[
+            "-e",
+            "local f = io.open('made.lua', 'w') f:write(\"print('made')\") f:close()",
+            "made.lua",
+        ],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("made\n", "", Some(0))
+    );
+    let output = run_in(&folder, &["-e", "print('first')", "missing.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "first\n",
+            format!(
+                "lunaferra: cannot read 'missing.lua': {}\n",
+                read_error(&folder.join("missing.lua"))
+            )
+            .as_str(),
+            Some(2)
+        )
+    );
+}
+
+#[test]
+fn turns_warnings_off_before_the_options_and_on_at_w_in_order() {
+    let folder = script("warnings-in-order", "warn('script')\n");
+    let output = run_with_vars(
+        &folder,
+        &[
+            "-e",
+            "warn('before')",
+            "-W",
+            "-e",
+            "warn('after')",
+            "script.lua",
+        ],
+        &[("LUNAFERRA_INIT", "warn('@on') warn('init')")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "",
+            "Lua warning: init\nLua warning: after\nLua warning: script\n",
+            Some(0)
+        )
+    );
+}
+
+#[test]
+fn runs_the_code_of_lunaferra_init_after_setting_arg_and_before_the_options() {
+    let folder = script("init", "print('script', a)\n");
+    let output = run_with_vars(
+        &folder,
+        &["-e", "print('option', a)", "script.lua"],
+        &[("LUNAFERRA_INIT", "global a = arg[0] print('init', a)")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "init\tscript.lua\noption\tscript.lua\nscript\tscript.lua\n",
+            "",
+            Some(0)
+        )
+    );
+    let output = run_with_vars(
+        &folder,
+        &["-e", "print('option')", "script.lua"],
+        &[("LUNAFERRA_INIT", "error('stop')")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("", "lunaferra: LUNAFERRA_INIT:1: stop\n", Some(1))
+    );
+}
+
+#[test]
+fn runs_the_file_that_lunaferra_init_names_after_an_at_sign() {
+    let folder = script("init-file", "print('script')\n");
+    fs::write(
+        folder.join("init.lua"),
+        "#!/usr/bin/env lunaferra run\nprint('init file', ...)\n",
+    )
+    .expect("the file can be written");
+    fs::write(folder.join("failing.lua"), "\nerror('stop')\n").expect("the file can be written");
+    let output = run_with_vars(&folder, &["script.lua"], &[("LUNAFERRA_INIT", "@init.lua")]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("init file\nscript\n", "", Some(0))
+    );
+    let output = run_with_vars(
+        &folder,
+        &["script.lua"],
+        &[("LUNAFERRA_INIT", "@failing.lua")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("", "lunaferra: failing.lua:2: stop\n", Some(1))
+    );
+    let output = run_with_vars(
+        &folder,
+        &["-e", "print('option')", "script.lua"],
+        &[("LUNAFERRA_INIT", "@missing.lua")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "",
+            format!(
+                "lunaferra: cannot read 'missing.lua': {}\n",
+                read_error(&folder.join("missing.lua"))
+            )
+            .as_str(),
+            Some(2)
+        )
+    );
+}
+
+#[test]
+fn ignores_the_init_variables_of_lua() {
+    let folder = script("lua-init", "print('script')\n");
+    let output = run_with_vars(
+        &folder,
+        &["script.lua"],
+        &[
+            ("LUA_INIT", "error('LUA_INIT')"),
+            ("LUA_INIT_5_5", "error('LUA_INIT_5_5')"),
+        ],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("script\n", "", Some(0))
+    );
+}
+
+#[test]
+fn refuses_io_open_with_sandbox() {
+    let folder = script(
+        "sandbox",
+        "print('script', io, os.exit, debug, package, string.dump, dofile, os.time != nil)\n\
+         io.open('x.txt', 'w')\n",
+    );
+    let output = run_with_vars(
+        &folder,
+        &["--sandbox", "script.lua"],
+        &[("LUNAFERRA_INIT", "print('init', io)")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "init\tnil\nscript\tnil\tnil\tnil\tnil\tnil\tnil\ttrue\n",
+            "lunaferra: script.lua:2: attempt to index a nil value (global 'io')\n \
+             --> script.lua:2:1\n2 | io.open('x.txt', 'w')\n  | ^^\n",
+            Some(1)
+        )
+    );
+    assert!(!folder.join("x.txt").exists());
+}
+
+#[test]
+fn stops_a_script_at_each_default_limit_with_sandbox() {
+    // 62 strings of 16 MB, one at a time, are 1,040,187,392 work units in one call, past the
+    // default limit of 1,000,000,000, and 271 strings of 1 MB at once are past the default memory
+    // limit of 256 MB, as `runs_a_script_past_every_default_limit_of_a_state` counts them.
+    for (code, message) in [
+        (
+            "for _ = 0, 61 do local s = string.rep(piece, 1 << 8) end",
+            "instruction limit of 1000000000 reached in one call (Limits::instructions)",
+        ),
+        (
+            "local t = {} for i = 0, 270 do t[i] = string.rep(piece, 16) end",
+            "memory limit of 268435456 bytes reached (Limits::memory)",
+        ),
+    ] {
+        let folder = script(
+            "sandbox-limits",
+            format!("local piece = string.rep('x', 1 << 16)\n{code}\nprint('not reached')\n"),
+        );
+        let output = run_in(&folder, &["--sandbox", "script.lua"]);
+        assert_eq!(
+            (stdout(&output), stderr(&output), output.status.code()),
+            ("", format!("lunaferra: {message}\n").as_str(), Some(1)),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn finds_no_module_file_for_l_with_sandbox() {
+    let folder = script("sandbox-l", "print('not run')\n");
+    fs::write(folder.join("mod.lua"), MODULE).expect("the module can be written");
+    let output = run_in(&folder, &["--sandbox", "-l", "mod", "script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("", "lunaferra: module 'mod' not found\n", Some(1))
+    );
+}
+
+#[test]
+fn reads_a_script_and_the_file_of_lunaferra_init_as_text_only_with_sandbox() {
+    let folder = script(
+        "sandbox-binary",
+        "local file = io.open('compiled.luac', 'wb') \
+         file:write(string.dump(load(\"print('compiled', ...)\"))) file:close()",
+    );
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(stderr(&output), "");
+    let output = run_with_vars(
+        &folder,
+        &["compiled.luac", "a"],
+        &[("LUNAFERRA_INIT", "@compiled.luac")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("compiled\ncompiled\ta\n", "", Some(0))
+    );
+    let refused = "lunaferra: attempt to load a binary chunk (mode is 't')\n";
+    let output = run_in(&folder, &["--sandbox", "compiled.luac"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("", refused, Some(1))
+    );
+    let output = run_with_vars(
+        &folder,
+        &["--sandbox", "-e", "print('option')"],
+        &[("LUNAFERRA_INIT", "@compiled.luac")],
+    );
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        ("", refused, Some(1))
+    );
+}
+
+#[test]
+fn reads_require_arg_and_the_length_of_arg_with_their_metamethods() {
+    // `lua` reads `require` and `arg` with `lua_getglobal` and the length of `arg` with
+    // `luaL_len`, each of which calls a metamethod, so an error it raises stops the run.
+    let folder = script("global-metamethods", "print('not run')\n");
+    let index = "setmetatable(_G, {__index = function(_, k) error(f'no global {k}', 0) end})";
+    for (args, message) in [
+        (
+            vec![
+                format!("global require; require = nil; {index}"),
+                String::from("-l"),
+                String::from("mod"),
+            ],
+            "no global require",
+        ),
+        (
+            vec![format!("global arg; arg = nil; {index}")],
+            "no global arg",
+        ),
+        (
+            vec![String::from(
+                "setmetatable(arg, {__len = function() error('no length', 0) end})",
+            )],
+            "no length",
+        ),
+    ] {
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.insert(0, "-e");
+        args.push("script.lua");
+        let output = run_in(&folder, &args);
+        assert_eq!(
+            (stdout(&output), stderr(&output), output.status.code()),
+            ("", format!("lunaferra: {message}\n").as_str(), Some(1)),
+            "{args:?}"
+        );
+    }
 }

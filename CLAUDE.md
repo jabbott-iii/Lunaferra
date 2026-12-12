@@ -209,7 +209,10 @@ the same way and warnings on with `-W`, with the conformance runner's binary pas
 and its hint (M2.21), and gives a script every file, the whole `os` library, and the process's
 standard streams, and exits with the status of `os.exit` (M3.9), and gives it `package` and
 `require` with every file as its loader (M3.10), and `debug` (M3.11), and precompiled chunks,
-and runs a script that is one (M3.12), and makes its state with `Options::trusted()` (M3.20);
+and runs a script that is one (M3.12), and makes its state with `Options::trusted()` (M3.20),
+and runs the code of `LUNAFERRA_INIT`, `-e`, and the modules of `-l` before the script, in
+`lua`'s order, reads the script's `...` back from `arg`, and with `--sandbox` makes its state with
+`Options::default()` and reads every chunk as text (M3.14);
 `lunaferra-testkit`, which holds the seeded random generator and the property-test runner (M0.2)
 and the generator of valid programs (M1.9); `lunaferra-fuzz`, the fuzzer, with its two fixture
 targets (M0.4), the `lexer` and `parser` targets, which also run generated programs (M1.9), of
@@ -237,8 +240,8 @@ and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.14,
-options for `lunaferra run`.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.19, an
+interactive prompt.
 
 ## Read before working
 

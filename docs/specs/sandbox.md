@@ -48,6 +48,9 @@ no protected call catches, `InvalidCode` (ADR-0051).
 
 Two presets cover common cases: `Libraries::SAFE`, the defaults above, and `Libraries::ALL`,
 everything, which the `lunaferra run` command uses because its user runs their own script. Since
+M3.14, `lunaferra run --sandbox` runs a script in a state made with `Options::default()` instead, so
+a person can see what a script does with the defaults
+([`cli.md`](cli.md#lunaferra-run)). Since
 M3.20, `Options::trusted()` grants `Libraries::ALL` with `FileAccess::Unrestricted` and no limits,
 as [Limits](#limits) describes (ADR-0075: a trusted state reaches every file).
 

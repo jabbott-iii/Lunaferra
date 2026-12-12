@@ -28,7 +28,9 @@ with a stable code for each kind of syntax error. The command-line crate builds 
 binary. Its `lunaferra run` runs a script as PUC-Rio's `lua` runs one, with `arg` and `...` set the
 same way and warnings on with `-W`, with every file, the process's standard streams, the
 `debug` library, precompiled chunks, and no limits, and exits with the status the script gives
-`os.exit`. The
+`os.exit`. Before the script, it runs the code of `LUNAFERRA_INIT`, then the code of each `-e` and
+the module of each `-l`, as `lua` runs `LUA_INIT`, `-e`, and `-l`, and with `--sandbox` it gives
+the script only the safe libraries and the default limits instead. The
 script may itself be a precompiled chunk. It shows a runtime error that stops the script with its
 source line, carets under the expression at fault, and its hint. Its `lunaferra parse` reports each
 syntax error of a file with its source line and a caret under the mistake, and prints the file's
@@ -215,8 +217,8 @@ conformance runner runs each of the 22 conformance scripts, `hello.lua`, `lexer.
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The next task is M3.14 in the [roadmap](docs/roadmap.md): options for
-`lunaferra run`.
+must pass before a merge. The next task is M3.19 in the [roadmap](docs/roadmap.md): an interactive
+prompt.
 
 ## What is planned
 

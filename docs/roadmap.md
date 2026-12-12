@@ -3433,7 +3433,7 @@ scripts within limits, and gets every standard library it grants.
       end.
   - Verify: `cargo test -p lunaferra --test hostile_sandbox --locked`
 
-- [ ] **M3.14 — cli: options for `lunaferra run`**
+- [x] **M3.14 — cli: options for `lunaferra run`**
   - Note: 2026-11-24, the owner accepted ADR-0030 (finite limits by default): `lunaferra run` uses
     `Options::trusted()`, and `--sandbox` the defaults.
   - Note (from M2.15): `run_command` in `crates/cli/src/args.rs` reads `run`'s options, `-W` so
@@ -3452,6 +3452,22 @@ scripts within limits, and gets every standard library it grants.
     gives `Options::default()`, whose limits are finite, and keeps the process's streams. `run`
     still reads the script's own file under `lunaferra_syntax::Limits::default()`, at most 16 MB,
     as `parse` reads one.
+  - Note: 2026-12-11, built from the source of PUC-Rio Lua 5.5.1's `lua.c` on lua.org, in the order
+    of its `pmain`: `run` sets `arg`, runs `LUNAFERRA_INIT`, turns warnings off, takes `-e`, `-l`,
+    and `-W` in the order given, and then reads and compiles the script before it reads the
+    script's `...` back from `arg`, from `arg[1]` to `arg[#arg - 1]`, as `#` counts from 0. The
+    code of `-e` and `LUNAFERRA_INIT` loads as text only, as `lua`'s `dostring` loads it with mode
+    `t`, and `-l mod-v1` stores `require("mod-v1")` in `mod`, as Lua 5.5's `dolibrary` leaves out
+    what follows `LUA_IGMARK`, `-`.
+  - Note: The agent chose the rest the same day. `run -e code` needs no script, as `lua -e` needs
+    none, and `arg[0]` is then the program's name. `-l` calls `require` from the host, so its
+    errors name no place, as in `lua`. `--sandbox` reads the script and the file of
+    `LUNAFERRA_INIT` as text only, since `Options::default()` grants no precompiled chunks, and
+    still runs `LUNAFERRA_INIT`, in the sandboxed state. More than 1,000,000 arguments,
+    `LUAI_MAXSTACK`, give `stack overflow (too many arguments to script)`, and fewer that don't
+    fit the VM's stack with the function and the chunk's registers give `stack overflow`: a chunk
+    of three registers takes 999,996 arguments. `lua`'s `-i`, `-v`, and `-E` stay unknown options
+    of `run`.
   - Depends: M3.13
   - Do:
     - Add `-e`, `-l`, and `--sandbox`, as PUC-Rio's `lua` handles them, and `LUNAFERRA_INIT` where
@@ -3468,6 +3484,9 @@ scripts within limits, and gets every standard library it grants.
     `no command given`, with status 2. `rejects_no_arguments` in `crates/cli/src/args.rs` and
     `prints_a_usage_error_and_the_help_without_a_command` in `crates/cli/tests/cli.rs` expect it, so
     this task changes both.
+  - Note (from M3.14): `steps` in `crates/cli/src/run.rs` sets `arg`, runs `LUNAFERRA_INIT`, and
+    takes `run`'s options in `lua`'s order before the script; `lua -i` enters its prompt after
+    them. `run -e code` without a script runs the code and ends, as `lua -e` does.
   - Note (from M2.21): `text::render_runtime(path, source, span, hint)` in `crates/cli/src/text.rs`
     writes what follows a runtime error's message: the place, the source line with carets, and the
     hint. `failure` in `crates/cli/src/run.rs` gives it a span only when the error's

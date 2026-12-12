@@ -15,18 +15,22 @@ use lunaferra_testkit::{Config, Source};
 
 /// The help text the binary prints.
 const USAGE: &str = "\
-usage: lunaferra run [-W] <script> [args...]
+usage: lunaferra run [options] <script> [args...]
        lunaferra parse [--tree] <file>
        lunaferra --help
 
 commands:
-  run <script>  run a Lunaferra script, which gets the arguments after it
-  parse <file>  report the syntax errors in a Lunaferra file
+  run <script>   run a Lunaferra script, which gets the arguments after it
+  parse <file>   report the syntax errors in a Lunaferra file
 
 options:
-  -W            with run, turn warnings on
-  --tree        with parse, also print the file's lossless syntax tree
-  -h, --help    print this help
+  -e <code>      with run, run the code first; with -e, the script may be left out
+  -l <mod>       with run, set the global mod to require('mod') first
+  -l <g>=<mod>   with run, set the global g to require('mod') first
+  -W             with run, turn warnings on
+  --sandbox      with run, give the script only the safe libraries, under limits
+  --tree         with parse, also print the file's lossless syntax tree
+  -h, --help     print this help
 ";
 
 /// An empty folder of the test's own.
@@ -41,10 +45,14 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
-/// A command that runs the binary with `args`.
+/// A command that runs the binary with `args`, without the `LUNAFERRA_INIT` of the environment
+/// the tests run in.
 fn lunaferra(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lunaferra"));
-    command.args(args).env_remove("RUST_BACKTRACE");
+    command
+        .args(args)
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("LUNAFERRA_INIT");
     command
 }
 
@@ -207,6 +215,24 @@ fn rejects_run_without_a_script_with_status_2() {
 }
 
 #[test]
+fn rejects_e_and_l_without_an_argument_with_status_2() {
+    for (args, option) in [
+        (&["run", "-e"][..], "-e"),
+        (&["run", "-e", "-W", "script.lua"], "-e"),
+        (&["run", "-l", "--sandbox", "script.lua"], "-l"),
+    ] {
+        let output = run(&mut lunaferra(args));
+        assert_eq!(stdout(&output), "", "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            format!("lunaferra: option '{option}' needs an argument\n\n{USAGE}"),
+            "{args:?}"
+        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
 fn rejects_parse_without_a_file_with_status_2() {
     let output = run(&mut lunaferra(&["parse", "--tree"]));
     assert_eq!(stdout(&output), "");
@@ -289,6 +315,9 @@ fn pieces(folder: &Path) -> Vec<String> {
         String::new(),
         String::from("run"),
         String::from("-W"),
+        String::from("-e"),
+        String::from("-l"),
+        String::from("--sandbox"),
         path(&valid),
         path(&broken),
         path(&raising),
@@ -315,8 +344,12 @@ fn exits_with_a_status_from_the_table_for_every_argument_list() {
                 .collect::<Vec<String>>()
         },
         |args: &Vec<String>| {
-            let output = output(Command::new(env!("CARGO_BIN_EXE_lunaferra")).args(args))
-                .map_err(|error| format!("the binary didn't run: {error}"))?;
+            let output = output(
+                Command::new(env!("CARGO_BIN_EXE_lunaferra"))
+                    .args(args)
+                    .env_remove("LUNAFERRA_INIT"),
+            )
+            .map_err(|error| format!("the binary didn't run: {error}"))?;
             match output.status.code() {
                 Some(0..=2) if !stderr(&output).contains("panicked") => Ok(()),
                 status => Err(format!(
