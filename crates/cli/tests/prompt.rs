@@ -74,6 +74,26 @@ fn run(command: &mut Command, input: &[u8]) -> Output {
     output
 }
 
+/// Runs `command` with `input` already in the pipe of its standard input, and returns what it
+/// printed and its status. It is for a binary that may end before it reads its input, which
+/// [`run`]'s writer would find closed, so `input` must be short enough for the pipe to hold all of
+/// it.
+fn run_unread(command: &mut Command, input: &[u8]) -> Output {
+    let child = {
+        let _spawning = lock_spawning();
+        let (reader, mut writer) = io::pipe().expect("a pipe can be made");
+        writer.write_all(input).expect("the pipe holds the input");
+        drop(writer);
+        command
+            .stdin(reader)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs")
+    };
+    child.wait_with_output().expect("the binary runs")
+}
+
 /// Runs the binary with `args` in a folder of the test's own, `name`, with `input` as its standard
 /// input, and returns what it printed and its status.
 fn run_in(name: &str, args: &[&str], input: &[u8]) -> Output {
@@ -274,7 +294,7 @@ fn runs_lunaferra_init_before_the_prompt_and_the_piped_input() {
 
 #[test]
 fn stops_before_the_prompt_when_lunaferra_init_fails() {
-    let output = run(
+    let output = run_unread(
         lunaferra(&folder("init-error"), &["-i"]).env("LUNAFERRA_INIT", "error('bad')"),
         b"print('never')\n",
     );

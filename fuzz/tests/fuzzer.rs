@@ -307,12 +307,14 @@ fn replays_each_saved_input_and_reports_one_that_runs_as_it_should_not() {
         "--replay-saved",
         "--regressions",
         text(&regressions),
+        // A child takes longer than 100 ms to start in the iOS simulator, where the time limit
+        // counts by the wall clock from the child's start, so the test uses the default limit.
         "--time-limit",
-        "100",
+        "1000",
     ]));
     assert_eq!(
         stdout(&output),
-        "fixture-hang/c.bin: ran longer than the time limit of 100 ms\n\
+        "fixture-hang/c.bin: ran longer than the time limit of 1000 ms\n\
          fixture-panic/a.bin: panicked: the input starts with FUZZ\n\
          fixture-panic/b.bin: passed, but it should have panicked\n\
          saved inputs: 3, as expected: 2\n"

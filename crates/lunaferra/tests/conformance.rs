@@ -505,8 +505,8 @@ fn an_extension_script_without_written_output_fails_the_runner() {
         extension_cases(&folder),
         Err(format!(
             "{} has no written output\n{} has no script",
-            folder.join("inner/b.lua").display(),
-            folder.join("inner/c.out").display()
+            folder.join("inner").join("b.lua").display(),
+            folder.join("inner").join("c.out").display()
         ))
     );
     fs::remove_file(folder.join("inner/c.out")).expect("the file is removed");

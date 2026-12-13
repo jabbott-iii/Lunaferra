@@ -83,7 +83,9 @@ fn stops_reading_a_file_that_never_ends() {
     assert_eq!(output.status.code(), Some(2));
 }
 
-#[cfg(unix)]
+// The file systems of macOS refuse a name that isn't UTF-8 with `Illegal byte sequence`, so no
+// file there can have one; the next test checks such a name on every Unix system.
+#[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn names_a_file_whose_name_is_not_utf8_with_the_replacement_character() {
     use std::ffi::OsStr;
@@ -100,6 +102,26 @@ fn names_a_file_whose_name_is_not_utf8_with_the_replacement_character() {
         )
     );
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn names_a_missing_file_whose_name_is_not_utf8_with_the_replacement_character() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = folder("missing-not-utf8").join(OsStr::from_bytes(b"caf\xe9.lua"));
+    let error = fs::read(&path).expect_err("no file has the name");
+    let output = parse(&[], &path);
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "lunaferra: cannot read '{}': {error}\n",
+            path.with_file_name("caf\u{fffd}.lua").display()
+        )
+    );
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]

@@ -281,6 +281,14 @@ fn date_makes_room_for_what_it_writes_under_the_memory_limit() {
     );
 }
 
+/// The system's number for a folder that isn't empty, C's `ENOTEMPTY`, which the stdlib gives on
+/// Unix: 66 on macOS and iOS, as on the BSDs. On Linux and Android it is 39, and the stdlib gives
+/// glibc's 39 on every target that isn't Unix.
+#[cfg(target_vendor = "apple")]
+const NOT_EMPTY: i64 = 66;
+#[cfg(not(target_vendor = "apple"))]
+const NOT_EMPTY: i64 = 39;
+
 #[test]
 fn remove_removes_an_empty_folder_but_not_a_full_one() {
     let mut state = State::new("folders", 0);
@@ -289,7 +297,9 @@ fn remove_removes_an_empty_folder_but_not_a_full_one() {
     fs::write(state.folder.join("full").join("file"), b"").expect("the file is written");
     assert_eq!(
         state.run("print(os.remove('empty')) print(os.remove('full'))"),
-        Ok("true\nnil\tfull: Directory not empty\t39\n".to_owned())
+        Ok(format!(
+            "true\nnil\tfull: Directory not empty\t{NOT_EMPTY}\n"
+        ))
     );
     assert!(!state.folder.join("empty").exists());
     assert!(state.folder.join("full").join("file").exists());
