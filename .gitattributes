@@ -1,0 +1,6 @@
+# Git checks out every file with the bytes it was committed with, on every system. Without this
+# line, Git on Windows can change each line feed to a carriage return and a line feed, as it does
+# when `core.autocrlf` is on, which GitHub's Windows runners set. The conformance runner compares a
+# script's output with its `.out` file byte for byte, and the lexer, the fuzzer's saved inputs, and
+# many tests read files whose bytes matter.
+* -text

@@ -1197,7 +1197,8 @@ it is `Proposed`, and no code may depend on it.
 
 ## ADR-0027 — Support Linux, Windows, macOS, Android, iOS, and the web
 
-- **Status:** Accepted; the owner also accepted ADR-0028, which settles its details, on 2026-11-24
+- **Status:** Accepted; the owner also accepted ADR-0028, which settles its details, on 2026-11-24;
+  ADR-0077 builds the `aarch64-linux-android` tests in CI without running them
 - **Date:** 2026-11-24
 - **Context:**
   - [`03-platforms.md`](03-platforms.md) planned four targets in order: Linux on x86-64 first, then
@@ -5015,3 +5016,62 @@ it is `Proposed`, and no code may depend on it.
     every other target's, and `os` would test fewer functions there.
 - **Revisit when:** a stable Rust release lets a crate that forbids `unsafe` export a function from
   `wasm32-unknown-unknown`, or a web host asks for `io` on files.
+
+## ADR-0077 — Build the `aarch64-linux-android` tests in CI without running them, and run them on a device before each release
+
+- **Status:** Accepted
+- **Date:** 2026-12-13
+- **Context:**
+  - ADR-0027 (Linux, Windows, macOS, Android, iOS, and the web) has the interpreter build and pass
+    its tests on every platform in CI from M3 on, and counts eleven Rust targets tested there.
+    ADR-0028 (the targets, host services, math, and tests of the six platforms) has `xtask` run
+    the Android tests in the Android emulator through `adb`, and the owner run them on a device
+    before each release. M3.18 (CI on every target) adds the jobs, and every CI job fails after
+    30 minutes (M0.6).
+  - The Android emulator runs at the processor's speed only with KVM, the Linux kernel's hardware
+    virtualization. GitHub's x86-64 Linux runners give it, and its AArch64 Linux runners, as of
+    2026-12-13, don't, so an AArch64 emulator there would imitate every instruction in software.
+  - Google's x86-64 system image for API level 36 lists `x86_64,arm64-v8a` as its processors, and
+    runs AArch64 programs through Google's ARM translation. On the development machine on
+    2026-12-13, in that emulator, 52 test programs of a debug build took 653 s for AArch64 against
+    189 s for x86-64, 3.5 times as long. The x86-64 programs took about 6.5 min to copy and run
+    after a build of 4 min 15 s, so the AArch64 job, with the SDK's installation and the
+    emulator's boot, would take an estimated 45–60 minutes on a runner.
+  - Two of the fuzzer's tests broke under translation, though both pass on x86-64 Android. When
+    several test threads started processes at once, three forked children hung before starting
+    their program, for over 18 minutes, until they were stopped; each of those tests passes in
+    0.14 s alone. And `replays_each_saved_input_and_reports_one_that_runs_as_it_should_not` gives
+    each replay 100 ms of processor time, which translating the start of a debug program took up.
+  - On 2026-12-13 the agent asked the owner how CI should cover `aarch64-linux-android`.
+- **Decision** (the owner chose the first option on 2026-12-13):
+  - On each pull request, the job "Build (aarch64-linux-android)" builds the test programs for
+    `aarch64-linux-android` with the NDK's linker, leaving out the packages `cargo xtask test`
+    leaves out on a device, and runs none of them.
+  - The job "Test (x86_64-linux-android)" runs every test program in the x86-64 emulator, so
+    CI still runs the tests on Android.
+  - The `aarch64-linux-android` tests run on a device before each release, beside the device runs
+    that ADR-0028 already has, with `cargo xtask test --target aarch64-linux-android`.
+- **Consequences:**
+  - Good: no pull request waits for a job of about an hour, and no required job depends on how
+    Google's translator handles a program.
+  - Good: CI still runs AArch64 code on Linux, Windows, macOS, and the iOS simulator, and Android's
+    C library on x86-64, so only a fault that needs both AArch64 and Android waits for the device.
+  - Bad: a pull request that breaks only `aarch64-linux-android` at run time passes CI, and shows
+    up at the next device run before a release at the latest.
+  - Bad: the invariants of [`03-platforms.md`](03-platforms.md) are checked on
+    `aarch64-linux-android` only on a device.
+  - Follow-up: M13.6 (the JIT on every JIT target) decides how the JIT's forced pass runs on
+    AArch64 Android, which CI can't run either. M12.1 (the release document) puts the AArch64
+    Android run in the release checklist.
+- **Alternatives considered:**
+  - Running them translated on each pull request, as a required job: every pull request would
+    wait about an hour, the job would need a limit of 60 minutes, the fuzzer's tests would run one
+    at a time, and one test's limit would rise from 100 ms to 1,000 ms; the job would test
+    Google's translator along with Lunaferra.
+  - Running them translated in a nightly workflow: pull requests wouldn't wait, but a break would
+    show up the next night instead of on its pull request, with the same changes to the tests.
+  - An AArch64 emulator on an AArch64 runner, without KVM: every instruction imitated in software.
+  - A service that runs tests on real phones: third-party code and a service outside the platform
+    of `.claude/rules/dependencies.md`.
+- **Revisit when:** GitHub's hosted AArch64 runners give KVM, or a fault that only
+  `aarch64-linux-android` shows reaches a device run before a release.

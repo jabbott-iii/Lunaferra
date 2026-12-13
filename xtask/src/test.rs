@@ -57,6 +57,8 @@ const IOS_SIMULATOR: &str = "aarch64-apple-ios-sim";
 
 /// The packages left out on a device: the command-line tool, the language server, and the debug
 /// adapter, which target only Linux, Windows, and macOS, and the test tools that run on the host.
+/// CI's job "Build (aarch64-linux-android)" in `.github/workflows/ci.yml` leaves out the same
+/// packages, so a change here changes that job too.
 pub(crate) const HOST_ONLY: [&str; 5] = [
     "lunaferra-cli",
     "lunaferra-dap",
@@ -184,8 +186,8 @@ fn on_device(
     label: &str,
 ) -> Result<Tested, Error> {
     let workspace = Workspace::locate(cargo)?;
-    let programs = cargo::test_programs(cargo, build, &HOST_ONLY, linker)?;
-    device::run_all(device, &workspace, &programs, label)
+    let built = cargo::test_programs(cargo, build, &HOST_ONLY, linker)?;
+    device::run_all(device, &workspace, &built, label)
 }
 
 #[cfg(test)]

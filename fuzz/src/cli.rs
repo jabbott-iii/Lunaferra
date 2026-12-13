@@ -1,6 +1,7 @@
 //! The command line of `lunaferra-fuzz`, which `cargo xtask fuzz` passes its arguments to.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -171,9 +172,17 @@ fn time_limit(flags: &BTreeMap<&str, &OsStr>) -> Option<Duration> {
 }
 
 /// The folder that flag `name` gives, or the folder `default` in `fuzz/` when it isn't given.
+///
+/// `fuzz/` is the folder that `CARGO_MANIFEST_DIR` names when the fuzzer runs, which `cargo run`
+/// and `cargo test` set, and `cargo xtask test` sets on a device, where the folder that Cargo
+/// fixed when it compiled the fuzzer doesn't exist. Without the variable, it is that folder.
 fn folder(flags: &BTreeMap<&str, &OsStr>, name: &str, default: &str) -> PathBuf {
     flags.get(name).map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join(default),
+        || {
+            let fuzz = env::var_os("CARGO_MANIFEST_DIR")
+                .unwrap_or(OsString::from(env!("CARGO_MANIFEST_DIR")));
+            Path::new(&fuzz).join(default)
+        },
         PathBuf::from,
     )
 }
@@ -193,8 +202,11 @@ mod tests {
         parse(&args)
     }
 
+    /// The folder `name` in `fuzz/`, which `CARGO_MANIFEST_DIR` names when the tests run.
     fn fuzz_folder(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(name)
+        let fuzz = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("`cargo test` and `cargo xtask test` set `CARGO_MANIFEST_DIR`");
+        Path::new(&fuzz).join(name)
     }
 
     #[test]

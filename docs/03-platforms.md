@@ -20,7 +20,7 @@ ADR-0028 (the targets, host services, math, and tests) sets these targets.
 | Windows | `aarch64-pc-windows-msvc` | M3.18 | AArch64, M13 |
 | macOS | `aarch64-apple-darwin` | M3.18 | AArch64, M13 |
 | macOS | `x86_64-apple-darwin` | M3.18 | x86-64, M13 |
-| Android | `aarch64-linux-android` | M3.18 | AArch64, M13 |
+| Android | `aarch64-linux-android` | M3.18, built but not run | AArch64, M13 |
 | Android | `x86_64-linux-android` | M3.18 | x86-64, M13 |
 | iOS | `aarch64-apple-ios`, and `aarch64-apple-ios-sim` for the simulator | M3.18 | None |
 | Web | `wasm32-unknown-unknown` | M3.18 | None |
@@ -53,28 +53,39 @@ ADR-0028 (the targets, host services, math, and tests) sets these targets.
   convention; a CI runner, `ubuntu-latest`.
 - **Linux on AArch64:** an AArch64 encoder; the AArch64 procedure call standard; an instruction
   cache flush after writing code, because AArch64 doesn't keep its instruction and data caches in
-  step, done with the cache maintenance instructions through inline assembly; an AArch64 runner.
+  step, done with the cache maintenance instructions through inline assembly; an AArch64 runner,
+  `ubuntu-24.04-arm`.
 - **Windows:** executable memory from `VirtualAlloc` and `VirtualProtect`; `FlushInstructionCache`;
   the Windows x64 calling convention, and Microsoft's variant of the AArch64 standard; unwind tables
   registered for generated code with `RtlAddFunctionTable`, so crash reports can walk through it;
   Microsoft's compiler tools and SDK, which the `msvc` targets link with; runners for both
-  processors. The file access policy treats drive letters, backslashes, and `\\?\` prefixes as
-  hostile input too ([`specs/sandbox.md`](specs/sandbox.md#file-access)).
+  processors, `windows-latest` and `windows-11-arm`. The file access policy treats drive letters,
+  backslashes, and `\\?\` prefixes as hostile input too
+  ([`specs/sandbox.md`](specs/sandbox.md#file-access)).
 - **macOS:** memory mapped with `MAP_JIT`; on AArch64, `pthread_jit_write_protect_np` to switch a
   thread between writing and running code, which is how macOS enforces W^X there;
   `sys_icache_invalidate`; Apple's variant of the AArch64 standard; the
   `com.apple.security.cs.allow-jit` entitlement for hosts built with the hardened runtime, without
-  which the JIT stays off and the state runs interpreted; Xcode's tools; a macOS runner, and
-  Rosetta 2, Apple's x86-64 translator, for the x86-64 build if GitHub offers no Intel runner.
+  which the JIT stays off and the state runs interpreted; Xcode's tools; runners for both
+  processors, `macos-latest` on AArch64 and `macos-15-intel` on x86-64. Rosetta 2, Apple's x86-64
+  translator, would run the x86-64 build on an AArch64 runner once GitHub offers no Intel one.
 - **Android:** the same memory calls and cache flush as Linux; Google's Android NDK, whose linker
-  the Android targets need, and SDK, whose emulator and `adb` run the tests; a Linux runner that can
-  host the emulator.
+  the Android targets need, and SDK, whose emulator and `adb` run the tests; an x86-64 Linux
+  runner, `ubuntu-latest`, whose KVM (the Linux kernel's hardware virtualization) lets the
+  emulator run at the processor's speed. CI runs the `x86_64-linux-android` tests in the emulator,
+  with Google's system image for API level 36. For `aarch64-linux-android`, CI only builds the
+  test programs, and the owner runs them on a device before each release (ADR-0077: build them in
+  CI without running them). GitHub's AArch64 runners give no KVM, without which an AArch64
+  emulator would imitate every instruction in software. The x86-64 image runs AArch64 programs
+  through Google's ARM translation, but on the development machine on 2026-12-13 it ran them 3.5
+  times slower than the x86-64 build, which would take the job past its 30 minutes, and processes
+  forked while other threads ran hung before they could start their program.
 - **iOS:** Xcode's tools and the iOS SDK; the simulator, which `xcrun simctl spawn` runs the tests
-  in; a macOS runner. No JIT.
+  in; a macOS runner, `macos-latest`. No JIT.
 - **Web:** a clock and a hash seed from the host, because the standard library has neither on
   `wasm32-unknown-unknown` (`Options::clock` and `Options::hash_seed`,
   [`specs/lunaferra.md`](specs/lunaferra.md)); `io` and file-based `require` only through a host's
-  loader; the headless browser on the CI runner for tests. No JIT.
+  loader; Google Chrome, headless, on the CI runner, `ubuntu-latest`, for tests. No JIT.
 
 Each operating system's executable memory adds `unsafe` code to `jit::memory`, under ADR-0013
 (proposed: only the JIT's memory and entry modules may use `unsafe`), which lists each call.
@@ -88,9 +99,10 @@ needs installed.
 
 - **Linux, Windows, and macOS:** `cargo test --target <triple>`, natively on a machine of that
   platform and processor.
-- **Android:** `xtask` links the test programs with the NDK's `clang` for API level 21, copies them
-  and the workspace's files to `/data/local/tmp/lunaferra` on the emulator or device with
-  `adb push`, runs each from its crate's folder there with `adb shell`, and reads its exit status.
+- **Android:** `xtask` links the test programs with the NDK's `clang` for API level 21, copies them,
+  the programs of the workspace's binary targets that they run, and the workspace's files to
+  `/data/local/tmp/lunaferra` on the emulator or device with `adb push`, runs each from its crate's
+  folder there with `adb shell`, and reads its exit status.
 - **iOS:** `xtask` builds the test programs for `aarch64-apple-ios-sim` and runs each in the
   simulator with `xcrun simctl spawn`.
 - **Web:** Rust's test harness can't run in a browser, so `xtask` builds a test module of
@@ -103,7 +115,10 @@ needs installed.
 
 On Android and iOS, the command-line tool, the language server, the debug adapter, and the test
 tools that run on the host are left out, and each test program runs with `CARGO_MANIFEST_DIR`
-naming its crate's folder as the device sees it.
+naming its crate's folder as the device sees it. On Android, `CARGO_TARGET_TMPDIR` also names a
+folder for tests' files there, and `CARGO_BIN_EXE_<name>` the copy of each binary, because the
+paths Cargo fixes when it compiles a test name folders of the machine that built it. A test reads
+each variable when it runs, and the path fixed at compile time only when the variable isn't set.
 
 The owner also runs the Android and iOS tests on a device before each release (M12), because
 emulators and simulators don't run every processor feature a device has.
@@ -140,6 +155,9 @@ holds on each, so code that only one operating system compiles is covered on tha
 4. Update the table above, and the **Environments** in `.claude/rules/roadmap-and-docs.md`.
 
 ## Invariants tested on every target
+
+CI checks them on every target but `aarch64-linux-android`, whose tests run on a device before
+each release (ADR-0077).
 
 - Every conformance script prints its recorded output, interpreted and, on targets with a JIT,
   with the JIT forced on. On the web, `io.lua` and `os.lua`, which open files, are left out,

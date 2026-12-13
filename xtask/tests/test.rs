@@ -11,7 +11,8 @@
 //!   command, and logs the linker that a `CARGO_TARGET_<TRIPLE>_LINKER` variable gives it.
 //! - **`adb`** acts as a device whose folder `/data/local/tmp/lunaferra` is the folder that
 //!   `FAKE_ADB_DEVICE` names. It copies what `push` sends there, runs the two shell lines that the
-//!   task writes, and fails a `push` with status 1 when `FAKE_ADB_FAILS` is `push`.
+//!   task writes, with the variables that `env` sets there, and fails a `push` with status 1 when
+//!   `FAKE_ADB_FAILS` is `push`.
 //! - **`xcrun`** runs the program that `simctl spawn` names, with the variables that start with
 //!   `SIMCTL_CHILD_` passed on without that prefix, as the simulator does.
 //! - **A browser**, by any other name, logs whether its profile folder is empty, then follows the
@@ -21,7 +22,9 @@
 //!
 //! The test programs that the stand-in for Cargo names are copies of a second program, which
 //! passes when the file `script.txt` in its crate's folder reads `pass`, as it finds the folder
-//! both through `CARGO_MANIFEST_DIR` and as the folder it runs in.
+//! both through `CARGO_MANIFEST_DIR` and as the folder it runs in. When `CARGO_TARGET_TMPDIR` is
+//! set, it writes a file in that folder, and when `CARGO_BIN_EXE_fake-tool` is set, it reads the
+//! file that names, the binary that the stand-in for Cargo names.
 
 use std::env;
 use std::fs;
@@ -124,20 +127,25 @@ fn adb(args: &[String]) {
                 if device(gone).exists() {
                     fs::remove_dir_all(device(gone)).unwrap();
                 }
-                fs::create_dir_all(device(made)).unwrap();
+                for folder in made.split(' ') {
+                    fs::create_dir_all(device(folder)).unwrap();
+                }
                 return;
             }
+            // `cd '<dir>' && env '<name>=<value>' ... '<program>'`
             let parts: Vec<&str> = line.split('\'').collect();
-            let ["cd ", dir, " && CARGO_MANIFEST_DIR=", same, " ", program, ""] = parts[..] else {
+            let ["cd ", dir, " && env ", ref words @ .., program, ""] = parts[..] else {
                 process::exit(2);
             };
-            assert_eq!(dir, same);
-            let dir = device(dir);
-            let status = Command::new(device(program))
-                .current_dir(&dir)
-                .env("CARGO_MANIFEST_DIR", &dir)
-                .status()
-                .unwrap();
+            let mut command = Command::new(device(program));
+            command.current_dir(device(dir));
+            for pair in words.chunks(2) {
+                let [variable, " "] = pair else { process::exit(2) };
+                let (name, value) = variable.split_once('=').unwrap();
+                let value = if value.starts_with(ROOT) { device(value) } else { PathBuf::from(value) };
+                command.env(name, value);
+            }
+            let status = command.status().unwrap();
             process::exit(status.code().unwrap_or(1));
         }
         _ => process::exit(2),
@@ -228,6 +236,13 @@ fn main() {
     let through_variable = fs::read_to_string(Path::new(&dir).join("script.txt")).unwrap();
     let in_folder = fs::read_to_string("script.txt").unwrap();
     println!("read {}", through_variable.trim_end());
+    if let Some(tmp) = env::var_os("CARGO_TARGET_TMPDIR") {
+        fs::write(Path::new(&tmp).join("check.txt"), "written\n").unwrap();
+        println!("wrote check.txt in the folder for tests' files");
+    }
+    if let Some(tool) = env::var_os("CARGO_BIN_EXE_fake-tool") {
+        println!("found {}", fs::read_to_string(tool).unwrap().trim_end());
+    }
     if through_variable != "pass\n" || in_folder != through_variable {
         process::exit(1);
     }
@@ -350,10 +365,17 @@ impl Scratch {
     }
 
     /// Writes the messages of a build that made a test program for each crate in `crates`, a copy
-    /// of the test program named after the crate.
+    /// of the test program named after the crate, and the binary `fake-tool`, a text file.
     fn programs(&self, crates: &[&str]) {
         fs::create_dir_all(self.path("build")).expect("the programs' folder can be made");
-        let mut messages = String::new();
+        self.write("build/fake-tool", "the fake tool\n");
+        let mut messages = format!(
+            "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"fake-tool\",\
+             \"kind\":[\"bin\"]}},\"profile\":{{\"test\":false}},\"manifest_path\":{},\
+             \"executable\":{}}}\n",
+            json(&self.path("workspace/crates/tool/Cargo.toml")),
+            json(&self.path("build/fake-tool"))
+        );
         for name in crates {
             let program = self.path("build").join(exe(&format!("{name}-0123abcd")));
             link(check(), &program);
@@ -389,6 +411,8 @@ impl Scratch {
             "FAKE_CARGO_FAILS",
             "FAKE_ADB_FAILS",
             "FAKE_WORKSPACE_ROOT",
+            "CARGO_TARGET_TMPDIR",
+            "CARGO_BIN_EXE_fake-tool",
         ] {
             command.env_remove(name);
         }
@@ -575,10 +599,11 @@ fn device_build(triple: &str) -> String {
 }
 
 /// What the stand-in for `adb` logs as the task readies the device for the programs in
-/// `programs`, which were built in `<scratch>/build`.
+/// `programs` and the binary `fake-tool`, which were built in `<scratch>/build`.
 fn adb_prepare(programs: &[&str]) -> Vec<String> {
     let mut lines = vec![
-        "adb shell rm -rf /data/local/tmp/lunaferra && mkdir -p /data/local/tmp/lunaferra/bin"
+        "adb shell rm -rf /data/local/tmp/lunaferra && mkdir -p /data/local/tmp/lunaferra/bin \
+         /data/local/tmp/lunaferra/tmp"
             .to_owned(),
     ];
     for entry in ["Cargo.toml", "crates"] {
@@ -593,6 +618,10 @@ fn adb_prepare(programs: &[&str]) -> Vec<String> {
             Path::new("<scratch>/build").join(exe(program)).display()
         ));
     }
+    lines.push(format!(
+        "adb push {} /data/local/tmp/lunaferra/bin/",
+        Path::new("<scratch>/build/fake-tool").display()
+    ));
     lines
 }
 
@@ -600,7 +629,10 @@ fn adb_prepare(programs: &[&str]) -> Vec<String> {
 fn adb_run(name: &str, program: &str) -> String {
     let dir = format!("/data/local/tmp/lunaferra/crates/{name}");
     format!(
-        "adb shell cd '{dir}' && CARGO_MANIFEST_DIR='{dir}' '/data/local/tmp/lunaferra/bin/{}'",
+        "adb shell cd '{dir}' && env 'CARGO_MANIFEST_DIR={dir}' \
+         'CARGO_TARGET_TMPDIR=/data/local/tmp/lunaferra/tmp' \
+         'CARGO_BIN_EXE_fake-tool=/data/local/tmp/lunaferra/bin/fake-tool' \
+         '/data/local/tmp/lunaferra/bin/{}'",
         exe(program)
     )
 }
@@ -618,7 +650,10 @@ fn runs_each_test_program_on_the_android_device() {
         "pass good in crates/good\nfail bad in crates/bad\n\
          x86_64-linux-android: 1 passed, 1 failed\n"
     );
-    assert!(stderr(&output).contains("read pass\nread fail\n"));
+    assert!(stderr(&output).contains(
+        "read pass\nwrote check.txt in the folder for tests' files\nfound the fake tool\n\
+         read fail\nwrote check.txt in the folder for tests' files\nfound the fake tool\n"
+    ));
     assert_eq!(output.status.code(), Some(1));
     let mut expected = vec![
         "cargo metadata --format-version 1 --no-deps --locked".to_owned(),
@@ -639,6 +674,11 @@ fn runs_each_test_program_on_the_android_device() {
     assert!(device.join("Cargo.toml").is_file());
     assert!(device.join("crates/good/script.txt").is_file());
     assert!(device.join("bin").join(exe("good-0123abcd")).is_file());
+    assert!(device.join("bin/fake-tool").is_file());
+    assert_eq!(
+        fs::read_to_string(device.join("tmp/check.txt")).expect("the check wrote its file"),
+        "written\n"
+    );
     assert!(!device.join(".git").exists());
     assert!(!device.join("target").exists());
 }

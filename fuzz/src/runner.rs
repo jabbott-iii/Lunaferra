@@ -390,7 +390,7 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus, Stdio};
+    use std::process::ExitStatus;
     use std::time::Duration;
 
     use super::{
@@ -415,22 +415,30 @@ mod tests {
         work
     }
 
+    /// The status of a program that exits with `code`, as the system reports it. It runs no
+    /// program, so the tests need none on a device, where `cargo xtask test` runs them.
+    #[cfg(unix)]
+    fn exited(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        // A Unix wait status holds the exit code in its second byte.
+        ExitStatus::from_raw(code << 8)
+    }
+
+    /// The status of a program that exits with `code`, as the system reports it.
+    #[cfg(windows)]
+    fn exited(code: u32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code)
+    }
+
     /// The status of a program that exits with status 1.
     fn status_1() -> ExitStatus {
-        Command::new("rustc")
-            .arg("--no-such-option")
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
+        exited(1)
     }
 
     /// The status of a program that succeeds.
     fn success() -> ExitStatus {
-        Command::new("rustc")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .status()
-            .unwrap()
+        exited(0)
     }
 
     #[test]

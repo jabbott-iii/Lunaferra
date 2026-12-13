@@ -1411,9 +1411,19 @@ fn gives_no_part_that_a_broken_statement_lacks() {
     assert_eq!(chunk.block().expect("a block").statements().count(), 0);
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 #[test]
 fn gives_back_every_conformance_script_and_its_twin_from_its_parsed_tree() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
+    let root = crate_folder().join("../../tests/conformance");
     let mut scripts = 0;
     for folder in [root.clone(), root.join("reference")] {
         let mut entries: Vec<_> = std::fs::read_dir(&folder)

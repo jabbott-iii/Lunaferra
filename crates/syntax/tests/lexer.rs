@@ -1412,9 +1412,19 @@ fn gives_back_every_generated_source_from_its_tokens_and_trivia() {
     );
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 #[test]
 fn lexes_every_conformance_script_and_its_twin_without_an_error() {
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
+    let folder = crate_folder().join("../../tests/conformance");
     let mut scripts = 0;
     for folder in [folder.clone(), folder.join("reference")] {
         for entry in std::fs::read_dir(folder).unwrap() {

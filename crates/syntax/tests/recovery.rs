@@ -526,9 +526,19 @@ fn conformance_chunks(script: &[u8]) -> Vec<Vec<u8>> {
     chunks
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 #[test]
 fn gives_puc_rios_first_error_for_each_chunk_of_the_syntax_errors_conformance_script() {
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
+    let folder = crate_folder().join("../../tests/conformance");
     let script = std::fs::read(folder.join("syntax_errors.lua")).expect("the script exists");
     let recorded = std::fs::read_to_string(folder.join("reference/syntax_errors.out"))
         .expect("the twin's output is recorded");

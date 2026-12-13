@@ -1,7 +1,9 @@
 # The automated checks of `docs/04-quality.md`, run on every pull request to `main` and every push
 # to it, with the same commands and flags as on a contributor's machine. Each check is a job of its
 # own, so a pull request shows which one failed, and the owner makes each job required before a
-# merge to `main`. Each job installs the Rust version that `rust-toolchain.toml` pins, with its
+# merge to `main`. The checks run on x86-64 Linux; from the job "Test (<triple>)" on, the tests also
+# run on each other target of `docs/03-platforms.md`, through `cargo xtask test`, and coverage also
+# on Windows and macOS. Each job installs the Rust version that `rust-toolchain.toml` pins, with its
 # components, and fails if it runs longer than 30 minutes. Every action is pinned to a full commit
 # hash, with its release's tag in a comment, and Dependabot proposes each new release
 # (`.github/dependabot.yml`).
@@ -171,3 +173,204 @@ jobs:
           for target in $targets; do
             cargo xtask fuzz "$target" --seed 0 --seconds 60
           done
+
+  native:
+    name: "Test (${{ matrix.target }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the code
+    strategy:
+      # Each target reports on its own, so one failure doesn't hide another target's result.
+      fail-fast: false
+      matrix:
+        include:
+          - target: "aarch64-unknown-linux-gnu"
+            runner: "ubuntu-24.04-arm"
+          - target: "x86_64-pc-windows-msvc"
+            runner: "windows-latest"
+          - target: "aarch64-pc-windows-msvc"
+            runner: "windows-11-arm"
+          - target: "aarch64-apple-darwin"
+            runner: "macos-latest"
+          - target: "x86_64-apple-darwin"
+            runner: "macos-15-intel"
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install the Rust version in rust-toolchain.toml"
+        run: |
+          rustup toolchain install
+          rustc --version
+      - name: "Run the tests natively"
+        run: cargo xtask test --target "$TARGET"
+
+  android:
+    name: "Test (x86_64-linux-android)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the code
+    env:
+      TARGET: "x86_64-linux-android"
+      NDK_VERSION: "28.2.13676358"
+      SYSTEM_IMAGE: "system-images;android-36;google_apis;x86_64"
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install the Rust version in rust-toolchain.toml, and the target's standard library"
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustc --version
+      - name: "Install the NDK, the emulator, and the system image from the Android SDK"
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" "ndk;$NDK_VERSION" "$SYSTEM_IMAGE" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: "Let the emulator use KVM"
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: "Start the emulator, and wait until Android has booted"
+        timeout-minutes: 10
+        run: |
+          # `avdmanager` asks whether to make a hardware profile of its own; `no` keeps the default.
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name lunaferra --package "$SYSTEM_IMAGE"
+          # The test programs of a debug build take about 2.3 GB on the device.
+          nohup "$ANDROID_HOME/emulator/emulator" -avd lunaferra -no-window -no-audio \
+            -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 \
+            -partition-size 8192 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" wait-for-device
+          until [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; do
+            sleep 2
+          done
+          "$adb" shell getprop ro.product.cpu.abilist
+      - name: "Run each test program in the emulator"
+        run: cargo xtask test --target "$TARGET"
+
+  android-aarch64:
+    name: "Build (aarch64-linux-android)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the code
+    env:
+      TARGET: "aarch64-linux-android"
+      NDK_VERSION: "28.2.13676358"
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install the Rust version in rust-toolchain.toml, and the target's standard library"
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustc --version
+      - name: "Install the NDK from the Android SDK"
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+      - name: "Build each test program, as `cargo xtask test` builds them for a device"
+        run: |
+          # The programs aren't run here: GitHub's AArch64 runners give an emulator no KVM, and an
+          # x86-64 emulator runs them only through Google's ARM translation, as `03-platforms.md`
+          # explains. The owner runs them on a device before each release (ADR-0077). The packages
+          # left out are `HOST_ONLY` in `xtask/src/test.rs`, and the linker is the one `xtask` uses.
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android21-clang"
+          cargo test --workspace --exclude lunaferra-cli --exclude lunaferra-dap \
+            --exclude lunaferra-lsp --exclude lunaferra-webtest --exclude xtask \
+            --no-run --locked --target "$TARGET"
+
+  ios:
+    name: "Test (aarch64-apple-ios-sim)"
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the code
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install the Rust version in rust-toolchain.toml, and the iOS standard libraries"
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustc --version
+      - name: "Build the library for iOS devices"
+        run: cargo build --locked --package lunaferra --target aarch64-apple-ios
+      - name: "Boot an iPhone simulator"
+        timeout-minutes: 10
+        run: |
+          # A line reads `iPhone 16 (<UDID>) (Shutdown)`, so the UDID is the fourth field from the
+          # end when parentheses split the line, even in a name that holds some of its own.
+          udid=$(xcrun simctl list devices available \
+            | awk -F '[()]' '/^ +iPhone / && udid == "" { udid = $(NF - 3) } END { print udid }')
+          if [ -z "$udid" ]; then
+            echo "::error::Xcode lists no iPhone simulator"
+            exit 1
+          fi
+          xcrun simctl bootstatus "$udid" -b
+          echo "LUNAFERRA_IOS_SIMULATOR=$udid" >> "$GITHUB_ENV"
+      - name: "Run each test program in the simulator"
+        run: cargo xtask test --target aarch64-apple-ios-sim
+
+  web:
+    name: "Test (wasm32-unknown-unknown)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the code
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install the Rust version in rust-toolchain.toml, and WebAssembly's standard library"
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          rustc --version
+      - name: "Run the scripts in headless Google Chrome"
+        env:
+          LUNAFERRA_BROWSER: "google-chrome"
+        run: cargo xtask test --target wasm32-unknown-unknown
+
+  coverage-platforms:
+    name: "Coverage (${{ matrix.platform }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the code
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: "Windows"
+            runner: "windows-latest"
+          - platform: "macOS"
+            runner: "macos-latest"
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install the Rust version in rust-toolchain.toml"
+        run: |
+          rustup toolchain install
+          rustc --version
+      - name: "Check that the tests run every line and region"
+        run: cargo xtask coverage

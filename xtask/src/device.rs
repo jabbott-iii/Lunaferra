@@ -4,7 +4,11 @@
 //!
 //! A test finds the repository's files, such as the conformance scripts, through
 //! `CARGO_MANIFEST_DIR`, so each program runs with that variable naming its crate's folder as the
-//! device sees it, from the crate's folder, as `cargo test` runs it.
+//! device sees it, from the crate's folder, as `cargo test` runs it. Cargo fixes the folder for
+//! tests' files, `CARGO_TARGET_TMPDIR`, and the programs of the workspace's binary targets,
+//! `CARGO_BIN_EXE_<name>`, when it compiles a test, so on an Android device each program also runs
+//! with those variables naming a folder and the programs there, and the tests read them first. The
+//! iOS simulator runs programs from the Mac's own folders, where the paths that Cargo fixed exist.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -13,7 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::cargo::{Linker, Program, Workspace};
+use crate::cargo::{Linker, Program, TestBuild, Workspace};
 use crate::error::Error;
 use crate::process;
 use crate::test::Tested;
@@ -43,24 +47,29 @@ const CLANG_SUFFIX: &str = "";
 
 /// A device that runs test programs.
 pub(crate) trait Device {
-    /// Readies the device to run `programs`, which test the crates of `workspace`.
+    /// Readies the device to run the programs of `build`, which test the crates of `workspace`.
     ///
     /// # Errors
     ///
     /// Returns an error when the device's tool can't start or fails.
-    fn prepare(&self, workspace: &Workspace, programs: &[Program]) -> Result<(), Error>;
+    fn prepare(&self, workspace: &Workspace, build: &TestBuild) -> Result<(), Error>;
 
-    /// Runs `program` on the device, with its output on standard error, and returns whether it
-    /// passed.
+    /// Runs `program`, one of the test programs of `build`, on the device, with its output on
+    /// standard error, and returns whether it passed.
     ///
     /// # Errors
     ///
     /// Returns an error when the device's tool can't start.
-    fn run(&self, workspace: &Workspace, program: &Program) -> Result<bool, Error>;
+    fn run(
+        &self,
+        workspace: &Workspace,
+        build: &TestBuild,
+        program: &Program,
+    ) -> Result<bool, Error>;
 }
 
-/// Readies `device` and runs each of `programs` on it, and reports which passed, with `label`,
-/// such as `android`, naming the device in the report's last line.
+/// Readies `device` and runs each test program of `build` on it, and reports which passed, with
+/// `label`, such as `android`, naming the device in the report's last line.
 ///
 /// # Errors
 ///
@@ -68,14 +77,14 @@ pub(crate) trait Device {
 pub(crate) fn run_all(
     device: &impl Device,
     workspace: &Workspace,
-    programs: &[Program],
+    build: &TestBuild,
     label: &str,
 ) -> Result<Tested, Error> {
-    device.prepare(workspace, programs)?;
+    device.prepare(workspace, build)?;
     let mut report = String::new();
     let mut failed = 0_usize;
-    for program in programs {
-        let passed = device.run(workspace, program)?;
+    for program in &build.programs {
+        let passed = device.run(workspace, build, program)?;
         if !passed {
             failed += 1;
         }
@@ -91,7 +100,7 @@ pub(crate) fn run_all(
     writeln!(
         report,
         "{label}: {} passed, {failed} failed",
-        programs.len() - failed
+        build.programs.len() - failed
     )
     .expect("a string takes any text");
     Ok(Tested {
@@ -130,11 +139,12 @@ impl Adb {
 }
 
 impl Device for Adb {
-    /// Empties [`ANDROID_ROOT`] on the device, and copies into it each file and folder at the top
-    /// of the workspace, except its target folder and those whose names start with `.`, and the
-    /// programs into its `bin/`.
-    fn prepare(&self, workspace: &Workspace, programs: &[Program]) -> Result<(), Error> {
-        let empty = format!("rm -rf {ANDROID_ROOT} && mkdir -p {ANDROID_ROOT}/bin");
+    /// Empties [`ANDROID_ROOT`] on the device, makes its `bin/` and `tmp/`, and copies into it each
+    /// file and folder at the top of the workspace, except its target folder and those whose names
+    /// start with `.`, and the test programs and the binaries into its `bin/`.
+    fn prepare(&self, workspace: &Workspace, build: &TestBuild) -> Result<(), Error> {
+        let empty =
+            format!("rm -rf {ANDROID_ROOT} && mkdir -p {ANDROID_ROOT}/bin {ANDROID_ROOT}/tmp");
         process::capture("adb shell", &mut self.command(&["shell", &empty]))?;
         let mut entries: Vec<PathBuf> = fs::read_dir(&workspace.root)
             .map_err(|source| Error::Read {
@@ -156,7 +166,18 @@ impl Device for Adb {
         let copies = entries
             .iter()
             .map(|entry| (entry, &root))
-            .chain(programs.iter().map(|program| (&program.executable, &bin)));
+            .chain(
+                build
+                    .programs
+                    .iter()
+                    .map(|program| (&program.executable, &bin)),
+            )
+            .chain(
+                build
+                    .binaries
+                    .iter()
+                    .map(|binary| (&binary.executable, &bin)),
+            );
         for (local, remote) in copies {
             process::capture(
                 "adb push",
@@ -167,21 +188,46 @@ impl Device for Adb {
     }
 
     /// Runs `program` from its crate's folder under [`ANDROID_ROOT`], with `CARGO_MANIFEST_DIR`
-    /// naming that folder, and reads its exit status, which `adb` gives back.
-    fn run(&self, workspace: &Workspace, program: &Program) -> Result<bool, Error> {
+    /// naming that folder, `CARGO_TARGET_TMPDIR` naming its `tmp/`, and `CARGO_BIN_EXE_<name>`
+    /// naming each binary in its `bin/`, and reads its exit status, which `adb` gives back. `env`
+    /// sets the variables, because a name such as `CARGO_BIN_EXE_lunaferra-fuzz` can't be set in
+    /// the shell.
+    fn run(
+        &self,
+        workspace: &Workspace,
+        build: &TestBuild,
+        program: &Program,
+    ) -> Result<bool, Error> {
         let mut dir = String::from(ANDROID_ROOT);
         for part in relative(workspace, &program.dir) {
             dir.push('/');
             dir.push_str(&part);
         }
-        let name = program
-            .executable
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let line = format!("cd '{dir}' && CARGO_MANIFEST_DIR='{dir}' '{ANDROID_ROOT}/bin/{name}'");
+        let mut line = format!(
+            "cd '{dir}' && env 'CARGO_MANIFEST_DIR={dir}' 'CARGO_TARGET_TMPDIR={ANDROID_ROOT}/tmp'"
+        );
+        for binary in &build.binaries {
+            write!(
+                line,
+                " 'CARGO_BIN_EXE_{}={ANDROID_ROOT}/bin/{}'",
+                binary.name,
+                file_name(&binary.executable)
+            )
+            .expect("a string takes any text");
+        }
+        write!(
+            line,
+            " '{ANDROID_ROOT}/bin/{}'",
+            file_name(&program.executable)
+        )
+        .expect("a string takes any text");
         process::succeeds("adb shell", &mut self.command(&["shell", &line]))
     }
+}
+
+/// The name of the file at `path`, as the device names its copy in `bin/`.
+fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 /// The SDK, the NDK, and the linker that the Android runner uses.
@@ -276,14 +322,19 @@ pub(crate) struct Simulator {
 }
 
 impl Device for Simulator {
-    fn prepare(&self, _workspace: &Workspace, _programs: &[Program]) -> Result<(), Error> {
+    fn prepare(&self, _workspace: &Workspace, _build: &TestBuild) -> Result<(), Error> {
         Ok(())
     }
 
     /// Runs `program` with `xcrun simctl spawn` from its crate's folder, with
     /// `CARGO_MANIFEST_DIR` naming that folder, which `simctl` passes to the program from its
     /// `SIMCTL_CHILD_` form.
-    fn run(&self, _workspace: &Workspace, program: &Program) -> Result<bool, Error> {
+    fn run(
+        &self,
+        _workspace: &Workspace,
+        _build: &TestBuild,
+        program: &Program,
+    ) -> Result<bool, Error> {
         process::succeeds(
             "xcrun simctl spawn",
             Command::new(&self.xcrun)

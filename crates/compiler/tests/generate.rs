@@ -2586,11 +2586,21 @@ fn labels_and_gotos_give_puc_rio_s_errors_on_its_lines() {
     );
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 #[test]
 fn every_conformance_script_compiles_to_prototypes_that_pass_the_checks() {
     // Each prototype compiled from the conformance scripts passes the checks and the verifier,
     // and a precompiled chunk carries it unchanged.
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/conformance");
+    let folder = crate_folder().join("../../tests/conformance");
     let mut scripts: Vec<_> = std::fs::read_dir(folder)
         .expect("the conformance folder exists")
         .map(|entry| entry.expect("the folder lists").path())

@@ -3601,6 +3601,39 @@ scripts within limits, and gets every standard library it grants.
     other than Unix, `crates/stdlib/src/files.rs` gives the system's errors glibc's numbers and
     messages, so the conformance scripts `io.lua` and `os.lua` read the same there; that, and
     `os.execute` and `io.popen` through `cmd /C`, have run only on x86-64 Linux.
+  - Note: built on 2026-12-13. `.github/workflows/ci.yml` has a job for each target of
+    `03-platforms.md` besides x86-64 Linux, which the Test job covers: "Test (<triple>)" for the
+    native targets on `ubuntu-24.04-arm`, `windows-latest`, `windows-11-arm`, `macos-latest`, and
+    `macos-15-intel`, for `x86_64-linux-android` in an emulator on `ubuntu-latest` with KVM, for
+    `aarch64-apple-ios-sim` in an iPhone simulator that the job boots on `macos-latest`, after a
+    build of `lunaferra` for `aarch64-apple-ios`, and for the web in Chrome on `ubuntu-latest`;
+    "Build (aarch64-linux-android)"; and "Coverage (Windows)" and "Coverage (macOS)". The only
+    action they use is `actions/checkout`, at the full commit hash the other jobs pin, and the
+    Android SDK's `sdkmanager` installs NDK 28.2.13676358, the emulator, and the API 36 image.
+  - Note: on 2026-12-13, the owner's choice (ADR-0077): CI builds the `aarch64-linux-android`
+    test programs without running them, and the owner runs them on a device before each release.
+    GitHub's AArch64 runners give no KVM, and Google's x86-64 API 36 image runs AArch64 programs
+    through its ARM translation 3.5 times slower than x86-64 ones, where three of the fuzzer's
+    tests hung in forked children and one ran past its 100 ms limit.
+  - Note: the 17 programs of M3.17's note now pass on Android: on 2026-12-13 all 99 x86-64 test
+    programs passed in the emulator, in 8 min 3 s with a build of 1 min 20 s. Each test reads
+    `CARGO_MANIFEST_DIR`, `CARGO_TARGET_TMPDIR`, and `CARGO_BIN_EXE_<name>` when it runs, and the
+    path Cargo fixed only when the variable isn't set; `cargo xtask test` sets the last two on
+    Android and copies the binaries Cargo built for the tests, today the fuzzer's, to the device.
+    The fuzzer finds its saved inputs through `CARGO_MANIFEST_DIR` at run time too, and its unit
+    tests make exit statuses with `ExitStatusExt::from_raw` instead of running `rustc`, which a
+    device lacks.
+  - Note: writing the tests of Windows paths showed that a path outside the directory, whose
+    folders don't exist, gave the system's `No such file or directory` instead of
+    `path outside the allowed directory`, so a script could learn which folders exist outside.
+    `crates/stdlib/src/files.rs` now refuses it as outside, and
+    `crates/lunaferra/tests/hostile_sandbox.rs` tests it, with a test of Windows paths that runs
+    only on Windows (M3.9's note).
+  - Note: `.gitattributes` marks every file `-text`, so Git checks each one out with the bytes it
+    was committed with on Windows too, where the runners turn `core.autocrlf` on (M0.5's note).
+  - ⏳ needs GitHub Actions: open a pull request and observe that every job passes, that a test
+    changed to fail on purpose fails its target's job, and that the iOS job reports a line for each
+    test program; the owner then makes each job required for `main`
   - Depends: M3.17, M0.6
   - Do:
     - Add a CI job for each target in [`03-platforms.md`](03-platforms.md#targets) that runs
@@ -4184,6 +4217,9 @@ milestone was added on 2026-11-24, when the owner chose all six platforms by the
     `cargo xtask test --target aarch64-apple-ios-sim`
 
 - [ ] **M13.6 — ci: the JIT on every JIT target**
+  - Note (from M3.18): CI builds the `aarch64-linux-android` tests without running them, and the
+    owner runs them on a device before each release (ADR-0077), because GitHub's AArch64 runners
+    give an emulator no KVM. This task decides how the JIT's forced pass reaches that target.
   - Depends: M13.3, M13.4, M13.5, M5.8
   - Do:
     - Run the forced conformance pass and a differential fuzz run of 60 s on each JIT target in CI.
@@ -4666,6 +4702,9 @@ hints from annotations, within the optimizing JIT budget.
 embed Lunaferra and use its language and tools.
 
 - [ ] **M12.1 — docs: the release document**
+  - Note (from M3.18): the checklist's run on an Android device is the only run of the
+    `aarch64-linux-android` tests, which CI builds without running (ADR-0077), so it uses
+    `cargo xtask test --target aarch64-linux-android` on an AArch64 device.
   - Note: 2026-12-02, the owner's choice (ADR-0052): `docs/05-release.md` exists, with the
     versioning, the one-time setup, how to make a release with `make release`, and the release
     workflow, which publishes in the order of the crates' dependencies. This task adds the build

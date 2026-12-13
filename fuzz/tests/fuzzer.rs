@@ -15,11 +15,18 @@ const FUZZ: &str = "c6d0a3857a0d9820.bin";
 /// The name that the fuzzer saves the single byte 0 under.
 const ZERO: &str = "af63bd4c8601b7df.bin";
 
+/// The folder for tests' files: the one `CARGO_TARGET_TMPDIR` names when the test runs, as
+/// `cargo xtask test` sets it on a device, or else the one Cargo fixed when it compiled the test.
+fn tmp_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 /// An empty folder of the test's own.
 fn folder(name: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("fuzzer")
-        .join(name);
+    let folder = tmp_folder().join("fuzzer").join(name);
     if folder.exists() {
         fs::remove_dir_all(&folder).expect("the folder of an earlier run can be removed");
     }
@@ -27,9 +34,18 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
+/// The fuzzer's program: the one `CARGO_BIN_EXE_lunaferra-fuzz` names when the test runs, as
+/// `cargo xtask test` sets it on a device, or else the one Cargo built for the test.
+fn fuzzer_program() -> std::path::PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_lunaferra-fuzz").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_BIN_EXE_lunaferra-fuzz")),
+        std::path::PathBuf::from,
+    )
+}
+
 /// A command that runs the fuzzer with `args`.
 fn fuzzer(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_lunaferra-fuzz"));
+    let mut command = Command::new(fuzzer_program());
     command.args(args).env_remove("RUST_BACKTRACE");
     command
 }
@@ -318,6 +334,25 @@ fn replays_no_input_when_none_is_saved() {
 }
 
 #[test]
+fn replays_the_inputs_saved_in_the_folder_that_cargo_manifest_dir_names_when_it_runs() {
+    // `cargo xtask test` names the copy of `fuzz/` on a device this way, where the folder that
+    // Cargo fixed when it compiled the fuzzer doesn't exist.
+    let folder = folder("replay-manifest-dir");
+    let input = folder.join("regressions/fixture-panic/a.bin");
+    fs::create_dir_all(input.parent().expect("the input is in a folder"))
+        .expect("the folder can be made");
+    fs::write(&input, b"FUZZ").expect("the input can be written");
+    let output = run(fuzzer(&["--replay-saved"]).env("CARGO_MANIFEST_DIR", &folder));
+    assert_eq!(
+        stdout(&output),
+        "fixture-panic/a.bin: panicked: the input starts with FUZZ\n\
+         saved inputs: 1, as expected: 1\n"
+    );
+    assert_eq!(stderr(&output), "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn fails_when_a_folder_of_saved_inputs_is_named_after_no_target() {
     let folder = folder("replay-unknown");
     let unknown = folder.join("no-such-target");
@@ -338,12 +373,22 @@ fn fails_when_a_folder_of_saved_inputs_is_named_after_no_target() {
     assert_eq!(output.status.code(), Some(1));
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 /// The test that `cargo test` replays every saved input with: each input in
 /// `fuzz/regressions/` must run as its target says, which for a target that checks Lunaferra's code
 /// means it passes.
 #[test]
 fn every_input_saved_in_the_repository_runs_as_it_should() {
-    let regressions = Path::new(env!("CARGO_MANIFEST_DIR")).join("regressions");
+    let regressions = crate_folder().join("regressions");
     let count = fs::read_dir(&regressions).map_or(0, |folders| {
         folders
             .map(|folder| files(&folder.expect("the entry can be read").path()).len())

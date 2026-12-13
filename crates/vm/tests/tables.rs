@@ -218,12 +218,19 @@ fn length_script(heap: &mut Heap) -> Vec<String> {
     out
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 #[test]
 fn gives_puc_rios_border_for_each_table_of_the_length_conformance_script() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/conformance/reference/length.out"
-    );
+    let path = crate_folder().join("../../tests/conformance/reference/length.out");
     let recorded = std::fs::read_to_string(path).expect("the recorded output");
     let recorded: Vec<&str> = recorded.lines().collect();
     // The search of the hash part uses random bits, so every seed must give the same lengths: no

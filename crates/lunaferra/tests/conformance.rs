@@ -88,9 +88,19 @@ impl Printed {
     }
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 /// Returns the repository's `tests` folder.
 fn tests_folder() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests")
+    crate_folder().join("../../tests")
 }
 
 /// Returns the files in `folder` whose extension is `extension`, sorted, without its subfolders.
@@ -375,9 +385,18 @@ fn every_extension_script_prints_its_written_output() {
     check_all(&cases);
 }
 
+/// The folder for tests' files: the one `CARGO_TARGET_TMPDIR` names when the test runs, as
+/// `cargo xtask test` sets it on a device, or else the one Cargo fixed when it compiled the test.
+fn tmp_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 /// Returns an empty folder for the test `name`, in the folder Cargo keeps for tests' files.
 fn scratch(name: &str) -> PathBuf {
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let folder = tmp_folder().join(name);
     if folder.exists() {
         fs::remove_dir_all(&folder).expect("the old folder is removed");
     }

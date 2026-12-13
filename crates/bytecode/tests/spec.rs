@@ -6,7 +6,6 @@
 //! that drifts from the code would mislead each of them.
 
 use std::fs;
-use std::path::Path;
 
 use lunaferra_bytecode::{Error, Instruction, Opcode};
 
@@ -19,9 +18,19 @@ struct Row {
     operands: Vec<String>,
 }
 
+/// This crate's folder, as `CARGO_MANIFEST_DIR` names it when the test runs. Cargo sets the
+/// variable then, and so does `cargo xtask test` on a device, where the folder that Cargo fixed
+/// when it compiled the test doesn't exist.
+fn crate_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 /// Reads every row of the spec's opcode tables, in the order the spec lists them.
 fn rows() -> Vec<Row> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/specs/bytecode.md");
+    let path = crate_folder().join("../../docs/specs/bytecode.md");
     let spec = fs::read_to_string(&path).expect("the bytecode spec is in `docs/specs/`");
     spec.lines()
         .filter_map(|line| {

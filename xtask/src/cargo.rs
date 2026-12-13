@@ -172,13 +172,34 @@ pub(crate) struct Program {
     pub(crate) executable: PathBuf,
 }
 
+/// A program of one of the workspace's binary targets, such as the fuzzer, which Cargo builds so
+/// that the integration tests of its crate can run it, and which they find through
+/// `CARGO_BIN_EXE_<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Binary {
+    /// The name of its target, such as `lunaferra-fuzz`.
+    pub(crate) name: String,
+    /// The program.
+    pub(crate) executable: PathBuf,
+}
+
+/// The programs that a build of the tests for a target made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TestBuild {
+    /// The test programs, at least one.
+    pub(crate) programs: Vec<Program>,
+    /// The programs of the binary targets that the tests run.
+    pub(crate) binaries: Vec<Binary>,
+}
+
 /// The linker that a build for a target uses: the variable that names it to Cargo, such as
 /// `CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER`, and its path.
 pub(crate) type Linker = (String, PathBuf);
 
-/// Builds the test programs of the workspace that holds the current folder for `triple`, without
-/// running them, leaving out the packages in `exclude`, and linking with `linker` when one is
-/// given. Cargo's own messages go to standard error.
+/// Builds the test programs of the workspace that holds the current folder for `triple`, and the
+/// programs of the binary targets they run, without running them, leaving out the packages in
+/// `exclude`, and linking with `linker` when one is given. Cargo's own messages go to standard
+/// error.
 ///
 /// # Errors
 ///
@@ -189,7 +210,7 @@ pub(crate) fn test_programs(
     triple: &str,
     exclude: &[&str],
     linker: Option<&Linker>,
-) -> Result<Vec<Program>, Error> {
+) -> Result<TestBuild, Error> {
     let mut command = Command::new(cargo);
     command.args(["test", "--workspace"]);
     for package in exclude {
@@ -203,20 +224,23 @@ pub(crate) fn test_programs(
         command.env(variable, path);
     }
     let messages = process::capture("cargo test --no-run", &mut command)?;
-    programs(&messages)
+    test_build(&messages)
 }
 
-/// Reads the test programs that Cargo built from its JSON messages: each artifact built as a test
-/// that has an executable.
-fn programs(messages: &[u8]) -> Result<Vec<Program>, Error> {
-    let programs: Vec<Program> = artifacts("cargo test --no-run", messages)?
+/// Reads the programs that Cargo built from its JSON messages: as test programs, each artifact
+/// built as a test that has an executable, and as binaries, each other artifact of a binary target
+/// that has one.
+fn test_build(messages: &[u8]) -> Result<TestBuild, Error> {
+    let artifacts = artifacts("cargo test --no-run", messages)?;
+    let is_test = |message: &&Value| {
+        message
+            .get("profile")
+            .and_then(|profile| profile.get("test"))
+            == Some(&Value::True)
+    };
+    let programs: Vec<Program> = artifacts
         .iter()
-        .filter(|message| {
-            message
-                .get("profile")
-                .and_then(|profile| profile.get("test"))
-                == Some(&Value::True)
-        })
+        .filter(is_test)
         .filter_map(|message| {
             let executable = message.get("executable").and_then(Value::as_str)?;
             let name = message.get("target")?.get("name")?.as_str()?;
@@ -229,10 +253,23 @@ fn programs(messages: &[u8]) -> Result<Vec<Program>, Error> {
         })
         .collect();
     if programs.is_empty() {
-        Err(Error::NoTests)
-    } else {
-        Ok(programs)
+        return Err(Error::NoTests);
     }
+    let bin = [Value::String("bin".to_owned())];
+    let binaries = artifacts
+        .iter()
+        .filter_map(|message| {
+            let target = message.get("target")?;
+            let executable = message.get("executable").and_then(Value::as_str)?;
+            let name = target.get("name").and_then(Value::as_str)?;
+            let is_bin = target.get("kind").and_then(Value::as_array) == Some(&bin[..]);
+            (is_bin && !is_test(&message)).then(|| Binary {
+                name: name.to_owned(),
+                executable: PathBuf::from(executable),
+            })
+        })
+        .collect();
+    Ok(TestBuild { programs, binaries })
 }
 
 /// Builds the web harness's module, the binary of `lunaferra-webtest`, for
@@ -331,7 +368,7 @@ fn remove_folder(folder: &Path) -> Result<(), Error> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Crate, Program, TestRun, Workspace, module, programs};
+    use super::{Binary, Crate, Program, TestBuild, TestRun, Workspace, module, test_build};
     use crate::error::Error;
 
     #[test]
@@ -449,27 +486,42 @@ mod tests {
     }
 
     #[test]
-    fn collects_each_test_program_with_its_crate() {
+    fn collects_each_test_program_with_its_crate_and_each_binary() {
         let messages = br#"{"reason":"compiler-artifact","target":{"name":"alpha","kind":["lib"]},"profile":{"test":true},"manifest_path":"/w/alpha/Cargo.toml","executable":"/w/target/alpha-1"}
 {"reason":"compiler-artifact","target":{"name":"alpha","kind":["lib"]},"profile":{"test":false},"manifest_path":"/w/alpha/Cargo.toml","executable":null}
 {"reason":"compiler-artifact","target":{"name":"tool","kind":["bin"]},"profile":{"test":false},"manifest_path":"/w/tool/Cargo.toml","executable":"/w/target/tool"}
+{"reason":"compiler-artifact","target":{"name":"tool","kind":["bin"]},"profile":{"test":true},"manifest_path":"/w/tool/Cargo.toml","executable":"/w/target/tool-3"}
+{"reason":"compiler-artifact","target":{"name":"demo","kind":["example"]},"profile":{"test":false},"manifest_path":"/w/alpha/Cargo.toml","executable":"/w/target/demo"}
+{"reason":"compiler-artifact","target":{"kind":["bin"]},"profile":{"test":false},"manifest_path":"/w/tool/Cargo.toml","executable":"/w/target/nameless"}
+{"reason":"compiler-artifact","profile":{"test":false},"manifest_path":"/w/tool/Cargo.toml","executable":"/w/target/targetless"}
 {"reason":"compiler-artifact","target":{"name":"pick","kind":["test"]},"profile":{"test":true},"manifest_path":"/w/alpha/Cargo.toml","executable":"/w/target/pick-2"}
 {"reason":"build-finished","success":true}
 "#;
         assert_eq!(
-            programs(messages).unwrap(),
-            [
-                Program {
-                    name: "alpha".to_owned(),
-                    dir: PathBuf::from("/w/alpha"),
-                    executable: PathBuf::from("/w/target/alpha-1"),
-                },
-                Program {
-                    name: "pick".to_owned(),
-                    dir: PathBuf::from("/w/alpha"),
-                    executable: PathBuf::from("/w/target/pick-2"),
-                },
-            ]
+            test_build(messages).unwrap(),
+            TestBuild {
+                programs: vec![
+                    Program {
+                        name: "alpha".to_owned(),
+                        dir: PathBuf::from("/w/alpha"),
+                        executable: PathBuf::from("/w/target/alpha-1"),
+                    },
+                    Program {
+                        name: "tool".to_owned(),
+                        dir: PathBuf::from("/w/tool"),
+                        executable: PathBuf::from("/w/target/tool-3"),
+                    },
+                    Program {
+                        name: "pick".to_owned(),
+                        dir: PathBuf::from("/w/alpha"),
+                        executable: PathBuf::from("/w/target/pick-2"),
+                    },
+                ],
+                binaries: vec![Binary {
+                    name: "tool".to_owned(),
+                    executable: PathBuf::from("/w/target/tool"),
+                }],
+            }
         );
     }
 
@@ -482,13 +534,13 @@ mod tests {
 {"reason":"compiler-artifact","target":{"name":5},"profile":{"test":true},"manifest_path":"/w/e/Cargo.toml","executable":"/w/target/e"}
 {"reason":"compiler-artifact","target":{"name":"f"},"profile":{"test":true},"manifest_path":"/w/f/Cargo.toml","executable":null}
 "#;
-        assert!(matches!(programs(messages), Err(Error::NoTests)));
+        assert!(matches!(test_build(messages), Err(Error::NoTests)));
     }
 
     #[test]
     fn rejects_test_programs_messages_that_are_not_json() {
         assert_eq!(
-            programs(b"not JSON\n").unwrap_err().to_string(),
+            test_build(b"not JSON\n").unwrap_err().to_string(),
             "unexpected output from `cargo test --no-run`: expected a value at byte 0"
         );
     }

@@ -145,12 +145,22 @@ fn a_module_whose_reader_fails_cannot_be_read() {
     );
 }
 
+/// The folder for tests' files: the one `CARGO_TARGET_TMPDIR` names when the test runs, as
+/// `cargo xtask test` sets it on a device, or else the one Cargo fixed when it compiled the test.
+#[cfg(unix)]
+fn tmp_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 #[cfg(unix)]
 #[test]
 fn a_module_that_is_a_directory_cannot_be_read() {
     // A directory opens for reading on Unix, as C's `fopen` opens it, and fails at the first read,
     // so PUC-Rio Lua 5.5.1 gives this message too. Windows opens no directory as a file.
-    let folder = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("stdlib-package-dir");
+    let folder = tmp_folder().join("stdlib-package-dir");
     if folder.exists() {
         std::fs::remove_dir_all(&folder).expect("the old folder is removed");
     }

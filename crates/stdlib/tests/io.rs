@@ -20,10 +20,19 @@ struct State {
     output: Rc<RefCell<Vec<u8>>>,
 }
 
+/// The folder for tests' files: the one `CARGO_TARGET_TMPDIR` names when the test runs, as
+/// `cargo xtask test` sets it on a device, or else the one Cargo fixed when it compiled the test.
+fn tmp_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 impl State {
     /// Returns a state whose scripts reach only a new, empty folder for the test `name`.
     fn new(name: &str) -> Self {
-        let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("stdlib-io-{name}"));
+        let folder = tmp_folder().join(format!("stdlib-io-{name}"));
         if folder.exists() {
             fs::remove_dir_all(&folder).expect("the old folder is removed");
         }

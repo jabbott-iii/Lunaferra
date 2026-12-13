@@ -95,12 +95,18 @@ rustup target add wasm32-unknown-unknown
   3. Start an emulator, or attach a device with USB debugging on. `adb devices` lists it as
      `device`. With more than one attached, set `ANDROID_SERIAL` to the one to use.
   4. Run `cargo xtask test --target x86_64-linux-android` for an x86-64 emulator, or
-     `--target aarch64-linux-android` for an AArch64 emulator or a device. It copies the
-     workspace's files and the test programs, about 2.3 GB in a debug build, to
-     `/data/local/tmp/lunaferra` on the device, where they stay until the next run replaces them,
-     and ends with a line that counts the programs that passed and failed. Until M3.18, the 17
-     programs whose tests find files through paths that Cargo fixes when it compiles them, such as
-     `env!("CARGO_MANIFEST_DIR")`, fail there, because those paths name folders on your machine.
+     `--target aarch64-linux-android` for an AArch64 emulator or a device. An x86-64 emulator
+     with Google's system image for API level 36 also runs AArch64 programs, through Google's
+     ARM translation, but 3.5 times slower, and some of the fuzzer's tests hang there, so CI
+     only builds the AArch64 programs (ADR-0077). The task copies the workspace's files, the
+     test programs, and the fuzzer's program, about 2.3 GB in a debug build, to
+     `/data/local/tmp/lunaferra` on the device, where they stay until the next run replaces
+     them, and ends with a line that counts the programs that passed and failed.
+
+  A test that reads a file of the repository, makes files of its own, or runs one of the
+  workspace's programs finds them through `CARGO_MANIFEST_DIR`, `CARGO_TARGET_TMPDIR`, or
+  `CARGO_BIN_EXE_<name>` as they are set when it runs, and only without them through the paths
+  that Cargo fixed when it compiled the test, which name folders on your machine, not the device's.
 - **iOS:** on a Mac with Xcode, start a simulator, for example with `xcrun simctl boot "iPhone 16"`,
   then run `cargo xtask test --target aarch64-apple-ios-sim`. It runs the tests in the simulator
   that is running; set `LUNAFERRA_IOS_SIMULATOR` to a simulator's name or ID to choose another.

@@ -418,12 +418,19 @@ Build tasks run with `cargo xtask`, written with the standard library alone:
     `lunaferra-cli`, `lunaferra-dap`, `lunaferra-lsp`, `lunaferra-webtest`, and `xtask`, and the
     task runs each one, from its crate's folder, with `CARGO_MANIFEST_DIR` naming that folder. It
     prints `pass` or `fail`, the program's name, and its crate's folder for each, then the counts.
+    A test reads `CARGO_MANIFEST_DIR`, `CARGO_TARGET_TMPDIR`, and `CARGO_BIN_EXE_<name>` when it
+    runs, and uses the path Cargo fixed when it compiled the test only when the variable isn't
+    set, so that the same test finds its files on the host and on a device.
   - For Android, it finds the SDK through `ANDROID_HOME`, and the NDK through `ANDROID_NDK_HOME` or
     as the newest in the SDK's `ndk/` folder. Cargo links with the NDK's `clang` for API level 21,
     the oldest that NDK 28 links for. On the device, the task empties
     `/data/local/tmp/lunaferra`, copies into it every file and folder at the top of the workspace
-    except the target folder and those whose names start with `.`, and copies the programs into
-    its `bin/`. `adb` reaches the one device attached, or the one `ANDROID_SERIAL` names.
+    except the target folder and those whose names start with `.`, and copies into its `bin/` the
+    test programs and the programs of the binary targets that Cargo built for them, today the
+    fuzzer's. Each test program runs with `CARGO_TARGET_TMPDIR` naming the folder's `tmp/` and
+    `CARGO_BIN_EXE_<name>` naming each binary's copy, set with `env`, because the shell can't set
+    a name such as `CARGO_BIN_EXE_lunaferra-fuzz`. `adb` reaches the one device attached, or the
+    one `ANDROID_SERIAL` names.
   - For iOS, it builds for `aarch64-apple-ios-sim` and runs each program with
     `xcrun simctl spawn`, in the simulator that is running, or the one that
     `LUNAFERRA_IOS_SIMULATOR` names.
@@ -482,11 +489,34 @@ to a full commit hash. A target that checks Lunaferra's code joins the Fuzz job 
 `TARGETS` in `fuzz/src/target.rs`; today those are the `lexer`, `parser`, `compiler`,
 `interpreter`, and `chunk` targets.
 
-From M3.18 on, a job for each target in [`03-platforms.md`](03-platforms.md#targets) runs
-`cargo xtask test` there, and coverage runs on Linux, Windows, and macOS (ADR-0027: six platforms);
-from M13.6 on, each JIT target also runs the forced pass and a short differential fuzz run. The
-owner makes each job required before a merge to `main`. CI never installs PUC-Rio Lua: it compares
-against the recorded `.out` files.
+A job for each other target in [`03-platforms.md`](03-platforms.md#targets) runs
+`cargo xtask test --target <triple>` there, or for `aarch64-linux-android` only builds the test
+programs, and coverage also runs on Windows and macOS (ADR-0027: six platforms). The Test job
+covers `x86_64-unknown-linux-gnu`:
+
+| Job | Runner | What it runs |
+| :- | :- | :- |
+| Test (`aarch64-unknown-linux-gnu`) | `ubuntu-24.04-arm` | `cargo test` natively |
+| Test (`x86_64-pc-windows-msvc`) | `windows-latest` | `cargo test` natively |
+| Test (`aarch64-pc-windows-msvc`) | `windows-11-arm` | `cargo test` natively |
+| Test (`aarch64-apple-darwin`) | `macos-latest` | `cargo test` natively |
+| Test (`x86_64-apple-darwin`) | `macos-15-intel` | `cargo test` natively |
+| Test (`x86_64-linux-android`) | `ubuntu-latest` | Each test program in the Android emulator |
+| Build (`aarch64-linux-android`) | `ubuntu-latest` | `cargo test --no-run`, with the NDK's linker and the packages a device gets |
+| Test (`aarch64-apple-ios-sim`) | `macos-latest` | A build of `lunaferra` for `aarch64-apple-ios`, then each test program in an iPhone simulator |
+| Test (`wasm32-unknown-unknown`) | `ubuntu-latest` | The web harness in headless Google Chrome |
+| Coverage (Windows) | `windows-latest` | `cargo xtask coverage` |
+| Coverage (macOS) | `macos-latest` | `cargo xtask coverage` |
+
+The Android jobs install NDK 28.2.13676358 with the SDK's `sdkmanager`. The x86-64 job also
+installs the emulator and Google's system image for API level 36 on x86-64, gives the emulator
+KVM, and boots it before the tests run. GitHub's AArch64 runners give no KVM, so the AArch64 job
+only builds the test programs, and the owner runs them on a device before each release (ADR-0077:
+build the `aarch64-linux-android` tests in CI without running them), as
+[`03-platforms.md`](03-platforms.md#what-each-target-needs) explains. The iOS job boots the first
+iPhone simulator that Xcode lists. From M13.6 on, each JIT target also runs the forced pass and a
+short differential fuzz run. The owner makes each job required before a merge to `main`. CI never
+installs PUC-Rio Lua: it compares against the recorded `.out` files.
 
 ## Review checklists
 
