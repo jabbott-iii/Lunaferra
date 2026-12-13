@@ -134,6 +134,9 @@ dependencies = [
 [[package]]
 name = "lunaferra-webtest"
 version = "0.1.0"
+dependencies = [
+ "lunaferra",
+]
 
 [[package]]
 name = "xtask"

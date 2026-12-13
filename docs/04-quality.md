@@ -341,10 +341,28 @@ next, because a child runs many inputs, and shrinking runs one again alone.
 The WebAssembly test module of the browser harness, in `xtask/webtest/` (M3.17). Rust's test harness
 can't run in a browser, so this module, built for `wasm32-unknown-unknown`, runs the conformance and
 extension scripts, the saved fuzz inputs, and the stored collection logs through `lunaferra`'s API,
-and reports each result to the page that loaded it.
+and reports each result to the page that loaded it, `xtask/webtest/page.html`.
 `cargo xtask test --target wasm32-unknown-unknown` serves the module and the page from a local HTTP
 server written with the standard library, opens the page in a headless browser, and collects the
-results (ADR-0027: a browser harness of Lunaferra's own).
+results (ADR-0027: a browser harness of Lunaferra's own). ADR-0076 settles how it reports and what
+it leaves out:
+
+- Its build script builds in the files it reads: `tests/conformance/`, with each twin's recorded
+  `.out` file but not the twin, `tests/extensions/`, and `fuzz/regressions/`.
+- It checks each script as the conformance runner does: it runs the script twice, each time from a
+  state with the hash seed 0, no limits, every library, a clock fixed at the start of 1970, and a
+  loader over the script's folder, and compares the output with the `.out` file, the two runs'
+  collection logs with each other, and the log with the one stored in `logs/`.
+- It runs each saved fuzz input under the limits of the fuzzer's `interpreter` target, and an
+  input of the `chunk` target as a precompiled chunk, and passes it when it doesn't trap. It
+  reports the inputs of the fuzzer's two fixtures, and `io.lua`, `os.lua`, and `files.lua`, which
+  open files, as skipped.
+- It exports only `main`, and each call returns the next byte of its report, or 0 after its end.
+  The report is a line `run <path>` before each case, then `pass <path>`, `fail <path>: <why>`, or
+  `skip <path>: <why>`, with the line feeds and other control characters of `<why>` escaped. The
+  page calls `main` until it returns 0, and posts each line to the server.
+- Its own tests run natively with `cargo test`, and check that every case passes there, except the
+  ones it leaves out.
 
 ### `xtask`
 
@@ -390,7 +408,32 @@ Build tasks run with `cargo xtask`, written with the standard library alone:
   it leaves the report to the fuzzer.
 - `cargo xtask test --target <triple>` (M3.17): runs the tests on any target in
   [`03-platforms.md`](03-platforms.md#how-tests-run-on-each-target), natively, in the Android
-  emulator, in the iOS simulator, or in a headless browser through a harness of Lunaferra's own.
+  emulator or on a device, in the iOS simulator, or in a headless browser through the harness
+  above, and exits with status 1 unless every test passes.
+  [`CONTRIBUTING.md`](../CONTRIBUTING.md#testing-on-other-targets) lists what each target needs
+  installed. Its rules:
+  - On Linux, Windows, and macOS, it runs `cargo test --workspace --locked --target <triple>`, and
+    prints whether it passed.
+  - On Android and iOS, Cargo builds the test programs without running them, leaving out
+    `lunaferra-cli`, `lunaferra-dap`, `lunaferra-lsp`, `lunaferra-webtest`, and `xtask`, and the
+    task runs each one, from its crate's folder, with `CARGO_MANIFEST_DIR` naming that folder. It
+    prints `pass` or `fail`, the program's name, and its crate's folder for each, then the counts.
+  - For Android, it finds the SDK through `ANDROID_HOME`, and the NDK through `ANDROID_NDK_HOME` or
+    as the newest in the SDK's `ndk/` folder. Cargo links with the NDK's `clang` for API level 21,
+    the oldest that NDK 28 links for. On the device, the task empties
+    `/data/local/tmp/lunaferra`, copies into it every file and folder at the top of the workspace
+    except the target folder and those whose names start with `.`, and copies the programs into
+    its `bin/`. `adb` reaches the one device attached, or the one `ANDROID_SERIAL` names.
+  - For iOS, it builds for `aarch64-apple-ios-sim` and runs each program with
+    `xcrun simctl spawn`, in the simulator that is running, or the one that
+    `LUNAFERRA_IOS_SIMULATOR` names.
+  - For the web, it builds `lunaferra-webtest` in the release profile, serves the page and the
+    module from 127.0.0.1 on a port the system picks, and opens the page in the browser that
+    `LUNAFERRA_BROWSER` names, or the first it finds on the `PATH`, headless, with a new profile in
+    `target/webtest/profile`. It prints each case's line, with the escapes of its reason written
+    out, and the counts of cases passed, failed, and skipped. The run fails when a case fails, when
+    the module traps, when the browser exits before the page posts the end, and when the browser
+    sends nothing for 60 s, the time limit that stops a script that never ends.
 - `cargo xtask bench` (M5.1): runs each script in `benches/lua/` on Lunaferra, and its Lua 5.5
   twin in `benches/lua/reference/` on PUC-Rio Lua 5.5.1, and reports the median of several runs.
 

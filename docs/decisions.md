@@ -1276,7 +1276,8 @@ it is `Proposed`, and no code may depend on it.
 
 - **Status:** Accepted; ADR-0053 limits the rule that tests at a nesting limit also run on a 256 KB
   stack to the parser and the compiler, since a native function's plain calls nest in Rust; ADR-0067
-  gives the clock's shape, as a `Clock` trait, and the fixed seed's value, 0
+  gives the clock's shape, as a `Clock` trait, and the fixed seed's value, 0; ADR-0076 leaves the
+  three scripts that open files out of the web run
 - **Date:** 2026-11-24
 - **Context:** ADR-0027 records the owner's choices. Writing them into
   [`03-platforms.md`](03-platforms.md) raised questions they don't answer: which processors each
@@ -4935,3 +4936,82 @@ it is `Proposed`, and no code may depend on it.
     of a test build's time.
 - **Revisit when:** a host reports that `Options::trusted()` gave its scripts files it meant to
   withhold, or a script matches on the message of a source that is too long.
+
+## ADR-0076 — Report the web harness's results through repeated calls of `main`, and leave the scripts that open files out of the web run
+
+- **Status:** Accepted
+- **Date:** 2026-12-13
+- **Context:**
+  - ADR-0028 (the targets, host services, math, and tests of the six platforms) has a harness of
+    Lunaferra's own run the conformance and extension scripts, the saved fuzz inputs, and the
+    stored collection logs in a browser, through `lunaferra`'s API, since Rust's test harness
+    can't run there. M3.17 (test runners for Android, iOS, and the web) builds it, with its test
+    module in `lunaferra-webtest`.
+  - Every crate forbids `unsafe` (ADR-0013, still proposed, would allow it only in the JIT). A
+    WebAssembly module usually hands data to its page through a function it exports with
+    `#[unsafe(no_mangle)]`, or one it imports through an `unsafe extern` block, and on Rust 1.100.0
+    `forbid(unsafe_code)` rejects both, even an import declared `safe fn`.
+  - A binary built for `wasm32-unknown-unknown` exports its memory and
+    `main(argc, argv) -> i32`, and imports nothing. A page may call `main` more than once: in
+    Chrome 159 on 2026-12-13, five calls of a test module's `main` returned 0, 1, 2, 3, and 4 from
+    a counter in a thread-local, so the module's state lasts from one call to the next.
+  - `tests/conformance/io.lua`, `tests/conformance/os.lua`, and `tests/extensions/files.lua` open,
+    write, rename, and remove files through `io` and `os`, under `FileAccess`, whose files are the
+    operating system's. A browser has none. `require.lua` and `package.lua` read their modules
+    through a `Loader`, which the module can give from files built into it.
+  - On `wasm32-unknown-unknown` a state has no clock unless its host gives one, and then `os` has
+    no `time`, `clock`, or `date` (ADR-0028). The first web run, in Chrome 159 on 2026-12-13, gave
+    every conformance script's collection log 217 fewer counted bytes, and later instruction
+    numbers, than the stored log, which the conformance runner made natively, with a clock.
+  - On 2026-12-13 the agent asked the owner how the module should hand its results to the page,
+    and what the web run should do with the three scripts that open files.
+- **Decision** (the owner chose the first option of each on 2026-12-13):
+  - **The module reports through `main`.** The binary of `lunaferra-webtest`, built for
+    `wasm32-unknown-unknown`, exports only `main`. Each call returns the next byte of its report
+    as the exit status, and 0 after the report's end, a byte the report never holds. The page,
+    `xtask/webtest/page.html`, calls `main` until it returns 0, and posts each line to the server
+    as it completes. The report is a line `run <path>` before each case, then `pass <path>`,
+    `fail <path>: <why>`, or `skip <path>: <why>`, with each line feed, backslash, and other
+    control character in `<why>` escaped, so each line stays one line.
+  - **The web run leaves out the three scripts that open files.** It reports each as
+    `skip <path>: it opens files, and a browser has no file system`. They still run natively, on
+    Android, and on iOS.
+  - The agent chose the rest the same day:
+    - **Every state of the harness has a fixed clock**, at the start of 1970 with no processor
+      time, so `os` holds the same functions as on the other targets, and every stored collection
+      log matched in Chrome 159.
+    - **The module holds the files it reads.** Its build script builds in `tests/conformance/`,
+      with each twin's recorded `.out` file but not the twin, `tests/extensions/`, and
+      `fuzz/regressions/`. Each script runs twice, as the conformance runner runs it, from a state
+      with the hash seed 0, no limits, every library, and a `Loader` over the files of its folder.
+    - **A saved fuzz input passes when it doesn't trap the module.** It runs under the limits of
+      the fuzzer's `interpreter` target, 1 MB of memory and 10,000 instructions, and an input of
+      the `chunk` target loads as a precompiled chunk. The inputs of the fuzzer's two fixtures,
+      which fail on purpose, are reported as skipped.
+    - **The runner** serves the page and the module from 127.0.0.1, on a port the system picks,
+      and opens the page in a headless browser with a new profile in `target/webtest/profile`.
+      The run fails when a case fails, when the module traps, when the browser exits before the
+      page posts the end, and when the browser sends nothing for 60 s.
+- **Consequences:**
+  - Good: the module needs no `unsafe` and imports nothing, and the page is its only JavaScript.
+  - Good: in the browser, every other conformance and extension script prints its recorded output,
+    every stored collection log matches, and every saved fuzz input runs, as on the other targets.
+  - Bad: the page calls `main` once for each byte of the report, 2,937 calls for the 39 cases of
+    2026-12-13, a small part of a run that took about 3 s in Chrome 159.
+  - Bad: the web doesn't test the functions of `io` and `os` that reach files, so the invariant
+    that every conformance script prints its recorded output holds there for all but `io.lua` and
+    `os.lua`.
+  - Follow-up: M3.18 runs `cargo xtask test` for every target in CI. The roadmap's backlog holds a
+    file system in memory for web hosts.
+- **Alternatives considered:**
+  - An exported function with `#[unsafe(no_mangle)]`, or a function imported from the page: the
+    usual way, and one call for each result, but it needs a decision record that lets
+    `lunaferra-webtest` use `unsafe`.
+  - The whole report in the module's memory, with `main` returning its address: still needs a
+    second export, for its length or to free it.
+  - A file system in memory for the three scripts: they would run, but `FileAccess` would need a
+    second kind of file, a feature of its own for hosts, not a test.
+  - No clock on the web, with a stored log of each script for the web: the logs would differ from
+    every other target's, and `os` would test fewer functions there.
+- **Revisit when:** a stable Rust release lets a crate that forbids `unsafe` export a function from
+  `wasm32-unknown-unknown`, or a web host asks for `io` on files.

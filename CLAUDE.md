@@ -232,8 +232,13 @@ and `debug` libraries, the time functions of `os`, and `io` and `package` with n
 under a memory limit and an instruction limit (M3.25, M3.3, M3.6, M3.15, M3.7, M3.8, M3.9,
 M3.10, M3.11), and the `chunk` target, which reads mutated precompiled chunks, checks their round
 trip, and runs each that the verifier accepts (M3.12); and
-`xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4), and
-`cargo xtask record` (M0.5).
+`xtask`, which holds `cargo xtask coverage` (M0.3), `cargo xtask fuzz` (M0.4),
+`cargo xtask record` (M0.5), and `cargo xtask test --target <triple>`, which runs the tests
+natively, on Android through `adb`, in the iOS simulator through `xcrun simctl spawn`, and in a
+headless browser through `lunaferra-webtest`, the web harness's module, which runs the conformance
+and extension scripts but the three that open files, the saved fuzz inputs, and the stored
+collection logs, and reports through repeated calls of its `main` (M3.17, whose iOS runner hasn't
+yet run on a Mac).
 `tests/conformance/` holds 22 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
 `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, `table.lua`, `math.lua`,
@@ -248,8 +253,8 @@ and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.17, test
-runners for Android, iOS, and the web.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). M3.17 waits for its check on a
+Mac, and M3.18 for M3.17, so the next task is M14.9, the TOML parser.
 
 ## Read before working
 

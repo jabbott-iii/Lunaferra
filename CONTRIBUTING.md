@@ -73,6 +73,46 @@ format tools, as [`dependencies.md`](.claude/rules/dependencies.md) describes.
   region that no test ran, as [`docs/04-quality.md`](docs/04-quality.md#xtask) describes.
   `cargo tree` lists only Lunaferra's own crates, each with its path in your clone.
 
+## Testing on other targets
+
+`cargo xtask test --target <triple>` runs the tests on one of the targets in
+[`docs/03-platforms.md`](docs/03-platforms.md#how-tests-run-on-each-target). It prints a line for
+each test program or script, then a summary, and exits with status 1 unless every test passes.
+Each target needs Rust's standard library for it, which rustup installs:
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
+
+- **Linux, Windows, and macOS:** run it on a machine of that platform, for its own processor, such
+  as `cargo xtask test --target x86_64-unknown-linux-gnu` on Linux on x86-64. It ends with
+  ``x86_64-unknown-linux-gnu: `cargo test` passed``.
+- **Android:**
+  1. Install Google's Android SDK, from Android Studio or the command-line tools, and with its
+     `sdkmanager` the platform tools, the emulator, a system image, and the NDK.
+  2. Set `ANDROID_HOME` to the SDK's folder. `xtask` uses the newest NDK in the SDK's `ndk/`
+     folder, or the one that `ANDROID_NDK_HOME` names.
+  3. Start an emulator, or attach a device with USB debugging on. `adb devices` lists it as
+     `device`. With more than one attached, set `ANDROID_SERIAL` to the one to use.
+  4. Run `cargo xtask test --target x86_64-linux-android` for an x86-64 emulator, or
+     `--target aarch64-linux-android` for an AArch64 emulator or a device. It copies the
+     workspace's files and the test programs, about 2.3 GB in a debug build, to
+     `/data/local/tmp/lunaferra` on the device, where they stay until the next run replaces them,
+     and ends with a line that counts the programs that passed and failed. Until M3.18, the 17
+     programs whose tests find files through paths that Cargo fixes when it compiles them, such as
+     `env!("CARGO_MANIFEST_DIR")`, fail there, because those paths name folders on your machine.
+- **iOS:** on a Mac with Xcode, start a simulator, for example with `xcrun simctl boot "iPhone 16"`,
+  then run `cargo xtask test --target aarch64-apple-ios-sim`. It runs the tests in the simulator
+  that is running; set `LUNAFERRA_IOS_SIMULATOR` to a simulator's name or ID to choose another.
+- **Web:** install Chromium, Google Chrome, Microsoft Edge, or Firefox, then run
+  `cargo xtask test --target wasm32-unknown-unknown`. `xtask` opens the first of `chromium`,
+  `chromium-browser`, `google-chrome`, `google-chrome-stable`, `chrome`, `microsoft-edge`, `msedge`,
+  and `firefox` that it finds on the `PATH`, or the program that `LUNAFERRA_BROWSER` names, with no
+  window and a profile of its own in `target/webtest/profile`. It ends with
+  `wasm32-unknown-unknown: 35 passed, 0 failed, 4 skipped`: the run leaves out the saved input of
+  a fuzzer fixture, which fails on purpose, and the three scripts that open files, as ADR-0076 in
+  [`docs/decisions.md`](docs/decisions.md) describes.
+
 ## Commit
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/), as

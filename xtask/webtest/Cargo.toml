@@ -8,5 +8,8 @@ repository.workspace = true
 # The crate map in `docs/01-architecture.md` keeps the test tools off crates.io.
 publish = false
 
+[dependencies]
+lunaferra.workspace = true
+
 [lints]
 workspace = true

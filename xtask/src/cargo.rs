@@ -1,5 +1,6 @@
-//! What the coverage and record tasks ask Cargo: where the workspace and its crates are, and which
-//! test programs a build with coverage instrumentation makes.
+//! What the tasks ask Cargo: where the workspace and its crates are, which test programs a build
+//! with coverage instrumentation makes, which test programs a build for a target makes, and where
+//! the web harness's module is.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -142,21 +143,11 @@ impl TestRun {
         profiles: PathBuf,
         profile: PathBuf,
     ) -> Result<TestRun, Error> {
-        let mut objects = Vec::new();
-        for line in messages
-            .split(|&byte| byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            let message = json::parse(line).map_err(|error| Error::Output {
-                program: "cargo test --no-run",
-                problem: error.to_string(),
-            })?;
-            if message.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
-                && let Some(executable) = message.get("executable").and_then(Value::as_str)
-            {
-                objects.push(PathBuf::from(executable));
-            }
-        }
+        let objects: Vec<PathBuf> = artifacts("cargo test --no-run", messages)?
+            .iter()
+            .filter_map(|message| message.get("executable").and_then(Value::as_str))
+            .map(PathBuf::from)
+            .collect();
         if objects.is_empty() {
             Err(Error::NoTests)
         } else {
@@ -167,6 +158,145 @@ impl TestRun {
             })
         }
     }
+}
+
+/// A test program that Cargo built for a target, and the crate it tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Program {
+    /// The name of the target it tests, such as `lunaferra_vm` for the crate's library or `tables`
+    /// for `tests/tables.rs`.
+    pub(crate) name: String,
+    /// The folder of the crate's `Cargo.toml`, which `CARGO_MANIFEST_DIR` names when it runs.
+    pub(crate) dir: PathBuf,
+    /// The program.
+    pub(crate) executable: PathBuf,
+}
+
+/// The linker that a build for a target uses: the variable that names it to Cargo, such as
+/// `CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER`, and its path.
+pub(crate) type Linker = (String, PathBuf);
+
+/// Builds the test programs of the workspace that holds the current folder for `triple`, without
+/// running them, leaving out the packages in `exclude`, and linking with `linker` when one is
+/// given. Cargo's own messages go to standard error.
+///
+/// # Errors
+///
+/// Returns an error when Cargo can't start or fails, when its output isn't the JSON messages this
+/// function reads, or when it builds no test program.
+pub(crate) fn test_programs(
+    cargo: &OsStr,
+    triple: &str,
+    exclude: &[&str],
+    linker: Option<&Linker>,
+) -> Result<Vec<Program>, Error> {
+    let mut command = Command::new(cargo);
+    command.args(["test", "--workspace"]);
+    for package in exclude {
+        command.args(["--exclude", package]);
+    }
+    command
+        .args(["--no-run", "--locked", "--target", triple])
+        .arg("--message-format=json-render-diagnostics")
+        .stderr(Stdio::inherit());
+    if let Some((variable, path)) = linker {
+        command.env(variable, path);
+    }
+    let messages = process::capture("cargo test --no-run", &mut command)?;
+    programs(&messages)
+}
+
+/// Reads the test programs that Cargo built from its JSON messages: each artifact built as a test
+/// that has an executable.
+fn programs(messages: &[u8]) -> Result<Vec<Program>, Error> {
+    let programs: Vec<Program> = artifacts("cargo test --no-run", messages)?
+        .iter()
+        .filter(|message| {
+            message
+                .get("profile")
+                .and_then(|profile| profile.get("test"))
+                == Some(&Value::True)
+        })
+        .filter_map(|message| {
+            let executable = message.get("executable").and_then(Value::as_str)?;
+            let name = message.get("target")?.get("name")?.as_str()?;
+            let manifest = message.get("manifest_path").and_then(Value::as_str)?;
+            Some(Program {
+                name: name.to_owned(),
+                dir: Path::new(manifest).parent()?.to_owned(),
+                executable: PathBuf::from(executable),
+            })
+        })
+        .collect();
+    if programs.is_empty() {
+        Err(Error::NoTests)
+    } else {
+        Ok(programs)
+    }
+}
+
+/// Builds the web harness's module, the binary of `lunaferra-webtest`, for
+/// `wasm32-unknown-unknown` in the release profile, and returns its path. Cargo's own messages go
+/// to standard error.
+///
+/// # Errors
+///
+/// Returns an error when Cargo can't start or fails, or when its output isn't the JSON messages
+/// this function reads or names no module.
+pub(crate) fn web_module(cargo: &OsStr) -> Result<PathBuf, Error> {
+    let messages = process::capture(
+        "cargo build",
+        Command::new(cargo)
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--package",
+                "lunaferra-webtest",
+            ])
+            .args([
+                "--bin",
+                "lunaferra-webtest",
+                "--target",
+                "wasm32-unknown-unknown",
+            ])
+            .arg("--message-format=json-render-diagnostics")
+            .stderr(Stdio::inherit()),
+    )?;
+    module(&messages)
+}
+
+/// Reads the path of the module that Cargo built from its JSON messages: the executable whose name
+/// ends in `.wasm`.
+fn module(messages: &[u8]) -> Result<PathBuf, Error> {
+    artifacts("cargo build", messages)?
+        .iter()
+        .filter_map(|message| message.get("executable").and_then(Value::as_str))
+        .find(|executable| executable.ends_with(".wasm"))
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::Output {
+            program: "cargo build",
+            problem: "no `.wasm` module among the artifacts".to_owned(),
+        })
+}
+
+/// Reads Cargo's JSON messages, one on each line, from `program`, and returns those that describe
+/// an artifact it built.
+fn artifacts(program: &'static str, messages: &[u8]) -> Result<Vec<Value>, Error> {
+    let mut artifacts = Vec::new();
+    for line in messages
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let message = json::parse(line).map_err(|error| Error::Output {
+            program,
+            problem: error.to_string(),
+        })?;
+        if message.get("reason").and_then(Value::as_str) == Some("compiler-artifact") {
+            artifacts.push(message);
+        }
+    }
+    Ok(artifacts)
 }
 
 /// A `cargo test` command for every test program in the workspace, built with coverage
@@ -201,7 +331,7 @@ fn remove_folder(folder: &Path) -> Result<(), Error> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Crate, TestRun, Workspace};
+    use super::{Crate, Program, TestRun, Workspace, module, programs};
     use crate::error::Error;
 
     #[test]
@@ -315,6 +445,77 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "unexpected output from `cargo test --no-run`: expected a value at byte 0"
+        );
+    }
+
+    #[test]
+    fn collects_each_test_program_with_its_crate() {
+        let messages = br#"{"reason":"compiler-artifact","target":{"name":"alpha","kind":["lib"]},"profile":{"test":true},"manifest_path":"/w/alpha/Cargo.toml","executable":"/w/target/alpha-1"}
+{"reason":"compiler-artifact","target":{"name":"alpha","kind":["lib"]},"profile":{"test":false},"manifest_path":"/w/alpha/Cargo.toml","executable":null}
+{"reason":"compiler-artifact","target":{"name":"tool","kind":["bin"]},"profile":{"test":false},"manifest_path":"/w/tool/Cargo.toml","executable":"/w/target/tool"}
+{"reason":"compiler-artifact","target":{"name":"pick","kind":["test"]},"profile":{"test":true},"manifest_path":"/w/alpha/Cargo.toml","executable":"/w/target/pick-2"}
+{"reason":"build-finished","success":true}
+"#;
+        assert_eq!(
+            programs(messages).unwrap(),
+            [
+                Program {
+                    name: "alpha".to_owned(),
+                    dir: PathBuf::from("/w/alpha"),
+                    executable: PathBuf::from("/w/target/alpha-1"),
+                },
+                Program {
+                    name: "pick".to_owned(),
+                    dir: PathBuf::from("/w/alpha"),
+                    executable: PathBuf::from("/w/target/pick-2"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn leaves_out_a_test_program_without_an_executable_a_target_name_or_a_manifest_folder() {
+        let messages = br#"{"reason":"compiler-artifact","target":{},"profile":{"test":true},"manifest_path":"/w/a/Cargo.toml","executable":"/w/target/a"}
+{"reason":"compiler-artifact","profile":{"test":true},"manifest_path":"/w/b/Cargo.toml","executable":"/w/target/b"}
+{"reason":"compiler-artifact","target":{"name":"c"},"profile":{"test":true},"executable":"/w/target/c"}
+{"reason":"compiler-artifact","target":{"name":"d"},"profile":{"test":true},"manifest_path":"/","executable":"/w/target/d"}
+{"reason":"compiler-artifact","target":{"name":5},"profile":{"test":true},"manifest_path":"/w/e/Cargo.toml","executable":"/w/target/e"}
+{"reason":"compiler-artifact","target":{"name":"f"},"profile":{"test":true},"manifest_path":"/w/f/Cargo.toml","executable":null}
+"#;
+        assert!(matches!(programs(messages), Err(Error::NoTests)));
+    }
+
+    #[test]
+    fn rejects_test_programs_messages_that_are_not_json() {
+        assert_eq!(
+            programs(b"not JSON\n").unwrap_err().to_string(),
+            "unexpected output from `cargo test --no-run`: expected a value at byte 0"
+        );
+    }
+
+    #[test]
+    fn finds_the_module_among_the_artifacts() {
+        let messages = br#"{"reason":"compiler-artifact","target":{"name":"lunaferra"},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"lunaferra-webtest"},"executable":"/w/target/lunaferra-webtest.wasm"}
+"#;
+        assert_eq!(
+            module(messages).unwrap(),
+            PathBuf::from("/w/target/lunaferra-webtest.wasm")
+        );
+    }
+
+    #[test]
+    fn fails_when_no_artifact_is_a_module() {
+        let messages =
+            br#"{"reason":"compiler-artifact","executable":"/w/target/lunaferra-webtest"}
+"#;
+        assert_eq!(
+            module(messages).unwrap_err().to_string(),
+            "unexpected output from `cargo build`: no `.wasm` module among the artifacts"
+        );
+        assert_eq!(
+            module(b"{\n").unwrap_err().to_string(),
+            "unexpected output from `cargo build`: expected a member name at byte 1"
         );
     }
 

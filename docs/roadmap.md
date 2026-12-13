@@ -3523,6 +3523,24 @@ scripts within limits, and gets every standard library it grants.
 - [ ] **M3.17 — xtask: test runners for Android, iOS, and the web**
   - Note: added on 2026-11-24, when the owner chose six platforms and a browser harness of
     Lunaferra's own (ADR-0027).
+  - ⏳ needs macOS with Xcode: boot a simulator, run
+    `cargo xtask test --target aarch64-apple-ios-sim`, and check that it reports a line for each
+    test program, and that a test program changed to fail on purpose fails the run.
+  - Note: built on 2026-12-13 as `cargo xtask test --target <triple>`, with the web harness's module
+    in `lunaferra-webtest`, its page in `xtask/webtest/page.html`, and the server in
+    `xtask/src/http.rs`. The owner chose on 2026-12-13 that the module reports through repeated
+    calls of `main`, with no `unsafe`, and that the web run leaves out the three scripts that open
+    files (ADR-0076). Every state of the harness has a fixed clock, because without one `os` lacks
+    its time functions on the web, and each stored collection log differed by 217 counted bytes.
+  - Note: in Chrome 159 on x86-64 Linux, the web run took 4.3 s with the module already built: 35
+    cases passed, and the fuzzer's fixture and the three scripts were skipped. With one line of
+    `tests/extensions/truth.out` changed on purpose, it reported that script as failed and exited
+    with status 1. The time limit is 60 s without a word from the browser.
+  - Note: on the Android emulator (API 36, x86-64) on 2026-12-13, `cargo xtask test --target
+    x86_64-linux-android` with NDK 28.2.13676358 built the test programs in 4 min 15 s, copied
+    2.3 GB of debug programs to the emulator, and ran 99 programs in about 6.5 min: 82 passed and
+    17 failed, the last because their tests find files through paths fixed when they compile (see
+    M3.18's note). The iOS runner is tested only with a stand-in for `xcrun`.
   - Depends: M2.14
   - Do:
     - Build `cargo xtask test --target <triple>` for every target, as
@@ -3542,6 +3560,16 @@ scripts within limits, and gets every standard library it grants.
 - [ ] **M3.18 — ci: the interpreter on every target**
   - Note: added on 2026-11-24, when the owner chose all six platforms by the first release
     (ADR-0027).
+  - Note (from M3.17): on the Android emulator, 17 of the 99 test programs failed on 2026-12-13,
+    because their tests name files with `env!("CARGO_MANIFEST_DIR")`, `CARGO_TARGET_TMPDIR`, or
+    `CARGO_BIN_EXE_<name>`, which Cargo fixes when it compiles them, so they name folders on the
+    host: `bytecode` `spec`; `syntax` `recovery`, `tree`, `lexer`, `parser`, and `compact`;
+    `compiler` `generate`; `vm` `tables`; `stdlib` `chunks`, `io`, `os`, and `package`; `lunaferra`
+    `conformance` and `hostile_sandbox`; and the fuzzer's unit tests and its `corpus` and `fuzzer`
+    tests. `cargo xtask test` sets `CARGO_MANIFEST_DIR` when each program runs, so a test that
+    reads it with `std::env::var_os` finds the copy on the device. Tests that start a binary of
+    the workspace, or need a scratch folder, need another way on a device. `xtask` doesn't start
+    the emulator, and a debug build copies 2.3 GB of programs to it.
   - Note (from M2.12): 200 levels of plain calls took 2,704 bytes of stack each in a release build
     and 13,600 in a debug build on x86-64 Linux on 2026-12-02, so a thread that runs a state needs
     about 600 KB (ADR-0053); `crates/vm/tests/coroutines.rs` runs them on a 16 MB thread. Each
@@ -4720,3 +4748,4 @@ following the guide, on any of the six platforms.
 | A checksum over each package's files, to check path and vendored sources too (ADR-0039) | The standard library gains a cryptographic hash, or the owner approves one in a decision record |
 | `select`, `assert`, `coroutine.resume`, `coroutine.yield`, and the functions `coroutine.wrap` makes, passing on their arguments where they lie; each pushes a copy of each argument, so each takes about half the arguments PUC-Rio's takes (ADR-0069) | A script or a host needs one of them to take more than about 500,000 arguments |
 | Downloads over HTTPS without Git (ADR-0039) | The standard library gains TLS, or a user can't install Git |
+| A file system in memory that a web host can give `io` and `os`, so `io.lua`, `os.lua`, and `files.lua` run in the browser harness too (ADR-0076) | A web host asks for `io` on files |

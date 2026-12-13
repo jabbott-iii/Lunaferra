@@ -81,19 +81,29 @@ Each operating system's executable memory adds `unsafe` code to `jit::memory`, u
 
 ## How tests run on each target
 
-`cargo xtask test --target <triple>` runs the tests on any target in the table (M3.17):
+`cargo xtask test --target <triple>` runs the tests on any target in the table (M3.17), and exits
+with status 1 unless every test passes.
+[`CONTRIBUTING.md`](../CONTRIBUTING.md#testing-on-other-targets) lists what each kind of target
+needs installed.
 
-- **Linux, Windows, and macOS:** `cargo test`, natively on a runner of that platform and processor.
-- **Android:** `xtask` links the test programs with the NDK's linker, copies them and the test
-  scripts to the emulator with `adb push`, runs them with `adb shell`, and reads their exit status.
+- **Linux, Windows, and macOS:** `cargo test --target <triple>`, natively on a machine of that
+  platform and processor.
+- **Android:** `xtask` links the test programs with the NDK's `clang` for API level 21, copies them
+  and the workspace's files to `/data/local/tmp/lunaferra` on the emulator or device with
+  `adb push`, runs each from its crate's folder there with `adb shell`, and reads its exit status.
 - **iOS:** `xtask` builds the test programs for `aarch64-apple-ios-sim` and runs each in the
   simulator with `xcrun simctl spawn`.
 - **Web:** Rust's test harness can't run in a browser, so `xtask` builds a test module of
-  Lunaferra's own that runs scripts through `lunaferra`'s API, serves it with a small page from a
-  local HTTP server written with the standard library, and opens the page in the runner's headless
-  browser. The page runs every conformance and extension script, the saved fuzz inputs, and the
-  stored collection logs, and posts each result back to the server. Rust's unit tests run
-  natively.
+  Lunaferra's own, `lunaferra-webtest`, that runs scripts through `lunaferra`'s API, serves it with
+  a small page from a local HTTP server written with the standard library, and opens the page in a
+  headless browser. The page runs every conformance and extension script except the three that
+  open files, the saved fuzz inputs, and the stored collection logs, and posts each result back to
+  the server (ADR-0076: a report through repeated calls of the module's `main`, and no files in a
+  browser). Rust's unit tests run natively.
+
+On Android and iOS, the command-line tool, the language server, the debug adapter, and the test
+tools that run on the host are left out, and each test program runs with `CARGO_MANIFEST_DIR`
+naming its crate's folder as the device sees it.
 
 The owner also runs the Android and iOS tests on a device before each release (M12), because
 emulators and simulators don't run every processor feature a device has.
@@ -132,7 +142,8 @@ holds on each, so code that only one operating system compiles is covered on tha
 ## Invariants tested on every target
 
 - Every conformance script prints its recorded output, interpreted and, on targets with a JIT,
-  with the JIT forced on.
+  with the JIT forced on. On the web, `io.lua` and `os.lua`, which open files, are left out,
+  because a browser has none (ADR-0076).
 - No memory mapping is writable and executable at the same time for any thread. On Linux and
   Android, a test reads `/proc/self/maps` while generated code exists and finds no mapping with
   both `w` and `x`.

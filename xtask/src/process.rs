@@ -30,13 +30,26 @@ pub(crate) fn capture(program: &'static str, command: &mut Command) -> Result<Ve
     }
 }
 
+/// Runs `command` to completion, with its output where the caller sent it, and returns whether it
+/// exited with success. `program` names the command in an error.
+///
+/// # Errors
+///
+/// Returns [`Error::Start`] when the program can't start.
+pub(crate) fn succeeds(program: &'static str, command: &mut Command) -> Result<bool, Error> {
+    command
+        .status()
+        .map(|status| status.success())
+        .map_err(|source| Error::Start { program, source })
+}
+
 #[cfg(test)]
 mod tests {
     use std::env;
     use std::io;
     use std::process::{Command, Stdio};
 
-    use super::capture;
+    use super::{capture, succeeds};
     use crate::error::Error;
 
     #[test]
@@ -68,6 +81,23 @@ mod tests {
         assert!(matches!(
             error,
             Error::Failed { program: "rustc", status } if status.code() == Some(1)
+        ));
+    }
+
+    #[test]
+    fn says_whether_the_program_succeeded() {
+        let quiet = || {
+            let mut command = Command::new("rustc");
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            command
+        };
+        assert!(succeeds("rustc", quiet().arg("--version")).unwrap());
+        assert!(!succeeds("rustc", quiet().arg("--no-such-option")).unwrap());
+        let missing = env::temp_dir().join("lunaferra-xtask-no-such-program");
+        let error = succeeds("missing", &mut Command::new(missing)).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Start { program: "missing", source } if source.kind() == io::ErrorKind::NotFound
         ));
     }
 }

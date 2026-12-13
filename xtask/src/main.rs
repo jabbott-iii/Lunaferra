@@ -12,9 +12,11 @@
 //! - `record`: runs PUC-Rio Lua 5.5.1 on the reference scripts in `tests/conformance/reference/`,
 //!   or on the one named after `record`, and saves what each prints to a `.out` file beside it.
 //!   The [`record`] module describes how.
+//! - `test --target <triple>`: runs the workspace's tests on one of the targets of the platforms
+//!   document: natively, on Android through `adb`, in the iOS simulator, or in a headless browser.
+//!   It exits with status 1 unless every test passes. The [`test`](mod@test) module describes how.
 //!
-//! The tasks that later roadmap tasks add are `test` (M3.17) and `bench` (M5.1), as the
-//! [roadmap] lists.
+//! The task that a later roadmap task adds is `bench` (M5.1), as the [roadmap] lists.
 //!
 //! # Output
 //!
@@ -29,13 +31,17 @@
 
 mod cargo;
 mod coverage;
+mod device;
 mod error;
 mod fuzz;
+mod http;
 mod json;
 mod llvm;
 mod process;
 mod record;
 mod report;
+mod test;
+mod web;
 
 use std::env;
 use std::ffi::OsString;
@@ -55,6 +61,9 @@ tasks:
             lists
   record    run PUC-Rio Lua 5.5.1 on the reference scripts in tests/conformance/reference/, or
             on the one named after `record`, and save what each prints to its .out file
+  test --target <triple>
+            run the tests on a target of docs/03-platforms.md: natively, on Android through
+            adb, in the iOS simulator, or in a headless browser for wasm32-unknown-unknown
 ";
 
 #[expect(
@@ -105,12 +114,29 @@ fn run(args: &[OsString]) -> Outcome {
                 status: 1,
             },
         },
+        [task, flag, triple] if task == "test" && flag == "--target" => tested(test::run(triple)),
         [task] if task == "record" => recorded(record::run(None)),
         [task, script] if task == "record" => recorded(record::run(Some(Path::new(script)))),
         _ => Outcome {
             stdout: String::new(),
             stderr: USAGE.to_owned(),
             status: 2,
+        },
+    }
+}
+
+/// The outcome of `test`: its report, which passes or fails, or its error.
+fn tested(result: Result<test::Tested, Error>) -> Outcome {
+    match result {
+        Ok(tested) => Outcome {
+            stdout: tested.report,
+            stderr: String::new(),
+            status: if tested.passed { 0 } else { 1 },
+        },
+        Err(error) => Outcome {
+            stdout: String::new(),
+            stderr: format!("error: {error}\n"),
+            status: 1,
         },
     }
 }
@@ -170,6 +196,19 @@ mod tests {
                 OsString::from("record"),
                 OsString::from("a.lua"),
                 OsString::from("b.lua")
+            ]),
+            usage()
+        );
+    }
+
+    #[test]
+    fn prints_usage_for_test_without_a_target() {
+        assert_eq!(run(&[OsString::from("test")]), usage());
+        assert_eq!(
+            run(&[
+                OsString::from("test"),
+                OsString::from("--triple"),
+                OsString::from("wasm32-unknown-unknown")
             ]),
             usage()
         );

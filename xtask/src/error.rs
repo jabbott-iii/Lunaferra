@@ -1,9 +1,11 @@
 //! The errors that stop a task, each with the message that `cargo xtask` prints for it.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+use std::time::Duration;
 
 /// Why a task stopped before it could report.
 #[derive(Debug)]
@@ -91,10 +93,61 @@ pub(crate) enum Error {
         /// The folder.
         folder: PathBuf,
     },
+    /// `cargo xtask test` was given a target that isn't in the table of targets.
+    UnknownTarget {
+        /// The target, as the command line named it.
+        triple: OsString,
+    },
+    /// `ANDROID_HOME` isn't set, so the Android SDK can't be found.
+    NoSdk,
+    /// `ANDROID_NDK_HOME` isn't set, and the SDK holds no NDK.
+    NoNdk {
+        /// The SDK's folder of NDKs.
+        folder: PathBuf,
+    },
+    /// The NDK has no linker for the target.
+    NoLinker {
+        /// Where the linker should be.
+        path: PathBuf,
+    },
+    /// `LUNAFERRA_BROWSER` isn't set, and no browser the web harness knows is on the `PATH`.
+    NoBrowser,
+    /// The browser couldn't start.
+    Launch {
+        /// The browser.
+        browser: PathBuf,
+        /// Why it couldn't start.
+        source: io::Error,
+    },
+    /// The browser's profile folder couldn't be emptied or made.
+    Profile {
+        /// The folder.
+        path: PathBuf,
+        /// Why it couldn't be made.
+        source: io::Error,
+    },
+    /// The web harness's server couldn't listen on the loopback address.
+    Serve(io::Error),
+    /// The browser exited before the page reported the end of the run.
+    BrowserExited {
+        /// The status it exited with.
+        status: ExitStatus,
+    },
+    /// The browser sent nothing for the web harness's time limit.
+    NoReport {
+        /// The time limit.
+        limit: Duration,
+        /// The case the module announced last and didn't finish, if any.
+        running: Option<String>,
+    },
 }
 
 /// How to fix an interpreter that `cargo xtask record` can't use.
 const INSTALL_LUA: &str = "install PUC-Rio Lua 5.5.1, or set `LUNAFERRA_PUC_LUA` to its path";
+
+/// How to fix an NDK that `cargo xtask test` can't use.
+const INSTALL_NDK: &str =
+    "install the NDK with the Android SDK's `sdkmanager`, or set `ANDROID_NDK_HOME` to its folder";
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -152,15 +205,69 @@ impl fmt::Display for Error {
             Error::NoScripts { folder } => {
                 write!(f, "`{}` holds no `.lua` scripts", folder.display())
             }
+            Error::UnknownTarget { triple } => write!(
+                f,
+                "`{}` isn't a target of `cargo xtask test`: name one of {}",
+                triple.to_string_lossy(),
+                crate::test::TARGETS.map(|(target, _)| target).join(", ")
+            ),
+            Error::NoSdk => write!(
+                f,
+                "`ANDROID_HOME` isn't set: set it to the folder of the Android SDK"
+            ),
+            Error::NoNdk { folder } => {
+                write!(f, "`{}` holds no NDK: {INSTALL_NDK}", folder.display())
+            }
+            Error::NoLinker { path } => {
+                write!(f, "`{}` doesn't exist: {INSTALL_NDK}", path.display())
+            }
+            Error::NoBrowser => write!(
+                f,
+                "found no browser on the `PATH`: install Chromium, Google Chrome, Microsoft \
+                 Edge, or Firefox, or set `LUNAFERRA_BROWSER` to the browser's program"
+            ),
+            Error::Launch { browser, source } => write!(
+                f,
+                "couldn't start the browser `{}`: {source}",
+                browser.display()
+            ),
+            Error::Profile { path, source } => write!(
+                f,
+                "couldn't make an empty browser profile in `{}`: {source}",
+                path.display()
+            ),
+            Error::Serve(source) => write!(f, "couldn't serve the web harness: {source}"),
+            Error::BrowserExited { status } => write!(
+                f,
+                "the browser exited before the web tests finished: {status}"
+            ),
+            Error::NoReport {
+                limit,
+                running: Some(case),
+            } => write!(
+                f,
+                "the browser reported nothing for {} s while checking `{case}`",
+                limit.as_secs()
+            ),
+            Error::NoReport {
+                limit,
+                running: None,
+            } => write!(
+                f,
+                "the browser reported nothing for {} s outside any case",
+                limit.as_secs()
+            ),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::io;
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, ExitStatus};
+    use std::time::Duration;
 
     use super::Error;
 
@@ -332,6 +439,110 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "`tests/conformance/reference` holds no `.lua` scripts"
+        );
+    }
+
+    fn status_1() -> ExitStatus {
+        Command::new("rustc")
+            .arg("--no-such-option")
+            .output()
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn lists_the_targets_when_the_target_is_unknown() {
+        let error = Error::UnknownTarget {
+            triple: OsString::from("wasm32-wasip1"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "`wasm32-wasip1` isn't a target of `cargo xtask test`: name one of \
+             x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-pc-windows-msvc, \
+             aarch64-pc-windows-msvc, aarch64-apple-darwin, x86_64-apple-darwin, \
+             aarch64-linux-android, x86_64-linux-android, aarch64-apple-ios, \
+             aarch64-apple-ios-sim, wasm32-unknown-unknown"
+        );
+    }
+
+    #[test]
+    fn says_how_to_find_the_android_sdk_and_ndk() {
+        assert_eq!(
+            Error::NoSdk.to_string(),
+            "`ANDROID_HOME` isn't set: set it to the folder of the Android SDK"
+        );
+        let error = Error::NoNdk {
+            folder: PathBuf::from("sdk/ndk"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "`sdk/ndk` holds no NDK: install the NDK with the Android SDK's `sdkmanager`, or set \
+             `ANDROID_NDK_HOME` to its folder"
+        );
+        let error = Error::NoLinker {
+            path: PathBuf::from("ndk/clang"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "`ndk/clang` doesn't exist: install the NDK with the Android SDK's `sdkmanager`, or \
+             set `ANDROID_NDK_HOME` to its folder"
+        );
+    }
+
+    #[test]
+    fn says_how_to_name_a_browser() {
+        assert_eq!(
+            Error::NoBrowser.to_string(),
+            "found no browser on the `PATH`: install Chromium, Google Chrome, Microsoft Edge, or \
+             Firefox, or set `LUNAFERRA_BROWSER` to the browser's program"
+        );
+        let error = Error::Launch {
+            browser: PathBuf::from("/opt/chrome"),
+            source: io::Error::new(io::ErrorKind::NotFound, "not found"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "couldn't start the browser `/opt/chrome`: not found"
+        );
+    }
+
+    #[test]
+    fn says_why_the_web_harness_could_not_run() {
+        let error = Error::Profile {
+            path: PathBuf::from("target/webtest/profile"),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "couldn't make an empty browser profile in `target/webtest/profile`: denied"
+        );
+        let error = Error::Serve(io::Error::new(io::ErrorKind::AddrInUse, "in use"));
+        assert_eq!(error.to_string(), "couldn't serve the web harness: in use");
+        let status = status_1();
+        let error = Error::BrowserExited { status };
+        assert_eq!(
+            error.to_string(),
+            format!("the browser exited before the web tests finished: {status}")
+        );
+    }
+
+    #[test]
+    fn says_which_case_the_browser_stalled_in() {
+        let error = Error::NoReport {
+            limit: Duration::from_secs(60),
+            running: Some("tests/conformance/gc.lua".to_owned()),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the browser reported nothing for 60 s while checking `tests/conformance/gc.lua`"
+        );
+        let error = Error::NoReport {
+            limit: Duration::from_secs(60),
+            running: None,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the browser reported nothing for 60 s outside any case"
         );
     }
 }
