@@ -342,6 +342,26 @@ fn fails_when_a_test_fails() {
 }
 
 #[test]
+fn runs_each_test_program_after_one_fails() {
+    let failing = [
+        BETA[0],
+        (
+            "beta/src/lib.rs",
+            "#[test]\nfn fails() {\n    assert_eq!(1 + 1, 3);\n}\n",
+        ),
+        (
+            "beta/tests/after.rs",
+            "#[test]\nfn runs_after_the_crate_s_own_tests() {}\n",
+        ),
+    ];
+    let workspace = Workspace::new("failing-test-then-more", &[&failing]);
+    let output = run(&mut workspace.coverage());
+    assert!(stderr(&output).contains("test fails ... FAILED"));
+    assert!(stderr(&output).contains("test runs_after_the_crate_s_own_tests ... ok"));
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
 fn fails_when_the_workspace_has_no_tests() {
     let untested = [
         (

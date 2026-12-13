@@ -369,12 +369,13 @@ it leaves out:
 Build tasks run with `cargo xtask`, written with the standard library alone:
 
 - `cargo xtask coverage` (M0.3): builds the tests with `-C instrument-coverage` in
-  `target/coverage/`, runs them, merges the profiles with `llvm-profdata` from the `llvm-tools`
-  component, and reads which lines and regions ran from `llvm-cov export`. A region is a span of
-  code that the compiler counts as one unit, such as the body of one `if` branch. The command
-  prints each crate's lines and regions, then each line and region that no test ran, and exits with
-  status 1 unless the tests ran all of them. Stable Rust can't measure branch coverage, so regions
-  stand in for it. Its rules for what counts:
+  `target/coverage/`, runs every test program with `--no-fail-fast`, even after one fails, merges
+  the profiles with `llvm-profdata` from the `llvm-tools` component, and reads which lines and
+  regions ran from `llvm-cov export`. A region is a span of code that the compiler counts as one
+  unit, such as the body of one `if` branch. The command prints each crate's lines and regions,
+  then each line and region that no test ran, and exits with status 1 unless the tests ran all of
+  them. Stable Rust can't measure branch coverage, so regions stand in for it. Its rules for what
+  counts:
   - It counts each crate's files outside its `tests/`, `benches/`, and `examples/` folders, so a
     `#[cfg(test)]` module beside the code counts, and an integration test doesn't. Doc tests don't
     run, because stable Rust can't instrument them.
@@ -412,8 +413,10 @@ Build tasks run with `cargo xtask`, written with the standard library alone:
   above, and exits with status 1 unless every test passes.
   [`CONTRIBUTING.md`](../CONTRIBUTING.md#testing-on-other-targets) lists what each target needs
   installed. Its rules:
-  - On Linux, Windows, and macOS, it runs `cargo test --workspace --locked --target <triple>`, and
-    prints whether it passed.
+  - On Linux, Windows, and macOS, it runs
+    `cargo test --workspace --locked --no-fail-fast --target <triple>`, which runs every test
+    program even after one fails, so that its output names each one that failed, and prints
+    whether it passed.
   - On Android and iOS, Cargo builds the test programs without running them, leaving out
     `lunaferra-cli`, `lunaferra-dap`, `lunaferra-lsp`, `lunaferra-webtest`, and `xtask`, and the
     task runs each one, from its crate's folder, with `CARGO_MANIFEST_DIR` naming that folder. It
@@ -510,13 +513,15 @@ covers `x86_64-unknown-linux-gnu`:
 
 The Android jobs install NDK 28.2.13676358 with the SDK's `sdkmanager`. The x86-64 job also
 installs the emulator and Google's system image for API level 36 on x86-64, gives the emulator
-KVM, and boots it before the tests run. GitHub's AArch64 runners give no KVM, so the AArch64 job
-only builds the test programs, and the owner runs them on a device before each release (ADR-0077:
-build the `aarch64-linux-android` tests in CI without running them), as
-[`03-platforms.md`](03-platforms.md#what-each-target-needs) explains. The iOS job boots the first
-iPhone simulator that Xcode lists. From M13.6 on, each JIT target also runs the forced pass and a
-short differential fuzz run. The owner makes each job required before a merge to `main`. CI never
-installs PUC-Rio Lua: it compares against the recorded `.out` files.
+KVM, and boots it before the tests run: it prints whether the emulator can use KVM, stops when the
+emulator quits or Android hasn't booted after 10 minutes, and prints the emulator's log when a step
+fails. GitHub's AArch64 runners give no KVM, so the AArch64 job only builds the test programs, and
+the owner runs them on a device before each release (ADR-0077: build the `aarch64-linux-android`
+tests in CI without running them), as [`03-platforms.md`](03-platforms.md#what-each-target-needs)
+explains. The iOS job boots the first iPhone simulator that Xcode lists. From M13.6 on, each JIT
+target also runs the forced pass and a short differential fuzz run. The owner makes each job
+required before a merge to `main`. CI never installs PUC-Rio Lua: it compares against the recorded
+`.out` files.
 
 ## Review checklists
 

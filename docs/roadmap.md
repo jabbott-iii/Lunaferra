@@ -3631,9 +3631,36 @@ scripts within limits, and gets every standard library it grants.
     only on Windows (M3.9's note).
   - Note: `.gitattributes` marks every file `-text`, so Git checks each one out with the bytes it
     was committed with on Windows too, where the runners turn `core.autocrlf` on (M0.5's note).
-  - ⏳ needs GitHub Actions: open a pull request and observe that every job passes, that a test
-    changed to fail on purpose fails its target's job, and that the iOS job reports a line for each
-    test program; the owner then makes each job required for `main`
+  - Note: the first CI run of these jobs, on the push of `76ebcea` to `main` on 2026-12-13 (run
+    49158077917), passed Format, Clippy, Test, Documentation, Coverage, Dependencies, Fuzz, the
+    web, and the `aarch64-linux-android` build, and failed the other nine jobs. The iOS job
+    reported a line for each of the 99 test programs in a booted iPhone simulator, and its two
+    failing programs failed the run. Each failure came from what its target alone does:
+    - AArch64 Linux: `crates/cli/tests/prompt.rs` wrote standard input from a thread to a binary
+      that quits before it reads it, so the write sometimes found the pipe closed. The test now
+      puts the input in a pipe before the binary starts.
+    - Windows, both jobs and coverage: `crates/lunaferra/tests/conformance.rs` built an expected
+      path with `/`, and `io.lua` stopped at line 163, because Windows opens no folder as a file.
+      `io` now opens a folder for reading there as glibc does, which `tests/extensions/files.lua`
+      checks on every target.
+    - macOS, both jobs and coverage: APFS refuses a file name that isn't UTF-8, so
+      `crates/cli/tests/hostile_parse.rs` makes one only on other Unix systems, and a new test
+      names a missing file of that name on every Unix system.
+    - iOS: `crates/stdlib/tests/os.rs` expected Linux's number for `ENOTEMPTY`, 39, where Apple's
+      is 66, and `fuzz/tests/fuzzer.rs` replayed inputs with a time limit of 100 ms, which a
+      child's start in the simulator passes alone; that test now uses the default, 1,000 ms.
+    - Android: the emulator didn't boot within the step's 10 minutes, and the job printed nothing
+      of why. The job now prints whether the emulator can use KVM, stops when the emulator quits,
+      and prints the emulator's log after a step that fails.
+
+    The owner agreed to each of these test changes on 2026-12-13.
+  - Note: on 2026-12-13, the owner's choice: `cargo xtask test` on Linux, Windows, and macOS, and
+    `cargo xtask coverage`, pass `--no-fail-fast`. `cargo test` stopped at the first test program
+    that failed, so the first run's Windows and macOS jobs ran only part of the tests, and each run
+    would have shown one more failure.
+  - ⏳ needs GitHub Actions: open a pull request with the fixes of 2026-12-13 and observe that every
+    job passes, and that a test changed to fail on purpose fails its target's job; the owner then
+    makes each job required for `main`
   - Depends: M3.17, M0.6
   - Do:
     - Add a CI job for each target in [`03-platforms.md`](03-platforms.md#targets) that runs

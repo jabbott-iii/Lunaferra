@@ -97,8 +97,8 @@ with status 1 unless every test passes.
 [`CONTRIBUTING.md`](../CONTRIBUTING.md#testing-on-other-targets) lists what each kind of target
 needs installed.
 
-- **Linux, Windows, and macOS:** `cargo test --target <triple>`, natively on a machine of that
-  platform and processor.
+- **Linux, Windows, and macOS:** `cargo test --no-fail-fast --target <triple>`, natively on a
+  machine of that platform and processor.
 - **Android:** `xtask` links the test programs with the NDK's `clang` for API level 21, copies them,
   the programs of the workspace's binary targets that they run, and the workspace's files to
   `/data/local/tmp/lunaferra` on the emulator or device with `adb push`, runs each from its crate's
@@ -143,6 +143,12 @@ holds on each, so code that only one operating system compiles is covered on tha
   with a 256 KB stack. A native function's plain calls nest in Rust, up to 200 levels, which took
   about 541 KB of stack in a release build on x86-64 Linux, so a thread that runs a state needs
   about 600 KB (ADR-0053).
+- **Files.** On Windows, the `io` and `os` libraries give each of the system's errors the number
+  and message that glibc gives its kind on Linux, and `io` opens a folder for reading as glibc's
+  `fopen` does, though Windows opens no folder as a file. So the conformance scripts that open
+  files print the same on every target that has files
+  ([`specs/stdlib.md`](specs/stdlib.md#libraries); ADR-0068: the `io` and `os` libraries, with the
+  system's errors as PUC-Rio writes them).
 - **Precompiled chunks** are little-endian on every target, so a chunk written on one loads on
   another ([`specs/bytecode.md`](specs/bytecode.md)).
 

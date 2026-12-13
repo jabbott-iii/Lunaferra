@@ -337,11 +337,13 @@ fn artifacts(program: &'static str, messages: &[u8]) -> Result<Vec<Value>, Error
 }
 
 /// A `cargo test` command for every test program in the workspace, built with coverage
-/// instrumentation into `target`, whose processes each write a profile into `profiles`.
+/// instrumentation into `target`, whose processes each write a profile into `profiles`. It runs
+/// every program even after one fails, so that the output names each one that failed.
 fn cargo_test(cargo: &OsStr, target: &Path, profiles: &Path) -> Command {
     let mut command = Command::new(cargo);
     command
         .args(["test", "--workspace", "--locked", "--tests"])
+        .arg("--no-fail-fast")
         // Cargo reads `CARGO_ENCODED_RUSTFLAGS` before `RUSTFLAGS`, so a value set outside would win.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env("RUSTFLAGS", "-C instrument-coverage")

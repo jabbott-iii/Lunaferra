@@ -502,8 +502,9 @@ fn host() -> String {
         .to_owned()
 }
 
-/// Writes a workspace of one crate whose test passes when its `script.txt` holds `script`, and
-/// returns a command that tests it natively with the real Cargo.
+/// Writes a workspace of one crate whose test passes when its `script.txt` holds `script`, with a
+/// second test program that Cargo runs after it and that always passes, and returns a command that
+/// tests it natively with the real Cargo.
 fn native(name: &str, script: &str) -> (Scratch, Command) {
     let scratch = Scratch::new(name);
     for (path, text) in [
@@ -533,6 +534,14 @@ fn passes_when_the_script_passes() {
 ",
         ),
         ("native/alpha/script.txt", script),
+        (
+            "native/alpha/tests/after.rs",
+            "//! A test program that Cargo runs after the crate's own tests.
+
+#[test]
+fn runs_after_the_crate_s_own_tests() {}
+",
+        ),
     ] {
         scratch.write(path, text);
     }
@@ -568,6 +577,15 @@ fn fails_natively_when_a_script_fails() {
         format!("{}: `cargo test` failed\n", host())
     );
     assert!(stderr(&output).contains("test passes_when_the_script_passes ... FAILED"));
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn runs_each_test_program_natively_after_one_fails() {
+    let (_scratch, mut command) = native("native-every", "fail\n");
+    let output = run(&mut command);
+    assert!(stderr(&output).contains("test passes_when_the_script_passes ... FAILED"));
+    assert!(stderr(&output).contains("test runs_after_the_crate_s_own_tests ... ok"));
     assert_eq!(output.status.code(), Some(1));
 }
 

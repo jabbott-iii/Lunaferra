@@ -151,7 +151,8 @@ pub(crate) fn run(triple: &OsStr) -> Result<Tested, Error> {
     }
 }
 
-/// Runs `cargo test` for `triple` on this machine, and reports whether it passed.
+/// Runs `cargo test` for `triple` on this machine, every test program even after one fails, so
+/// that the output names each one that failed, and reports whether it passed.
 ///
 /// # Errors
 ///
@@ -160,7 +161,8 @@ fn native(cargo: &OsStr, triple: &str) -> Result<Tested, Error> {
     let passed = process::succeeds(
         "cargo test",
         Command::new(cargo)
-            .args(["test", "--workspace", "--locked", "--target", triple])
+            .args(["test", "--workspace", "--locked", "--no-fail-fast"])
+            .args(["--target", triple])
             .stdout(io::stderr()),
     )?;
     Ok(Tested {

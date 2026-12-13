@@ -246,18 +246,29 @@ jobs:
           # `avdmanager` asks whether to make a hardware profile of its own; `no` keeps the default.
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             --name lunaferra --package "$SYSTEM_IMAGE"
+          # Says whether the emulator can use KVM, without which Android boots too slowly here.
+          "$ANDROID_HOME/emulator/emulator" -accel-check
           # The test programs of a debug build take about 2.3 GB on the device.
           nohup "$ANDROID_HOME/emulator/emulator" -avd lunaferra -no-window -no-audio \
             -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 \
             -partition-size 8192 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator=$!
           adb="$ANDROID_HOME/platform-tools/adb"
-          "$adb" wait-for-device
-          until [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; do
+          # `adb shell` fails at once until the emulator is connected, so the loop waits for that
+          # too, and stops if the emulator has quit.
+          until [ "$("$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = "1" ]; do
+            if ! kill -0 "$emulator" 2> /dev/null; then
+              echo "the emulator quit before Android booted"
+              exit 1
+            fi
             sleep 2
           done
           "$adb" shell getprop ro.product.cpu.abilist
       - name: "Run each test program in the emulator"
         run: cargo xtask test --target "$TARGET"
+      - name: "Show the emulator's log, after a step that failed"
+        if: failure()
+        run: cat "$RUNNER_TEMP/emulator.log"
 
   android-aarch64:
     name: "Build (aarch64-linux-android)"
