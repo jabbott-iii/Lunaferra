@@ -50,3 +50,10 @@
 2	false	files.lua:84: no unrestricted file access
 2	false	files.lua:85: bad argument #1 to 'execute' (no unrestricted file access)
 2	false	true
+3	nil	Is a directory	21
+4	nil	Bad file descriptor	9	0
+2	0	0
+1	true
+3	nil	.: Is a directory	21
+3	nil	.: Is a directory	21
+3	nil	.: Is a directory	21

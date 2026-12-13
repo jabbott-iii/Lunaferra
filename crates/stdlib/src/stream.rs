@@ -106,6 +106,11 @@ pub(crate) enum Device {
     Output,
     /// The host's error sink, `io.stderr`.
     Errors,
+    /// A folder opened for reading, as glibc's `fopen` opens one on Linux, where Windows opens no
+    /// folder as a file: each read fails with `Is a directory`, a write with
+    /// `Bad file descriptor`, and a seek gives 0 (ADR-0068).
+    #[cfg(windows)]
+    Folder,
 }
 
 impl Device {
@@ -123,6 +128,8 @@ impl Device {
                 .map_or_else(|| Err(bad_descriptor()), |pipe| pipe.read(buffer)),
             Self::Input => call.read_input(buffer),
             Self::File { .. } | Self::Output | Self::Errors => Err(bad_descriptor()),
+            #[cfg(windows)]
+            Self::Folder => Err(io::Error::from(io::ErrorKind::IsADirectory)),
         }
     }
 
@@ -137,6 +144,8 @@ impl Device {
             } => Some(file),
             Self::Command(child) => child.stdin.as_mut().map(|pipe| pipe as &mut dyn Write),
             Self::File { .. } | Self::Input | Self::Output | Self::Errors => None,
+            #[cfg(windows)]
+            Self::Folder => None,
         }
     }
 }
@@ -216,6 +225,8 @@ impl Stream {
             Device::File { .. } | Device::Input | Device::Output | Device::Errors => {
                 Closed::File(flushed)
             }
+            #[cfg(windows)]
+            Device::Folder => Closed::File(flushed),
         }
     }
 
@@ -239,6 +250,8 @@ impl Stream {
                 Device::Command(_) | Device::Input | Device::Output | Device::Errors => {
                     Err(illegal_seek())
                 }
+                #[cfg(windows)]
+                Device::Folder => Ok(0),
             };
             moved.inspect(|_| {
                 self.ahead.clear();
@@ -260,6 +273,8 @@ impl Stream {
                 Ok(())
             }
             Device::File { .. } | Device::Command(_) | Device::Input => self.buffer(bytes),
+            #[cfg(windows)]
+            Device::Folder => self.buffer(bytes),
         }
     }
 

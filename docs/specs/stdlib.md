@@ -404,6 +404,12 @@ code settled what the design left open:
   file's name and `: ` where PUC-Rio names it, and the error's number. On Unix, the number and
   message are the system's; on other targets, they are those glibc gives the error's kind, so that a
   twin recorded on Linux reads the same.
+- A folder opens for reading, as glibc's `fopen` opens one: each read gives `Is a directory`, 21,
+  and a mode that writes can't open it, with that error. Windows opens no folder as a file, so
+  there `io` makes the folder's stream itself, whose writes give `Bad file descriptor` and whose
+  seeks give 0, where Linux moves within a folder as its file system allows. `require` and
+  `package.searchpath`, which open files through the host's loader, skip a folder there as a
+  missing file, where on Linux they find it and fail to read it.
 - A file or a pipe is buffered as C buffers one: fully, in a 4,096-byte buffer, unless `setvbuf`
   changes it. What goes to the host's sinks goes at once. A read after a write writes the buffer
   first, and a write after a read lands where the read stopped, where C needs a `seek` or a

@@ -11,6 +11,8 @@
 //! - A format of `read` and `lines`, and a value `write` writes, converts nothing: a count must be
 //!   an integer, and a format a string (ADR-0023, ADR-0024).
 //! - `dofile` runs its chunk with a plain call, so a yield inside it raises an error.
+//! - On Windows, which opens no folder as a file, a folder opens for reading as glibc's `fopen`
+//!   opens one on Linux, so that a script reads the same there.
 //!
 //! A file handle is a userdata whose value is a [`FileHandle`], with the registry's metatable
 //! `FILE*`. Each byte read, skipped, or written counts a work unit, and a result needs room under
@@ -497,7 +499,7 @@ impl Mode {
 
     /// Opens the file at `path` in this mode, and returns its stream.
     fn open(self, path: &Path) -> io::Result<Stream> {
-        OpenOptions::new()
+        let opened = OpenOptions::new()
             .read(self.read)
             .write(self.write)
             .append(self.append)
@@ -510,7 +512,26 @@ impl Mode {
                     readable: self.read,
                     writable: self.write || self.append,
                 })
-            })
+            });
+        #[cfg(windows)]
+        let opened = opened.or_else(|error| self.open_folder(path, error));
+        opened
+    }
+
+    /// Opens the folder at `path` in this mode as glibc's `fopen` opens one on Linux, where
+    /// Windows opens no folder as a file, so that a script reads the same on every target
+    /// (ADR-0068): for reading alone, as a stream whose reads fail with `Is a directory`, and in a
+    /// mode that writes, as that error. Returns `error`, the system's, when `path` names no
+    /// folder.
+    #[cfg(windows)]
+    fn open_folder(self, path: &Path, error: io::Error) -> io::Result<Stream> {
+        if !fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(error);
+        }
+        match self.access() {
+            Access::Read => Ok(Stream::new(Device::Folder)),
+            Access::Write => Err(io::Error::from(io::ErrorKind::IsADirectory)),
+        }
     }
 }
 

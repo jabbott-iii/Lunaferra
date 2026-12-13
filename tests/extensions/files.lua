@@ -3,11 +3,11 @@
 -- a string, even where PUC-Rio would convert it (ADR-0023, ADR-0024); a date table's fields take
 -- integers only, and isdst is tested by Python's truth (ADR-0025); os.setlocale knows only C, and
 -- gives it for the native locale, ""; a read past what is left reserves no memory for the count;
--- and the conformance runner's file access policy, a folder of the script's own, refuses paths
--- that leave it and what reaches outside any folder, while os.execute() finds no shell. Lua 5.5
--- has no counterpart to compare with, so files.out holds the output written from the standard
--- library spec's io and os sections and the sandbox spec's file access, which the conformance
--- runner compares with what this script prints.
+-- the conformance runner's file access policy, a folder of the script's own, refuses paths that
+-- leave it and what reaches outside any folder, while os.execute() finds no shell; and a folder
+-- opens for reading on Windows too, as on Linux. Lua 5.5 has no counterpart to compare with, so
+-- files.out holds the output written from the standard library spec's io and os sections and the
+-- sandbox spec's file access, which the conformance runner compares with what this script prints.
 
 -- show prints how many values it gets and what they are, and fails calls f in a function of its
 -- own, so that an error names the line of the call.
@@ -84,3 +84,15 @@ fails(function() return io.tmpfile() end)
 fails(function() return os.tmpname() end)
 fails(function() return os.execute("echo") end)
 show(os.execute(), os.remove("files.txt"))
+
+-- A folder opens for reading on every target, as glibc's fopen opens one on Linux, though Windows
+-- opens no folder as a file: a read gives the system's error, a write fails, a seek gives 0, and
+-- the close succeeds; a mode that writes can't open it.
+f = io.open(".")
+show(f:read(1))
+show(f:write("x"))
+show(f:seek("cur"), f:seek("set"))
+show(f:close())
+show(io.open(".", "w"))
+show(io.open(".", "a"))
+show(io.open(".", "r+"))
