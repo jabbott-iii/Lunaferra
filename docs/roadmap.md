@@ -3520,12 +3520,12 @@ scripts within limits, and gets every standard library it grants.
       `lunaferra -i` prints `2`.
   - Verify: `cargo test -p lunaferra-cli --locked`
 
-- [ ] **M3.17 — xtask: test runners for Android, iOS, and the web**
+- [x] **M3.17 — xtask: test runners for Android, iOS, and the web**
   - Note: added on 2026-11-24, when the owner chose six platforms and a browser harness of
     Lunaferra's own (ADR-0027).
-  - ⏳ needs macOS with Xcode: boot a simulator, run
-    `cargo xtask test --target aarch64-apple-ios-sim`, and check that it reports a line for each
-    test program, and that a test program changed to fail on purpose fails the run.
+  - Note: on 2026-12-13, the owner's choice: the check of the iOS runner in a real simulator, which
+    needs a Mac with Xcode, moved to M3.18, whose macOS job runs it. The development machine has
+    no Mac, so this task was ticked with the iOS runner tested only with a stand-in for `xcrun`.
   - Note: built on 2026-12-13 as `cargo xtask test --target <triple>`, with the web harness's module
     in `lunaferra-webtest`, its page in `xtask/webtest/page.html`, and the server in
     `xtask/src/http.rs`. The owner chose on 2026-12-13 that the module reports through repeated
@@ -3560,6 +3560,10 @@ scripts within limits, and gets every standard library it grants.
 - [ ] **M3.18 — ci: the interpreter on every target**
   - Note: added on 2026-11-24, when the owner chose all six platforms by the first release
     (ADR-0027).
+  - Note (from M3.17): on 2026-12-13, the owner's choice: the first run of the iOS runner in a real
+    simulator moved here from M3.17, because it needs a Mac with Xcode, which the macOS job has.
+    `xcrun simctl spawn` runs in the simulator that is booted, or the one that
+    `LUNAFERRA_IOS_SIMULATOR` names, so the job boots one first.
   - Note (from M3.17): on the Android emulator, 17 of the 99 test programs failed on 2026-12-13,
     because their tests name files with `env!("CARGO_MANIFEST_DIR")`, `CARGO_TARGET_TMPDIR`, or
     `CARGO_BIN_EXE_<name>`, which Cargo fixes when it compiles them, so they name folders on the
@@ -3606,6 +3610,8 @@ scripts within limits, and gets every standard library it grants.
       on each target, interpreted.
   - Accept:
     - Every job passes, and a pull request that breaks one target fails that target's job.
+    - In the iOS job, `cargo xtask test --target aarch64-apple-ios-sim` reports a line for each test
+      program in a booted simulator, and a test program changed to fail on purpose fails the run.
   - Verify: open a pull request and observe its checks on GitHub; the owner then makes each job
     required for `main`
 

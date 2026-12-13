@@ -206,8 +206,8 @@ runs its targets on mutated and generated inputs and saves each input that makes
 prints for the Lua 5.5 twin of each conformance script, and whose `cargo xtask test` runs the tests
 on a target: natively, on an Android emulator or device, in the iOS simulator, or in a headless
 browser, where a WebAssembly module of Lunaferra's own runs the conformance and extension scripts,
-except the three that open files, and the saved fuzz inputs. Its iOS runner hasn't yet run on a
-Mac. Five of the fuzzer's targets check
+except the three that open files, and the saved fuzz inputs. Its iOS runner has run only against a
+stand-in for `xcrun`, and first runs on a Mac in M3.18's CI. Five of the fuzzer's targets check
 Lunaferra's code: the lexer, the parser, whose target also resolves and compiles each valid input,
 the compiler, the interpreter, and the chunk reader. The compiler's target checks the bytecode of
 each input that compiles against the rules of the verifier, both itself and through the verifier,
@@ -226,8 +226,8 @@ conformance runner runs each of the 22 conformance scripts, `hello.lua`, `lexer.
 recorded output or its written output, and compares each conformance script's collection log with
 the one stored for it. Its binary pass runs each conformance script through `lunaferra run` too. The
 continuous integration (CI) workflow runs every check on each pull request, and each of its jobs
-must pass before a merge. The test runners wait for a check on a Mac, and CI on every target waits
-for them, so the next task in the [roadmap](docs/roadmap.md) is M14.9: the TOML parser.
+must pass before a merge. The next task in the [roadmap](docs/roadmap.md) is M3.18: CI that runs
+the tests on every target.
 
 ## What is planned
 

@@ -237,8 +237,8 @@ trip, and runs each that the verifier accepts (M3.12); and
 natively, on Android through `adb`, in the iOS simulator through `xcrun simctl spawn`, and in a
 headless browser through `lunaferra-webtest`, the web harness's module, which runs the conformance
 and extension scripts but the three that open files, the saved fuzz inputs, and the stored
-collection logs, and reports through repeated calls of its `main` (M3.17, whose iOS runner hasn't
-yet run on a Mac).
+collection logs, and reports through repeated calls of its `main` (M3.17; its iOS runner first runs
+on a Mac in M3.18's CI).
 `tests/conformance/` holds 22 scripts, `hello.lua`, `lexer.lua`, `syntax_errors.lua`,
 `length.lua`, `arithmetic.lua`, `tostring.lua`, `metamethods.lua`, `gc.lua`, `errors.lua`,
 `base.lua`, `string.lua`, `patterns.lua`, `string_format.lua`, `pack.lua`, `table.lua`, `math.lua`,
@@ -253,8 +253,8 @@ and `tests/extensions/` holds `operators.lua`, `truth.lua`, `metamethods.lua`, `
 for each automated check and a fuzz job on every pull request, and each job must pass before a
 merge to `main` (M0.6). `.github/workflows/release.yml` publishes the 19 crates that the crate map
 marks for crates.io when a tag `v<version>` is pushed, and `make release VERSION=v<version>`
-pushes the tag; version 0.1.0 only reserves their names (ADR-0052). M3.17 waits for its check on a
-Mac, and M3.18 for M3.17, so the next task is M14.9, the TOML parser.
+pushes the tag; version 0.1.0 only reserves their names (ADR-0052). The next task is M3.18, CI on
+every target.
 
 ## Read before working
 
