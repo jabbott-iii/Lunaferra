@@ -975,12 +975,21 @@ fn attempt(lua: &mut Lua, output: &Rc<RefCell<Vec<u8>>>, expression: &str) -> St
     String::from_utf8(output.borrow().clone()).expect("the output is UTF-8")
 }
 
+/// The folder for tests' files: the one `CARGO_TARGET_TMPDIR` names when the test runs, as
+/// `cargo xtask test` sets it on a device, or else the one Cargo fixed when it compiled the test.
+fn tmp_folder() -> std::path::PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        std::path::PathBuf::from,
+    )
+}
+
 /// Makes an empty folder for the test `name`, in the folder Cargo keeps for tests' files, with
 /// `secret.txt` and a directory `allowed` in it, which holds `inside.txt` and `sub/deeper.txt`,
 /// and on Unix the symbolic links `link_in` to `inside.txt`, `link_out` to `../secret.txt`,
 /// `dir_out` to `..`, and `dangling` to `../nowhere.txt`. Returns the folder and the directory.
 fn escape_folders(name: &str) -> (PathBuf, PathBuf) {
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let folder = tmp_folder().join(name);
     if folder.exists() {
         fs::remove_dir_all(&folder).expect("the old folder is removed");
     }
@@ -1080,6 +1089,12 @@ fn a_directory_policy_refuses_every_path_that_leaves_its_directory() {
             &format!("io.open({secret})"),
             &format!("io.open({secret}, 'w')"),
             "io.open('../secret.txt\\0inside.txt')",
+            // Paths whose folders don't exist, outside the directory: the longest part that exists
+            // lies outside, so the policy refuses them before the system could say what exists.
+            "io.open('/no-such-folder/secret.txt')",
+            "io.open('/no-such-folder/new.txt', 'w')",
+            "io.open('../no-such-folder/deeper/new.txt', 'w')",
+            "io.open('sub/../../no-such-folder/secret.txt')",
         ],
     );
     attempts.extend(refused_by(
@@ -1212,6 +1227,74 @@ fn a_directory_policy_follows_symbolic_links_and_refuses_those_that_leave_it() {
         "io.open('dir_out/allowed/inside.txt'):read('a')".to_owned(),
         "true\tinside".to_owned(),
     ));
+    check_attempts(&mut lua, &output, &attempts);
+    assert_eq!(
+        fs::read_to_string(folder.join("secret.txt")).expect("the secret"),
+        "secret"
+    );
+    assert_eq!(names_in(&folder), ["allowed", "secret.txt"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_directory_policy_refuses_the_windows_paths_that_leave_its_directory() {
+    let (folder, allowed) = escape_folders("escape-windows");
+    let (mut lua, output) = granted(FileAccess::ReadWrite(allowed.clone()));
+    // `canonicalize` gives a path with the `\\?\` prefix, which Windows reads as it is written.
+    let verbatim = |path: &Path| {
+        let folder = fs::canonicalize(path.parent().expect("the path is in a folder"))
+            .expect("the folder exists");
+        quoted(
+            &folder
+                .join(path.file_name().expect("the path names a file"))
+                .to_string_lossy(),
+        )
+    };
+    let outside = "path outside the allowed directory";
+    let mut attempts = refused_by(
+        "open",
+        1,
+        outside,
+        &[
+            r"io.open('..\\secret.txt')",
+            r"io.open('..\\secret.txt', 'w')",
+            r"io.open('sub\\..\\..\\secret.txt')",
+            r"io.open('sub/..\\../secret.txt')",
+            r"io.open('..\\nowhere.txt', 'w')",
+            r"io.open('C:\\Windows\\win.ini')",
+            r"io.open('C:/Windows/win.ini')",
+            r"io.open('C:\\no-such-folder\\new.txt', 'w')",
+            r"io.open('\\no-such-folder\\secret.txt')",
+            r"io.open('\\\\.\\C:\\Windows\\win.ini')",
+            &format!("io.open({})", verbatim(&folder.join("secret.txt"))),
+            &format!("io.open({}, 'w')", verbatim(&folder.join("new.txt"))),
+        ],
+    );
+    attempts.extend(refused_by(
+        "remove",
+        1,
+        outside,
+        &[r"os.remove('..\\secret.txt')"],
+    ));
+    attempts.extend(refused_by(
+        "rename",
+        2,
+        outside,
+        &[r"os.rename('inside.txt', '..\\moved.txt')"],
+    ));
+    for (expression, expected) in [
+        (r"io.open('sub\\deeper.txt'):read('a')", "true\tdeeper"),
+        (r"io.open('sub\\..\\inside.txt'):read('a')", "true\tinside"),
+        (
+            &format!(
+                "io.open({}):read('a')",
+                verbatim(&allowed.join("inside.txt"))
+            ),
+            "true\tinside",
+        ),
+    ] {
+        attempts.push((expression.to_owned(), expected.to_owned()));
+    }
     check_attempts(&mut lua, &output, &attempts);
     assert_eq!(
         fs::read_to_string(folder.join("secret.txt")).expect("the secret"),

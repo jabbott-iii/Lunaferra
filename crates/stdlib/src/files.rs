@@ -153,13 +153,21 @@ fn within(directory: &Path, path: PathBuf) -> Result<PathBuf, Refusal> {
                 return Err(Refusal::Outside);
             }
             let parent = full.parent().zip(full.file_name());
-            parent
-                .and_then(|(parent, name)| {
-                    fs::canonicalize(parent)
-                        .ok()
-                        .map(|real| inside(real).map(|real| real.join(name)))
-                })
-                .unwrap_or(Err(Refusal::System(error)))
+            if let Some((real, name)) = parent
+                .and_then(|(parent, name)| fs::canonicalize(parent).ok().map(|real| (real, name)))
+            {
+                return inside(real).map(|real| real.join(name));
+            }
+            // More than one name is new, so the system would refuse the path. The path lies
+            // outside when the longest part of it that exists does, and the policy says so first,
+            // so that a script learns nothing of which folders exist outside the directory.
+            let existing = full
+                .ancestors()
+                .find_map(|part| fs::canonicalize(part).ok());
+            match existing {
+                Some(real) if !real.starts_with(&root) => Err(Refusal::Outside),
+                _ => Err(Refusal::System(error)),
+            }
         }
         Err(error) => Err(Refusal::System(error)),
     }
@@ -431,6 +439,19 @@ mod tests {
         assert_eq!(
             system_error(&error),
             (b"No such file or directory".to_vec(), 2)
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn a_path_outside_unix_must_be_utf8_up_to_its_first_zero_byte() {
+        assert_eq!(
+            path_of(b"inner/file.txt\0\xff").unwrap(),
+            PathBuf::from("inner/file.txt")
+        );
+        assert_eq!(
+            path_of(b"inner/\xff.txt").unwrap_err().kind(),
+            ErrorKind::InvalidInput
         );
     }
 }

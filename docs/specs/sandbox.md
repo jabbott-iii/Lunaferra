@@ -318,7 +318,9 @@ memory is.
   with NUL bytes, and on Windows also drive letters, backslashes, `..\`, and `\\?\` prefixes
   (ADR-0028: the targets, host services, math, and tests of the six platforms). Built in M3.9 for
   every function that names a file, under `ReadWrite`, `ReadOnly`, and `NoFiles`, with the
-  symbolic links on Unix; the Windows paths wait for M3.18, which runs the tests on Windows.
+  symbolic links on Unix. M3.18 adds paths outside the directory whose folders don't exist, on
+  every target, and a test that runs only on Windows, with `..\`, both separators in one path,
+  drive letters, a path from the root of the drive, and `\\.\` and `\\?\` prefixes.
   `tests/extensions/files.lua` prints the refusals of a folder's policy in a script, against
   output written from this spec. Built in M3.10 for `package.searchpath` and `require` with
   `ReadOnly` and `ReadWrite` as the loader, each of which finds no file outside the directory, and
