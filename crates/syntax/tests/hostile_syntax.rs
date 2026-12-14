@@ -168,8 +168,11 @@ fn nests_each_construct_to_its_limit_on_a_thread_with_a_256_kb_stack() {
 fn nests_each_construct_to_its_limit_with_a_quarter_of_a_256_kb_stack_to_spare() {
     // The code that calls the parser has frames of its own on the same stack, a host's or a
     // test's, so the parser keeps a quarter of 256 KB free for them. In a debug build on the
-    // x86-64 Linux development machine, the construct that needs the most stack, local functions
-    // nested one level past the limit, needed 170 KB on 2026-12-01.
+    // x86-64 Linux development machine, the construct that needs the most stack, a conditional
+    // whose condition is in parentheses, nested one level past the limit, needed 108 KB on
+    // 2026-12-13, and about 135 KB on Windows on x86-64 by an estimate from the frames' sizes.
+    // There Rust's standard library keeps 20 KB of a thread's stack for a stack overflow's
+    // handler, which leaves the parser 172 KB of this thread's 192 KB.
     let thread = thread::Builder::new()
         .stack_size(192 * 1024)
         .spawn(check_each_limit)

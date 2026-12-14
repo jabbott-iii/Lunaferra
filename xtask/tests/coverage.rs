@@ -217,7 +217,9 @@ not covered:
 coverage is below 100% of lines and regions
 ",
             lib.display()
-        )
+        ),
+        "{}",
+        stderr(&output)
     );
     assert_eq!(output.status.code(), Some(1));
 }
@@ -226,7 +228,7 @@ coverage is below 100% of lines and regions
 fn passes_when_the_tests_run_every_line_and_region() {
     let workspace = Workspace::new("covered", &[&ALPHA, &GAMMA]);
     let output = run(&mut workspace.coverage());
-    assert_eq!(stdout(&output), PASSING_REPORT);
+    assert_eq!(stdout(&output), PASSING_REPORT, "{}", stderr(&output));
     assert_eq!(output.status.code(), Some(0));
 }
 
@@ -235,8 +237,8 @@ fn gives_the_same_report_when_run_again() {
     let workspace = Workspace::new("again", &[&ALPHA, &GAMMA]);
     let first = run(&mut workspace.coverage());
     let second = run(&mut workspace.coverage());
-    assert_eq!(stdout(&first), PASSING_REPORT);
-    assert_eq!(stdout(&second), PASSING_REPORT);
+    assert_eq!(stdout(&first), PASSING_REPORT, "{}", stderr(&first));
+    assert_eq!(stdout(&second), PASSING_REPORT, "{}", stderr(&second));
     assert_eq!(second.status.code(), Some(0));
 }
 
@@ -244,7 +246,7 @@ fn gives_the_same_report_when_run_again() {
 fn finds_cargo_on_the_path_when_cargo_is_not_set() {
     let workspace = Workspace::new("cargo-on-path", &[&ALPHA, &GAMMA]);
     let output = run(workspace.coverage().env_remove("CARGO"));
-    assert_eq!(stdout(&output), PASSING_REPORT);
+    assert_eq!(stdout(&output), PASSING_REPORT, "{}", stderr(&output));
     assert_eq!(output.status.code(), Some(0));
 }
 

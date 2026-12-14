@@ -352,13 +352,27 @@ mod tests {
         assert_eq!(refusal(read(b"/")), b"path outside the allowed directory");
         let missing = read(b"missing/new").unwrap_err().problem().unwrap_err();
         assert_eq!(missing.kind(), ErrorKind::NotFound);
-        let up = read(b"missing/..").unwrap_err().problem().unwrap_err();
-        assert_eq!(up.kind(), ErrorKind::NotFound);
-        let through = read(b"inner/file.txt/x")
-            .unwrap_err()
-            .problem()
-            .unwrap_err();
-        assert_eq!(through.kind(), ErrorKind::NotADirectory);
+        // Unix looks for each folder before a `..` or a name inside it.
+        #[cfg(unix)]
+        {
+            let up = read(b"missing/..").unwrap_err().problem().unwrap_err();
+            assert_eq!(up.kind(), ErrorKind::NotFound);
+            let through = read(b"inner/file.txt/x")
+                .unwrap_err()
+                .problem()
+                .unwrap_err();
+            assert_eq!(through.kind(), ErrorKind::NotADirectory);
+        }
+        // Windows takes `missing\..` out of a path before it looks at the disk, and finds that a
+        // path through a file is missing only when the file is opened.
+        #[cfg(windows)]
+        {
+            assert_eq!(read(b"missing/..").unwrap(), root);
+            assert_eq!(
+                read(b"inner/file.txt/x").unwrap(),
+                root.join("inner").join("file.txt").join("x")
+            );
+        }
         let gone = FileAccess::ReadOnly(directory.join("gone"));
         assert_eq!(
             refusal(gone.resolve(b"x", Access::Read)),

@@ -511,17 +511,18 @@ covers `x86_64-unknown-linux-gnu`:
 | Coverage (Windows) | `windows-latest` | `cargo xtask coverage` |
 | Coverage (macOS) | `macos-latest` | `cargo xtask coverage` |
 
-The Android jobs install NDK 28.2.13676358 with the SDK's `sdkmanager`. The x86-64 job also
-installs the emulator and Google's system image for API level 36 on x86-64, gives the emulator
-KVM, and boots it before the tests run: it prints whether the emulator can use KVM, stops when the
-emulator quits or Android hasn't booted after 10 minutes, and prints the emulator's log when a step
-fails. GitHub's AArch64 runners give no KVM, so the AArch64 job only builds the test programs, and
-the owner runs them on a device before each release (ADR-0077: build the `aarch64-linux-android`
-tests in CI without running them), as [`03-platforms.md`](03-platforms.md#what-each-target-needs)
-explains. The iOS job boots the first iPhone simulator that Xcode lists. From M13.6 on, each JIT
-target also runs the forced pass and a short differential fuzz run. The owner makes each job
-required before a merge to `main`. CI never installs PUC-Rio Lua: it compares against the recorded
-`.out` files.
+The Android jobs install NDK 28.2.13676358 with the SDK's `sdkmanager`. The x86-64 job also installs
+the emulator and Google's system image for API level 36 on x86-64, gives the emulator KVM, makes the
+virtual device in the folder that `ANDROID_AVD_HOME` names, where `avdmanager` and the emulator both
+look, and boots it before the tests run: it prints whether the emulator can use KVM and the virtual
+devices it finds, stops when the emulator quits or Android hasn't booted after 10 minutes, and
+prints the emulator's log when a step fails. GitHub's AArch64 runners give no KVM, so the AArch64
+job only builds the test programs, and the owner runs them on a device before each release
+(ADR-0077: build the `aarch64-linux-android` tests in CI without running them), as
+[`03-platforms.md`](03-platforms.md#what-each-target-needs) explains. The iOS job boots the first
+iPhone simulator that Xcode lists. From M13.6 on, each JIT target also runs the forced pass and a
+short differential fuzz run. The owner makes each job required before a merge to `main`. CI never
+installs PUC-Rio Lua: it compares against the recorded `.out` files.
 
 ## Review checklists
 

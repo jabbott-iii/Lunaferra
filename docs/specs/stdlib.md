@@ -410,6 +410,13 @@ code settled what the design left open:
   seeks give 0, where Linux moves within a folder as its file system allows. `require` and
   `package.searchpath`, which open files through the host's loader, skip a folder there as a
   missing file, where on Linux they find it and fail to read it.
+- Under a directory policy, a path resolves by the system's rules. Unix looks for each folder
+  before it reads a `..` or a name inside it, so `missing/..` gives `No such file or directory`,
+  2, and `file.txt/x`, a path through a file, gives `Not a directory`, 20. Windows takes
+  `missing\..` out of a path before it looks at the disk, so `missing/..` names the directory
+  itself, and finds that a path through a file is missing only when it opens it, so `file.txt/x`
+  gives `No such file or directory`, 2, from the open. Neither path leaves the directory on either
+  system.
 - A file or a pipe is buffered as C buffers one: fully, in a 4,096-byte buffer, unless `setvbuf`
   changes it. What goes to the host's sinks goes at once. A read after a write writes the buffer
   first, and a write after a read lands where the read stopped, where C needs a `seek` or a

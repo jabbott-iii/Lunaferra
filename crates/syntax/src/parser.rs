@@ -895,15 +895,6 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Calls `read` to read the elements of a list between brackets, where recovery stops at a
-    /// `,`, and returns what it returns.
-    fn bracketed<R>(&mut self, read: impl FnOnce(&mut Self) -> R) -> R {
-        let outer = std::mem::replace(&mut self.in_brackets, true);
-        let result = read(self);
-        self.in_brackets = outer;
-        result
-    }
-
     /// Returns whether the token at `pos` starts a line: it is the source's first token, or it
     /// starts on a later line than the line where the token before it ends.
     fn starts_line(&self, pos: usize) -> bool {

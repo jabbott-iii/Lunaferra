@@ -61,28 +61,46 @@ pub(super) enum IfAfter {
 
 impl Parser<'_> {
     /// Reads an expression, and returns its node, or `None` after an error that leaves none.
+    ///
+    /// Most nesting passes through it, so it is inlined even in a debug build, where a frame of
+    /// its own would take stack on every level.
+    #[inline(always)]
     pub(super) fn expr(&mut self) -> Option<Done> {
         self.expr_before(IfAfter::Conditional)
     }
 
     /// Reads an expression, after which an `if` may start what `if_after` says.
+    ///
+    /// Most nesting passes through it, so it is inlined even in a debug build, where a frame of
+    /// its own would take stack on every level.
+    #[inline(always)]
     pub(super) fn expr_before(&mut self, if_after: IfAfter) -> Option<Done> {
         let value = self.sub_expr(level::NONE)?;
         Some(self.conditional(value, if_after))
     }
 
     /// Reads expressions with a `,` between each two, in an expression list.
+    ///
+    /// Most nesting passes through it, so it is inlined even in a debug build, where a frame of
+    /// its own would take stack on every level.
+    #[inline(always)]
     pub(super) fn expr_list(&mut self) {
         self.expr_list_before(IfAfter::Conditional);
     }
 
     /// Reads expressions with a `,` between each two, in an expression list, after each of
     /// which an `if` may start what `if_after` says. It ends at an `if` statement.
+    ///
+    /// Nested calls put this frame on the stack once for each level, so it reads each expression
+    /// in one place: a debug build gives each inlined call of [`Parser::expr_before`] slots of
+    /// its own in the frame.
     pub(super) fn expr_list_before(&mut self, if_after: IfAfter) {
         let list = self.start();
-        self.expr_before(if_after);
-        while self.pending_if.is_none() && self.eat(T::Comma) {
+        loop {
             self.expr_before(if_after);
+            if self.pending_if.is_some() || !self.eat(T::Comma) {
+                break;
+            }
         }
         self.complete(list, N::ExprList);
     }
@@ -273,23 +291,31 @@ impl Parser<'_> {
     /// a token the lexer couldn't read.
     ///
     /// Most nesting passes through this function, so each kind of operand is read by a function
-    /// of its own, whose locals don't make this frame larger.
+    /// of its own, whose locals don't make this frame larger. A name or a `(`, and the suffixes
+    /// after it, are read here, as [`Parser::suffixed_expr_or_skip`] reads them, so that nested
+    /// parentheses and calls don't put that function's frame on the stack too.
     fn simple_expr(&mut self) -> Option<Done> {
-        match self.current() {
+        let prefix = match self.current() {
             T::Nil | T::True | T::False | T::Integer | T::Float | T::String => {
-                Some(self.token_node(N::LiteralExpr))
+                return Some(self.token_node(N::LiteralExpr));
             }
-            T::DotDotDot => Some(self.vararg_expr()),
+            T::DotDotDot => return Some(self.vararg_expr()),
             // A token the lexer couldn't read, such as a malformed number or a string with a bad
             // escape, stands where it is as an operand, in an error node. The lexer has reported
             // it, so the parser reports nothing and goes on.
-            T::Error => Some(self.token_node(N::Error)),
-            T::FStringStart => Some(self.fstring()),
-            T::Function => Some(self.function_expr()),
-            T::LeftBrace => Some(self.table()),
-            T::LeftBracket => Some(self.list()),
-            _ => self.suffixed_expr(),
-        }
+            T::Error => return Some(self.token_node(N::Error)),
+            T::FStringStart => return Some(self.fstring()),
+            T::Function => return Some(self.function_expr()),
+            T::LeftBrace => return Some(self.table()),
+            T::LeftBracket => return Some(self.list()),
+            T::Name => self.token_node(N::NameExpr),
+            T::LeftParen => self.paren_expr(),
+            _ => {
+                self.unexpected_symbol(Skip::ToStop);
+                return None;
+            }
+        };
+        Some(self.suffixes(prefix))
     }
 
     /// Reads the current token as a node of `kind` of its own, such as a literal.
@@ -323,66 +349,53 @@ impl Parser<'_> {
         self.suffixed_expr_or_skip(Skip::ToStop)
     }
 
-    /// Reads what [`Parser::suffixed_expr`] reads, after which recovery from a token that starts
-    /// no such expression skips as `skip` says.
+    /// Reads what [`Parser::suffixed_expr`] reads: a name, or what starts with `(`, and the
+    /// suffixes after it. After any other token, which is an `unexpected symbol`, recovery skips
+    /// as `skip` says.
     pub(super) fn suffixed_expr_or_skip(&mut self, skip: Skip) -> Option<Done> {
-        let done = self.primary_expr(skip)?;
+        let done = match self.current() {
+            T::Name => self.token_node(N::NameExpr),
+            T::LeftParen => self.paren_expr(),
+            _ => {
+                self.unexpected_symbol(skip);
+                return None;
+            }
+        };
         Some(self.suffixes(done))
     }
 
     /// Reads each field, index, call, and method call after `done`, a name or a parenthesized
     /// expression, and returns the node of the whole. A function of its own, so that its locals
-    /// don't make the frame of [`Parser::suffixed_expr_or_skip`] larger, which nested
-    /// parentheses put on the stack once for each level.
+    /// don't make the frame of [`Parser::simple_expr`] larger, which most nesting puts on the
+    /// stack once for each level.
+    ///
+    /// Nested calls and indexes put this frame on the stack once for each level too, so it finds
+    /// the suffix's kind first and reads each kind with the same few locals, and an index's
+    /// expression is read by a function of its own.
     fn suffixes(&mut self, mut done: Done) -> Done {
         if done.kind == N::TupleExpr {
             return done;
         }
         loop {
-            let (marker, kind) = match self.current() {
-                T::Dot => {
-                    let field = self.precede(done);
-                    self.bump();
-                    self.expect(T::Name);
-                    (field, N::FieldExpr)
-                }
-                T::LeftBracket => {
-                    let index = self.precede(done);
-                    self.bump();
-                    self.bracketed(Self::expr);
-                    self.expect(T::RightBracket);
-                    (index, N::IndexExpr)
-                }
-                T::Colon => {
-                    let call = self.precede(done);
-                    self.bump();
-                    self.expect(T::Name);
-                    self.args();
-                    (call, N::MethodCallExpr)
-                }
-                T::LeftParen | T::String | T::LeftBrace => {
-                    let call = self.precede(done);
-                    self.args();
-                    (call, N::CallExpr)
-                }
+            let kind = match self.current() {
+                T::Dot => N::FieldExpr,
+                T::LeftBracket => N::IndexExpr,
+                T::Colon => N::MethodCallExpr,
+                T::LeftParen | T::String | T::LeftBrace => N::CallExpr,
                 _ => return done,
             };
-            done = self.complete(marker, kind);
-        }
-    }
-
-    /// Reads a name, or what starts with `(`: a parenthesized expression, `(`, an expression,
-    /// and `)`, or a tuple, which a `,` after the first expression or a `)` right after the `(`
-    /// makes. After any other token, which is an `unexpected symbol`, recovery skips as `skip`
-    /// says.
-    fn primary_expr(&mut self, skip: Skip) -> Option<Done> {
-        match self.current() {
-            T::Name => Some(self.token_node(N::NameExpr)),
-            T::LeftParen => Some(self.paren_expr()),
-            _ => {
-                self.unexpected_symbol(skip);
-                None
+            let suffix = self.precede(done);
+            if kind == N::IndexExpr {
+                self.index();
+            } else if kind != N::CallExpr {
+                // A field's or a method call's `.` or `:`, and its name.
+                self.bump();
+                self.expect(T::Name);
             }
+            if kind == N::CallExpr || kind == N::MethodCallExpr {
+                self.args();
+            }
+            done = self.complete(suffix, kind);
         }
     }
 
@@ -392,12 +405,21 @@ impl Parser<'_> {
         self.error_with(ParseErrorKind::UnexpectedSymbol, near, skip);
     }
 
+    /// Reads an index's `[`, its expression, and `]`.
+    fn index(&mut self) {
+        self.bump();
+        let outer = std::mem::replace(&mut self.in_brackets, true);
+        self.expr();
+        self.in_brackets = outer;
+        self.expect(T::RightBracket);
+    }
+
     /// Reads what starts with `(`: a parenthesized expression, `(`, an expression, and `)`, or a
     /// tuple, which a `,` after the first expression or a `)` right after the `(` makes.
     ///
     /// Nested parentheses put this frame on the stack once for each level, so it sets and restores
-    /// [`Parser::in_brackets`] itself, as [`Parser::bracketed`] does, rather than through a
-    /// closure, whose frames would each take more stack for every level.
+    /// [`Parser::in_brackets`] itself, as each reader of elements between brackets does, rather
+    /// than through a closure, whose frames would each take more stack for every level.
     fn paren_expr(&mut self) -> Done {
         let line = self.line();
         let paren = self.start();
@@ -437,10 +459,10 @@ impl Parser<'_> {
         let list = self.start();
         self.bump();
         if !self.at(T::RightBracket) {
-            self.bracketed(|parser| {
-                parser.expr();
-                parser.more_elements(T::RightBracket);
-            });
+            let outer = std::mem::replace(&mut self.in_brackets, true);
+            self.expr();
+            self.more_elements(T::RightBracket);
+            self.in_brackets = outer;
         }
         self.expect_closing(T::RightBracket, T::LeftBracket, line);
         self.complete(list, N::ListExpr)
@@ -452,14 +474,14 @@ impl Parser<'_> {
         let line = self.line();
         let table = self.start();
         self.bump();
-        self.bracketed(|parser| {
-            while !parser.at(T::RightBrace) {
-                parser.field();
-                if !parser.eat(T::Comma) && !parser.eat(T::Semicolon) {
-                    break;
-                }
+        let outer = std::mem::replace(&mut self.in_brackets, true);
+        while !self.at(T::RightBrace) {
+            self.field();
+            if !self.eat(T::Comma) && !self.eat(T::Semicolon) {
+                break;
             }
-        });
+        }
+        self.in_brackets = outer;
         self.expect_closing(T::RightBrace, T::LeftBrace, line);
         self.complete(table, N::TableExpr)
     }
@@ -553,7 +575,9 @@ impl Parser<'_> {
     fn fstring_field(&mut self) {
         let field = self.start();
         self.bump();
-        self.bracketed(Self::expr);
+        let outer = std::mem::replace(&mut self.in_brackets, true);
+        self.expr();
+        self.in_brackets = outer;
         self.eat(T::Equal);
         self.eat(T::FStringConversion);
         if self.at(T::FStringSpec) {
@@ -568,18 +592,32 @@ impl Parser<'_> {
 
     /// Reads a call's arguments: `(`, the expressions, and `)`; one string; or one table
     /// constructor, as PUC-Rio's `funcargs` does.
+    ///
+    /// It is inlined into [`Parser::suffixes`], its one caller, even in a debug build, so that
+    /// nested calls don't put a frame of its own on the stack for each level. The arguments that
+    /// aren't in parentheses are read by a function of their own, whose locals don't make that
+    /// frame larger.
+    #[inline(always)]
     fn args(&mut self) {
+        if !self.at(T::LeftParen) {
+            self.arg_without_parens();
+            return;
+        }
+        let line = self.line();
+        let args = self.start();
+        self.bump();
+        if !self.at(T::RightParen) {
+            let outer = std::mem::replace(&mut self.in_brackets, true);
+            self.expr_list();
+            self.in_brackets = outer;
+        }
+        self.expect_closing(T::RightParen, T::LeftParen, line);
+        self.complete(args, N::Args);
+    }
+
+    /// Reads a call's argument that isn't in parentheses: one string, or one table constructor.
+    fn arg_without_parens(&mut self) {
         match self.current() {
-            T::LeftParen => {
-                let line = self.line();
-                let args = self.start();
-                self.bump();
-                if !self.at(T::RightParen) {
-                    self.bracketed(Self::expr_list);
-                }
-                self.expect_closing(T::RightParen, T::LeftParen, line);
-                self.complete(args, N::Args);
-            }
             T::String => {
                 let args = self.start();
                 self.bump();

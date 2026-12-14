@@ -703,8 +703,12 @@ mod tests {
 
         #[test]
         fn reads_the_cpu_time_of_a_process_from_its_stat_file() {
-            // A child that has exited keeps its stat file until someone waits for it, and its CPU
-            // time no longer changes, so the runner's read and this one must agree.
+            // A child that has exited keeps its stat file until someone waits for it, and once
+            // its last thread has exited too, its CPU time no longer changes, so the runner's
+            // read and this one must agree. `rustc` runs threads of its own, and its file shows
+            // the state `Z` as soon as its main thread exits, while another thread may still be
+            // exiting and adding to the time, so the test also waits for the 20th field, the
+            // count of threads, to fall to 1.
             let mut child = Command::new("rustc")
                 .arg("--version")
                 .stdout(Stdio::null())
@@ -713,8 +717,12 @@ mod tests {
             let path = format!("/proc/{}/stat", child.id());
             let stat = loop {
                 let stat = fs::read_to_string(&path).unwrap();
-                let state = stat.rsplit_once(')').unwrap().1.split_whitespace().next();
-                if state == Some("Z") {
+                let mut fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+                let state = fields.next();
+                // The fields after the name start at the third, so the 20th is the 18th of them,
+                // the 17th after the state.
+                let threads = fields.nth(16);
+                if state == Some("Z") && threads == Some("1") {
                     break stat;
                 }
                 thread::sleep(Duration::from_millis(1));

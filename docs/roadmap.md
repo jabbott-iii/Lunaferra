@@ -3658,6 +3658,34 @@ scripts within limits, and gets every standard library it grants.
     `cargo xtask coverage`, pass `--no-fail-fast`. `cargo test` stopped at the first test program
     that failed, so the first run's Windows and macOS jobs ran only part of the tests, and each run
     would have shown one more failure.
+  - Note: the second CI run, on the push of `fd6d1e4` to `main` on 2026-12-13 (run 49164723653),
+    passed Format, Clippy, Test, Documentation, Coverage (Linux), Dependencies, Fuzz, iOS, the
+    web, and the `aarch64-linux-android` build, and failed the other eight jobs:
+    - Windows and AArch64 Linux, every job: `crates/syntax/tests/hostile_syntax.rs` overflowed its
+      192 KB thread. A debug build's frames are larger on both, and on Windows a thread that Rust's
+      standard library starts keeps 20 KB of its stack for the handler of a stack overflow. The
+      parser's recursion now takes less stack: measured on x86-64 Linux, the most that any
+      construct needs fell from 172 KB to 108 KB, and the estimate for Windows on x86-64 from about
+      238 KB to about 135 KB ([`syntax.md`](specs/syntax.md#limits)).
+    - Windows, every job: four tests expected Unix's rules. `crates/cli/tests/run.rs` ran
+      commands that `cmd.exe` lacks, which now run in a test of their own on Unix only.
+      `fuzz/tests/fuzzer.rs` put a file where the corpus goes, which Windows reads as a missing
+      corpus, and now puts it where the target's folder goes. `xtask/tests/test.rs` joined the
+      expected paths with `/`, and expected the error for a path where the task starts `xcrun` by
+      its name. The unit test of `crates/stdlib/src/files.rs` expected Unix's results for
+      `missing/..` and for a path through a file, and now expects each system's
+      ([`stdlib.md`](specs/stdlib.md#libraries)).
+    - Windows on AArch64: four tests of `xtask/tests/coverage.rs` got no report, and showed no
+      error. They now print what `cargo xtask coverage` wrote to standard error when the report
+      differs, so the next run shows the cause.
+    - macOS, every job: `crates/cli/tests/run.rs` expected a command of 200,000 bytes to be too long
+      to start, but macOS allows 1 MiB of arguments, so the shell started. The test now uses
+      2,000,000 bytes.
+    - Android: the emulator didn't find the virtual device that `avdmanager` made, because newer
+      command-line tools put it in a folder the emulator doesn't search. The job now names one
+      folder for both with `ANDROID_AVD_HOME`, and lists the devices the emulator finds.
+
+    The owner agreed to each of these test changes on 2026-12-13.
   - ⏳ needs GitHub Actions: open a pull request with the fixes of 2026-12-13 and observe that every
     job passes, and that a test changed to fail on purpose fails its target's job; the owner then
     makes each job required for `main`

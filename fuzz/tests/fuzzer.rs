@@ -250,10 +250,13 @@ fn lists_the_lexer_parser_compiler_interpreter_and_chunk_targets_and_leaves_out_
 
 #[test]
 fn fails_when_the_corpus_cannot_be_read() {
+    // The file stands where the target's folder goes, not where the corpus goes: Windows reads a
+    // path through a file as missing, which the fuzzer takes as an empty corpus.
     let folder = folder("corpus-file");
     let corpus = folder.join("corpus");
-    fs::write(&corpus, "a file where the folder goes\n").expect("the file can be written");
     let target_corpus = corpus.join("fixture-panic");
+    fs::create_dir_all(&corpus).expect("the corpus's folder can be made");
+    fs::write(&target_corpus, "a file where the folder goes\n").expect("the file can be written");
     let source = fs::read_dir(&target_corpus).expect_err("a file holds no folder");
     let output = run(&mut fuzzer(&["fixture-panic", "--corpus", text(&corpus)]));
     assert_eq!(stdout(&output), "");

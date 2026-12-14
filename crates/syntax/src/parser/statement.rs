@@ -3,7 +3,7 @@
 //! function bodies.
 
 use super::expression::IfAfter;
-use super::{Done, Lacking, Marker, ParseErrorKind, Parser, PendingIf, Skip};
+use super::{Done, Lacking, Marker, ParseErrorKind, Parser, Skip};
 use crate::budget::release;
 use crate::{MAX_DEPTH, NodeKind, Span, TokenKind};
 
@@ -61,12 +61,7 @@ impl Parser<'_> {
             if self.depth < MAX_DEPTH {
                 self.too_deep = false;
             }
-            if let Some(pending) = self.pending_if.take() {
-                // The statement that left the `if` pending is in this block too, and its level
-                // fit, so this one does: its events are already read, and must stay in the tree.
-                self.depth = self.depth.saturating_add(1);
-                self.pending_if_stat(pending);
-                self.leave(1);
+            if self.pending_if_stat() {
                 continue;
             }
             if self.block_ends() {
@@ -98,52 +93,70 @@ impl Parser<'_> {
     /// Reads one statement other than `return`. Each statement, `return` and an `if` statement
     /// that an expression left pending included, is one level of nesting, as each call of
     /// PUC-Rio's `statement` is, which [`Parser::statements`] counts.
+    ///
+    /// Each nested block passes through this function, so each kind of statement is read by a
+    /// function of its own, whose locals don't make this frame larger.
     fn statement(&mut self) {
         let line = self.line();
         match self.current() {
-            T::Semicolon => {
-                let stat = self.start();
-                self.bump();
-                self.complete(stat, N::EmptyStat);
-            }
+            T::Semicolon => self.empty_stat(),
             T::If => self.if_stat(line),
             T::While => self.while_stat(line),
-            T::Do => {
-                let stat = self.start();
-                self.bump();
-                self.block();
-                self.expect_closing(T::End, T::Do, line);
-                self.complete(stat, N::DoStat);
-            }
+            T::Do => self.do_stat(line),
             T::For => self.for_stat(line),
             T::Repeat => self.repeat_stat(line),
             T::Function => self.function_stat(line),
             T::Local => self.local_stat(),
             T::Global => self.global_stat(),
-            T::ColonColon => {
-                let stat = self.start();
-                self.bump();
-                self.expect(T::Name);
-                self.expect(T::ColonColon);
-                self.complete(stat, N::LabelStat);
-            }
-            T::Break => {
-                if self.function().loops == 0 {
-                    self.report(ParseErrorKind::BreakOutsideLoop);
-                }
-                let stat = self.start();
-                self.bump();
-                self.complete(stat, N::BreakStat);
-            }
-            T::Goto => {
-                let stat = self.start();
-                self.bump();
-                self.expect(T::Name);
-                self.complete(stat, N::GotoStat);
-            }
+            T::ColonColon => self.label_stat(),
+            T::Break => self.break_stat(),
+            T::Goto => self.goto_stat(),
             T::Name if self.nonlocal_starts() => self.nonlocal_stat(),
             _ => self.expr_stat(),
         }
+    }
+
+    /// Reads `;`, a statement that does nothing.
+    fn empty_stat(&mut self) {
+        let stat = self.start();
+        self.bump();
+        self.complete(stat, N::EmptyStat);
+    }
+
+    /// Reads `do`, a block, and `end`. The `do` is on `line`.
+    fn do_stat(&mut self, line: u32) {
+        let stat = self.start();
+        self.bump();
+        self.block();
+        self.expect_closing(T::End, T::Do, line);
+        self.complete(stat, N::DoStat);
+    }
+
+    /// Reads a label: `::`, a name, and `::`.
+    fn label_stat(&mut self) {
+        let stat = self.start();
+        self.bump();
+        self.expect(T::Name);
+        self.expect(T::ColonColon);
+        self.complete(stat, N::LabelStat);
+    }
+
+    /// Reads `break`, which only a loop may hold.
+    fn break_stat(&mut self) {
+        if self.function().loops == 0 {
+            self.report(ParseErrorKind::BreakOutsideLoop);
+        }
+        let stat = self.start();
+        self.bump();
+        self.complete(stat, N::BreakStat);
+    }
+
+    /// Reads `goto` and a label's name.
+    fn goto_stat(&mut self) {
+        let stat = self.start();
+        self.bump();
+        self.expect(T::Name);
+        self.complete(stat, N::GotoStat);
     }
 
     /// Reads the body of a loop: a block in which `break` may appear.
@@ -162,10 +175,20 @@ impl Parser<'_> {
         self.if_rest(stat, line);
     }
 
-    /// Reads an `if` statement whose `if` and condition the parser read after an expression:
-    /// it puts back their events, and goes on from the condition, which may still be the first
-    /// part of a conditional expression, as in `if a if b else c then`.
-    fn pending_if_stat(&mut self, pending: PendingIf) {
+    /// Reads the `if` statement in [`Parser::pending_if`], if there is one, and returns whether
+    /// there was. The parser read its `if` and condition after an expression, so this function
+    /// puts back their events, and goes on from the condition, which may still be the first part
+    /// of a conditional expression, as in `if a if b else c then`.
+    ///
+    /// The statement that left the `if` pending is in the same block, and its level fit, so this
+    /// one does: its events are already read, and must stay in the tree. It takes the pending
+    /// statement itself, so that it isn't a local of [`Parser::statements`], whose frame each
+    /// nested block puts on the stack.
+    fn pending_if_stat(&mut self) -> bool {
+        let Some(pending) = self.pending_if.take() else {
+            return false;
+        };
+        self.depth = self.depth.saturating_add(1);
         let stat = self.start();
         for &raw in &pending.events {
             self.push_event(raw);
@@ -175,6 +198,8 @@ impl Parser<'_> {
             self.conditional(condition, IfAfter::Conditional);
         }
         self.if_rest(stat, pending.line);
+        self.leave(1);
+        true
     }
 
     /// Reads the rest of an `if` statement after its condition: `then` and a block, each
@@ -281,8 +306,21 @@ impl Parser<'_> {
 
     /// Reads a function's parameter list, its block, and `end`, as PUC-Rio's `body` does. The
     /// construct that `end` closes opened on `line`.
+    ///
+    /// Nested functions put this frame on the stack once for each level, so the parameters are
+    /// read by a function of their own.
     pub(super) fn func_body(&mut self, line: u32) {
         let body = self.start();
+        let vararg = self.params();
+        let entered = self.enter_function(vararg);
+        self.block();
+        self.leave_function(entered);
+        self.expect_closing(T::End, T::Function, line);
+        self.complete(body, N::FuncBody);
+    }
+
+    /// Reads a function's parameter list, and returns whether `...` is among its parameters.
+    fn params(&mut self) -> bool {
         let params = self.start();
         self.expect(T::LeftParen);
         let mut vararg = false;
@@ -313,14 +351,13 @@ impl Parser<'_> {
         }
         self.expect(T::RightParen);
         self.complete(params, N::ParamList);
-        let entered = self.enter_function(vararg);
-        self.block();
-        self.leave_function(entered);
-        self.expect_closing(T::End, T::Function, line);
-        self.complete(body, N::FuncBody);
+        vararg
     }
 
     /// Reads `local function` and a function, or `local` and its names and values.
+    ///
+    /// Nested local functions put this frame on the stack once for each level, so the names and
+    /// values are read by a function of their own.
     fn local_stat(&mut self) {
         let stat = self.start();
         self.bump();
@@ -328,8 +365,14 @@ impl Parser<'_> {
             self.expect(T::Name);
             self.func_body(self.line());
             self.complete(stat, N::LocalFunctionStat);
-            return;
+        } else {
+            self.local_names(stat);
         }
+    }
+
+    /// Reads the names of a `local` statement whose node is `stat`, after `local`, with their
+    /// attributes, and the values after `=`.
+    fn local_names(&mut self, stat: Marker) {
         let list = self.start();
         let first = self.attrib().map(|attrib| attrib.attribute);
         let mut closing = false;

@@ -243,9 +243,15 @@ jobs:
       - name: "Start the emulator, and wait until Android has booted"
         timeout-minutes: 10
         run: |
+          # `avdmanager` and the emulator look for virtual devices in different folders unless
+          # `ANDROID_AVD_HOME` names one for both.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           # `avdmanager` asks whether to make a hardware profile of its own; `no` keeps the default.
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             --name lunaferra --package "$SYSTEM_IMAGE"
+          # Lists the virtual devices the emulator finds, which must include `lunaferra`.
+          "$ANDROID_HOME/emulator/emulator" -list-avds
           # Says whether the emulator can use KVM, without which Android boots too slowly here.
           "$ANDROID_HOME/emulator/emulator" -accel-check
           # The test programs of a debug build take about 2.3 GB on the device.

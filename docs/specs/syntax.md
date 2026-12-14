@@ -380,18 +380,31 @@ reproduce. No host can raise the limit, because the parser calls itself for each
 call stack that overflows ends the process.
 
 The tests run each construct at its limit, and one level past it, on a thread with a 256 KB stack,
-as ADR-0028 (the targets, host services, math, and tests of the six platforms) asks, and on one
-with 192 KB, so that a quarter of 256 KB stays free for the frames of the code that calls the
-parser. In a debug build, each local of a function takes a slot of its own in the function's
-frame, whichever branch uses it, so the functions that the deepest nesting passes through keep
-what they don't do on every level in functions of their own: the split of a conditional's `if`
-into an `if` statement, the value after its `else`, the fields, indexes, and calls after an
-operand, and the literals, `...`, and errors that end the nesting. Measured on 2026-12-01 with
-Rust 1.100.0 on the x86-64 Linux development machine, as the smallest thread stack, in steps of
-1 KB, on which each construct one level past its limit parses in a debug build, that took a
-conditional whose condition is in parentheses, `x = y if (y if ( ... ) else z) else z`, from
-252 KB to 145 KB, tuples from 196 KB to 120 KB, and parentheses from 187 KB to 111 KB. The most
-that any construct needs is now 170 KB, for local functions.
+as ADR-0028 (the targets, host services, math, and tests of the six platforms) asks, and on one with
+192 KB, so that a quarter of 256 KB stays free for the frames of the code that calls the parser. On
+Windows, a thread that Rust's standard library starts keeps 20 KB of its stack for the handler of a
+stack overflow, the guarantee it sets with `SetThreadStackGuarantee`, so the parser has at most 172
+KB of the 192 KB there. In a debug build, each local of a function takes a slot of its own in the
+function's frame, whichever branch uses it, so the functions that the deepest nesting passes through
+keep what they don't do on every level in functions of their own: the split of a conditional's `if`
+into an `if` statement, the value after its `else`, the fields, indexes, and calls after an operand,
+an index's expression, a call's argument that isn't in parentheses, a function's parameters, the
+names and values of a `local` statement, each kind of statement, and the literals, `...`, and errors
+that end the nesting. The few functions that every level passes through on its way to the next, such
+as the one that reads an expression and the one that reads a call's arguments, are inlined even in a
+debug build, with `#[inline(always)]`, so that they put no frame of their own on the stack.
+
+Measured on 2026-12-13 with Rust 1.100.0 on the x86-64 Linux development machine, as the smallest
+thread stack, in steps of 1 KB, on which each construct one level past its limit parses in a debug
+build, the most that any construct needs is 108 KB, for a conditional whose condition is in
+parentheses, `x = y if (y if ( ... ) else z) else z`, then 101 KB for tables and 99 KB for call
+statements. The same functions take larger frames on other targets: Windows on x86-64 gives each
+call 32 bytes of shadow space (room on the caller's stack where the callee may store its first four
+arguments), and AArch64 saves more registers. Scaled by the frame sizes that the compiler's assembly
+for each target gives the functions of each construct's recursion, the most is about 135 KB on
+Windows on x86-64 and about 121 KB on AArch64 Linux, both estimates. Before that day's changes,
+calls needed 166 KB on Linux, and about 238 KB and 185 KB on those two targets, which overflowed the
+192 KB thread in CI.
 
 One level past the limit is a `ParseErrorKind::NestingTooDeep` at the token the parser would have
 read next, with PUC-Rio's message and no `near`. The level isn't counted, and recovery skips that

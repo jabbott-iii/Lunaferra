@@ -346,8 +346,11 @@ impl Scratch {
         scratch
     }
 
+    /// The path `path`, whose parts are separated by `/`, in this test's folder, joined part by
+    /// part, so that each separator is the target's own, as in the paths the task builds.
     fn path(&self, path: &str) -> PathBuf {
-        self.dir.join(path)
+        path.split('/')
+            .fold(self.dir.clone(), |dir, part| dir.join(part))
     }
 
     fn write(&self, path: &str, text: &str) {
@@ -463,6 +466,23 @@ fn not_found(path: &Path) -> std::io::Error {
     Command::new(path)
         .output()
         .expect_err("the program doesn't exist")
+}
+
+/// The error that starting the program `name` gives when no folder of `path`, the search path,
+/// holds it, as when the task starts it by its name. Windows gives an error of its own for that,
+/// rather than the one for a path that names no program.
+fn not_on_path(name: &str, path: &Path) -> std::io::Error {
+    Command::new(name)
+        .env("PATH", path)
+        .output()
+        .expect_err("no folder of the path holds the program")
+}
+
+/// The path `path`, whose parts are separated by `/`, in this test's folder written as
+/// `<scratch>`, as [`Scratch::log`] writes it.
+fn in_scratch(path: &str) -> PathBuf {
+    path.split('/')
+        .fold(PathBuf::from("<scratch>"), |dir, part| dir.join(part))
 }
 
 /// The status that Cargo exits with when it fails, and the stand-in for a browser that exits with
@@ -627,18 +647,18 @@ fn adb_prepare(programs: &[&str]) -> Vec<String> {
     for entry in ["Cargo.toml", "crates"] {
         lines.push(format!(
             "adb push {} /data/local/tmp/lunaferra/",
-            Path::new("<scratch>/workspace").join(entry).display()
+            in_scratch("workspace").join(entry).display()
         ));
     }
     for program in programs {
         lines.push(format!(
             "adb push {} /data/local/tmp/lunaferra/bin/",
-            Path::new("<scratch>/build").join(exe(program)).display()
+            in_scratch("build").join(exe(program)).display()
         ));
     }
     lines.push(format!(
         "adb push {} /data/local/tmp/lunaferra/bin/",
-        Path::new("<scratch>/build/fake-tool").display()
+        in_scratch("build/fake-tool").display()
     ));
     lines
 }
@@ -875,7 +895,7 @@ fn fails_on_ios_when_xcrun_cannot_start() {
         stderr(&output),
         format!(
             "error: couldn't start `xcrun simctl spawn`: {}\n",
-            not_found(&scratch.path("bin").join(exe("xcrun")))
+            not_on_path("xcrun", &scratch.path("bin"))
         )
     );
     assert_eq!(output.status.code(), Some(1));
@@ -923,7 +943,7 @@ fn reports_each_case_the_page_posts_and_passes() {
          wasm32-unknown-unknown: 1 passed, 0 failed, 1 skipped\n"
     );
     assert_eq!(output.status.code(), Some(0));
-    let profile = Path::new("<scratch>/workspace/target/webtest/profile");
+    let profile = in_scratch("workspace/target/webtest/profile");
     assert_eq!(
         scratch.log(),
         [
@@ -1003,7 +1023,7 @@ fn fails_when_a_script_fails_on_the_page() {
         log[2],
         format!(
             "firefox --headless --no-remote --profile {}",
-            Path::new("<scratch>/workspace/target/webtest/profile").display()
+            in_scratch("workspace/target/webtest/profile").display()
         )
     );
     assert_eq!(log[3], "profile holds 0 files");

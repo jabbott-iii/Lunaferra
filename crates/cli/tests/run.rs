@@ -755,6 +755,7 @@ fn runs_a_script_past_every_default_limit_of_a_state() {
 
 #[test]
 fn reaches_every_file_and_runs_commands() {
+    // Each command here means the same to a POSIX shell and to Windows's `cmd.exe`.
     let outer = folder("unrestricted");
     let folder = outer.join("inner");
     fs::create_dir(&folder).expect("the folder can be made");
@@ -763,13 +764,9 @@ fn reaches_every_file_and_runs_commands() {
         "local f = assert(io.open('../outside.txt', 'w'))\nf:write('out')\nf:close()\n\
          print(io.open('../outside.txt'):read('a'))\n\
          print(os.execute('exit 3'))\n\
-         print(os.execute('kill -9 $$'))\n\
          print(os.execute())\n\
-         print(io.popen('echo piped'):read('a'))\n\
          print(io.popen('exit 2'):close())\n\
-         local p = io.popen('cat > written.txt', 'w')\np:write('to the pipe')\nprint(p:close())\n\
-         print(io.open('written.txt'):read('a'))\n\
-         print(io.popen('true', 'w'):read())\n\
+         print(io.popen('exit 0', 'w'):read())\n\
          local name = os.tmpname()\nprint(io.type(io.open(name)), os.remove(name))\n\
          local t = io.tmpfile()\nt:write('temporary')\nt:seek('set')\nprint(t:read('a'))\n",
     )
@@ -778,8 +775,8 @@ fn reaches_every_file_and_runs_commands() {
     assert_eq!(
         (stdout(&output), stderr(&output), output.status.code()),
         (
-            "out\nnil\texit\t3\nnil\tsignal\t9\ntrue\npiped\n\nnil\texit\t2\ntrue\texit\t0\n\
-             to the pipe\nnil\tBad file descriptor\t9\nfile\ttrue\ntemporary\n",
+            "out\nnil\texit\t3\ntrue\nnil\texit\t2\nnil\tBad file descriptor\t9\n\
+             file\ttrue\ntemporary\n",
             "",
             Some(0)
         )
@@ -790,14 +787,40 @@ fn reaches_every_file_and_runs_commands() {
     );
 }
 
+/// Windows runs commands with `cmd.exe`, which has no `$$`, no signals, no `cat`, and ends the
+/// lines that `echo` writes with `\r\n`, so these commands run on Unix only.
+#[cfg(unix)]
+#[test]
+fn runs_shell_commands_that_signal_write_and_read_pipes() {
+    let folder = script(
+        "shell-commands",
+        "print(os.execute('kill -9 $$'))\n\
+         print(io.popen('echo piped'):read('a'))\n\
+         local p = io.popen('cat > written.txt', 'w')\np:write('to the pipe')\nprint(p:close())\n\
+         print(io.open('written.txt'):read('a'))\n\
+         print(io.popen('true', 'w'):read())\n",
+    );
+    let output = run_in(&folder, &["script.lua"]);
+    assert_eq!(
+        (stdout(&output), stderr(&output), output.status.code()),
+        (
+            "nil\tsignal\t9\npiped\n\ntrue\texit\t0\nto the pipe\nnil\tBad file descriptor\t9\n",
+            "",
+            Some(0)
+        )
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn reports_a_missing_folder_for_temporary_files_and_a_command_too_long_to_start() {
+    // A command of 2,000,000 bytes is too long to start on Linux, which allows 128 KiB in one
+    // argument, and on macOS, which allows 1 MiB in all of them together.
     let folder = script(
         "no-temporary-folder",
         "print(io.tmpfile())\nprint(pcall(os.tmpname))\n\
-         print(os.execute(string.rep('x', 200000)))\n\
-         print(select(2, io.popen(string.rep('x', 200000))))\n",
+         print(os.execute(string.rep('x', 2000000)))\n\
+         print(select(2, io.popen(string.rep('x', 2000000))))\n",
     );
     let missing = folder.join("missing");
     let output = run_with(&folder, b"", &[("TMPDIR", &missing)]);
