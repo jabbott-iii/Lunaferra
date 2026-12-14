@@ -622,6 +622,36 @@ fn stops_with_status_2_when_the_output_cannot_be_written() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+#[test]
+fn stops_with_status_2_when_a_finalizer_at_the_end_cannot_write() {
+    // The script ends, and the finalizers that run as the state is dropped write the first output,
+    // whose failure must still end the binary with status 2, and run no other finalizer.
+    let folder = script(
+        "closed-output-finalizer",
+        "kept = setmetatable({}, {__gc = function() print('first') end})\n\
+         also = setmetatable({}, {__gc = function() io.stderr:write('second\\n') end})\n",
+    );
+    let child = {
+        let _spawning = lock_spawning();
+        let (reader, writer) = io::pipe().expect("a pipe can be made");
+        drop(reader);
+        lunaferra(&folder, &[OsStr::new("run"), OsStr::new("script.lua")])
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs")
+    };
+    let output = child.wait_with_output().expect("the binary runs");
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "lunaferra: cannot write the output: {}\n",
+            closed_pipe_error()
+        )
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
 /// Runs `lunaferra run script.lua` in `folder`, with `input` as its standard input and the
 /// environment variables `vars` set, and returns what it printed and its status.
 fn run_with(folder: &Path, input: &[u8], vars: &[(&str, &Path)]) -> Output {
@@ -662,12 +692,13 @@ fn exits_with_the_status_that_os_exit_gives() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn passes_on_the_low_8_bits_of_the_status_as_unix_keeps_them() {
-    let folder = script("exit-low-bits", "os.exit(256 + 7)\n");
-    let output = run_in(&folder, &["script.lua"]);
-    assert_eq!(output.status.code(), Some(7));
+fn passes_on_the_low_8_bits_of_the_status_on_every_system() {
+    for (call, status) in [("os.exit(256 + 7)", 7), ("os.exit(-1)", 255)] {
+        let folder = script("exit-low-bits", format!("{call}\n"));
+        let output = run_in(&folder, &["script.lua"]);
+        assert_eq!(output.status.code(), Some(status), "{call}");
+    }
 }
 
 #[test]
@@ -811,11 +842,13 @@ fn runs_shell_commands_that_signal_write_and_read_pipes() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn reports_a_missing_folder_for_temporary_files_and_a_command_too_long_to_start() {
     // A command of 2,000,000 bytes is too long to start on Linux, which allows 128 KiB in one
-    // argument, and on macOS, which allows 1 MiB in all of them together.
+    // argument, on macOS, which allows 1 MiB in all of them together, and on Windows, which allows
+    // 32,767 characters in a command line. Windows's error 206 for it reads as glibc's
+    // `ENAMETOOLONG`, as Rust gives it the kind of a name too long.
     let folder = script(
         "no-temporary-folder",
         "print(io.tmpfile())\nprint(pcall(os.tmpname))\n\
@@ -823,12 +856,26 @@ fn reports_a_missing_folder_for_temporary_files_and_a_command_too_long_to_start(
          print(select(2, io.popen(string.rep('x', 2000000))))\n",
     );
     let missing = folder.join("missing");
-    let output = run_with(&folder, b"", &[("TMPDIR", &missing)]);
+    // Unix finds the folder for temporary files in `TMPDIR`, and Windows in `TMP`, then `TEMP`.
+    #[cfg(unix)]
+    let (vars, too_long) = (
+        [("TMPDIR", missing.as_path())],
+        "Argument list too long\t7\n7\n",
+    );
+    #[cfg(windows)]
+    let (vars, too_long) = (
+        [("TMP", missing.as_path()), ("TEMP", missing.as_path())],
+        "File name too long\t36\n36\n",
+    );
+    let output = run_with(&folder, b"", &vars);
     assert_eq!(
         (stdout(&output), stderr(&output), output.status.code()),
         (
-            "nil\tNo such file or directory\t2\nfalse\tunable to generate a unique filename\n\
-             nil\tArgument list too long\t7\n7\n",
+            format!(
+                "nil\tNo such file or directory\t2\nfalse\tunable to generate a unique filename\n\
+                 nil\t{too_long}"
+            )
+            .as_str(),
             "",
             Some(0)
         )

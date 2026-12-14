@@ -425,6 +425,42 @@ fn reports_standard_input_that_cannot_be_read() {
 }
 
 #[test]
+fn stops_with_status_2_when_a_script_on_standard_input_cannot_write() {
+    let (child, closed) = {
+        let _spawning = lock_spawning();
+        let (input, mut script) = io::pipe().expect("a pipe can be made");
+        script
+            .write_all(b"while true do print('y') end\n")
+            .expect("the pipe holds the script");
+        drop(script);
+        let (reader, writer) = io::pipe().expect("a pipe can be made");
+        drop(reader);
+        let child = lunaferra(&folder("closed-output-script"), &[])
+            .stdin(input)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        // The error that a write to a pipe whose reading end is closed gives on this system.
+        let (reader, mut writer) = io::pipe().expect("a pipe can be made");
+        drop(reader);
+        let closed = writer
+            .write_all(b"x")
+            .expect_err("a write to a closed pipe fails");
+        (child, closed)
+    };
+    let output = child.wait_with_output().expect("the binary runs");
+    assert_eq!(
+        ended(&output),
+        (
+            "",
+            format!("lunaferra: cannot write the output: {closed}\n").as_str(),
+            Some(2)
+        )
+    );
+}
+
+#[test]
 fn stops_with_status_2_when_the_prompt_cannot_write_a_value() {
     let (mut child, closed) = {
         let _spawning = lock_spawning();

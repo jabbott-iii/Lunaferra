@@ -147,6 +147,10 @@ passes every protected call, coroutine, metamethod, and finalizer, with no messa
 `os.exit`'s second argument, which asks the host to drop the state, running its finalizers, before
 it ends.
 
+The host can stop a script too: since M3.18, an output sink that returns `ControlFlow::Break`
+stops the script with `lunaferra::Error::Stopped`, which passes every protected call, coroutine,
+metamethod, and finalizer as `Error::Exit` does (ADR-0079: an output sink may stop the script).
+
 ## Limits
 
 | Limit | Counts | Default without a host limit |

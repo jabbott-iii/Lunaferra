@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use lunaferra::{Error, Function, Lua, Table, TopLevel, Value, Variadic};
@@ -63,7 +64,12 @@ const STDIN: &str = "=stdin";
 /// `os.exit`; and [`crate::Status::Trouble`] when standard input, or the file `LUNAFERRA_INIT`
 /// names, couldn't be read, or holds more than 16 MB, the default source length, in one chunk. An
 /// error in a chunk at the prompt doesn't end it.
-pub(crate) fn run(program: &OsStr, prompt: &Prompt, terminal: bool) -> Report {
+///
+/// # Errors
+///
+/// Returns the error of a write to standard output that failed, which stopped the script, as
+/// [`run::Output::write`] says.
+pub(crate) fn run(program: &OsStr, prompt: &Prompt, terminal: bool) -> io::Result<Report> {
     let script = Script {
         steps: Vec::new(),
         trust: prompt.trust,
@@ -100,8 +106,8 @@ const fn reading(start: Start, terminal: bool) -> Reading {
 /// Makes the state as `lunaferra run` makes it, does what comes before a script, writes the banner,
 /// the binary's version, to standard error, as `lua` and Python write theirs when their prompt
 /// starts, and runs the prompt on standard input, as [`session`] says.
-fn interactive(program: &OsStr, script: &Script, init: Option<&OsStr>) -> Report {
-    let ran = run::execute(script.trust, |lua| {
+fn interactive(program: &OsStr, script: &Script, init: Option<&OsStr>) -> io::Result<Report> {
+    let ran = run::execute(script.trust, |lua, output| {
         lua.set_input_source(LineAtATime);
         // The session's table is made before `LUNAFERRA_INIT` runs, so the code of the session
         // can't change how it is made.
@@ -114,22 +120,22 @@ fn interactive(program: &OsStr, script: &Script, init: Option<&OsStr>) -> Report
                     lua,
                     &env,
                     &mut io::stdin(),
-                    &mut run::write_output,
+                    &mut |text: &[u8]| output.write(text),
                     &mut io::stderr(),
                     Limits::default().source_len,
                 )
             })
         })
-    });
-    run::report(ran, |error| run::failure(None, error))
+    })?;
+    Ok(run::report(ran, |error| run::failure(None, error)))
 }
 
 /// Makes the state as `lunaferra run` makes it, does what comes before a script, then reads
 /// standard input to its end, as `lua` does with no script, and runs it as a script named `stdin`,
 /// with no arguments, as `lua`'s `dofile` runs it. A runtime error in it shows its source line.
-fn from_stdin(program: &OsStr, script: &Script, init: Option<&OsStr>) -> Report {
+fn from_stdin(program: &OsStr, script: &Script, init: Option<&OsStr>) -> io::Result<Report> {
     let mut source = None;
-    let ran = run::execute(script.trust, |lua| {
+    let ran = run::execute(script.trust, |lua, _| {
         run::prepare(lua, program, script, init).and_then(|()| {
             let input = source.insert(run::read_stdin()?);
             lua.load(run::code(input))
@@ -138,8 +144,8 @@ fn from_stdin(program: &OsStr, script: &Script, init: Option<&OsStr>) -> Report 
                 .exec()
                 .map_err(Stop::Error)
         })
-    });
-    run::report(ran, |error| {
+    })?;
+    Ok(run::report(ran, |error| {
         let shown = source.as_deref().map(|input| Source {
             chunk: STDIN.as_bytes(),
             name: Path::new("stdin"),
@@ -147,7 +153,7 @@ fn from_stdin(program: &OsStr, script: &Script, init: Option<&OsStr>) -> Report 
             skip: 0,
         });
         run::failure(shown, error)
-    })
+    }))
 }
 
 /// Returns the session's table: an empty table whose `__index` is the state's globals, which each
@@ -232,14 +238,15 @@ fn read_to_line_end(input: &mut impl BufRead, buffer: &mut [u8]) -> io::Result<u
 ///
 /// # Errors
 ///
-/// Returns [`Stop::Error`] with [`Error::Exit`] when a chunk calls `os.exit`, and
+/// Returns [`Stop::Error`] with [`Error::Exit`] when a chunk calls `os.exit`, with
+/// [`Error::Stopped`] when the state's output sink or `out` stops the script, and
 /// [`Stop::Unreadable`] when `input` can't be read, or holds a chunk longer than `limit`. Every
 /// other error is reported, and the prompt goes on.
 fn session(
     lua: &mut Lua,
     env: &Table,
     input: &mut impl Input,
-    out: &mut impl FnMut(&[u8]),
+    out: &mut impl FnMut(&[u8]) -> ControlFlow<()>,
     err: &mut impl Write,
     limit: u32,
 ) -> Result<(), Stop> {
@@ -270,7 +277,7 @@ impl Session<'_> {
         &self,
         lua: &mut Lua,
         input: &mut impl Input,
-        out: &mut impl FnMut(&[u8]),
+        out: &mut impl FnMut(&[u8]) -> ControlFlow<()>,
         err: &mut impl Write,
     ) -> Result<(), Stop> {
         let (env, limit) = (self.env, self.limit);
@@ -303,7 +310,9 @@ impl Session<'_> {
             });
             match ran {
                 Ok(()) => {}
-                Err(error @ Error::Exit { .. }) => return Err(Stop::Error(error)),
+                Err(error @ (Error::Exit { .. } | Error::Stopped)) => {
+                    return Err(Stop::Error(error));
+                }
                 Err(error) => {
                     let _ = err.write_all(run::describe(&error, history.sources()).as_bytes());
                 }
@@ -354,12 +363,12 @@ fn load(lua: &mut Lua, env: &Table, code: &[u8], chunk: &[u8]) -> Result<Functio
 /// # Errors
 ///
 /// Returns the error the chunk raised, or the one writing a value raised, such as one of its
-/// `__tostring`.
+/// `__tostring`, or [`Error::Stopped`] when `out` stops the script.
 fn call(
     lua: &mut Lua,
     function: &Function,
     show: &Function,
-    out: &mut impl FnMut(&[u8]),
+    out: &mut impl FnMut(&[u8]) -> ControlFlow<()>,
 ) -> Result<(), Error> {
     let Variadic(values): Variadic<Value> = function.call(lua, ())?;
     if values.is_empty() {
@@ -374,8 +383,10 @@ fn call(
         line.extend_from_slice(&shown);
     }
     line.push(b'\n');
-    out(&line);
-    Ok(())
+    match out(&line) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(Error::Stopped),
+    }
 }
 
 /// Reads the next line of `input` onto `text`, after a line feed when `text` holds a line already,
@@ -485,6 +496,7 @@ impl History {
 mod tests {
     use std::cell::RefCell;
     use std::io::{self, BufRead, Read};
+    use std::ops::ControlFlow;
     use std::rc::Rc;
 
     use lunaferra::{Error, Lua, Options};
@@ -524,7 +536,10 @@ mod tests {
             &mut lua,
             &env,
             input,
-            &mut |text: &[u8]| printed.borrow_mut().extend_from_slice(text),
+            &mut |text: &[u8]| {
+                printed.borrow_mut().extend_from_slice(text);
+                ControlFlow::Continue(())
+            },
             &mut err,
             limit,
         );
@@ -713,6 +728,57 @@ mod tests {
             prompt("x = 1\r\nx\r\nx + 1"),
             ended("1\n2\n", ">>> >>> >>> >>> \n")
         );
+    }
+
+    /// Runs a session of the prompt in `lua` on `input`, writing values to `out`, and returns how
+    /// it ended and what went to standard error.
+    fn session_in(
+        lua: &mut Lua,
+        input: &[u8],
+        out: &mut impl FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> (Result<(), Stop>, String) {
+        let env = session_table(lua).expect("the session's table");
+        let mut err = Vec::new();
+        let ended = session(lua, &env, &mut &input[..], out, &mut err, 1024);
+        (ended, String::from_utf8(err).expect("UTF-8"))
+    }
+
+    #[test]
+    fn stops_when_writing_a_value_stops_the_script() {
+        let mut lua = Lua::new(Options::trusted()).expect("a state");
+        let mut values = Vec::new();
+        let ended = session_in(&mut lua, b"1\n2\n", &mut |text: &[u8]| {
+            values.push(text.to_vec());
+            ControlFlow::Break(())
+        });
+        assert_eq!(ended, (Err(Stop::Error(Error::Stopped)), ">>> ".to_owned()));
+        assert_eq!(values, [b"1\n".to_vec()]);
+    }
+
+    #[test]
+    fn stops_when_the_state_s_output_stops_the_script() {
+        let mut lua = Lua::new(Options::trusted()).expect("a state");
+        let printed: Rc<RefCell<Vec<u8>>> = Rc::default();
+        let sink = Rc::clone(&printed);
+        lua.set_output_sink(move |text: &[u8]| {
+            sink.borrow_mut().extend_from_slice(text);
+            ControlFlow::Break(())
+        });
+        let mut values = Vec::new();
+        let ended = session_in(
+            &mut lua,
+            b"1\nprint(2, 3)\nprint(4)\n",
+            &mut |text: &[u8]| {
+                values.push(text.to_vec());
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(
+            ended,
+            (Err(Stop::Error(Error::Stopped)), ">>> >>> ".to_owned())
+        );
+        assert_eq!(values, [b"1\n".to_vec()]);
+        assert_eq!(*printed.borrow(), b"2");
     }
 
     #[test]

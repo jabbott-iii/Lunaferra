@@ -38,6 +38,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -1641,6 +1642,88 @@ fn os_exit_passes_every_protected_call_coroutine_metamethod_and_finalizer() {
         assert_eq!(
             exited(&source),
             (Err(Error::Exit { status, close }), printed, true),
+            "{source}"
+        );
+    }
+}
+
+/// Runs `source` in a state with `io` and every function of `os`, whose output sink stops the
+/// script at the piece `stop`, and returns how it ended, what it printed before, and whether the
+/// state then runs another chunk.
+fn stopped_by_the_sink(source: &str) -> (Result<(), Error>, String, bool) {
+    let (mut lua, output) = granted(FileAccess::NoFiles);
+    let sink = Rc::clone(&output);
+    lua.set_output_sink(move |text: &[u8]| {
+        if text == b"stop" {
+            return ControlFlow::Break(());
+        }
+        sink.borrow_mut().extend_from_slice(text);
+        ControlFlow::Continue(())
+    });
+    let ended = lua.load(source).exec();
+    let printed = String::from_utf8(output.borrow().clone()).expect("the output is UTF-8");
+    let again = lua.load("return 1 + 1").eval::<i64>() == Ok(2);
+    (ended, printed, again)
+}
+
+#[test]
+fn an_output_sink_stops_print_and_io_write_at_the_piece_it_breaks_on() {
+    for (source, printed) in [
+        ("print('before') print('stop')", "before\n"),
+        ("print('a', 'stop', 'b')", "a\t"),
+        ("print('stop', 'b')", ""),
+        ("io.write('a', 'stop', 'b')", "a"),
+        ("io.stdout:write('stop')", ""),
+        ("print(io.output():write('a', 1, 'stop'))", "a1"),
+    ] {
+        let source = format!("{source} print('after')");
+        assert_eq!(
+            stopped_by_the_sink(&source),
+            (Err(Error::Stopped), printed.to_owned(), true),
+            "{source}"
+        );
+    }
+    assert_eq!(Error::Stopped.to_string(), "the host stopped the script");
+}
+
+#[test]
+fn an_output_sink_s_stop_passes_a_rust_function_that_returns_its_error() {
+    let (mut lua, output) = granted(FileAccess::NoFiles);
+    lua.set_output_sink(|_: &[u8]| ControlFlow::Break(()));
+    let call = lua
+        .create_function(|cx, f: Function| f.call::<_, _, ()>(cx, ()))
+        .expect("a function");
+    let globals = lua.globals().expect("the globals");
+    globals
+        .raw_set(&mut lua, "call", Value::Function(call))
+        .expect("a store");
+    assert_eq!(
+        lua.load("call(function() print(pcall(print, 'stop')) end) os.exit(1)")
+            .exec(),
+        Err(Error::Stopped)
+    );
+    assert_eq!(*output.borrow(), b"");
+    assert_eq!(lua.load("return 1 + 1").eval::<i64>(), Ok(2));
+}
+
+#[test]
+fn an_output_sink_s_stop_passes_every_protected_call_coroutine_metamethod_and_finalizer() {
+    for source in [
+        "print(pcall(print, 'stop'))",
+        "print(pcall(function() io.write('stop') end))",
+        "print(xpcall(print, function(m) print('handler', m) end, 'stop'))",
+        "do local c <close> = setmetatable({}, {__close = function() print('closed') end}) print('stop') end",
+        "print(coroutine.resume(coroutine.create(function() print('stop') end)))",
+        "print(coroutine.wrap(function() print('stop') end)())",
+        "print(setmetatable({}, {__index = function() print('stop') end}).x)",
+        "setmetatable({}, {__gc = function() print('stop') end}) collectgarbage()",
+        "print(pcall(load('print(\"stop\")')))",
+        "print(pcall(string.gsub, 'a', 'a', function() print('stop') end))",
+    ] {
+        let source = format!("{source} print('after')");
+        assert_eq!(
+            stopped_by_the_sink(&source),
+            (Err(Error::Stopped), String::new(), true),
             "{source}"
         );
     }

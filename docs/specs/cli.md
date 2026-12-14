@@ -179,10 +179,12 @@ limits, as the next points say.
 
 - What the script prints goes to standard output as each `print` ends, as `lua` flushes its output
   after each, and the finalizers that run when the script ends print too. A write that fails, such
-  as to a pipe whose reader has closed, ends the binary at once with
+  as to a pipe whose reader has closed, stops the script, and the binary ends with
   `lunaferra: cannot write the output:`, the reason, and status 2, and the finalizers still waiting
   don't run. `lua` stops there too: the signal `SIGPIPE`, which Unix sends a program that writes to
-  a pipe with no reader, ends it.
+  a pipe with no reader, ends it. Since M3.18, the output sink stops the script by returning
+  `ControlFlow::Break`, and the binary returns from `main` (ADR-0079: an output sink may stop the
+  script).
 - Warnings start off, as in `lua`. With `-W`, or after `warn("@on")`, each goes to standard error
   as `Lua warning: ` and the warning, and `warn("@off")` turns them off again. As `lua` does, `run`
   turns them off once `LUNAFERRA_INIT` has run, whatever it did with them, and `-W` turns them on
@@ -196,10 +198,12 @@ limits, as the next points say.
   script reaches every file, command, and temporary file the process may, as under `lua`. What it
   writes to `io.stdout` or with `io.write` goes to standard output in order with what it prints,
   what it writes to `io.stderr` goes to standard error, and `io.stdin`, `io.read`, and `dofile` or
-  `loadfile` without a name read standard input. `os.exit(n)` ends the binary with the status n, of
-  which Unix keeps the low 8 bits. With `os.exit(n, true)` the state is dropped first, which runs
-  the finalizers still waiting, as `lua_close` runs them; without it, none runs, as C's `exit` ends
-  `lua`. Either way, `os.exit` writes what the open files' buffers hold first.
+  `loadfile` without a name read standard input. `os.exit(n)` ends the binary with the low 8 bits of
+  n as its status, on every system, so `os.exit(-1)` gives 255 (ADR-0078: the low 8 bits of
+  `os.exit`'s status on every system, so that the binary returns from `main`). With
+  `os.exit(n, true)` the state is dropped first, which runs the finalizers still waiting, as
+  `lua_close` runs them; without it, none runs, as C's `exit` ends `lua`. Either way, `os.exit`
+  writes what the open files' buffers hold first.
 - Built in M3.10 (ADR-0070: the host's loader, the default path, and two searchers): the state gets
   `package` and `require` with `FileAccess::Unrestricted` as its loader, so `require` finds a
   script's modules in `./?.lua` and `./?/init.lua` from the current folder, as `lua` finds them,
@@ -361,7 +365,7 @@ Built in M3.19 as described here, in `crates/cli/src/prompt.rs`:
 | 0 | Success, and no diagnostic at error severity |
 | 1 | A diagnostic at error severity, a script that raised an error, or a package command that failed: a version conflict, a lock file that `--locked` kept from changing, or a fetch that Git couldn't finish |
 | 2 | A usage error, a file or standard input that couldn't be read, or output that couldn't be written, such as to a pipe whose reader has closed |
-| n | `lunaferra run`, and `lunaferra` without a command, pass on the status from `os.exit(n)` |
+| n | `lunaferra run`, and `lunaferra` without a command, pass on the low 8 bits of the status from `os.exit(n)` |
 
 ## Environment
 
@@ -396,48 +400,49 @@ folder. They start `git` from the `PATH`. `lunaferra` reads no other environment
   `run` on scripts that read `arg` and `...`, with an argument that isn't valid UTF-8, that warn
   with and without `-W`, that raise an error or don't compile, that start with a `#` line or a byte
   order mark, that are precompiled chunks, alone or after a `#` line, and that leave finalizers for
-  the end; on runtime errors with and without a hint, on
-  an operand's line after the message's, in a chunk the script loaded, under a path the message
-  cuts, and on a line that is 20,000 bytes long and holds an escape sequence; on a missing file, a
-  folder, and a file of exactly 16 MB and one a byte longer; and with a standard output that is a
-  closed pipe. It also checks that a line shows as soon as the script prints it. Since M3.9, it
-  checks the status of `os.exit` with and without a code, its low 8 bits on Unix, the finalizers
-  that run only when the script asks to close the state, and a file's buffer written before the
-  binary ends; standard input read by `io.read`, `io.lines`, `dofile`, and `loadfile`, standard
-  error written by `io.stderr`, and `io.write` in order with `print`; a file outside the script's
-  folder, `os.execute` and `io.popen` with exit codes and a signal, `os.tmpname`, and `io.tmpfile`;
-  and a missing folder for temporary files and a command too long to start. Since M3.14, it checks
-  `-e` and `-l` in the order given, with their argument in the option itself, `-e` without a
-  script, `-l` with `g=mod` and with a version, a module it can't find, a `require` that holds no
-  function, and a global table whose `__newindex` refuses the module; an error in `-e`; a script
-  that `-e` writes, and one missing after `-e` printed; the arguments read back from `arg`, an
-  `arg` that isn't a table, a length that isn't an integer or is past the limit, and the
-  metamethods of the global table and of `arg`; warnings turned off before the options and on at
-  `-W`; `LUNAFERRA_INIT` as code, as a file, as a file that fails, and as one that is missing, and
-  `LUA_INIT` and `LUA_INIT_5_5` ignored; and with `--sandbox`, `io.open` refused, each default
-  limit, `-l` that finds no file, and precompiled chunks refused. The binary pass runs
-  each conformance script from a copy in a folder of its own, where the files it makes go, and since
-  M3.10 beside a copy of the folder of the modules it requires, named after it. `tests/cli.rs`
-  checks the help, each usage error, `-e` and `-l` among them, and those of the prompt's options
-  since M3.19, empty standard input without a command, and a standard output that is a closed pipe,
-  both when the buffer is flushed and while the tree is written. Since M3.19, `tests/prompt.rs`
-  pipes lines into `lunaferra -i`: a name one line assigns, a line that continues, an error and the
-  next line, `--sandbox`, `os.exit`, `LUNAFERRA_INIT` that runs and one that fails, `arg`, `io.read`
-  of the lines after a chunk, a chunk of exactly 16 MB and one a byte longer, standard input that
-  can't be read, and a standard output that is a closed pipe. It also pipes scripts into
-  `lunaferra`: one that runs, empty input, a runtime error with its line, a syntax error, a `#`
-  line, a precompiled chunk, refused under `--sandbox`, `os.exit`, and input of exactly 16 MB and a
-  byte longer. Unit tests beside the code check the argument parser, the text format, the tree
-  printer, the bounded read, and the parts of `run`: where a script's code starts, what `arg`
-  gets, with and without a script, the chunk's name, the global and the module that `-l` names,
-  and the warnings. Since M3.19, they also check the prompt's session on input of its own: the
-  choice to start it, values as `!r` writes them, chunks that continue or end inside a function,
-  runtime and syntax errors, errors in a function an earlier chunk defined, the chunks forgotten
-  past the limit, a hint from the state's globals, lines that end with a carriage return or with
-  nothing, a chunk of the limit and one a byte longer, `os.exit`, input that can't be read, and
-  the reads of `io.stdin` that stop at a line's end. Every test that runs
-  the binary removes `LUNAFERRA_INIT` from its environment, so the tests don't depend on the
-  environment they run in.
+  the end; on runtime errors with and without a hint, on an operand's line after the message's, in a
+  chunk the script loaded, under a path the message cuts, and on a line that is 20,000 bytes long
+  and holds an escape sequence; on a missing file, a folder, and a file of exactly 16 MB and one a
+  byte longer; and with a standard output that is a closed pipe. It also checks that a line shows as
+  soon as the script prints it. Since M3.9, it checks the status of `os.exit` with and without a
+  code, its low 8 bits on every system, the finalizers that run only when the script asks to close
+  the state, and a file's buffer written before the binary ends; standard input read by `io.read`,
+  `io.lines`, `dofile`, and `loadfile`, standard error written by `io.stderr`, and `io.write` in
+  order with `print`; a file outside the script's folder, `os.execute` and `io.popen` with exit
+  codes and a signal, `os.tmpname`, and `io.tmpfile`; and a missing folder for temporary files and a
+  command too long to start, on Unix and, since M3.18, on Windows. Since M3.18, it also checks a
+  finalizer at the end whose output fails. Since M3.14, it checks `-e` and `-l` in the order given,
+  with their argument in the option itself, `-e` without a script, `-l` with `g=mod` and with a
+  version, a module it can't find, a `require` that holds no function, and a global table whose
+  `__newindex` refuses the module; an error in `-e`; a script that `-e` writes, and one missing
+  after `-e` printed; the arguments read back from `arg`, an `arg` that isn't a table, a length that
+  isn't an integer or is past the limit, and the metamethods of the global table and of `arg`;
+  warnings turned off before the options and on at `-W`; `LUNAFERRA_INIT` as code, as a file, as a
+  file that fails, and as one that is missing, and `LUA_INIT` and `LUA_INIT_5_5` ignored; and with
+  `--sandbox`, `io.open` refused, each default limit, `-l` that finds no file, and precompiled
+  chunks refused. The binary pass runs each conformance script from a copy in a folder of its own,
+  where the files it makes go, and since M3.10 beside a copy of the folder of the modules it
+  requires, named after it. `tests/cli.rs` checks the help, each usage error, `-e` and `-l` among
+  them, and those of the prompt's options since M3.19, empty standard input without a command, and a
+  standard output that is a closed pipe, both when the buffer is flushed and while the tree is
+  written. Since M3.19, `tests/prompt.rs` pipes lines into `lunaferra -i`: a name one line assigns,
+  a line that continues, an error and the next line, `--sandbox`, `os.exit`, `LUNAFERRA_INIT` that
+  runs and one that fails, `arg`, `io.read` of the lines after a chunk, a chunk of exactly 16 MB and
+  one a byte longer, standard input that can't be read, and a standard output that is a closed pipe.
+  It also pipes scripts into `lunaferra`: one that runs, empty input, a runtime error with its line,
+  a syntax error, a `#` line, a precompiled chunk, refused under `--sandbox`, `os.exit`, input of
+  exactly 16 MB and a byte longer, and, since M3.18, a standard output that is a closed pipe. Unit
+  tests beside the code check the argument parser, the text format, the tree printer, the bounded
+  read, and the parts of `run`: where a script's code starts, what `arg` gets, with and without a
+  script, the chunk's name, the global and the module that `-l` names, and the warnings. Since
+  M3.19, they also check the prompt's session on input of its own: the choice to start it, values as
+  `!r` writes them, chunks that continue or end inside a function, runtime and syntax errors, errors
+  in a function an earlier chunk defined, the chunks forgotten past the limit, a hint from the
+  state's globals, lines that end with a carriage return or with nothing, a chunk of the limit and
+  one a byte longer, `os.exit`, input that can't be read, the reads of `io.stdin` that stop at a
+  line's end, and, since M3.18, a value whose write stops the session and a state whose output sink
+  stops it. Every test that runs the binary removes `LUNAFERRA_INIT` from its environment, so the
+  tests don't depend on the environment they run in.
 - Invariants 1 and 2: the property test `exits_with_a_status_from_the_table_for_every_argument_list`
   in `crates/cli/tests/cli.rs` runs the binary on 256 generated lists of up to five arguments, built
   from every command and option, `-e`, `-l`, `--sandbox`, and `-i` among them, and from files of each kind

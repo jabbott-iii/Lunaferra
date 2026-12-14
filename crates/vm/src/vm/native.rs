@@ -4,6 +4,8 @@
 //! its stack for the arguments and the results, its frames for positions, and its loop for plain
 //! calls (ADR-0051, ADR-0053).
 
+use std::ops::ControlFlow;
+
 use lunaferra_bytecode::Detail;
 
 use super::compare::Question;
@@ -205,8 +207,16 @@ impl NativeCall<'_> {
 
     /// Writes `bytes` to the state's output sink, which `print` writes to, or drops them when the
     /// host set none ([`Vm::set_output_sink`]).
-    pub fn write_output(&mut self, bytes: &[u8]) {
-        self.vm.output.send(bytes);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Stopped`] when the sink stops the script, which the native function
+    /// returns, so that the script stops (ADR-0079).
+    pub fn write_output(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        match self.vm.output.send(bytes) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(()) => Err(Error::Stopped),
+        }
     }
 
     /// Writes `bytes` to the state's error sink, which `io.stderr` writes to, or drops them when the

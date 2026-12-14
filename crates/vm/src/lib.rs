@@ -98,7 +98,9 @@
 //!   error of `os.exit`, which stops a script for its host with a status (ADR-0068).
 //! - [`Vm::set_output_sink`], [`Vm::set_error_sink`], and [`Vm::set_warning_sink`] take what
 //!   `print` and `io.stdout`, `io.stderr`, and `warn` write, and [`Vm::set_input_source`] gives
-//!   `io.stdin` a reader; a native function reaches them through [`NativeCall`].
+//!   `io.stdin` a reader; a native function reaches them through [`NativeCall`]. An output sink
+//!   may return a `ControlFlow` ([`SinkFlow`]), whose `Break` stops the script with
+//!   [`Error::Stopped`] (ADR-0079).
 //!
 //! # Example
 //!
@@ -188,7 +190,8 @@
 //!   [`OnLimit::Pause`] pauses there.
 //!   Neither error is caught by a protected call or a `resume`, and no Lua code runs after one
 //!   stops a call: no `__close`, no message handler, and no finalizer, which wait for the next
-//!   collection (ADR-0059). [`Error::Exit`], from `os.exit`, stops a call the same way.
+//!   collection (ADR-0059). [`Error::Exit`], from `os.exit`, and [`Error::Stopped`], from the
+//!   host's output sink, stop a call the same way.
 //!
 //! [VM spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/vm.md
 //! [memory spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/memory.md
@@ -235,5 +238,6 @@ pub use meta::Event;
 pub use meter::Meter;
 pub use value::Value;
 pub use vm::{
-    HookSpec, Info, NativeCall, OnLimit, Resumed, StackLevels, ThreadStatus, Vm, quote, quoted_len,
+    HookSpec, Info, NativeCall, OnLimit, Resumed, SinkFlow, StackLevels, ThreadStatus, Vm, quote,
+    quoted_len,
 };

@@ -7,7 +7,9 @@ use std::rc::Rc;
 use std::io::Read;
 
 use lunaferra_stdlib::{FileAccess, Loader, add_module, add_source_module};
-use lunaferra_vm::{Arenas, Clock, Collection, CollectorParam, Heap, Limits, TopLevel, Vm};
+use lunaferra_vm::{
+    Arenas, Clock, Collection, CollectorParam, Heap, Limits, SinkFlow, TopLevel, Vm,
+};
 
 use crate::api;
 use crate::error::{Fault, bare};
@@ -403,7 +405,33 @@ impl Lua {
     /// writes: each argument's text, the tab before it, and the line feed at the end; and what
     /// scripts write to `io.stdout`, in the pieces each write gives it (ADR-0068). A state without
     /// a sink drops its output, as the sandbox spec's default does.
-    pub fn set_output_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
+    ///
+    /// The sink returns `()`, or a [`ControlFlow`](std::ops::ControlFlow) that says whether the
+    /// script goes on ([`SinkFlow`]). On `ControlFlow::Break`, the script stops as a limit stops
+    /// it, and the call that ran it returns [`Error::Stopped`], so that a host can stop a script
+    /// whose output has nowhere to go (ADR-0079).
+    ///
+    /// ```
+    /// use std::ops::ControlFlow;
+    ///
+    /// use lunaferra::{Error, Lua, Options};
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// let mut lua = Lua::new(Options::default())?;
+    /// let mut room = 3;
+    /// lua.set_output_sink(move |text| {
+    ///     room -= 1;
+    ///     if room == 0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    /// });
+    /// let ran = lua.load("for i = 1, 10 do pcall(print, i) end").exec();
+    /// assert_eq!(ran, Err(Error::Stopped));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_output_sink<R: SinkFlow + 'static>(
+        &mut self,
+        sink: impl FnMut(&[u8]) -> R + 'static,
+    ) {
         self.vm.set_output_sink(sink);
     }
 

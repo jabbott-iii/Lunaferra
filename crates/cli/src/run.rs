@@ -13,14 +13,16 @@
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md#lunaferra-run
 
+use std::cell::RefCell;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Write};
 use std::iter;
 use std::mem;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::rc::Rc;
 
 use lunaferra::{ChunkMode, Error, Lua, Options, Value, Variadic};
 use lunaferra_syntax::Limits;
@@ -80,18 +82,22 @@ impl From<Error> for Stop {
 /// read, with the reason. A file over the default [`Limits`], 16 MB, is one that couldn't be read,
 /// as `parse` reads it.
 ///
-/// What the script prints goes to standard output as each `print` ends. A write there that fails,
-/// such as to a pipe whose reader has closed, ends the binary at once, as [`stop`] says.
-pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
+/// What the script prints goes to standard output as each `print` ends.
+///
+/// # Errors
+///
+/// Returns the error of a write to standard output that failed, such as to a pipe whose reader
+/// has closed, which stopped the script, as [`Output::write`] says.
+pub(crate) fn run(program: &OsStr, script: &Script) -> io::Result<Report> {
     let init = env::var_os(INIT);
     let mut source = None;
-    let ran = execute(script.trust, |lua| {
+    let ran = execute(script.trust, |lua, _| {
         prepare(lua, program, script, init.as_deref()).and_then(|()| match &script.path {
             Some(path) => run_script(lua, path, mode(script.trust), &mut source),
             None => Ok(()),
         })
-    });
-    report(ran, |error| {
+    })?;
+    Ok(report(ran, |error| {
         let chunk = script.path.as_deref().map(chunk_name);
         let shown = script
             .path
@@ -105,7 +111,7 @@ pub(crate) fn run(program: &OsStr, script: &Script) -> Report {
                 skip: 0,
             });
         failure(shown, error)
-    })
+    }))
 }
 
 /// Returns the report of a run that `ran` says how it ended, as [`run`] describes it, with the
@@ -198,20 +204,29 @@ fn offset(offset: usize) -> u32 {
 /// Makes the state, with [`Options::trusted`], every library, every file, and no limits, as `lua`
 /// has them, because a person runs their own code here (ADR-0030), or with [`Options::default`]
 /// for `--sandbox`, as `trust` says, and runs `body` in it, which [`run`] and the prompt give.
-/// What the state prints goes to standard output, what it writes to `io.stderr` and its warnings
-/// to standard error, and `io.stdin` reads standard input. Dropping the state at the end runs the
-/// finalizers still waiting, which may print too, unless a chunk called `os.exit` without asking
-/// to close the state: the binary then ends with no finalizer run, as `exit` ends `lua`.
+/// What the state prints goes to standard output through the [`Output`] that `body` gets too, what
+/// it writes to `io.stderr` and its warnings to standard error, and `io.stdin` reads standard
+/// input. Dropping the state at the end runs the finalizers still waiting, which may print too,
+/// unless a chunk called `os.exit` without asking to close the state, or the output stopped the
+/// script: the binary then ends with no finalizer run, as `exit` ends `lua`, and as `SIGPIPE`
+/// ends it.
+///
+/// # Errors
+///
+/// Returns the error of the write to standard output that failed and stopped the script, even
+/// one in a finalizer at the end, in place of how the run ended.
 pub(crate) fn execute(
     trust: Trust,
-    body: impl FnOnce(&mut Lua) -> Result<(), Stop>,
-) -> Result<(), Stop> {
+    body: impl FnOnce(&mut Lua, &Output) -> Result<(), Stop>,
+) -> io::Result<Result<(), Stop>> {
     let options = match trust {
         Trust::Trusted => Options::trusted(),
         Trust::Sandboxed => Options::default(),
     };
-    Lua::new(options).map_err(Stop::Error).and_then(|mut lua| {
-        lua.set_output_sink(write_output);
+    let output = Output::default();
+    let ran = Lua::new(options).map_err(Stop::Error).and_then(|mut lua| {
+        let sink = output.clone();
+        lua.set_output_sink(move |text| sink.write(text));
         // Standard error is the last place to report anything, so what can't be written there is
         // lost, as C's `stderr` loses it.
         lua.set_error_sink(|text| {
@@ -219,14 +234,18 @@ pub(crate) fn execute(
         });
         lua.set_input_source(io::stdin());
         lua.set_warning_sink(warning_sink(false));
-        let ran = body(&mut lua);
-        if let Err(Stop::Error(Error::Exit { close: false, .. })) = ran {
+        let ran = body(&mut lua, &output);
+        if let Err(Stop::Error(Error::Exit { close: false, .. } | Error::Stopped)) = ran {
             // The binary ends next, and the process's end frees the state, so its finalizers
             // don't run. `os.exit` wrote what the open files' buffers held already.
             mem::forget(lua);
+        } else {
+            // The finalizers still waiting run now, and may write to the output too.
+            drop(lua);
         }
         ran
-    })
+    });
+    output.take_error().map_or(Ok(ran), Err)
 }
 
 /// Does in `lua` what comes before the script, in the order of `lua`'s `pmain`: sets `arg`, runs
@@ -508,24 +527,37 @@ fn chunk_name(path: &Path) -> Vec<u8> {
     [b"@", path.as_os_str().as_encoded_bytes()].concat()
 }
 
-/// Writes `text`, a piece of what `print` writes, to standard output. Standard output writes each
-/// line once it ends, and `print` ends each call with a line feed, so each `print` shows at once,
-/// as `lua` flushes after each.
-pub(crate) fn write_output(text: &[u8]) {
-    if let Err(error) = io::stdout().write_all(text) {
-        stop(&error);
-    }
+/// Standard output, as the state's output sink and the prompt's, which keeps the error of a write
+/// that failed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Output {
+    /// The error of the write that failed, if one did.
+    error: Rc<RefCell<Option<io::Error>>>,
 }
 
-/// Ends the binary at once with [`Status::Trouble`], after `lunaferra: cannot write the output:`
-/// and `error` on standard error, as `SIGPIPE` ends `lua` when its reader closes. The script can't
-/// be stopped any other way, and a script that went on would print to no one, or loop forever.
-/// The finalizers still waiting don't run.
-fn stop(error: &io::Error) -> ! {
-    // Standard error is the last place to report a failure, so a failure to write this there too
-    // goes unreported, and the status alone tells of it.
-    let _ = writeln!(io::stderr(), "lunaferra: cannot write the output: {error}");
-    process::exit(Status::Trouble.code());
+impl Output {
+    /// Writes `text`, a piece of what `print` writes, to standard output, and returns whether the
+    /// script goes on. Standard output writes each line once it ends, and `print` ends each call
+    /// with a line feed, so each `print` shows at once, as `lua` flushes after each.
+    ///
+    /// A write that fails, such as to a pipe whose reader has closed, keeps its error, which
+    /// [`execute`] returns, and stops the script with [`Error::Stopped`], as `SIGPIPE` ends `lua`
+    /// when its reader closes: a script that went on would print to no one, or loop forever
+    /// (ADR-0079).
+    pub(crate) fn write(&self, text: &[u8]) -> ControlFlow<()> {
+        match io::stdout().write_all(text) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => {
+                *self.error.borrow_mut() = Some(error);
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    /// Returns the error of the write that failed, if one did.
+    fn take_error(&self) -> Option<io::Error> {
+        self.error.take()
+    }
 }
 
 /// Returns a warning sink that writes to standard error as [`Warnings`] says, with warnings on

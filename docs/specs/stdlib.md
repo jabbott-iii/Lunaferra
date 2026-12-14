@@ -399,7 +399,9 @@ code settled what the design left open:
   script writes reaches the host in order; `io.stderr` writes to the error sink, and `io.stdin`
   reads from the input source ([`lunaferra.md`](lunaferra.md#the-api)). Each is a file that can't
   be closed, `cannot close standard file`, nor moved in, `Illegal seek`. Without a sink, what is
-  written is dropped, and without an input source, a read finds the end of the file.
+  written is dropped, and without an input source, a read finds the end of the file. Since M3.18,
+  an output sink that stops the script stops `print` and each write to `io.stdout` at the piece
+  it stopped on, with the VM's `Error::Stopped` (ADR-0079: an output sink may stop the script).
 - The system's errors are what PUC-Rio's `luaL_fileresult` returns: `nil`, the message, after the
   file's name and `: ` where PUC-Rio names it, and the error's number. On Unix, the number and
   message are the system's; on other targets, they are those glibc gives the error's kind, so that a

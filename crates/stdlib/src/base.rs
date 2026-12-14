@@ -639,7 +639,7 @@ fn pcall(call: &mut NativeCall<'_>) -> Result<(), Error> {
 /// `print(...)`: writes the text of each argument, as `tostring` gives it, separated by tabs and
 /// followed by a line feed, to the state's output sink. Each argument's text is written once it is
 /// made, as PUC-Rio's `print` writes it, so an error in a later argument's `__tostring` leaves the
-/// earlier ones written.
+/// earlier ones written. A sink that stops the script stops `print` at that piece (ADR-0079).
 fn print(call: &mut NativeCall<'_>) -> Result<(), Error> {
     let arguments = call.arguments().to_vec();
     for (index, argument) in arguments.into_iter().enumerate() {
@@ -647,13 +647,14 @@ fn print(call: &mut NativeCall<'_>) -> Result<(), Error> {
             let bytes = text_bytes(call.heap(), text);
             call.heap().release(text).map(|()| bytes)
         })?;
-        if index > 0 {
-            call.write_output(b"\t");
-        }
-        call.write_output(&text);
+        let tab = if index > 0 {
+            call.write_output(b"\t")
+        } else {
+            Ok(())
+        };
+        tab.and_then(|()| call.write_output(&text))?;
     }
-    call.write_output(b"\n");
-    Ok(())
+    call.write_output(b"\n")
 }
 
 /// Returns the bytes of `text`, what `tostring` gave: a string's own, or a number's text, for the

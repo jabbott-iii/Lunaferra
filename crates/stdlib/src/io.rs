@@ -806,7 +806,7 @@ fn write_values(
     let mut total = 0_usize;
     for (n, &written) in (first..).zip(values) {
         let bytes = written_bytes(call, written, n)?;
-        if let Err(error) = stream.write(call, &bytes) {
+        if let Err(error) = stream.write(call, &bytes)? {
             return Ok(Err((error, total)));
         }
         total += bytes.len();

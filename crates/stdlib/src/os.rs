@@ -475,10 +475,7 @@ pub(crate) fn exec_result(
 ) -> Result<(), Error> {
     match status {
         Ok(status) => {
-            let (what, code): (&[u8], i32) = status.code().map_or_else(
-                || (&b"signal"[..], signal_of(status)),
-                |code| (&b"exit"[..], code),
-            );
+            let (what, code) = ending(status);
             let success = what == b"exit" && code == 0;
             call.push(if success {
                 Value::Boolean(true)
@@ -492,17 +489,22 @@ pub(crate) fn exec_result(
     }
 }
 
-/// Returns the signal that ended a process, which `status` says.
+/// Returns how a command that `status` says ended: `exit` and its exit status, or `signal` and
+/// the signal that ended it.
 #[cfg(unix)]
-fn signal_of(status: ExitStatus) -> i32 {
+fn ending(status: ExitStatus) -> (&'static [u8], i32) {
     use std::os::unix::process::ExitStatusExt;
-    status.signal().unwrap_or_default()
+    status.code().map_or_else(
+        || (&b"signal"[..], status.signal().unwrap_or_default()),
+        |code| (&b"exit"[..], code),
+    )
 }
 
-/// Returns 0: no signal ends a process outside Unix.
+/// Returns `exit` and the exit status of a command that `status` says ended. No signal ends a
+/// process outside Unix, so each one ends with an exit status.
 #[cfg(not(unix))]
-const fn signal_of(_: ExitStatus) -> i32 {
-    0
+fn ending(status: ExitStatus) -> (&'static [u8], i32) {
+    (&b"exit"[..], status.code().unwrap_or_default())
 }
 
 /// Returns a command that runs `command`, up to its first zero byte, in the system's shell, as C's

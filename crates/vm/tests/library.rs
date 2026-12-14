@@ -7,6 +7,7 @@
 //! operation it checks.
 
 use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use lunaferra_vm::{
@@ -107,7 +108,7 @@ fn callee(call: &mut NativeCall<'_>) -> Result<(), Error> {
 fn write(call: &mut NativeCall<'_>) -> Result<(), Error> {
     if let Value::String(handle) = argument(call, 0) {
         let bytes = call.heap().string_bytes(handle)?.to_vec();
-        call.write_output(&bytes);
+        call.write_output(&bytes)?;
     }
     Ok(())
 }
@@ -870,6 +871,28 @@ fn the_registry_is_made_once_and_kept() {
     assert_eq!(vm.registry(), Ok(registry));
     assert_eq!(vm.heap().bytes(), made);
     returns("return registry() == registry()", &["true"]);
+}
+
+#[test]
+fn an_output_sink_stops_the_script_when_it_breaks() {
+    let mut vm = state();
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&output);
+    vm.set_output_sink(move |bytes: &[u8]| {
+        if bytes == b"stop" {
+            return ControlFlow::Break(());
+        }
+        sink.borrow_mut().push(bytes.to_vec());
+        ControlFlow::Continue(())
+    });
+    assert_eq!(
+        run_in(&mut vm, "write('one') write('stop') write('two')"),
+        Err(Error::Stopped)
+    );
+    assert_eq!(*output.borrow(), [b"one".to_vec()]);
+    // The state runs another chunk afterward.
+    assert_eq!(run_in(&mut vm, "write('three')"), Ok(Vec::new()));
+    assert_eq!(*output.borrow(), [b"one".to_vec(), b"three".to_vec()]);
 }
 
 #[test]

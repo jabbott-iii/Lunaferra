@@ -347,7 +347,8 @@ settled what the design left open:
   `NativeCall::callee` gives the native function itself; `NativeCall::error_value` gives an error's
   Lua value, as a protected call catches it, and returns an internal error instead;
   `NativeCall::load_text` loads source text; `NativeCall::registry` gives the state's registry; and
-  `NativeCall::write_output` and `NativeCall::warn` write to the host's sinks. Since M3.1,
+  `NativeCall::write_output` and `NativeCall::warn` write to the host's sinks, and since M3.18,
+  `write_output` returns `Error::Stopped` when the output sink stops the script. Since M3.1,
   `Heap::create_native_closure` makes a native function of a Rust closure, which the native
   function holds through an `Rc` and drops when it is freed, so the embedding API's Rust functions
   are native functions too ([`lunaferra.md`](lunaferra.md#rust-functions)). Since M3.3,
@@ -398,7 +399,9 @@ settled what the design left open:
 - **The registry and the sinks.** `Vm::registry` makes a table the first time it is asked for and
   holds it until the state is dropped, as PUC-Rio's registry holds the standard library's own
   values. `Vm::set_output_sink` sets where `print` writes, in the pieces it writes, and a state
-  without one drops its output, as the sandbox spec's default does. Since M3.9,
+  without one drops its output, as the sandbox spec's default does. Since M3.18, the sink returns
+  `()` or a `ControlFlow<()>`, both of the trait `SinkFlow`, and `ControlFlow::Break` stops the
+  script with `Error::Stopped` (ADR-0079: an output sink may stop the script). Since M3.9,
   `Vm::set_error_sink` sets where `io.stderr` writes, and `Vm::set_input_source` gives `io.stdin`
   a `Read` to read; a native function reaches them with `NativeCall::write_error` and
   `NativeCall::read_input`, and a state without a source reads the end of the file at once
@@ -638,7 +641,9 @@ since M3.20 (ADR-0030: finite limits by default; ADR-0075: every heap starts at 
   `instruction limit of 1000 reached in one call (Limits::instructions)`, and a source past the
   source length gives the lexer's message and `(Limits::source_len)`. Since M3.9,
   `Error::Exit`, which `os.exit` raises with its status and whether to close the state, does the
-  same, and `Error::is_stop` names it and the limits' errors (ADR-0068).
+  same, and `Error::is_stop` names it and the limits' errors (ADR-0068). Since M3.18,
+  `Error::Stopped`, which the host's output sink raises, does the same too, and `Error::is_stop`
+  names it (ADR-0079).
 - **Finalizers after a limit.** `Vm::call` holds every finalizer still waiting for the next
   collection ([`memory.md`](memory.md#finalizers)), and so does a host's resume that pauses. A
   finalizer that a limit stops after the call's work ended stops the call too: its results, or its

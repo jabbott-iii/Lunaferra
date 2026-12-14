@@ -410,6 +410,56 @@ mod tests {
         fs::remove_dir_all(outside).unwrap();
     }
 
+    /// Makes `link` a junction to `target`: Windows's link to a folder, which `mklink /J` makes
+    /// without the right to make symbolic links, which a user of Windows lacks by default.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_policy_follows_junctions_refuses_one_that_points_nowhere_and_bad_names() {
+        let directory = scratch("junctions");
+        let outside = scratch("junctions-outside");
+        junction(&directory.join("out"), &outside);
+        junction(&directory.join("in"), &directory.join("inner"));
+        fs::create_dir(directory.join("nowhere")).unwrap();
+        junction(&directory.join("dangling"), &directory.join("nowhere"));
+        fs::remove_dir(directory.join("nowhere")).unwrap();
+        let access = FileAccess::ReadOnly(directory.clone());
+        let read = |path: &[u8]| access.resolve(path, Access::Read);
+        let root = fs::canonicalize(&directory).unwrap();
+        assert_eq!(
+            read(b"in/file.txt").unwrap(),
+            root.join("inner").join("file.txt")
+        );
+        assert_eq!(
+            refusal(read(b"out/inner/file.txt")),
+            b"path outside the allowed directory"
+        );
+        assert_eq!(
+            refusal(read(b"out/new")),
+            b"path outside the allowed directory"
+        );
+        assert_eq!(
+            refusal(read(b"dangling")),
+            b"path outside the allowed directory"
+        );
+        // Windows refuses a name with `*` before it looks for the file, so the error isn't that
+        // the file is missing.
+        let bad = read(b"bad*name").unwrap_err().problem().unwrap_err();
+        assert_eq!(bad.kind(), ErrorKind::InvalidFilename);
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
     #[test]
     fn a_c_string_ends_at_its_first_zero() {
         assert_eq!(c_string(b"ab\0cd\0"), b"ab");

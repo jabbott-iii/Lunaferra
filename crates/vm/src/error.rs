@@ -256,6 +256,11 @@ pub enum Error {
         /// which runs the finalizers of the objects still marked for one.
         close: bool,
     },
+    /// The host stopped the script: the output sink it set returned `ControlFlow::Break` for
+    /// something the script wrote ([`Vm::set_output_sink`](crate::Vm::set_output_sink)). As after
+    /// a limit, no protected call catches it, and no Lua code runs after it in the call it stopped
+    /// (ADR-0079: an output sink may stop the script).
+    Stopped,
 }
 
 impl Error {
@@ -295,12 +300,13 @@ impl Error {
         )
     }
 
-    /// Returns whether the error stops the script for the host: a limit's (ADR-0014), or
-    /// [`Error::Exit`], which `os.exit` raises (ADR-0068). No Lua code runs after one in the call
-    /// it stopped, and the finalizers that wait are held for the next collection (ADR-0059).
+    /// Returns whether the error stops the script for the host: a limit's (ADR-0014),
+    /// [`Error::Exit`], which `os.exit` raises (ADR-0068), or [`Error::Stopped`], which the host's
+    /// output sink raises (ADR-0079). No Lua code runs after one in the call it stopped, and the
+    /// finalizers that wait are held for the next collection (ADR-0059).
     #[must_use]
     pub fn is_stop(&self) -> bool {
-        self.is_limit() || matches!(self.kind(), Self::Exit { .. })
+        self.is_limit() || matches!(self.kind(), Self::Exit { .. } | Self::Stopped)
     }
 
     /// Returns whether no protected call catches the error: an internal error, which only a bug or
@@ -335,6 +341,7 @@ impl Error {
                 | Self::MemoryLimit { .. }
                 | Self::InstructionLimit { .. }
                 | Self::Exit { .. }
+                | Self::Stopped
         )
     }
 
@@ -715,6 +722,7 @@ impl fmt::Display for Error {
                 "instruction limit of {limit} reached in one call (Limits::instructions)"
             ),
             Self::Exit { status, .. } => write!(f, "the script exited with status {status}"),
+            Self::Stopped => f.write_str("the host stopped the script"),
         }
     }
 }
@@ -1176,6 +1184,16 @@ mod tests {
         assert!(!exit.is_limit() && !exit.is_internal() && !exit.wants_memory());
         // An exit gets no position from the native function that raised it.
         assert_eq!(exit.clone().raised_by_native(), exit);
+    }
+
+    #[test]
+    fn the_host_s_stop_stops_the_script_and_passes_every_protected_call() {
+        let stopped = Error::Stopped;
+        assert_eq!(stopped.to_string(), "the host stopped the script");
+        assert!(stopped.is_stop() && stopped.is_uncatchable());
+        assert!(!stopped.is_limit() && !stopped.is_internal() && !stopped.wants_memory());
+        // A stop gets no position from the native function that raised it.
+        assert_eq!(stopped.clone().raised_by_native(), stopped);
     }
 
     #[test]

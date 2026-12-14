@@ -261,20 +261,26 @@ impl Stream {
     }
 
     /// Writes `bytes`, as C's `fwrite` does: to the host's sinks at once, and to a file or a
-    /// command through the buffer, which goes out when the buffering says.
-    pub(crate) fn write(&mut self, call: &mut NativeCall<'_>, bytes: &[u8]) -> io::Result<()> {
+    /// command through the buffer, which goes out when the buffering says. Returns the system's
+    /// error inside `Ok`, for the script to see.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Stopped`] when the output sink stops the script (ADR-0079).
+    pub(crate) fn write(
+        &mut self,
+        call: &mut NativeCall<'_>,
+        bytes: &[u8],
+    ) -> Result<io::Result<()>, Error> {
         match self.device {
-            Device::Output => {
-                call.write_output(bytes);
-                Ok(())
-            }
+            Device::Output => call.write_output(bytes).map(Ok),
             Device::Errors => {
                 call.write_error(bytes);
-                Ok(())
+                Ok(Ok(()))
             }
-            Device::File { .. } | Device::Command(_) | Device::Input => self.buffer(bytes),
+            Device::File { .. } | Device::Command(_) | Device::Input => Ok(self.buffer(bytes)),
             #[cfg(windows)]
-            Device::Folder => self.buffer(bytes),
+            Device::Folder => Ok(self.buffer(bytes)),
         }
     }
 

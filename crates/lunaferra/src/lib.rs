@@ -146,7 +146,9 @@
 //! - A state reaches no file until [`Options::file_access`] gives a policy, and then only the
 //!   files it allows: under a directory's policy, a path that leaves the directory raises an
 //!   error. `os.exit` ends no process: it stops the script with [`Error::Exit`], which no `pcall`
-//!   catches, and the host decides what to do (ADR-0068).
+//!   catches, and the host decides what to do (ADR-0068). An output sink that returns
+//!   `ControlFlow::Break` ([`SinkFlow`]) stops the script the same way, with [`Error::Stopped`]
+//!   (ADR-0079).
 //! - On `wasm32-unknown-unknown`, whose standard library has neither a clock nor a source of
 //!   randomness, a state given no hash seed takes the fixed seed 0, and one given no clock has
 //!   none, so a web host passes a seed from the browser's `crypto.getRandomValues` and a [`Clock`]
@@ -180,7 +182,7 @@ pub use lunaferra_stdlib::{FileAccess, Loader};
 pub use lunaferra_vm::Error as ErrorKind;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use lunaferra_vm::SystemClock;
-pub use lunaferra_vm::{Clock, Collectable, Collection, Limits, TopLevel, Zone};
+pub use lunaferra_vm::{Clock, Collectable, Collection, Limits, SinkFlow, TopLevel, Zone};
 pub use multi::{FromLuaMulti, IntoLuaMulti, Values, Variadic};
 pub use state::{Context, State};
 pub use task::{Poll, Task, Yield};

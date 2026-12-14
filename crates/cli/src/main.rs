@@ -28,7 +28,7 @@
 //! error go to standard error, after the command's output; a script's warnings go there as it
 //! warns. The binary exits with a [`Status`]: 0 for success, 1 when a diagnostic is an error or a
 //! script raised one, 2 for a usage error, a file that couldn't be read, or output that couldn't
-//! be written, and the status a script gave `os.exit`.
+//! be written, and the low 8 bits of the status a script gave `os.exit`.
 //!
 //! [command-line spec]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/specs/cli.md
 //! [roadmap]: https://github.com/jabbott-iii/Lunaferra/blob/main/docs/roadmap.md
@@ -43,18 +43,22 @@ mod tree;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, IsTerminal, Write};
-use std::process;
+use std::process::ExitCode;
 
 use crate::args::{Command, USAGE};
 
-fn main() {
+fn main() -> ExitCode {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
     let args: Vec<OsString> = args.collect();
     let mut out = BufWriter::new(io::stdout().lock());
     let status = run(&program, &args, &mut out, &mut io::stderr().lock());
-    // `run` has flushed `out`, and `exit` flushes standard output's own buffer.
-    process::exit(status.code());
+    // `run` has flushed `out`, and the return from `main` flushes standard output's own buffer.
+    // Returning, rather than calling `process::exit`, ends the binary through the C runtime's
+    // `exit`, which runs the functions registered with `atexit`, such as the one that writes the
+    // profile of a coverage build. On Windows, `process::exit` calls `ExitProcess`, which runs
+    // none of them.
+    ExitCode::from(status.code())
 }
 
 /// The status the binary exits with, as the [command-line spec's table] gives them.
@@ -68,19 +72,24 @@ enum Status {
     Failure,
     /// 2: a usage error, a file that couldn't be read, or output that couldn't be written.
     Trouble,
-    /// The status a script gave `os.exit`, which the system cuts to its low 8 bits on Unix, as it
-    /// cuts C's `exit`'s.
+    /// The status a script gave `os.exit`, of which the binary passes on the low 8 bits on every
+    /// system, as Unix keeps of C's `exit`'s (ADR-0078).
     Exit(i32),
 }
 
 impl Status {
-    /// Returns the number the binary exits with.
-    const fn code(self) -> i32 {
+    /// Returns the number the binary exits with: for [`Status::Exit`], the low 8 bits of the
+    /// script's status, as Unix keeps them, so that -1 gives 255 and 263 gives 7. Rust's
+    /// `ExitCode` holds only these 8 bits on Windows too (ADR-0078).
+    const fn code(self) -> u8 {
         match self {
             Self::Success => 0,
             Self::Failure => 1,
             Self::Trouble => 2,
-            Self::Exit(status) => status,
+            Self::Exit(status) => {
+                let [low, ..] = status.to_le_bytes();
+                low
+            }
         }
     }
 }
@@ -110,8 +119,9 @@ impl Report {
 /// the status to exit with.
 ///
 /// It flushes `out` before it writes the report to `err`. When a write to `out` or `err` fails,
-/// it tries to say so on `err`, and returns [`Status::Trouble`]. A script that `run` runs writes
-/// to the process's standard output and standard error themselves, as [`run::run`] says.
+/// it tries to say so on `err`, and returns [`Status::Trouble`]. A script that `run` or the prompt
+/// runs writes to the process's standard output and standard error themselves, as [`run::run`]
+/// says, and a write to standard output that fails ends the command as one to `out` does.
 fn run(program: &OsStr, args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> Status {
     let reported = command(program, args, out)
         .and_then(|report| out.flush().map(|()| report))
@@ -134,7 +144,8 @@ fn run(program: &OsStr, args: &[OsString], out: &mut impl Write, err: &mut impl 
 ///
 /// # Errors
 ///
-/// Returns the error of the first write to `out` that fails.
+/// Returns the error of the first write to `out` that fails, or to standard output by a script
+/// that `run` or the prompt runs.
 fn command(program: &OsStr, args: &[OsString], out: &mut impl Write) -> io::Result<Report> {
     match args::parse(args) {
         Ok(Command::Help) => {
@@ -144,8 +155,8 @@ fn command(program: &OsStr, args: &[OsString], out: &mut impl Write) -> io::Resu
                 errors: String::new(),
             })
         }
-        Ok(Command::Run(script)) => Ok(run::run(program, &script)),
-        Ok(Command::Prompt(prompt)) => Ok(prompt::run(program, &prompt, io::stdin().is_terminal())),
+        Ok(Command::Run(script)) => run::run(program, &script),
+        Ok(Command::Prompt(prompt)) => prompt::run(program, &prompt, io::stdin().is_terminal()),
         Ok(Command::Parse { path, tree }) => parse::run(&path, tree, out),
         Err(usage) => Ok(Report::trouble(format!("lunaferra: {usage}\n\n{USAGE}"))),
     }
@@ -177,6 +188,13 @@ mod tests {
         assert_eq!(Status::Success.code(), 0);
         assert_eq!(Status::Failure.code(), 1);
         assert_eq!(Status::Trouble.code(), 2);
+    }
+
+    #[test]
+    fn keeps_the_low_8_bits_of_the_status_of_os_exit() {
+        let codes = [0, 3, 255, 256, 256 + 7, -1, -256, i32::MAX, i32::MIN]
+            .map(|status| Status::Exit(status).code());
+        assert_eq!(codes, [0, 3, 255, 0, 7, 255, 0, 255, 0]);
     }
 
     #[test]

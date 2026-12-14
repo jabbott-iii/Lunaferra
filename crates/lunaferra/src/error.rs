@@ -74,6 +74,12 @@ pub enum Error {
         /// so that its finalizers run, as `lua_close` runs them.
         close: bool,
     },
+    /// The host's output sink stopped the script, by returning `ControlFlow::Break` for something
+    /// the script wrote ([`Lua::set_output_sink`](crate::Lua::set_output_sink)). As a limit's
+    /// error, no protected call catches it, and no message handler or `__close` runs for it, and a
+    /// Rust function that gets one from a call returns it (ADR-0079: an output sink may stop the
+    /// script). `Display` writes `the host stopped the script`.
+    Stopped,
 }
 
 impl Error {
@@ -194,6 +200,7 @@ impl fmt::Display for Error {
             Self::WrongState => f.write_str("the value belongs to another state"),
             Self::Borrowed(name) => write!(f, "the {name} value is already borrowed"),
             Self::Exit { status, .. } => write!(f, "the script exited with status {status}"),
+            Self::Stopped => f.write_str("the host stopped the script"),
         }
     }
 }
@@ -288,6 +295,7 @@ pub(crate) fn bare(error: ErrorKind) -> Error {
         &ErrorKind::MemoryLimit { limit } => Error::Limit(Limit::Memory(limit)),
         &ErrorKind::InstructionLimit { limit } => Error::Limit(Limit::Instructions(limit)),
         &ErrorKind::Exit { status, close } => Error::Exit { status, close },
+        ErrorKind::Stopped => Error::Stopped,
         kind if kind.is_internal() => Error::Internal(error),
         _ => runtime(error),
     }
@@ -345,6 +353,7 @@ pub(crate) fn raise(shared: &Rc<Shared>, heap: &mut Heap, error: Error) -> Error
         Error::Memory => ErrorKind::OutOfMemory,
         Error::Limit(limit) => limit.kind(),
         Error::Exit { status, close } => ErrorKind::Exit { status, close },
+        Error::Stopped => ErrorKind::Stopped,
         Error::Internal(kind) => kind,
         other => heap
             .create_string(other.to_string().as_bytes())

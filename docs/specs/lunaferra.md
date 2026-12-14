@@ -53,7 +53,11 @@ table library since M3.6, the `list`, `tuple`, and `set` libraries since M3.15, 
   in the pieces it writes, and each whole warning, control messages such as `@on` included, which
   the host decides on. A state without a sink drops what would go to it. Since M3.9, `io.stdout`
   and `io.write` write to the output sink too, and `Lua::set_error_sink` and
-  `Lua::set_input_source` give `io.stderr` a closure and `io.stdin` a `Read` (ADR-0068).
+  `Lua::set_input_source` give `io.stderr` a closure and `io.stdin` a `Read` (ADR-0068). Since
+  M3.18, the output sink returns `()` or a `ControlFlow<()>`, both of the trait `SinkFlow`,
+  re-exported from `lunaferra-vm`, and `ControlFlow::Break` stops the script with
+  `Error::Stopped`, which passes every protected call as `Error::Exit` does (ADR-0079: an output
+  sink may stop the script).
 - `Lua::load(source)` gives a `Chunk`, which borrows the state and the source. `Chunk::name` sets
   the chunk's name as `lua_load` takes one, such as `=input` or `@main.lua`; without one, a chunk is
   named by its source, as `luaL_loadstring` names one, cut to the 60 bytes a message can show,
@@ -591,7 +595,8 @@ assert_eq!(result, "hello, world");
 - `Error` covers syntax errors, runtime errors with their Lua value, a refused allocation,
   internal errors, conversions, and handles of another state, as built in M3.1, and limit errors,
   as built in M3.2, and `Error::Exit`, with the status of `os.exit` and whether to close the
-  state, as built in M3.9; then a JIT mode asked for without the `jit` feature or on a target
+  state, as built in M3.9, and `Error::Stopped`, when the output sink stops the script, as built
+  in M3.18; then a JIT mode asked for without the `jit` feature or on a target
   without a JIT (M5.4).
 
 A host function that makes a script wait, and the task that runs it, look like this:

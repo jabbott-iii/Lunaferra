@@ -26,6 +26,7 @@ use std::convert::identity;
 use std::fmt;
 use std::io::{self, Read};
 use std::iter;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use lunaferra_bytecode::Prototype;
@@ -221,11 +222,11 @@ pub struct Vm {
     /// The comparisons that wait for a metamethod's result, the latest last.
     waiting: Vec<compare::Waiting>,
     /// Where warnings go.
-    warnings: Sink,
+    warnings: Sink<Write>,
     /// Where `print` writes (ADR-0054), and `io.stdout` (ADR-0068).
-    output: Sink,
+    output: Sink<Output>,
     /// Where `io.stderr` writes (ADR-0068).
-    errors: Sink,
+    errors: Sink<Write>,
     /// What `io.stdin` reads (ADR-0068).
     input: Source,
     /// The clock the host gave the state, which the time functions read, or `None` when it gave
@@ -246,15 +247,25 @@ pub struct Vm {
     main: State,
 }
 
-/// A closure that gets each whole warning a state raises, or each line `print` writes.
+/// A closure that gets each whole warning a state raises, or each piece scripts write to
+/// `io.stderr`.
 type Write = dyn FnMut(&[u8]);
 
-/// A sink the host sets: a closure that gets each warning or each line of output, or none, when
-/// they are dropped.
-#[derive(Default)]
-struct Sink(Option<Box<Write>>);
+/// A closure that gets each piece of what `print` and `io.stdout` write, and returns whether the
+/// script goes on.
+type Output = dyn FnMut(&[u8]) -> ControlFlow<()>;
 
-impl Sink {
+/// A sink the host sets: a closure `W` that gets each warning, each piece of output, or each piece
+/// of what scripts write to `io.stderr`, or none, when they are dropped.
+struct Sink<W: ?Sized>(Option<Box<W>>);
+
+impl<W: ?Sized> Default for Sink<W> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl Sink<Write> {
     /// Sends `bytes` to the sink's closure, if the host set one.
     fn send(&mut self, bytes: &[u8]) {
         if let Some(sink) = &mut self.0 {
@@ -263,7 +274,37 @@ impl Sink {
     }
 }
 
-impl fmt::Debug for Sink {
+impl Sink<Output> {
+    /// Sends `bytes` to the sink's closure, if the host set one, and returns whether the script
+    /// goes on: always, without a closure.
+    fn send(&mut self, bytes: &[u8]) -> ControlFlow<()> {
+        self.0
+            .as_mut()
+            .map_or(ControlFlow::Continue(()), |sink| sink(bytes))
+    }
+}
+
+/// What an output sink returns ([`Vm::set_output_sink`]): `()`, when the script always goes on, or
+/// a [`ControlFlow`], whose `Break` stops the script with [`Error::Stopped`] (ADR-0079: an output
+/// sink may stop the script).
+pub trait SinkFlow {
+    /// Returns whether the script goes on.
+    fn into_flow(self) -> ControlFlow<()>;
+}
+
+impl SinkFlow for () {
+    fn into_flow(self) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+}
+
+impl SinkFlow for ControlFlow<()> {
+    fn into_flow(self) -> ControlFlow<()> {
+        self
+    }
+}
+
+impl<W: ?Sized> fmt::Debug for Sink<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if self.0.is_some() {
             "Sink(set)"
@@ -580,8 +621,16 @@ impl Vm {
     /// `print` writes: each argument's text, the tab before it, and the line feed at the end, as
     /// PUC-Rio Lua 5.5.1's `lua_writestring` gets them. A state without a sink drops its output, as
     /// the sandbox spec's default does (ADR-0054).
-    pub fn set_output_sink(&mut self, sink: impl FnMut(&[u8]) + 'static) {
-        self.output = Sink(Some(Box::new(sink)));
+    ///
+    /// The sink returns `()`, or a [`ControlFlow`] that says whether the script goes on
+    /// ([`SinkFlow`]). On `ControlFlow::Break`, the write fails with [`Error::Stopped`], which
+    /// stops the script as a limit does, so that a host can stop a script whose output has nowhere
+    /// to go (ADR-0079).
+    pub fn set_output_sink<R: SinkFlow + 'static>(
+        &mut self,
+        mut sink: impl FnMut(&[u8]) -> R + 'static,
+    ) {
+        self.output = Sink(Some(Box::new(move |bytes: &[u8]| sink(bytes).into_flow())));
     }
 
     /// Sends what scripts write to `io.stderr` to `sink`, in place of the sink set before, if any,

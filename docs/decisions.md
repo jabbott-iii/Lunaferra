@@ -4225,7 +4225,8 @@ it is `Proposed`, and no code may depend on it.
 ## ADR-0068 — Grant `io` and the rest of `os` with interim options, route the standard streams through the host, give local time from the clock, and stop a script with `os.exit`
 
 - **Status:** Accepted; ADR-0074 replaces `Options::file_access`'s `Option` and `Options::os` with
-  `Libraries`, and keeps `FileAccess` as the policy of every function that names a file
+  `Libraries`, and keeps `FileAccess` as the policy of every function that names a file; ADR-0079
+  lets the output sink stop the script, as `os.exit` stops it
 - **Date:** 2026-12-08
 - **Context:**
   - M3.9 (stdlib: `io` and `os`, under the file access policy) builds §6.8 and §6.9 of the Lua 5.5
@@ -5075,3 +5076,101 @@ it is `Proposed`, and no code may depend on it.
     of `.claude/rules/dependencies.md`.
 - **Revisit when:** GitHub's hosted AArch64 runners give KVM, or a fault that only
   `aarch64-linux-android` shows reaches a device run before a release.
+
+## ADR-0078 — Pass on the low 8 bits of `os.exit`'s status on every system, so that `lunaferra` returns from `main`
+
+- **Status:** Accepted
+- **Date:** 2026-12-14
+- **Context:**
+  - ADR-0068 (`lunaferra run` grants every file and the rest of `os`, and exits with the status of
+    `os.exit`) has `lunaferra` end with the status that a script gives `os.exit(n)`. Until now, the
+    binary ended through `std::process::exit(n)`, so Unix kept the low 8 bits of n, as it keeps
+    those of C's `exit`, and Windows kept all 32 bits, as PUC-Rio's `lua` does there.
+  - M3.18 (CI on every target) measures coverage on Windows. In CI run 49362968692, on
+    2026-12-14, Windows coverage counted none of the lines that only the `lunaferra` binary runs,
+    its `main` included. On Windows, Rust 1.100.0's `std::process::exit` flushes standard output
+    and calls `ExitProcess`, which runs none of the functions registered with C's `atexit`. LLVM's
+    profile runtime writes a coverage build's profile from one of them, so no `lunaferra` process
+    wrote a profile. A `main` that returns ends the process through the C runtime's `exit`, which
+    runs them, as the C library's `exit` does on Unix, where `std::process::exit` calls it.
+  - `main` returns its status as a `std::process::ExitCode`, which stable Rust builds only from a
+    `u8`. `ExitCodeExt::from_raw`, which takes Windows' 32 bits, is unstable in Rust 1.100.0
+    (rust-lang/rust#111688). Calling C's `exit` directly needs `unsafe`, which the workspace
+    forbids in every crate; ADR-0013, still proposed, would allow it only in the JIT.
+  - On 2026-12-14 the agent asked the owner what `os.exit(n)` with n outside 0–255 should give on
+    Windows.
+- **Decision** (the owner chose the first option on 2026-12-14): `lunaferra` returns from `main`
+  with an `ExitCode` that holds the low 8 bits of its status, on every system. `os.exit(263)` gives
+  7, and `os.exit(-1)` gives 255, on Windows as on Unix. The statuses 0, 1, and 2 don't change.
+- **Consequences:**
+  - Good: a coverage build of `lunaferra` writes its profile on Windows, so Windows coverage counts
+    the code that the binary runs.
+  - Good: the binary gives the same status for the same script on every system, and one test
+    checks it on each.
+  - Bad: on Windows, a status above 255 or below 0 differs from the one PUC-Rio's `lua` gives
+    there. This is a new intended difference from PUC-Rio Lua 5.5.1, and a breaking change for a
+    script on Windows that passes such a status.
+  - Follow-up: when standard output can't be written, `lunaferra run` and the prompt ended the
+    binary with `std::process::exit` from inside the output sink, which Windows coverage couldn't
+    count either. ADR-0079 (an output sink may stop the script) has the binary return from `main`
+    then too.
+- **Alternatives considered:**
+  - Keeping all 32 bits on Windows, with `std::process::exit` for a status outside 0–255: no
+    coverage run could count that branch on Windows, so it would need a coverage exclusion. The
+    project has none, and `cargo xtask coverage` can't express one.
+  - `ExitCodeExt::from_raw`: unstable, and the toolchain is stable Rust 1.100.0.
+  - Calling C's `exit` directly: needs `unsafe` in `lunaferra-cli`.
+- **Revisit when:** a stable Rust release with `ExitCodeExt::from_raw` becomes the pinned
+  toolchain.
+
+## ADR-0079 — An output sink may stop the script
+
+- **Status:** Accepted
+- **Date:** 2026-12-14
+- **Context:**
+  - ADR-0068 (the standard streams go through the host) sends what a script writes to standard
+    output through the host's output sink, a closure that `Vm::set_output_sink` and
+    `Lua::set_output_sink` set and that returned nothing. When `lunaferra`'s sink couldn't write
+    standard output, such as to a pipe whose reader has closed, it ended the process with
+    `std::process::exit` from inside the sink, as the signal `SIGPIPE` ends `lua`: a script that
+    went on would print to no one, or loop forever.
+  - ADR-0078 (the low 8 bits of `os.exit`'s status) has `lunaferra` return from `main`, so that a
+    coverage build writes its profile on Windows, where `std::process::exit` skips the C runtime's
+    `atexit` functions. The exit from the sink was the last call of `std::process::exit`, and the
+    embedding API had no way to stop a running script from a sink, so Windows coverage couldn't
+    count those lines.
+  - On 2026-12-14 the agent asked the owner how a host should stop a script: with a sink that
+    returns whether the script goes on, with a stop handle that any callback of the host could set,
+    or not at all, with a coverage exclusion for the exit.
+- **Decision** (the owner chose the first option on 2026-12-14): an output sink returns `()`, as
+  before, or a `std::ops::ControlFlow<()>`, through the trait `SinkFlow`, which both implement.
+  On `ControlFlow::Break`, the write fails with a new error, `Error::Stopped`, in the VM and in the
+  embedding API. It stops the script as a limit's error and `os.exit`'s do: no protected call,
+  coroutine, metamethod, or finalizer catches it, no message handler or `__close` runs for it, and
+  the state takes another call afterward. `print` and the writes to `io.stdout` stop at the piece
+  the sink broke on, and `NativeCall::write_output` returns the error for a native function to
+  return. `lunaferra` keeps the error of the write that failed, stops the script, forgets the state
+  without running its finalizers, as after `os.exit`, and reports
+  `lunaferra: cannot write the output:` and the error with status 2 as `main` returns.
+- **Consequences:**
+  - Good: `lunaferra` calls `std::process::exit` nowhere, so Windows coverage counts every line
+    that the binary runs.
+  - Good: a host can stop a script whose output has nowhere to go, such as a server's whose client
+    has disconnected, without a limit.
+  - Good: each sink that returns `()` compiles and works as before.
+  - Bad: `NativeCall::write_output` returns a `Result`, which a native function that writes output
+    must handle. Version 0.1 only reserves the crates' names (ADR-0052), so no published API
+    breaks.
+  - Bad: a finalizer that runs as the state is dropped, after the script ended, and whose write
+    the sink stops, becomes the warning `error in __gc (the host stopped the script)`, as one that
+    `os.exit` stops does. `lunaferra` shows it before its report when warnings are on.
+  - Only the output sink stops a script. The error sink and the warning sink return nothing, since
+    `lunaferra` loses what it can't write to standard error, as C's `stderr` loses it.
+- **Alternatives considered:**
+  - A stop handle that any callback of the host sets and the VM checks after each one returns: no
+    sink changes its type, but the VM would check a flag after every call into the host.
+  - A coverage exclusion for the exit in the sink: the project has none, and `cargo xtask coverage`
+    can't express one.
+- **Revisit when:** a host needs to stop a script from somewhere other than its output sink, such
+  as its error sink or a timer, which a stop handle or an interrupt at the next instruction would
+  serve.
