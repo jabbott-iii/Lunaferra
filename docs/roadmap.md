@@ -3686,9 +3686,44 @@ scripts within limits, and gets every standard library it grants.
       folder for both with `ANDROID_AVD_HOME`, and lists the devices the emulator finds.
 
     The owner agreed to each of these test changes on 2026-12-13.
-  - ⏳ needs GitHub Actions: open a pull request with the fixes of 2026-12-13 and observe that every
-    job passes, and that a test changed to fail on purpose fails its target's job; the owner then
-    makes each job required for `main`
+  - Note: the third CI run, on the push of `b10924c` to `main` on 2026-12-14 (run 49362968692),
+    passed 16 jobs and failed two:
+    - Windows on AArch64: the four tests of `xtask/tests/coverage.rs` that measure a workspace got
+      no report, because the toolchain's `llvm-profdata` merged none of the profiles and reported
+      `malformed instrumentation profile data: symbol name is empty` for each one. For
+      `aarch64-pc-windows-msvc`, `rustc` puts the names of the counted functions in a section
+      aligned to 1 byte, as it does for `x86_64-pc-windows-msvc`, whose profiles merge. So the
+      bytes that LLVM's reader refuses come from that target's profile runtime or its linker, most
+      likely as zero bytes before the first name, which the reader skips only between names. On
+      2026-12-14, the owner's choice: the four tests are left out on that target, which has no
+      coverage job, until a toolchain merges its profiles, as the backlog records.
+    - Coverage (Windows): no line that only the `lunaferra` binary runs counted, its `main`
+      included, because on Windows `std::process::exit` calls `ExitProcess`, which skips the
+      `atexit` function that writes a coverage build's profile. The binary now returns its status
+      from `main`, as an `ExitCode` that holds the status's low 8 bits on every system, the owner's
+      choice on 2026-12-14 (ADR-0078: the low 8 bits of `os.exit`'s status on every system), and
+      `crates/cli/tests/run.rs` checks those bits on every system. The report also showed lines
+      that the binary's exit doesn't account for, each now changed:
+      - The end of the binary when standard output can't be written called `std::process::exit`
+        from inside the output sink. Now the sink returns `ControlFlow::Break`, which stops the
+        script with `Error::Stopped`, and the binary returns from `main`, the owner's choice on
+        2026-12-14 (ADR-0079: an output sink may stop the script).
+      - `exec_result` in `crates/stdlib/src/os.rs` read the signal of a command with no exit
+        status, which Windows never has. Now a function for each system tells how a command
+        ended, and Windows's has no signal.
+      - `crates/stdlib/src/files.rs` refused a symbolic link that points nowhere, and a path the
+        system refuses for another reason than a missing file, only in tests on Unix. A test on
+        Windows now checks both, with a junction (Windows's link to a folder, which `mklink /J`
+        makes without the right to make symbolic links) and a name with `*`.
+      - The test of a missing folder for temporary files and a command too long to start, in
+        `crates/cli/tests/run.rs`, ran on Unix only. It now runs on Windows too, with `TMP` and
+        `TEMP` set to the missing folder, and Windows's error 206 for a command line over 32,767
+        characters, which Rust reads as a name too long, `File name too long`.
+
+    The owner agreed to each of these test changes on 2026-12-14.
+  - ⏳ needs GitHub Actions: open a pull request with the fixes of 2026-12-13 and 2026-12-14 and
+    observe that every job passes, and that a test changed to fail on purpose fails its target's
+    job; the owner then makes each job required for `main`
   - Depends: M3.17, M0.6
   - Do:
     - Add a CI job for each target in [`03-platforms.md`](03-platforms.md#targets) that runs
@@ -4837,6 +4872,7 @@ following the guide, on any of the six platforms.
 | A tool that ports Lua 5.5 scripts to Lunaferra's operators, indexes, and ranges, and reports what it can't change safely (ADR-0023) | A user reports porting a Lua library by hand, or a host asks for one |
 | Coverage-guided fuzzing; stable Rust can't read coverage counters while running | A stable rustc option exposes coverage counters in process |
 | Branch coverage instead of regions | rustc stabilizes branch coverage |
+| The four tests of `xtask/tests/coverage.rs` that measure a workspace, on `aarch64-pc-windows-msvc`, where Rust 1.100.0's `llvm-profdata` merges none of the target's profiles (M3.18) | A new pinned toolchain's `llvm-profdata` merges a profile that a test program of `aarch64-pc-windows-msvc` writes |
 | A mutation testing tool of Lunaferra's own; none runs today | A bug ships past a test that ran its code without asserting on the result |
 | A Visual Studio Code extension (ADR-0015) | The owner decides to publish one, with its client either written here or approved as an exception |
 | Sharing compiled prototypes between states | A host measures the cost of loading the same scripts into many states |

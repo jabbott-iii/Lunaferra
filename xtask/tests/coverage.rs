@@ -1,6 +1,12 @@
 //! Runs `cargo xtask coverage` on small workspaces that each test writes, and checks what it
 //! reports. Each workspace is a Cargo workspace of its own, in a folder of its own under the
 //! target folder, so its build never touches Lunaferra's.
+//!
+//! On Windows on AArch64, only the tests that stop before the profiles are merged are compiled.
+//! There, the toolchain's `llvm-profdata` merges no profile that a test program writes: it
+//! reports `malformed instrumentation profile data: symbol name is empty` for each one, and CI
+//! measures coverage on x86-64 Linux, x86-64 Windows, and macOS only. The owner chose to leave the
+//! tests that measure a workspace out there until a toolchain merges those profiles (M3.18).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -187,6 +193,7 @@ fn stderr(output: &Output) -> &str {
 }
 
 /// The report for a workspace of `alpha` and `gamma`, whose tests run every line and region.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 const PASSING_REPORT: &str = "\
 crate        lines      regions
 alpha  3/3 100.00%  5/5 100.00%
@@ -196,6 +203,7 @@ total  3/3 100.00%  5/5 100.00%
 every line and region is covered
 ";
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 #[test]
 fn reports_each_crate_and_fails_when_a_function_is_not_covered() {
     let workspace = Workspace::new("uncovered", &[&ALPHA, &BETA, &GAMMA]);
@@ -224,6 +232,7 @@ coverage is below 100% of lines and regions
     assert_eq!(output.status.code(), Some(1));
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 #[test]
 fn passes_when_the_tests_run_every_line_and_region() {
     let workspace = Workspace::new("covered", &[&ALPHA, &GAMMA]);
@@ -232,6 +241,7 @@ fn passes_when_the_tests_run_every_line_and_region() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 #[test]
 fn gives_the_same_report_when_run_again() {
     let workspace = Workspace::new("again", &[&ALPHA, &GAMMA]);
@@ -242,6 +252,7 @@ fn gives_the_same_report_when_run_again() {
     assert_eq!(second.status.code(), Some(0));
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 #[test]
 fn finds_cargo_on_the_path_when_cargo_is_not_set() {
     let workspace = Workspace::new("cargo-on-path", &[&ALPHA, &GAMMA]);

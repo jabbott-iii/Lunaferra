@@ -124,7 +124,9 @@ The owner also runs the Android and iOS tests on a device before each release (M
 emulators and simulators don't run every processor feature a device has.
 
 Coverage is measured on Linux, Windows, and macOS, and the floor in `.claude/rules/testing.md`
-holds on each, so code that only one operating system compiles is covered on that one.
+holds on each, so code that only one operating system compiles is covered on that one. Windows is
+measured on x86-64 only: Rust 1.100.0's `llvm-profdata` merges no profile that a program of
+`aarch64-pc-windows-msvc` writes (M3.18).
 
 ## The same results on every target
 

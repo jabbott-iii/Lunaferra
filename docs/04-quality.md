@@ -387,6 +387,14 @@ Build tasks run with `cargo xtask`, written with the standard library alone:
     shows that it ran.
   - Every `?` is a region of its own, which runs only when it returns an error, so each `?` needs a
     test that makes it return one.
+  - A program writes its profile when it ends through C's `exit`, as it does when `main` returns.
+    On Windows, `std::process::exit` calls `ExitProcess`, which skips that step, so a binary whose
+    code must count there returns its status from `main` (ADR-0078: `lunaferra` returns from
+    `main`), and stops a script whose output fails through its output sink, not with an exit
+    (ADR-0079: an output sink may stop the script).
+  - On `aarch64-pc-windows-msvc`, the toolchain's `llvm-profdata` merges none of the profiles that
+    the target's programs write, so no CI job measures coverage there, and the tests in
+    `xtask/tests/coverage.rs` that measure a workspace are left out on it (M3.18).
 - `cargo xtask record [script]` (M0.5): runs PUC-Rio Lua 5.5.1 on the reference scripts in
   `tests/conformance/reference/`, or on the one script named, and saves what each prints to
   standard output in a `.out` file beside it, such as `goto.out` for `goto.lua`. It reads the
