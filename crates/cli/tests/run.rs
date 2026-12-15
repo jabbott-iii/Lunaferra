@@ -786,7 +786,10 @@ fn runs_a_script_past_every_default_limit_of_a_state() {
 
 #[test]
 fn reaches_every_file_and_runs_commands() {
-    // Each command here means the same to a POSIX shell and to Windows's `cmd.exe`.
+    // Each command here means the same to a POSIX shell and to Windows's `cmd.exe`, except that
+    // `echo` ends its line with `\n` in the first and `\r\n` in the second, so the script trims it.
+    // The script reads that output to its end before it closes the pipe, so `echo` never writes to
+    // a closed pipe.
     let outer = folder("unrestricted");
     let folder = outer.join("inner");
     fs::create_dir(&folder).expect("the folder can be made");
@@ -795,9 +798,12 @@ fn reaches_every_file_and_runs_commands() {
         "local f = assert(io.open('../outside.txt', 'w'))\nf:write('out')\nf:close()\n\
          print(io.open('../outside.txt'):read('a'))\n\
          print(os.execute('exit 3'))\n\
+         print(os.execute('exit 0'))\n\
          print(os.execute())\n\
          print(io.popen('exit 2'):close())\n\
          print(io.popen('exit 0', 'w'):read())\n\
+         local p = io.popen('echo piped')\nprint((p:read('a'):gsub('%s+$', '')))\n\
+         print(p:close())\n\
          local name = os.tmpname()\nprint(io.type(io.open(name)), os.remove(name))\n\
          local t = io.tmpfile()\nt:write('temporary')\nt:seek('set')\nprint(t:read('a'))\n",
     )
@@ -806,8 +812,8 @@ fn reaches_every_file_and_runs_commands() {
     assert_eq!(
         (stdout(&output), stderr(&output), output.status.code()),
         (
-            "out\nnil\texit\t3\ntrue\nnil\texit\t2\nnil\tBad file descriptor\t9\n\
-             file\ttrue\ntemporary\n",
+            "out\nnil\texit\t3\ntrue\texit\t0\ntrue\nnil\texit\t2\nnil\tBad file descriptor\t9\n\
+             piped\ntrue\texit\t0\nfile\ttrue\ntemporary\n",
             "",
             Some(0)
         )
