@@ -1,6 +1,6 @@
 # The Rust version Lunaferra builds with. `llvm-tools` provides `llvm-profdata` and `llvm-cov` for
 # `cargo xtask coverage`. Change this file only in a commit of its own.
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt", "llvm-tools"]
 profile = "minimal"
