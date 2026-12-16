@@ -284,9 +284,9 @@ fn date_makes_room_for_what_it_writes_under_the_memory_limit() {
 /// The system's number for a folder that isn't empty, C's `ENOTEMPTY`, which the stdlib gives on
 /// Unix: 66 on macOS and iOS, as on the BSDs. On Linux and Android it is 39, and the stdlib gives
 /// glibc's 39 on every target that isn't Unix.
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 const NOT_EMPTY: i64 = 66;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(target_os = "macos"))]
 const NOT_EMPTY: i64 = 39;
 
 #[test]
